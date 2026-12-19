@@ -92,6 +92,7 @@ struct Triangle {
 }
 
 /// A straight model edge that is at least partly visible in the projection.
+#[derive(Clone)]
 pub struct ProjectedStraightEdge {
     /// Projections of the two model vertices before visibility clipping.
     pub endpoints: [Vec2; 2],
@@ -109,6 +110,7 @@ pub struct ProjectedArc {
 }
 
 /// A closed circular edge loop seen along its axis, in model millimetres.
+#[derive(Clone)]
 pub struct ProjectedCircle {
     pub center: Vec2,
     pub radius: f64,

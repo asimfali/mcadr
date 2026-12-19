@@ -141,6 +141,8 @@ impl DrawingView {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             side: None,
             legacy_key: None,
             detached: false,
@@ -309,6 +311,10 @@ pub(super) fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &
         SupportError::AsymmetricHalfView => {
             i18n.t("drawing-section-asymmetric-half", "Combined half-view / half-section requires a part symmetric about the cutting plane.")
         }
+        SupportError::MissingLocalSectionReference => {
+            i18n.t("drawing-local-section-missing-ref", "The local section depth reference disappeared. Pick a new face, edge, or vertex.")
+        }
+        SupportError::InvalidLocalSection => i18n.t("drawing-local-section-invalid", "The local section boundary or cut plane is invalid."),
     }
 }
 
@@ -350,6 +356,8 @@ impl Tool {
                     auxiliary: None,
                     local: None,
                     detail: None,
+                    crop: None,
+                    local_sections: Vec::new(),
                     side,
                     legacy_key: None,
                     direction,

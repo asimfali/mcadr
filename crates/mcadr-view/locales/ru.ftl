@@ -1370,3 +1370,5 @@ drawing-section-half-right = Справа / снизу
 drawing-section-half-left = Слева / сверху
 drawing-section-rotation = Поворот, °
 drawing-section-asymmetric-half = Совмещение половины вида с половиной разреза требует симметричной детали относительно секущей плоскости.
+drawing-local-section-missing-ref = Опора глубины местного разреза потеряна. Укажите новую грань, ребро или вершину.
+drawing-local-section-invalid = Неверная граница или секущая плоскость местного разреза.
