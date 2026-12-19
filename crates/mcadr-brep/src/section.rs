@@ -372,6 +372,212 @@ fn validate_section_plane(frame: [Vec3; 3], plane_z: f64) -> Result<f64, BrepErr
     Ok(plane_z * eye.z)
 }
 
+/// General planar cut of any closed tessellatable body in an arbitrary orthonormal view frame.
+pub struct PlaneSection {
+    pub regions: Vec<SectionRegion>,
+    pub projection: OrthographicProjection,
+    /// Front-facing 2D silhouette triangles in view-local model coordinates.
+    pub silhouette: Vec<[Vec2; 3]>,
+}
+
+fn validate_orthonormal_frame(frame: [Vec3; 3], depth: f64) -> Result<(), BrepError> {
+    let [right, up, eye] = frame;
+    let finite = [right, up, eye].into_iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) && depth.is_finite();
+    if !finite {
+        return Err(BrepError::Unsupported("plane section requires finite frame and depth".into()));
+    }
+    let unit = |v: Vec3| (v.dot(v) - 1.0).abs() <= 1e-9;
+    let ortho = right.dot(up).abs() <= 1e-9 && right.dot(eye).abs() <= 1e-9 && up.dot(eye).abs() <= 1e-9;
+    let cross = right.cross(up) - eye;
+    let right_handed = cross.dot(cross) <= 1e-9;
+    if !(unit(right) && unit(up) && unit(eye) && ortho && right_handed) {
+        return Err(BrepError::Unsupported("plane section requires a right-handed orthonormal frame".into()));
+    }
+    Ok(())
+}
+
+fn simplify_section_ring(mut ring: Vec<Vec2>) -> Vec<Vec2> {
+    ring.dedup();
+    while ring.len() >= 2 && ring.first() == ring.last() {
+        ring.pop();
+    }
+    if ring.len() < 3 {
+        return Vec::new();
+    }
+    let mut changed = true;
+    while changed && ring.len() >= 3 {
+        changed = false;
+        let mut out = Vec::with_capacity(ring.len());
+        let n = ring.len();
+        for i in 0..n {
+            let prev = ring[(i + n - 1) % n];
+            let curr = ring[i];
+            let next = ring[(i + 1) % n];
+            let ab = Vec2::new(curr.x - prev.x, curr.y - prev.y);
+            let bc = Vec2::new(next.x - curr.x, next.y - curr.y);
+            let cross = ab.x * bc.y - ab.y * bc.x;
+            let scale = libm::sqrt(ab.x * ab.x + ab.y * ab.y) * libm::sqrt(bc.x * bc.x + bc.y * bc.y);
+            if scale == 0.0 || orient2d(prev, curr, next) == Sign::Zero || cross.abs() <= scale * 1e-12 {
+                changed = true;
+                continue;
+            }
+            out.push(curr);
+        }
+        ring = out;
+    }
+    ring
+}
+
+/// Slice `body` by the plane `p · eye = depth` in any right-handed orthonormal `frame = [right, up, eye]`,
+/// returning classified material regions, the clipped visible-line projection behind the plane,
+/// and the 2D silhouette triangles of the whole body in view coordinates.
+pub fn plane_section(body: &Body, frame: [Vec3; 3], depth: f64) -> Result<PlaneSection, BrepError> {
+    validate_orthonormal_frame(frame, depth)?;
+    let [right, up, eye] = frame;
+    let mesh = crate::tess::tessellate(body)?;
+
+    // Deterministically weld identical vertices across curved/planar face boundaries.
+    let mut vertex_map: BTreeMap<[u64; 3], u32> = BTreeMap::new();
+    let mut welded: Vec<Vec3> = Vec::new();
+    let mut remap: Vec<u32> = Vec::with_capacity(mesh.positions.len());
+    for &p in &mesh.positions {
+        let key = vector_key(p);
+        let next = welded.len() as u32;
+        let idx = *vertex_map.entry(key).or_insert_with(|| {
+            let proj = Vec3::new(p.dot(right), p.dot(up), p.dot(eye));
+            welded.push(proj);
+            next
+        });
+        remap.push(idx);
+    }
+
+    let mut silhouette: Vec<[Vec2; 3]> = Vec::new();
+    let mut point_to_node: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    let mut node_coords: Vec<Vec2> = Vec::new();
+    let mut edge_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+
+    let intersect_edge = |a: u32, b: u32| -> Vec2 {
+        let (u, v) = if a < b { (a, b) } else { (b, a) };
+        let p0 = welded[u as usize];
+        let p1 = welded[v as usize];
+        let denom = p1.z - p0.z;
+        let t = if denom == 0.0 { 0.5 } else { ((depth - p0.z) / denom).clamp(0.0, 1.0) };
+        Vec2::new(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t)
+    };
+    let mut intern_point = |p: Vec2| -> usize {
+        let key = ((p.x * 1e9).round() as i64, (p.y * 1e9).round() as i64);
+        let next = node_coords.len();
+        *point_to_node.entry(key).or_insert_with(|| {
+            node_coords.push(p);
+            next
+        })
+    };
+
+    for tri in &mesh.triangles {
+        let ia = remap[tri[0] as usize];
+        let ib = remap[tri[1] as usize];
+        let ic = remap[tri[2] as usize];
+        if ia == ib || ib == ic || ic == ia {
+            continue;
+        }
+        let pa = welded[ia as usize];
+        let pb = welded[ib as usize];
+        let pc = welded[ic as usize];
+        let a2 = Vec2::new(pa.x, pa.y);
+        let b2 = Vec2::new(pb.x, pb.y);
+        let c2 = Vec2::new(pc.x, pc.y);
+        if (b2.x - a2.x) * (c2.y - a2.y) - (b2.y - a2.y) * (c2.x - a2.x) > 0.0 {
+            silhouette.push([a2, b2, c2]);
+        }
+
+        let verts = [ia, ib, ic];
+        let above = [pa.z > depth, pb.z > depth, pc.z > depth];
+        let count_above = above.iter().filter(|&&x| x).count();
+        if count_above == 0 || count_above == 3 {
+            continue;
+        }
+        let mut enter_pt = None;
+        let mut exit_pt = None;
+        for k in 0..3 {
+            let u = verts[k];
+            let v = verts[(k + 1) % 3];
+            let au = above[k];
+            let av = above[(k + 1) % 3];
+            if au && !av {
+                enter_pt = Some(intersect_edge(u, v));
+            } else if !au && av {
+                exit_pt = Some(intersect_edge(u, v));
+            }
+        }
+        if let (Some(pe), Some(px)) = (enter_pt, exit_pt) {
+            let dx = px.x - pe.x;
+            let dy = px.y - pe.y;
+            if dx * dx + dy * dy <= 1e-24 {
+                continue;
+            }
+            let from_n = intern_point(pe);
+            let to_n = intern_point(px);
+            if from_n == to_n {
+                continue;
+            }
+            // Cancel exact opposite directed edges produced by degenerate on-plane touches.
+            if let Some(rev) = edge_counts.get_mut(&(to_n, from_n)) {
+                *rev -= 1;
+                if *rev == 0 {
+                    edge_counts.remove(&(to_n, from_n));
+                }
+            } else {
+                *edge_counts.entry((from_n, to_n)).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Build deterministic adjacency list and walk closed loops.
+    let mut adjacency: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (&(from_n, to_n), &count) in &edge_counts {
+        let entry = adjacency.entry(from_n).or_default();
+        for _ in 0..count {
+            entry.push(to_n);
+        }
+    }
+    for targets in adjacency.values_mut() {
+        targets.sort_unstable();
+    }
+    let mut rings: Vec<Vec<Vec2>> = Vec::new();
+    while let Some((&start, _)) = adjacency.iter().find(|(_, v)| !v.is_empty()) {
+        let mut loop_keys = Vec::new();
+        let mut curr = start;
+        loop {
+            loop_keys.push(curr);
+            let next = adjacency.get_mut(&curr).and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) });
+            let Some(next) = next else {
+                return Err(BrepError::Degenerate("open planar section loop".into()));
+            };
+            if next == start {
+                break;
+            }
+            if loop_keys.len() > node_coords.len() + 1 {
+                return Err(BrepError::Degenerate("non-closing planar section loop".into()));
+            }
+            curr = next;
+        }
+        let pts: Vec<Vec2> = loop_keys.into_iter().map(|k| node_coords[k]).collect();
+        let simplified = simplify_section_ring(pts);
+        if simplified.len() >= 3 && signed_area(&simplified).abs() > 1e-12 {
+            rings.push(simplified);
+        }
+    }
+
+    let regions = if rings.is_empty() { Vec::new() } else { classify_section_regions(&rings)? };
+    let cap: Vec<[Vec3; 3]> = if regions.is_empty() {
+        Vec::new()
+    } else {
+        triangulate_regions(&regions)?.into_iter().map(|tri| tri.map(|p| Vec3::new(p.x, p.y, depth))).collect()
+    };
+    let projection = clipped_projection(body, frame, depth, &cap)?;
+    Ok(PlaneSection { regions, projection, silhouette })
+}
+
 /// Visible lines behind the cutting plane plus a cap from already classified material regions in
 /// the view frame's model coordinates. `frame` is [right, up, towards the viewer] for a Top or
 /// Bottom view of a z-constant plane.
@@ -1111,5 +1317,89 @@ mod tests {
         assert!(!internal_3[0].through_axis);
         assert_eq!(internal_3[0].radius, r_in);
         assert!((internal_3[0].cut_half_width - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn plane_section_slices_box_with_blind_hole_deterministically() {
+        use crate::{Arc, Curve, CurveSpec, Cylinder, FaceSpec, Plane, build_with_curves};
+        let id = |name: &str| TopoId::derive(name).finish();
+        let mut vertices = Vec::new();
+        let mut add = |name: &str, point: Vec3| {
+            let vid = id(name);
+            vertices.push(crate::Vertex { id: vid, point });
+            vid
+        };
+        let b00 = add("b00", Vec3::new(0., 0., 0.));
+        let b10 = add("b10", Vec3::new(10., 0., 0.));
+        let b11 = add("b11", Vec3::new(10., 0., 8.));
+        let b01 = add("b01", Vec3::new(0., 0., 8.));
+        let t00 = add("t00", Vec3::new(0., 10., 0.));
+        let t10 = add("t10", Vec3::new(10., 10., 0.));
+        let t11 = add("t11", Vec3::new(10., 10., 8.));
+        let t01 = add("t01", Vec3::new(0., 10., 8.));
+
+        let bb_e = add("bb.e", Vec3::new(7., 0., 4.));
+        let bb_s = add("bb.s", Vec3::new(5., 0., 2.));
+        let bb_w = add("bb.w", Vec3::new(3., 0., 4.));
+        let bb_n = add("bb.n", Vec3::new(5., 0., 6.));
+        let bf_e = add("bf.e", Vec3::new(7., 4., 4.));
+        let bf_n = add("bf.n", Vec3::new(5., 4., 6.));
+        let bf_w = add("bf.w", Vec3::new(3., 4., 4.));
+        let bf_s = add("bf.s", Vec3::new(5., 4., 2.));
+
+        let vx = Vec3::new(1., 0., 0.);
+        let vy = Vec3::new(0., 1., 0.);
+        let vz = Vec3::new(0., 0., 1.);
+        let plane = |origin: Vec3, normal: Vec3| Surface::Plane(Plane { origin, normal });
+        let radius = 2.0;
+        let cylinder = |origin: Vec3| Surface::Cylinder(Cylinder { origin, axis: -vy, radius, convex: false });
+        let mut faces = vec![
+            FaceSpec { id: id("face.bottom"), surface: plane(Vec3::ZERO, -vy), loops: vec![vec![b00, b10, b11, b01], vec![bb_e, bb_s, bb_w, bb_n]] },
+            FaceSpec { id: id("face.top"), surface: plane(Vec3::new(0., 10., 0.), vy), loops: vec![vec![t00, t01, t11, t10]] },
+            FaceSpec { id: id("face.floor"), surface: plane(Vec3::new(5., 4., 4.), -vy), loops: vec![vec![bf_e, bf_n, bf_w, bf_s]] },
+            FaceSpec { id: id("face.x0"), surface: plane(Vec3::ZERO, -vx), loops: vec![vec![b00, b01, t01, t00]] },
+            FaceSpec { id: id("face.x10"), surface: plane(Vec3::new(10., 0., 0.), vx), loops: vec![vec![b10, t10, t11, b11]] },
+            FaceSpec { id: id("face.z0"), surface: plane(Vec3::ZERO, -vz), loops: vec![vec![b00, t00, t10, b10]] },
+            FaceSpec { id: id("face.z8"), surface: plane(Vec3::new(0., 0., 8.), vz), loops: vec![vec![b01, b11, t11, t01]] },
+        ];
+        let mut curves = Vec::new();
+        let arc = |from: TopoId, to: TopoId, center: Vec3, axis: Vec3, curves: &mut Vec<CurveSpec>| {
+            curves.push(CurveSpec { from, to, curve: Curve::Arc(Arc { center, axis, radius }) });
+        };
+        let blind_bottom = [[bb_e, bb_s], [bb_s, bb_w], [bb_w, bb_n], [bb_n, bb_e]];
+        let blind_floor = [[bf_e, bf_n], [bf_n, bf_w], [bf_w, bf_s], [bf_s, bf_e]];
+        let blind_loops = [[bb_e, bf_e, bf_s, bb_s], [bb_s, bf_s, bf_w, bb_w], [bb_w, bf_w, bf_n, bb_n], [bb_n, bf_n, bf_e, bb_e]];
+        for k in 0..4 {
+            faces.push(FaceSpec { id: id(&format!("hole.b.{k}")), surface: cylinder(Vec3::new(5., 0., 4.)), loops: vec![blind_loops[k].to_vec()] });
+            arc(blind_bottom[k][0], blind_bottom[k][1], Vec3::new(5., 0., 4.), vy, &mut curves);
+            arc(blind_floor[k][0], blind_floor[k][1], Vec3::new(5., 4., 4.), -vy, &mut curves);
+        }
+        let body = build_with_curves(vertices, faces, curves).unwrap();
+        body.validate().unwrap();
+
+        let frame = crate::STANDARD_FRAMES[1]; // Top: right=+X, up=+Y, eye=+Z
+        let depth = 4.0;
+        let run = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| plane_section(&body, frame, depth).unwrap())
+        };
+        let s1 = run(1);
+        let s4 = run(4);
+        assert_eq!(s1.regions, s4.regions, "plane_section regions must be deterministic across thread counts");
+        assert_eq!(s1.silhouette, s4.silhouette, "plane_section silhouette must be deterministic across thread counts");
+        assert_eq!(s1.projection.lines, s4.projection.lines, "plane_section lines must be deterministic across thread counts");
+        assert!(!s1.regions.is_empty(), "cut through middle must produce material regions");
+        assert!(!s1.silhouette.is_empty(), "silhouette triangles must be populated");
+        let area: f64 = s1.regions.iter().map(|r| signed_area(&r.outer) + r.holes.iter().map(|h| signed_area(h)).sum::<f64>()).sum();
+        // Box cross-section 10x10 = 100 minus blind hole cut 4x4 = 16 -> ~84.
+        assert!((area - 84.0).abs() < 0.5, "expected area ~84.0, got {area}");
+
+        // Front frame (eye = -Y): cut at y = 2.0 (depth = -2.0) across the blind hole cylinder (radius 2).
+        let front = plane_section(&body, crate::STANDARD_FRAMES[0], -2.0).unwrap();
+        assert_eq!(front.regions.len(), 1);
+        assert_eq!(front.regions[0].holes.len(), 1, "circular blind hole must be a hole ring in front cut");
+        let front_area: f64 = front.regions.iter().map(|r| signed_area(&r.outer) + r.holes.iter().map(|h| signed_area(h)).sum::<f64>()).sum();
+        let expected_front = 10.0 * 8.0 - std::f64::consts::PI * 2.0 * 2.0;
+        assert!((front_area - expected_front).abs() < 0.5, "expected front area ~{expected_front}, got {front_area}");
     }
 }

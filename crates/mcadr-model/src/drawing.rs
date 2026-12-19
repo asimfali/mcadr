@@ -8,8 +8,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
 use mcadr_brep::{
-    Body, BrepError, STANDARD_FRAMES, SectionCylinder, SectionRegion, TopoId, ViewBody, classify_section_regions, projections_of_bodies_in_frames,
-    section_projection_regions,
+    Body, BrepError, STANDARD_FRAMES, SectionCylinder, SectionRegion, TopoId, ViewBody, classify_section_regions, plane_section,
+    projections_of_bodies_in_frames, section_projection_regions,
 };
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
@@ -112,6 +112,8 @@ pub struct ViewTarget {
     pub projection: Arc<ProjectionPreview>,
 }
 
+type LocalSectionHatch = (Vec<HatchRegion>, Vec<Vec2>, Option<Vec<Vec2>>);
+
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
     pub targets: BTreeMap<DimensionView, ViewTarget>,
@@ -123,6 +125,8 @@ pub struct DrawingPage {
     projections: Vec<Arc<ProjectionPreview>>,
     sections: BTreeMap<DimensionView, Arc<SectionPreview>>,
     section_marks: BTreeMap<DimensionView, SectionMarkGeometry>,
+    local_section_hatches: Vec<LocalSectionHatch>,
+    pub local_section_previews: BTreeMap<DimensionView, Vec<LocalSectionPreview>>,
     label_margin: f64,
     label_style: TextStyle,
     label_face: Option<FontFace>,
@@ -1009,6 +1013,8 @@ fn layout_sources(
             projections: Vec::new(),
             sections: BTreeMap::new(),
             section_marks: BTreeMap::new(),
+            local_section_hatches: Vec::new(),
+            local_section_previews: BTreeMap::new(),
             label_margin,
             label_style,
             label_face,
@@ -1264,6 +1270,13 @@ fn section_hatch_strokes(page: &DrawingPage, template: &StandardTemplate, masks:
             let transform = preview.transform(view);
             (transform.paper([bx, 0.0])[0], keep_right)
         });
+        let crop_poly_paper: Option<Vec<Vec2>> = view.crop.as_ref().map(|crop| {
+            let transform = preview.transform(view);
+            let lo = Vec2::from(preview.geometry.minimum);
+            let hi = Vec2::new(lo.x + preview.geometry.size[0], lo.y + preview.geometry.size[1]);
+            let (poly, _) = crop_geometry(lo, hi, crop, view.scale);
+            poly.into_iter().map(|p| Vec2::from(transform.paper(p.into()))).collect()
+        });
         for geometry in hatch_regions(&regions, &template.hatch, &padded_masks) {
             match geometry {
                 Geometry::Line { from, to } => {
@@ -1274,6 +1287,11 @@ fn section_hatch_strokes(page: &DrawingPage, template: &StandardTemplate, masks:
                         b = cb;
                     }
                     let pieces = if let Some(poly) = &detail_clip { clip_segment_to_polygon(a, b, poly) } else { vec![[a, b]] };
+                    let pieces: Vec<[Vec2; 2]> = if let Some(cpoly) = &crop_poly_paper {
+                        pieces.into_iter().flat_map(|[pa, pb]| clip_segment_to_polygon(pa, pb, cpoly)).collect()
+                    } else {
+                        pieces
+                    };
                     for [pa, pb] in pieces {
                         strokes.push(Stroke {
                             element: DrawingElement::Thin,
@@ -1298,6 +1316,59 @@ fn section_hatch_strokes(page: &DrawingPage, template: &StandardTemplate, masks:
                         if !point_in_polygon(Vec2::new(cx, cy), poly) {
                             continue;
                         }
+                    }
+                    if let Some(cpoly) = &crop_poly_paper {
+                        let cx = (points[0][0] + points[1][0] + points[2][0]) / 3.0;
+                        let cy = (points[0][1] + points[1][1] + points[2][1]) / 3.0;
+                        if !point_in_polygon(Vec2::new(cx, cy), cpoly) {
+                            continue;
+                        }
+                    }
+                    strokes.push(Stroke {
+                        element: DrawingElement::Contour,
+                        geometry: Geometry::Triangle { points },
+                        width_mm: fill.width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: false,
+                    });
+                }
+                Geometry::Arc { .. } => {}
+            }
+        }
+    }
+    for (regions, clip_poly_paper, crop_poly_paper) in &page.local_section_hatches {
+        for geometry in hatch_regions(regions, &template.hatch, &padded_masks) {
+            match geometry {
+                Geometry::Line { from, to } => {
+                    let inside = clip_segment_to_polygon(Vec2::from(from), Vec2::from(to), clip_poly_paper);
+                    let pieces: Vec<[Vec2; 2]> = if let Some(cpoly) = crop_poly_paper {
+                        inside.into_iter().flat_map(|[pa, pb]| clip_segment_to_polygon(pa, pb, cpoly)).collect()
+                    } else {
+                        inside
+                    };
+                    for [pa, pb] in pieces {
+                        strokes.push(Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Line { from: pa.into(), to: pb.into() },
+                            width_mm: thin.width_mm,
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: true,
+                        });
+                    }
+                }
+                Geometry::Triangle { points } => {
+                    let cx = (points[0][0] + points[1][0] + points[2][0]) / 3.0;
+                    let cy = (points[0][1] + points[1][1] + points[2][1]) / 3.0;
+                    let center = Vec2::new(cx, cy);
+                    if !point_in_polygon(center, clip_poly_paper) {
+                        continue;
+                    }
+                    if let Some(cpoly) = crop_poly_paper
+                        && !point_in_polygon(center, cpoly)
+                    {
+                        continue;
                     }
                     strokes.push(Stroke {
                         element: DrawingElement::Contour,
@@ -1631,6 +1702,8 @@ pub enum SupportError {
     TangentSection,
     EmptySection,
     AsymmetricHalfView,
+    MissingLocalSectionReference,
+    InvalidLocalSection,
 }
 
 impl ViewReference {
@@ -1863,6 +1936,68 @@ pub struct DetailView {
     pub as_section: Option<SectionView>,
 }
 
+/// Style of a partial-view break or local-section boundary line (GOST 2.303-68, table 1, lines 3 & 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakLineStyle {
+    #[default]
+    Wavy,
+    Zigzag,
+}
+
+/// Which side of a view is trimmed away by a [`ViewBreak`] (GOST 2.305-2008, cl. 9.2, 9.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CropSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Partial-view break limiting one side of an image with a wavy or zigzag line (GOST 2.305-2008, cl. 9.2, 9.10).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewBreak {
+    pub side: CropSide,
+    /// Cut position in view-local model coordinates along the cropped axis.
+    pub position: f64,
+    #[serde(default)]
+    pub style: BreakLineStyle,
+    /// Optional tilt angle of the break line in degrees (GOST 2.305-2008, cl. 9.10a).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tilt_deg: f64,
+}
+
+/// Depth specification for a [`LocalSection`] cutting plane (GOST 2.305-2008, cl. 6.12).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalSectionDepth {
+    /// Absolute depth along the view's eye axis (`p · eye = value`).
+    Offset { value: f64 },
+    /// Reference to a body face (cylinder axis / plane), edge midpoint, or vertex.
+    Reference { id: ViewReference },
+}
+
+/// Local section cut inside a closed boundary on an orthographic view (GOST 2.305-2008, cl. 6.12, figs. 21–22).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSection {
+    /// Closed control polygon in view-local model coordinates.
+    pub boundary: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub style: BreakLineStyle,
+    pub depth: LocalSectionDepth,
+}
+
+/// Derived preview of the removed zone for a [`LocalSection`], in paper millimetres.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalSectionPreview {
+    pub boundary_paper: Vec<[f64; 2]>,
+    pub depth: f64,
+    pub removed_regions_paper: Vec<Vec<[f64; 2]>>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
@@ -1881,6 +2016,10 @@ pub struct DrawingView {
     pub local: Option<LocalView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<DetailView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<ViewBreak>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_sections: Vec<LocalSection>,
     /// Authoritative for linked views. Older files specify only the resulting direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<ProjectionSide>,
@@ -2445,6 +2584,387 @@ fn clip_segment_to_polygon(a: Vec2, b: Vec2, poly: &[Vec2]) -> Vec<[Vec2; 2]> {
         }
     }
     out
+}
+
+fn clip_segment_outside_polygon(a: Vec2, b: Vec2, poly: &[Vec2]) -> Vec<[Vec2; 2]> {
+    if poly.len() < 3 || a == b {
+        return if a == b { Vec::new() } else { vec![[a, b]] };
+    }
+    let ab = Vec2::new(b.x - a.x, b.y - a.y);
+    let mut ts = vec![0.0_f64, 1.0_f64];
+    for i in 0..poly.len() {
+        let c = poly[i];
+        let d = poly[(i + 1) % poly.len()];
+        let cd = Vec2::new(d.x - c.x, d.y - c.y);
+        let denom = ab.x * cd.y - ab.y * cd.x;
+        if denom.abs() <= 1e-12 {
+            continue;
+        }
+        let ac = Vec2::new(c.x - a.x, c.y - a.y);
+        let t = (ac.x * cd.y - ac.y * cd.x) / denom;
+        let u = (ac.x * ab.y - ac.y * ab.x) / denom;
+        if t > 0.0 && t < 1.0 && (-1e-12..=1.0 + 1e-12).contains(&u) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+    let mut out = Vec::new();
+    for pair in ts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 - t0 <= 1e-12 {
+            continue;
+        }
+        let mid_t = (t0 + t1) * 0.5;
+        let mid = Vec2::new(a.x + ab.x * mid_t, a.y + ab.y * mid_t);
+        if !point_in_polygon(mid, poly) {
+            let p0 = if t0 == 0.0 { a } else { Vec2::new(a.x + ab.x * t0, a.y + ab.y * t0) };
+            let p1 = if t1 == 1.0 { b } else { Vec2::new(a.x + ab.x * t1, a.y + ab.y * t1) };
+            if p0 != p1 {
+                out.push([p0, p1]);
+            }
+        }
+    }
+    out
+}
+
+fn clip_arc_to_polygon(center: [f64; 2], radius_mm: f64, start_rad: f64, sweep_rad: f64, poly: &[Vec2], keep_inside: bool) -> Vec<(f64, f64)> {
+    if poly.len() < 3 || sweep_rad == 0.0 || !radius_mm.is_finite() || radius_mm <= 0.0 {
+        return if sweep_rad == 0.0 { Vec::new() } else { vec![(start_rad, sweep_rad)] };
+    }
+    let steps = ((sweep_rad.abs() / std::f64::consts::TAU * 128.0).ceil() as usize).clamp(16, 256);
+    let dt = sweep_rad / steps as f64;
+    let keep_angle = |angle: f64| {
+        let (sin, cos) = libm::sincos(angle);
+        point_in_polygon(Vec2::new(center[0] + radius_mm * cos, center[1] + radius_mm * sin), poly) == keep_inside
+    };
+    let bisect = |mut a_in: f64, mut a_out: f64| {
+        for _ in 0..12 {
+            let mid = f64::midpoint(a_in, a_out);
+            if keep_angle(mid) {
+                a_in = mid;
+            } else {
+                a_out = mid;
+            }
+        }
+        a_in
+    };
+    let states: Vec<bool> = (0..steps).map(|i| keep_angle(start_rad + (i as f64 + 0.5) * dt)).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < steps {
+        if !states[i] {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < steps && states[i] {
+            i += 1;
+        }
+        let run_end = i;
+        let a0 = if run_start == 0 {
+            start_rad
+        } else {
+            let inside = start_rad + (run_start as f64 + 0.5) * dt;
+            let outside = start_rad + (run_start as f64 - 0.5) * dt;
+            bisect(inside, outside)
+        };
+        let a1 = if run_end == steps {
+            start_rad + sweep_rad
+        } else {
+            let inside = start_rad + (run_end as f64 - 0.5) * dt;
+            let outside = start_rad + (run_end as f64 + 0.5) * dt;
+            bisect(inside, outside)
+        };
+        if (a1 - a0).abs() > 1e-6 {
+            out.push((a0, a1 - a0));
+        }
+    }
+    out
+}
+
+fn wavy_polyline(start: Vec2, end: Vec2, scale: f64) -> Vec<Vec2> {
+    let d = Vec2::new(end.x - start.x, end.y - start.y);
+    let len = libm::hypot(d.x, d.y);
+    if !(len.is_finite() && len > 1e-9) {
+        return vec![start, end];
+    }
+    let dir = Vec2::new(d.x / len, d.y / len);
+    let normal = Vec2::new(-dir.y, dir.x);
+    let len_mm = len / scale.max(1e-6);
+    let waves = (len_mm / 12.0).round().max(2.0) as usize;
+    let amp = (1.1_f64.min(len_mm * 0.04)).max(0.35) * scale;
+    let steps = waves * 12;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let offset = amp * libm::sin(t * waves as f64 * std::f64::consts::TAU);
+        pts.push(Vec2::new(start.x + d.x * t + normal.x * offset, start.y + d.y * t + normal.y * offset));
+    }
+    pts
+}
+
+fn zigzag_polyline(start: Vec2, end: Vec2, overhang: f64, scale: f64) -> Vec<Vec2> {
+    let d = Vec2::new(end.x - start.x, end.y - start.y);
+    let len = libm::hypot(d.x, d.y);
+    if !(len.is_finite() && len > 1e-9) {
+        return vec![start, end];
+    }
+    let dir = Vec2::new(d.x / len, d.y / len);
+    let normal = Vec2::new(-dir.y, dir.x);
+    let p0 = Vec2::new(start.x - dir.x * overhang, start.y - dir.y * overhang);
+    let p1 = Vec2::new(end.x + dir.x * overhang, end.y + dir.y * overhang);
+    let len_mm = len / scale.max(1e-6);
+    let count = if len_mm >= 90.0 {
+        3
+    } else if len_mm >= 45.0 {
+        2
+    } else {
+        1
+    };
+    let half_w = 1.6 * scale;
+    let amp = 2.6 * scale;
+    let mut pts = Vec::with_capacity(count * 4 + 2);
+    pts.push(p0);
+    for k in 0..count {
+        let center_t = (k as f64 + 0.5) / count as f64;
+        let c = Vec2::new(start.x + d.x * center_t, start.y + d.y * center_t);
+        pts.push(Vec2::new(c.x - dir.x * half_w, c.y - dir.y * half_w));
+        pts.push(Vec2::new(c.x - dir.x * half_w * 0.35 + normal.x * amp, c.y - dir.y * half_w * 0.35 + normal.y * amp));
+        pts.push(Vec2::new(c.x + dir.x * half_w * 0.35 - normal.x * amp, c.y + dir.y * half_w * 0.35 - normal.y * amp));
+        pts.push(Vec2::new(c.x + dir.x * half_w, c.y + dir.y * half_w));
+    }
+    pts.push(p1);
+    pts
+}
+
+fn polyline_segments(pts: &[Vec2]) -> Vec<[Vec2; 2]> {
+    pts.windows(2).filter_map(|w| (w[0] != w[1]).then_some([w[0], w[1]])).collect()
+}
+
+fn crop_geometry(lo: Vec2, hi: Vec2, crop: &ViewBreak, scale: f64) -> (Vec<Vec2>, Vec<[Vec2; 2]>) {
+    let margin = (hi.x - lo.x).max(hi.y - lo.y).max(10.0) + 10.0 * scale;
+    let tilt = crop.tilt_deg.clamp(-45.0, 45.0).to_radians();
+    let tan_t = libm::tan(tilt);
+    let (start, end, clip_tail) = match crop.side {
+        CropSide::Right => {
+            let cy = f64::midpoint(lo.y, hi.y);
+            let x_bot = crop.position + (lo.y - cy) * tan_t;
+            let x_top = crop.position + (hi.y - cy) * tan_t;
+            let x_ext_bot = x_bot - margin * tan_t;
+            let x_ext_top = x_top + margin * tan_t;
+            (
+                Vec2::new(x_bot, lo.y),
+                Vec2::new(x_top, hi.y),
+                vec![
+                    Vec2::new(x_ext_top, hi.y + margin),
+                    Vec2::new(lo.x - margin, hi.y + margin),
+                    Vec2::new(lo.x - margin, lo.y - margin),
+                    Vec2::new(x_ext_bot, lo.y - margin),
+                ],
+            )
+        }
+        CropSide::Left => {
+            let cy = f64::midpoint(lo.y, hi.y);
+            let x_bot = crop.position + (lo.y - cy) * tan_t;
+            let x_top = crop.position + (hi.y - cy) * tan_t;
+            let x_ext_bot = x_bot - margin * tan_t;
+            let x_ext_top = x_top + margin * tan_t;
+            (
+                Vec2::new(x_top, hi.y),
+                Vec2::new(x_bot, lo.y),
+                vec![
+                    Vec2::new(x_ext_bot, lo.y - margin),
+                    Vec2::new(hi.x + margin, lo.y - margin),
+                    Vec2::new(hi.x + margin, hi.y + margin),
+                    Vec2::new(x_ext_top, hi.y + margin),
+                ],
+            )
+        }
+        CropSide::Top => {
+            let cx = f64::midpoint(lo.x, hi.x);
+            let y_left = crop.position + (lo.x - cx) * tan_t;
+            let y_right = crop.position + (hi.x - cx) * tan_t;
+            let y_ext_left = y_left - margin * tan_t;
+            let y_ext_right = y_right + margin * tan_t;
+            (
+                Vec2::new(lo.x, y_left),
+                Vec2::new(hi.x, y_right),
+                vec![
+                    Vec2::new(hi.x + margin, y_ext_right),
+                    Vec2::new(hi.x + margin, lo.y - margin),
+                    Vec2::new(lo.x - margin, lo.y - margin),
+                    Vec2::new(lo.x - margin, y_ext_left),
+                ],
+            )
+        }
+        CropSide::Bottom => {
+            let cx = f64::midpoint(lo.x, hi.x);
+            let y_left = crop.position + (lo.x - cx) * tan_t;
+            let y_right = crop.position + (hi.x - cx) * tan_t;
+            let y_ext_left = y_left - margin * tan_t;
+            let y_ext_right = y_right + margin * tan_t;
+            (
+                Vec2::new(hi.x, y_right),
+                Vec2::new(lo.x, y_left),
+                vec![
+                    Vec2::new(lo.x - margin, y_ext_left),
+                    Vec2::new(lo.x - margin, hi.y + margin),
+                    Vec2::new(hi.x + margin, hi.y + margin),
+                    Vec2::new(hi.x + margin, y_ext_right),
+                ],
+            )
+        }
+    };
+    let line = match crop.style {
+        BreakLineStyle::Wavy => wavy_polyline(start, end, scale),
+        BreakLineStyle::Zigzag => zigzag_polyline(start, end, 3.0 * scale, scale),
+    };
+    let drawn = polyline_segments(&line);
+    let mut clip_poly = Vec::with_capacity(line.len() + clip_tail.len());
+    clip_poly.extend_from_slice(&line);
+    clip_poly.extend_from_slice(&clip_tail);
+    (clip_poly, drawn)
+}
+
+fn local_section_polygon(boundary: &[[f64; 2]], style: BreakLineStyle, scale: f64) -> Vec<Vec2> {
+    if boundary.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..boundary.len() {
+        let a = Vec2::from(boundary[i]);
+        let b = Vec2::from(boundary[(i + 1) % boundary.len()]);
+        let seg = match style {
+            BreakLineStyle::Wavy => wavy_polyline(a, b, scale),
+            BreakLineStyle::Zigzag => zigzag_polyline(a, b, 0.0, scale),
+        };
+        if seg.len() >= 2 {
+            out.extend_from_slice(&seg[..seg.len() - 1]);
+        }
+    }
+    out
+}
+
+fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let cross = |o: Vec2, u: Vec2, v: Vec2| (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
+    let d1 = cross(p, a, b);
+    let d2 = cross(p, b, c);
+    let d3 = cross(p, c, a);
+    let has_neg = d1 < -1e-12 || d2 < -1e-12 || d3 < -1e-12;
+    let has_pos = d1 > 1e-12 || d2 > 1e-12 || d3 > 1e-12;
+    !(has_neg && has_pos)
+}
+
+fn clip_segment_to_silhouette(a: Vec2, b: Vec2, tris: &[[Vec2; 3]]) -> Vec<[Vec2; 2]> {
+    if tris.is_empty() || a == b {
+        return Vec::new();
+    }
+    let ab = Vec2::new(b.x - a.x, b.y - a.y);
+    let (seg_min_x, seg_max_x) = (a.x.min(b.x), a.x.max(b.x));
+    let (seg_min_y, seg_max_y) = (a.y.min(b.y), a.y.max(b.y));
+    let mut ts = vec![0.0_f64, 1.0_f64];
+    for tri in tris {
+        let min_x = tri[0].x.min(tri[1].x).min(tri[2].x);
+        let max_x = tri[0].x.max(tri[1].x).max(tri[2].x);
+        let min_y = tri[0].y.min(tri[1].y).min(tri[2].y);
+        let max_y = tri[0].y.max(tri[1].y).max(tri[2].y);
+        if max_x < seg_min_x - 1e-9 || min_x > seg_max_x + 1e-9 || max_y < seg_min_y - 1e-9 || min_y > seg_max_y + 1e-9 {
+            continue;
+        }
+        for i in 0..3 {
+            let c = tri[i];
+            let d = tri[(i + 1) % 3];
+            let cd = Vec2::new(d.x - c.x, d.y - c.y);
+            let denom = ab.x * cd.y - ab.y * cd.x;
+            if denom.abs() <= 1e-12 {
+                continue;
+            }
+            let ac = Vec2::new(c.x - a.x, c.y - a.y);
+            let t = (ac.x * cd.y - ac.y * cd.x) / denom;
+            let u = (ac.x * ab.y - ac.y * ab.x) / denom;
+            if t > 0.0 && t < 1.0 && (-1e-12..=1.0 + 1e-12).contains(&u) {
+                ts.push(t);
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+    let mut out: Vec<[Vec2; 2]> = Vec::new();
+    for pair in ts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 - t0 <= 1e-12 {
+            continue;
+        }
+        let mid_t = (t0 + t1) * 0.5;
+        let mid = Vec2::new(a.x + ab.x * mid_t, a.y + ab.y * mid_t);
+        if tris.iter().any(|tri| point_in_triangle(mid, tri[0], tri[1], tri[2])) {
+            let p0 = if t0 == 0.0 { a } else { Vec2::new(a.x + ab.x * t0, a.y + ab.y * t0) };
+            let p1 = if t1 == 1.0 { b } else { Vec2::new(a.x + ab.x * t1, a.y + ab.y * t1) };
+            if p0 != p1 {
+                if let Some(last) = out.last_mut()
+                    && (last[1].x - p0.x).abs() < 1e-9
+                    && (last[1].y - p0.y).abs() < 1e-9
+                {
+                    last[1] = p1;
+                } else {
+                    out.push([p0, p1]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_local_section_depth(body: &Body, frame: [Vec3; 3], depth: &LocalSectionDepth) -> Result<f64, SupportError> {
+    let eye = frame[2];
+    match *depth {
+        LocalSectionDepth::Offset { value } => {
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(SupportError::InvalidOffset)
+            }
+        }
+        LocalSectionDepth::Reference { id: ViewReference(id) } => {
+            if let Ok(face_ix) = body.faces().binary_search_by_key(&id, |face| face.id) {
+                let face = &body.faces()[face_ix];
+                let d = match &face.surface {
+                    mcadr_brep::Surface::Cylinder(cyl) => cyl.origin.dot(eye),
+                    _ => {
+                        let mut sum = 0.0;
+                        let mut count = 0usize;
+                        for loop_ix in body.face_loops(face_ix as mcadr_brep::Ix) {
+                            for h in body.loop_half_edges(loop_ix) {
+                                let v = body.vertices()[body.half_edges()[h as usize].origin as usize].point;
+                                sum += v.dot(eye);
+                                count += 1;
+                            }
+                        }
+                        if count == 0 {
+                            return Err(SupportError::MissingLocalSectionReference);
+                        }
+                        sum / count as f64
+                    }
+                };
+                return if d.is_finite() { Ok(d) } else { Err(SupportError::InvalidOffset) };
+            }
+            if let Ok(edge_ix) = body.edges().binary_search_by_key(&id, |edge| edge.id) {
+                let edge = &body.edges()[edge_ix];
+                let h = &body.half_edges()[edge.half as usize];
+                let t = &body.half_edges()[h.twin as usize];
+                let a = body.vertices()[h.origin as usize].point;
+                let b = body.vertices()[t.origin as usize].point;
+                let d = ((a + b) * 0.5).dot(eye);
+                return if d.is_finite() { Ok(d) } else { Err(SupportError::InvalidOffset) };
+            }
+            if let Ok(vert_ix) = body.vertices().binary_search_by_key(&id, |v| v.id) {
+                let d = body.vertices()[vert_ix].point.dot(eye);
+                return if d.is_finite() { Ok(d) } else { Err(SupportError::InvalidOffset) };
+            }
+            Err(SupportError::MissingLocalSectionReference)
+        }
+    }
 }
 
 fn make_wavy_boundary(x: f64, y_min: f64, y_max: f64) -> Vec<[Vec2; 2]> {
@@ -4062,6 +4582,8 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             legacy_key: None,
             side: [None, Some(ProjectionSide::Below), Some(ProjectionSide::Right)][i],
             detached: false,
@@ -4171,7 +4693,7 @@ fn layout_body(
         let projection = &views[index];
         let base_transform = page.projections[index].transform(&placement);
         let base_geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), base_transform, template, style.clone());
-        let (transform, geometry, draw_lines, wavy_boundary) = if let Some(local) = &placement.local {
+        let (transform, mut geometry, mut draw_lines, mut wavy_boundary) = if let Some(local) = &placement.local {
             let center = Vec2::from(local.center);
             let r = local.radius;
             let wavy_poly = if local.boundary == LocalBoundary::Wavy { circular_wavy_polygon(center, r) } else { Vec::new() };
@@ -4218,12 +4740,171 @@ fn layout_body(
         };
         let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
+        let mut view_centerlines: Vec<Stroke<'static>> = Vec::new();
         if placement.local.is_none() && projection.symmetric {
             let center = point(Vec2::new(mid, f64::midpoint(lo.y, hi.y)));
             page.dimensions.top_row_axes.insert(view, center[0]);
             let axis = centerline(center, size.y / (2. * scale), true, centerline_layer.width_mm, centerline_layer.dash_mm);
-            page.dimensions.masked_lines.push((axis, None));
+            view_centerlines.push(axis);
         }
+        if placement.local.is_none() {
+            let holes = geometry.hole_centers(&projection.holes);
+            let symmetry = page.dimensions.top_row_axes.get(&view).copied();
+            view_centerlines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry));
+        }
+
+        // Apply optional partial-view break (GOST 2.305-2008, cl. 9.2, 9.10).
+        let crop_poly_local = if let Some(crop) = &placement.crop {
+            let (crop_poly, break_segs) = crop_geometry(Vec2::new(lo.x, lo.y), Vec2::new(hi.x, hi.y), crop, scale);
+            draw_lines = draw_lines
+                .into_iter()
+                .flat_map(|([a, b], source)| clip_segment_to_polygon(a, b, &crop_poly).into_iter().map(move |seg| (seg, source)))
+                .collect();
+            let crop_poly_paper: Vec<Vec2> = crop_poly.iter().map(|&p| Vec2::from(point(p))).collect();
+            view_centerlines = view_centerlines
+                .into_iter()
+                .flat_map(|stroke| match stroke.geometry {
+                    Geometry::Line { from, to } => clip_segment_to_polygon(Vec2::from(from), Vec2::from(to), &crop_poly_paper)
+                        .into_iter()
+                        .map(move |[pa, pb]| Stroke { geometry: Geometry::Line { from: pa.into(), to: pb.into() }, ..stroke })
+                        .collect::<Vec<_>>(),
+                    Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                        clip_arc_to_polygon(center, radius_mm, start_rad, sweep_rad, &crop_poly_paper, true)
+                            .into_iter()
+                            .map(move |(s, sw)| Stroke { geometry: Geometry::Arc { center, radius_mm, start_rad: s, sweep_rad: sw }, ..stroke })
+                            .collect::<Vec<_>>()
+                    }
+                    _ => vec![stroke],
+                })
+                .collect();
+            geometry = geometry.clipped_to_polygon(&crop_poly, transform);
+            wavy_boundary.extend(break_segs);
+            Some(crop_poly)
+        } else {
+            None
+        };
+
+        // Apply optional local sections (GOST 2.305-2008, cl. 6.12, figs. 21–22).
+        if !placement.local_sections.is_empty()
+            && let Ok(frame) = placement.direction.frame()
+        {
+            for ls in &placement.local_sections {
+                if ls.boundary.len() < 3 {
+                    page.lost_supports.insert(view, SupportError::InvalidLocalSection);
+                    continue;
+                }
+                let depth = match resolve_local_section_depth(body, frame, &ls.depth) {
+                    Ok(depth) => depth,
+                    Err(err) => {
+                        page.lost_supports.insert(view, err);
+                        continue;
+                    }
+                };
+                let mut ps = match plane_section(body, frame, depth) {
+                    Ok(ps) => ps,
+                    Err(_) => {
+                        page.lost_supports.insert(view, SupportError::InvalidLocalSection);
+                        continue;
+                    }
+                };
+                let ls_poly = local_section_polygon(&ls.boundary, ls.style, scale);
+                if ls_poly.len() < 3 {
+                    page.lost_supports.insert(view, SupportError::InvalidLocalSection);
+                    continue;
+                }
+                // Clip existing view lines outside the local section boundary.
+                draw_lines = draw_lines
+                    .into_iter()
+                    .flat_map(|([a, b], source)| clip_segment_outside_polygon(a, b, &ls_poly).into_iter().map(move |seg| (seg, source)))
+                    .collect();
+                // Add visible geometry behind the cut plane and cut-plane region contours inside the boundary.
+                let mut section_lines: Vec<([Vec2; 2], Option<TopoId>)> =
+                    ps.projection.lines.iter().zip(&ps.projection.line_sources).map(|(&seg, &src)| (seg, src)).collect();
+                for region in &ps.regions {
+                    for edge in polygon_edges(&region.outer) {
+                        section_lines.push((edge, None));
+                    }
+                    for hole in &region.holes {
+                        for edge in polygon_edges(hole) {
+                            section_lines.push((edge, None));
+                        }
+                    }
+                }
+                for ([a, b], source) in section_lines {
+                    let inside = clip_segment_to_polygon(a, b, &ls_poly);
+                    let clipped: Vec<[Vec2; 2]> = if let Some(cpoly) = &crop_poly_local {
+                        inside.into_iter().flat_map(|[pa, pb]| clip_segment_to_polygon(pa, pb, cpoly)).collect()
+                    } else {
+                        inside
+                    };
+                    for seg in clipped {
+                        draw_lines.push((seg, source));
+                    }
+                }
+                // Clip existing centerlines outside the local section boundary.
+                let ls_poly_paper: Vec<Vec2> = ls_poly.iter().map(|&p| Vec2::from(point(p))).collect();
+                view_centerlines = view_centerlines
+                    .into_iter()
+                    .flat_map(|stroke| match stroke.geometry {
+                        Geometry::Line { from, to } => clip_segment_outside_polygon(Vec2::from(from), Vec2::from(to), &ls_poly_paper)
+                            .into_iter()
+                            .map(move |[pa, pb]| Stroke { geometry: Geometry::Line { from: pa.into(), to: pb.into() }, ..stroke })
+                            .collect::<Vec<_>>(),
+                        Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                            clip_arc_to_polygon(center, radius_mm, start_rad, sweep_rad, &ls_poly_paper, false)
+                                .into_iter()
+                                .map(move |(s, sw)| Stroke { geometry: Geometry::Arc { center, radius_mm, start_rad: s, sweep_rad: sw }, ..stroke })
+                                .collect::<Vec<_>>()
+                        }
+                        _ => vec![stroke],
+                    })
+                    .collect();
+                // Add hole centerlines from the cut projection inside the local section boundary.
+                let hole_faces = ps.projection.hole_faces.clone();
+                let section_targets = DimensionGeometry::projection_targets(&mut ps.projection);
+                let section_geom = DimensionGeometry::orthographic(Arc::clone(&section_targets), transform, template, style.clone());
+                let sec_holes = section_geom.hole_centers(&hole_faces);
+                let symmetry = page.dimensions.top_row_axes.get(&view).copied();
+                for stroke in circle_centerlines(&section_geom, sec_holes, point, scale, symmetry) {
+                    if let Geometry::Line { from, to } = stroke.geometry {
+                        for [pa, pb] in clip_segment_to_polygon(Vec2::from(from), Vec2::from(to), &ls_poly_paper) {
+                            view_centerlines.push(Stroke { geometry: Geometry::Line { from: pa.into(), to: pb.into() }, ..stroke });
+                        }
+                    }
+                }
+                // Merge dimension targets: parent outside, local section inside.
+                geometry = geometry.merged_with_local_section(&section_targets, &ls_poly);
+                // Store hatch regions mapped to paper coordinates.
+                let hatch_regs: Vec<HatchRegion> = ps
+                    .regions
+                    .iter()
+                    .map(|region| HatchRegion {
+                        outer: region.outer.iter().map(|&p| point(p)).collect(),
+                        holes: region.holes.iter().map(|h| h.iter().map(|&p| point(p)).collect()).collect(),
+                    })
+                    .collect();
+                let crop_paper = crop_poly_local.as_ref().map(|cpoly| cpoly.iter().map(|&p| Vec2::from(point(p))).collect());
+                page.local_section_hatches.push((hatch_regs, ls_poly_paper.clone(), crop_paper));
+                // Record preview data for the removed zone.
+                let removed_regions_paper: Vec<Vec<[f64; 2]>> = ps.regions.iter().map(|r| r.outer.iter().map(|&p| point(p)).collect()).collect();
+                page.local_section_previews.entry(view).or_default().push(LocalSectionPreview {
+                    boundary_paper: ls_poly_paper.iter().map(|&p| p.into()).collect(),
+                    depth,
+                    removed_regions_paper,
+                });
+                // Emit local section boundary line clipped to the part silhouette as thin masked line.
+                for [a, b] in polygon_edges(&ls_poly) {
+                    let clipped_sil = clip_segment_to_silhouette(a, b, &ps.silhouette);
+                    let final_segs: Vec<[Vec2; 2]> = if let Some(cpoly) = &crop_poly_local {
+                        clipped_sil.into_iter().flat_map(|[pa, pb]| clip_segment_to_polygon(pa, pb, cpoly)).collect()
+                    } else {
+                        clipped_sil
+                    };
+                    wavy_boundary.extend(final_segs);
+                }
+            }
+        }
+
         if !wavy_boundary.is_empty() {
             let thin = template.resolved_layer(DrawingElement::Thin);
             for &[a, b] in &wavy_boundary {
@@ -4240,11 +4921,7 @@ fn layout_body(
                 ));
             }
         }
-        if placement.local.is_none() {
-            let holes = geometry.hole_centers(&projection.holes);
-            let symmetry = page.dimensions.top_row_axes.get(&view).copied();
-            page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
-        }
+        page.dimensions.masked_lines.extend(view_centerlines.into_iter().map(|stroke| (stroke, None)));
         page.dimension_views.insert(view, geometry);
         let start = page.dimensions.contours.len();
         page.dimensions.contours.extend(draw_lines.into_iter().map(|([a, b], source)| {
@@ -4374,20 +5051,51 @@ fn layout_body(
         let start = page.dimensions.contours.len();
         let line_layer = if preview.geometry.kind == SectionKind::Superimposed { template.resolved_layer(DrawingElement::Thin) } else { contour };
         let line_element = if preview.geometry.kind == SectionKind::Superimposed { DrawingElement::Thin } else { DrawingElement::Contour };
-        for [from, to] in preview.view_lines(&placement) {
-            page.dimensions.contours.push((
-                Stroke {
-                    element: line_element,
-                    geometry: Geometry::Line { from, to },
-                    width_mm: line_layer.width_mm,
-                    dash_mm: line_layer.dash_mm,
-                    dash_phase_mm: 0.0,
-                    round_caps: line_layer.dash_mm.is_empty(),
-                },
-                None,
-            ));
-        }
         let transform = preview.transform(&placement);
+        let (section_crop_local, section_crop_paper): (Option<Vec<Vec2>>, Option<Vec<Vec2>>) = match placement.crop.as_ref() {
+            Some(crop) => {
+                let lo = Vec2::from(preview.geometry.minimum);
+                let hi = Vec2::new(lo.x + preview.geometry.size[0], lo.y + preview.geometry.size[1]);
+                let (crop_poly, break_segs) = crop_geometry(lo, hi, crop, placement.scale);
+                let thin = template.resolved_layer(DrawingElement::Thin);
+                for [a, b] in break_segs {
+                    page.dimensions.masked_lines.push((
+                        Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Line { from: transform.paper(a.into()), to: transform.paper(b.into()) },
+                            width_mm: thin.width_mm,
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: true,
+                        },
+                        None,
+                    ));
+                }
+                let paper_poly = crop_poly.iter().map(|p| Vec2::from(transform.paper((*p).into()))).collect();
+                (Some(crop_poly), Some(paper_poly))
+            }
+            None => (None, None),
+        };
+        for [from, to] in preview.view_lines(&placement) {
+            let pieces: Vec<[Vec2; 2]> = if let Some(cpoly) = &section_crop_paper {
+                clip_segment_to_polygon(Vec2::from(from), Vec2::from(to), cpoly)
+            } else {
+                vec![[Vec2::from(from), Vec2::from(to)]]
+            };
+            for [pa, pb] in pieces {
+                page.dimensions.contours.push((
+                    Stroke {
+                        element: line_element,
+                        geometry: Geometry::Line { from: pa.into(), to: pb.into() },
+                        width_mm: line_layer.width_mm,
+                        dash_mm: line_layer.dash_mm,
+                        dash_phase_mm: 0.0,
+                        round_caps: line_layer.dash_mm.is_empty(),
+                    },
+                    None,
+                ));
+            }
+        }
         if !preview.geometry.wavy_boundary.is_empty() {
             let thin = template.resolved_layer(DrawingElement::Thin);
             for &[a, b] in preview.geometry.wavy_boundary.iter() {
@@ -4438,10 +5146,21 @@ fn layout_body(
             let center_paper = transform.paper([origin.x + dir.x * mid_t, origin.y + dir.y * mid_t]);
             let vertical = dir.y.abs() > dir.x.abs();
             let axis_stroke = centerline(center_paper, half / transform.scale, vertical, cl_layer.width_mm, cl_layer.dash_mm);
-            page.dimensions.masked_lines.push((axis_stroke, None));
+            if let Some(cpoly) = &section_crop_paper
+                && let Geometry::Line { from, to } = axis_stroke.geometry
+            {
+                for [pa, pb] in clip_segment_to_polygon(Vec2::from(from), Vec2::from(to), cpoly) {
+                    page.dimensions.masked_lines.push((Stroke { geometry: Geometry::Line { from: pa.into(), to: pb.into() }, ..axis_stroke }, None));
+                }
+            } else {
+                page.dimensions.masked_lines.push((axis_stroke, None));
+            }
         }
         let parent_ref = page.dimension_views.get(&parent_key).map(|geom| (parent_key, geom));
-        let dim_geom = DimensionGeometry::section(&preview.geometry.cylinders, parent_ref, transform, template, style.clone());
+        let mut dim_geom = DimensionGeometry::section(&preview.geometry.cylinders, parent_ref, transform, template, style.clone());
+        if let Some(crop_local) = &section_crop_local {
+            dim_geom = dim_geom.clipped_to_polygon(crop_local, transform);
+        }
         page.dimension_views.insert(view, dim_geom);
     }
     // Detail views (GOST 2.305-2008, cl. 8.1–8.3, fig. 42) are resolved after all parent views and
@@ -6861,6 +7580,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             side,
             legacy_key: None,
             detached,
@@ -6877,6 +7598,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             side: None,
             legacy_key: None,
             detached: false,
@@ -6987,6 +7710,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -7043,6 +7768,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -7294,6 +8021,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -7840,6 +8569,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -11027,6 +11758,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             detached: false,
             id: Some(id),
             direction,
@@ -11132,6 +11865,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             detached: false,
             id: Some(id),
             direction: ProjectionDirection::Front,
@@ -11688,6 +12423,8 @@ mod tests {
             auxiliary: None,
             local: None,
             detail: None,
+            crop: None,
+            local_sections: Vec::new(),
             side: None,
             legacy_key: None,
             detached: false,
@@ -12389,6 +13126,224 @@ mod tests {
                 mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
             });
             assert_eq!(pdf_n, pdf_1, "detail view PDF differs at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn v6_view_break_wavy_and_zigzag_render() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let build = |views: Value, dims: Value| {
+            let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+            model["features"][4]["metadata"] = json!({(VIEWS_KEY): views, (METADATA_KEY): dims});
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let full_views = json!([
+            {"id": 1, "direction": "front", "origin": [50.0, 185.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "detached": false, "origin": [50.0, 100.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 0.0, "letter": "А"}},
+            {"id": 3, "direction": "left", "origin": [145.0, 185.0], "scale": 1.0}
+        ]);
+        let full_page = build(full_views, json!([]));
+        assert!(full_page.lost_supports.is_empty(), "{:?}", full_page.lost_supports);
+
+        let cropped_views = json!([
+            {"id": 1, "direction": "front", "origin": [50.0, 185.0], "scale": 1.0,
+             "crop": {"side": "right", "position": 6.0, "style": "wavy"}},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "detached": false, "origin": [50.0, 100.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 0.0, "letter": "А"},
+             "crop": {"side": "right", "position": 10.0, "style": "zigzag", "tilt_deg": 8.0}},
+            {"id": 3, "direction": "left", "origin": [145.0, 185.0], "scale": 1.0}
+        ]);
+        let cropped_page = build(cropped_views.clone(), json!([]));
+        assert!(cropped_page.lost_supports.is_empty(), "{:?}", cropped_page.lost_supports);
+
+        // Remaining geometry keeps exact paper position (ViewTransform unchanged).
+        let front_key = DimensionView::Instance(1);
+        let full_tf = full_page.dimension_views[&front_key].transform;
+        let crop_tf = cropped_page.dimension_views[&front_key].transform;
+        assert_eq!(full_tf.origin, crop_tf.origin);
+        assert_eq!(full_tf.minimum, crop_tf.minimum);
+        assert_eq!(full_tf.scale, crop_tf.scale);
+
+        // Sibling view (id 3) is completely unaffected by cropping views 1 and 2.
+        let left_key = DimensionView::Instance(3);
+        let stroke_lines = |p: &DrawingPage, key: DimensionView| -> Vec<([f64; 2], [f64; 2])> {
+            let range = p.dimensions.contour_views.iter().find(|(k, _)| *k == key).unwrap().1.clone();
+            p.dimensions.contours[range]
+                .iter()
+                .filter_map(|(s, _)| match s.geometry {
+                    Geometry::Line { from, to } => Some((from, to)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(stroke_lines(&full_page, left_key), stroke_lines(&cropped_page, left_key));
+
+        // Break line does not appear as a pickable edge target.
+        let front_geom = &cropped_page.dimension_views[&front_key];
+        assert!(front_geom.edge_targets().count() <= full_page.dimension_views[&front_key].edge_targets().count());
+
+        // Broken diameter on the cropped front view (outer circle ⌀70).
+        let full_circles = front_geom.diameter_targets(mcadr_drawing::dimension::DiameterStyle::Broken);
+        assert!(!full_circles.is_empty(), "expected circle surviving crop for broken diameter");
+        let target_id = full_circles
+            .iter()
+            .max_by(|a, b| {
+                let ra = match a.1 {
+                    Geometry::Arc { radius_mm, .. } => radius_mm,
+                    _ => 0.0,
+                };
+                let rb = match b.1 {
+                    Geometry::Arc { radius_mm, .. } => radius_mm,
+                    _ => 0.0,
+                };
+                ra.total_cmp(&rb)
+            })
+            .unwrap()
+            .0;
+        let dim = serde_json::to_value(dimensions::DiameterDimension {
+            view: front_key,
+            diameter_target: format!("{target_id:?}"),
+            fraction: 0.5,
+            placement: [32.0, 220.0],
+            diameter_style: mcadr_drawing::dimension::DiameterStyle::Broken,
+            sphere: SpherePrefix::None,
+            hole_group: None,
+        })
+        .unwrap();
+        let page = build(cropped_views.clone(), json!([dim]));
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        assert!(page.unresolved_dimensions.is_empty(), "{:?}", page.unresolved_dimensions);
+        assert!(
+            page.sheet.texts.iter().any(|t| t.text.contains('⌀')),
+            "expected diameter text on cropped view: dims={} lost={:?} blocked={:?} texts={:?}",
+            page.dimensions.dimensions.len(),
+            page.dimensions.lost_indices,
+            page.dimensions.blocked,
+            page.sheet.texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()
+        );
+
+        // Hatch lines on the cropped section view stay clipped within its crop boundary.
+        assert!(!page.dimensions.hatch.is_empty(), "expected hatching on cropped section view");
+
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v6-break.pdf"), &pdf_1).unwrap();
+
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(cropped_views.clone(), json!([dim]));
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "break view PDF differs at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn v6_local_section_blind_hole_render() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let base_model: Value = serde_json::from_str(include_str!("../../../tests/models/pocket_boss.json")).unwrap();
+        let graph = crate::parse(&base_model.to_string()).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let body = eval.results[graph.find("window").unwrap() as usize].as_ref().unwrap().body().unwrap();
+
+        // Find the blind hole cylinder face (radius 3.0, center around (30, 15)) to reference its depth.
+        let blind_face_id = body
+            .faces()
+            .iter()
+            .find_map(|f| match f.surface {
+                mcadr_brep::Surface::Cylinder(c) if (c.radius - 3.0).abs() < 1e-6 && (c.origin.x - 30.0).abs() < 1e-6 => Some(f.id),
+                _ => None,
+            })
+            .expect("blind hole cylinder face in pocket_boss.json");
+
+        let build = |views: Value| {
+            let mut model = base_model.clone();
+            let sheet_node = json!({
+                "name": "sheet1",
+                "op": "drawing_sheet",
+                "inputs": ["window"],
+                "standard": "ESKD",
+                "format": "A4",
+                "metadata": { (VIEWS_KEY): views }
+            });
+            model["features"].as_array_mut().unwrap().push(sheet_node);
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+
+        let plain_views = json!([
+            {"id": 1, "direction": "front", "origin": [35.0, 158.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "detached": false, "origin": [35.0, 72.0], "scale": 1.0}
+        ]);
+        let plain_page = build(plain_views);
+        assert!(plain_page.lost_supports.is_empty(), "{:?}", plain_page.lost_supports);
+        assert!(plain_page.dimensions.hatch.is_empty());
+
+        // Local section 1: wavy around blind hole ⌀6 at (30, 15) cutting through Y = 15 via reference face.
+        // Local section 2: zigzag around through hole ⌀8 at (85, 45) cutting through Y = 45 via explicit offset.
+        let local_views = json!([
+            {"id": 1, "direction": "front", "origin": [35.0, 158.0], "scale": 1.0,
+             "local_sections": [
+                 {"style": "wavy", "depth": {"kind": "reference", "id": format!("{blind_face_id:?}")},
+                  "boundary": [[18.0, -2.0], [42.0, -2.0], [42.0, 12.0], [18.0, 12.0]]},
+                 {"style": "zigzag", "depth": {"kind": "offset", "value": -45.0},
+                  "boundary": [[73.0, -2.0], [97.0, -2.0], [97.0, 16.0], [73.0, 16.0]]}
+             ]},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "detached": false, "origin": [35.0, 72.0], "scale": 1.0}
+        ]);
+        let page = build(local_views.clone());
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        assert!(!page.dimensions.hatch.is_empty(), "expected hatching inside local sections");
+        assert_eq!(page.local_section_previews.get(&DimensionView::Instance(1)).map(Vec::len), Some(2));
+
+        // Sibling top view is completely unchanged.
+        let top_key = DimensionView::Instance(2);
+        let stroke_lines = |p: &DrawingPage, key: DimensionView| -> Vec<([f64; 2], [f64; 2])> {
+            let range = p.dimensions.contour_views.iter().find(|(k, _)| *k == key).unwrap().1.clone();
+            p.dimensions.contours[range]
+                .iter()
+                .filter_map(|(s, _)| match s.geometry {
+                    Geometry::Line { from, to } => Some((from, to)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(stroke_lines(&plain_page, top_key), stroke_lines(&page, top_key));
+
+        // Editing depth changes the local section preview & result.
+        let mut shifted_views = local_views.clone();
+        shifted_views[0]["local_sections"][1]["depth"] = json!({"kind": "offset", "value": -30.0});
+        let shifted_page = build(shifted_views);
+        assert_ne!(
+            shifted_page.local_section_previews[&DimensionView::Instance(1)][1].depth,
+            page.local_section_previews[&DimensionView::Instance(1)][1].depth
+        );
+
+        // Missing reference face records MissingLocalSectionReference without breaking sibling view.
+        let mut broken_views = local_views.clone();
+        broken_views[0]["local_sections"][0]["depth"] = json!({"kind": "reference", "id": "00000000000000000000000000000001"});
+        let broken_page = build(broken_views);
+        assert_eq!(broken_page.lost_supports.get(&DimensionView::Instance(1)), Some(&SupportError::MissingLocalSectionReference));
+        assert_eq!(stroke_lines(&plain_page, top_key), stroke_lines(&broken_page, top_key));
+
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v6-local-section.pdf"), &pdf_1).unwrap();
+
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(local_views.clone());
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "local section PDF differs at {threads} threads");
         }
     }
 }

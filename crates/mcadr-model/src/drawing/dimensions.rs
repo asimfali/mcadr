@@ -296,12 +296,13 @@ pub(super) struct SectionCylinderView {
     pub y_span: [f64; 2],
 }
 
+#[derive(Clone)]
 pub(super) struct PitchCircle {
     pub circle: ProjectedCircle,
     pub angles: Vec<f64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HolePatterns {
     rings: BTreeMap<TopoId, PitchCircle>,
     axes: BTreeMap<TopoId, ProjectedStraightEdge>,
@@ -681,6 +682,126 @@ impl ProjectionTargets {
         }
     }
 
+    pub(super) fn clipped_to_polygon(&self, poly: &[Vec2], keep_inside: bool) -> Self {
+        let keep_pt = |p: Vec2| super::point_in_polygon(p, poly) == keep_inside;
+        let clip_list = |segs: &[[Vec2; 2]]| -> Vec<[Vec2; 2]> {
+            segs.iter()
+                .flat_map(
+                    |&[a, b]| {
+                        if keep_inside { super::clip_segment_to_polygon(a, b, poly) } else { super::clip_segment_outside_polygon(a, b, poly) }
+                    },
+                )
+                .collect()
+        };
+        let mut straight_edges = BTreeMap::new();
+        for (&id, edge) in &self.straight_edges {
+            let visible = clip_list(&edge.visible);
+            if !visible.is_empty() {
+                straight_edges.insert(id, ProjectedStraightEdge { endpoints: edge.endpoints, visible });
+            }
+        }
+        let mut arcs = BTreeMap::new();
+        for (&id, arc) in &self.arcs {
+            let visible = clip_list(&arc.visible);
+            if !visible.is_empty() {
+                arcs.insert(id, ProjectedArc { center: arc.center, radius: arc.radius, start: arc.start, sweep: arc.sweep, visible });
+            }
+        }
+        let mut projected_circles = BTreeMap::new();
+        for (&id, circle) in &self.projected_circles {
+            let visible = clip_list(&circle.visible);
+            if !visible.is_empty() || keep_pt(circle.center) {
+                projected_circles.insert(id, ProjectedCircle { center: circle.center, radius: circle.radius, visible });
+            }
+        }
+        let mut cylinders = BTreeMap::new();
+        for (&id, cyl) in &self.cylinders {
+            let s0 = clip_list(&cyl.visible_sides[0]);
+            let s1 = clip_list(&cyl.visible_sides[1]);
+            if !s0.is_empty() || !s1.is_empty() {
+                cylinders.insert(
+                    id,
+                    ProjectedCylinder { axis_origin: cyl.axis_origin, axis_dir: cyl.axis_dir, radius: cyl.radius, visible_sides: [s0, s1] },
+                );
+            }
+        }
+        let mut targets = BTreeMap::new();
+        for (&(id, kind), &pts) in &self.targets {
+            let keep = match kind {
+                AnchorKind::Edge | AnchorKind::Bend => {
+                    let a = Vec2::from(pts[0]);
+                    let b = Vec2::from(pts[1]);
+                    if keep_inside {
+                        !super::clip_segment_to_polygon(a, b, poly).is_empty()
+                    } else {
+                        !super::clip_segment_outside_polygon(a, b, poly).is_empty()
+                    }
+                }
+                _ => keep_pt(Vec2::from(pts[0])),
+            };
+            if keep {
+                targets.insert((id, kind), pts);
+            }
+        }
+        let corners = self.corners.iter().filter(|(_, pts)| keep_pt(pts[0]) || keep_pt(pts[1])).map(|(&id, &pts)| (id, pts)).collect();
+        let small_fillet_corners = self.small_fillet_corners.iter().filter(|(_, p)| keep_pt(**p)).map(|(&id, &p)| (id, p)).collect();
+        let circles = self.circles.iter().copied().filter(|(c, _)| keep_pt(*c)).collect();
+        let spheres = self.spheres.iter().copied().filter(|id| projected_circles.contains_key(id) || arcs.contains_key(id)).collect();
+        let section_hole_links =
+            self.section_hole_links.iter().filter(|(id, _)| cylinders.contains_key(id)).map(|(&id, l)| (id, l.clone())).collect();
+        Self {
+            targets,
+            straight_edges,
+            arcs,
+            circles,
+            hole_patterns: if keep_inside { HolePatterns::default() } else { self.hole_patterns.clone() },
+            projected_circles,
+            cylinders,
+            spheres,
+            corners,
+            small_fillet_corners,
+            section_hole_links,
+        }
+    }
+
+    pub(super) fn merged_with_local_section(&self, section: &Self, poly: &[Vec2]) -> Self {
+        let mut out = self.clipped_to_polygon(poly, false);
+        let inner = section.clipped_to_polygon(poly, true);
+        for (id, edge) in inner.straight_edges {
+            out.straight_edges.entry(id).and_modify(|e| e.visible.extend_from_slice(&edge.visible)).or_insert(edge);
+        }
+        for (id, arc) in inner.arcs {
+            out.arcs.entry(id).and_modify(|a| a.visible.extend_from_slice(&arc.visible)).or_insert(arc);
+        }
+        for (id, circle) in inner.projected_circles {
+            out.projected_circles.entry(id).and_modify(|c| c.visible.extend_from_slice(&circle.visible)).or_insert(circle);
+        }
+        for (id, cyl) in inner.cylinders {
+            out.cylinders
+                .entry(id)
+                .and_modify(|c| {
+                    c.visible_sides[0].extend_from_slice(&cyl.visible_sides[0]);
+                    c.visible_sides[1].extend_from_slice(&cyl.visible_sides[1]);
+                })
+                .or_insert(cyl);
+        }
+        for (k, v) in inner.targets {
+            out.targets.entry(k).or_insert(v);
+        }
+        for (id, pts) in inner.corners {
+            out.corners.entry(id).or_insert(pts);
+        }
+        for (id, p) in inner.small_fillet_corners {
+            out.small_fillet_corners.entry(id).or_insert(p);
+        }
+        out.circles.extend(inner.circles);
+        out.spheres.extend(inner.spheres);
+        for (id, link) in inner.section_hole_links {
+            out.section_hole_links.entry(id).or_insert(link);
+        }
+        out
+    }
+
     /// Rough retained size of the dynamic target tables and visible fragments for cache limits.
     pub(super) fn estimated_bytes(&self) -> usize {
         let line = std::mem::size_of::<[Vec2; 2]>();
@@ -723,7 +844,7 @@ pub struct DimensionGeometry {
     data: std::sync::Arc<ProjectionTargets>,
     // A known asymmetric cut must not regain a 45° label from its projection.
     chamfer_legs: BTreeMap<TopoId, Option<f64>>,
-    transform: super::ViewTransform,
+    pub(super) transform: super::ViewTransform,
     pub(super) style: DimensionStyle,
     pub(super) leaders: LeaderStyle,
     dim_line: ResolvedLayer,
@@ -1066,6 +1187,36 @@ impl DimensionGeometry {
             data: std::sync::Arc::new(self.data.clipped_to_circle(center, radius)),
             chamfer_legs: self.chamfer_legs.clone(),
             transform,
+            style: self.style,
+            leaders: self.leaders,
+            dim_line: self.dim_line,
+            arrow: self.arrow,
+            ext_line: self.ext_line,
+            centerline: self.centerline,
+            text_style: self.text_style.clone(),
+        }
+    }
+
+    pub(super) fn clipped_to_polygon(&self, poly: &[Vec2], transform: super::ViewTransform) -> Self {
+        Self {
+            data: std::sync::Arc::new(self.data.clipped_to_polygon(poly, true)),
+            chamfer_legs: self.chamfer_legs.clone(),
+            transform,
+            style: self.style,
+            leaders: self.leaders,
+            dim_line: self.dim_line,
+            arrow: self.arrow,
+            ext_line: self.ext_line,
+            centerline: self.centerline,
+            text_style: self.text_style.clone(),
+        }
+    }
+
+    pub(super) fn merged_with_local_section(&self, section: &ProjectionTargets, poly: &[Vec2]) -> Self {
+        Self {
+            data: std::sync::Arc::new(self.data.merged_with_local_section(section, poly)),
+            chamfer_legs: self.chamfer_legs.clone(),
+            transform: self.transform,
             style: self.style,
             leaders: self.leaders,
             dim_line: self.dim_line,
