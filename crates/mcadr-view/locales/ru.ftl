@@ -1132,6 +1132,7 @@ drawing-settings-text-error = Имя шрифта и параметры текс
 drawing-settings-chain-gap-error = Зазор в цепочке листов должен быть неотрицательным.
 drawing-settings-view-gap-error = Зазор между видами должен быть неотрицательным.
 drawing-settings-tree-appearance = Оформление
+drawing-settings-tree-views = Виды и разрезы
 drawing-settings-chain = Цепочка наследования
 drawing-settings-derive-hint = Новый СТП на базе
 drawing-settings-description = Описание
