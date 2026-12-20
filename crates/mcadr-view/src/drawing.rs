@@ -105,6 +105,7 @@ pub(crate) struct DrawingView {
     selected_edge: Option<TopoId>,
     selected_view: Option<(usize, mcadr_model::drawing::dimensions::DimensionView)>,
     cap_texture: Option<egui::TextureHandle>,
+    text_galleys: crate::fonts::GalleyCache,
     dimension: Option<DimensionTool>,
     creation: Option<creation::Command>,
     linear: Option<mcadr_drawing::dimension::LinearDirection>,
@@ -508,7 +509,12 @@ fn same_sheet_point(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6
 }
 
-fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2], min_dot: f64) -> bool {
+/// The largest cosine of a turn inside one merged round-cap chain. Epaint strokes a polyline
+/// with miter joins; at right angles the miter tip sticks out ~41% of the cap radius beyond the
+/// round cap disc, so sharper turns stay separate chains and keep one round cap on each side.
+const MIN_CHAIN_TURN_COS: f64 = 0.9;
+
+fn turn_cos(prev: [f64; 2], corner: [f64; 2], next: [f64; 2]) -> Option<f64> {
     let ax = corner[0] - prev[0];
     let ay = corner[1] - prev[1];
     let bx = next[0] - corner[0];
@@ -516,9 +522,27 @@ fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2], min_dot: f64) -
     let la = libm::hypot(ax, ay);
     let lb = libm::hypot(bx, by);
     if la <= 1e-12 || lb <= 1e-12 {
+        return None;
+    }
+    Some((ax * bx + ay * by) / (la * lb))
+}
+
+fn turn_below_cos(prev: [f64; 2], corner: [f64; 2], next: [f64; 2], cos_limit: f64) -> bool {
+    let ax = corner[0] - prev[0];
+    let ay = corner[1] - prev[1];
+    let bx = next[0] - corner[0];
+    let by = next[1] - corner[1];
+    let la2 = ax * ax + ay * ay;
+    let lb2 = bx * bx + by * by;
+    if la2 <= 1e-24 || lb2 <= 1e-24 {
         return false;
     }
-    (ax * bx + ay * by) / (la * lb) > min_dot
+    let dot = ax * bx + ay * by;
+    dot <= 0.0 || dot * dot < cos_limit * cos_limit * la2 * lb2
+}
+
+fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2], min_dot: f64) -> bool {
+    turn_cos(prev, corner, next).is_some_and(|cos| cos > min_dot)
 }
 
 fn pair_join(a0: [f64; 2], b0: [f64; 2], nf: [f64; 2], nt: [f64; 2]) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
@@ -547,6 +571,25 @@ fn butt_line(stroke: &mcadr_drawing::pdf::Stroke<'_>) -> Option<([f64; 2], [f64;
 
 fn same_butt_style(a: &mcadr_drawing::pdf::Stroke<'_>, b: &mcadr_drawing::pdf::Stroke<'_>) -> bool {
     a.element == b.element && a.width_mm.to_bits() == b.width_mm.to_bits() && !b.round_caps && b.dash_mm.is_empty()
+}
+
+fn round_cap_line(stroke: &mcadr_drawing::pdf::Stroke<'_>) -> Option<([f64; 2], [f64; 2])> {
+    if !stroke.round_caps || !stroke.dash_mm.is_empty() {
+        return None;
+    }
+    match stroke.geometry {
+        Geometry::Line { from, to } if !same_sheet_point(from, to) => Some((from, to)),
+        _ => None,
+    }
+}
+
+fn same_round_cap_style(a: &mcadr_drawing::pdf::Stroke<'_>, b: &mcadr_drawing::pdf::Stroke<'_>) -> bool {
+    a.round_caps
+        && b.round_caps
+        && a.element == b.element
+        && a.width_mm.to_bits() == b.width_mm.to_bits()
+        && a.dash_mm.is_empty()
+        && b.dash_mm.is_empty()
 }
 
 /// Paints section designation strokes and texts with the sheet fonts, as `paint_page` does.
@@ -1818,11 +1861,19 @@ impl Preview {
             }
             let contour =
                 view.selected_view.filter(|(sheet, _)| *sheet == index).and_then(|(_, key)| page.targets.get(&key)).map(|target| &target.contour);
-            if let Some(id) =
-                self.paint_page(page, screen_colors, overlay.as_ref(), &painter, &mut view.cap_texture, point, scale, select_pointer, contour, |id| {
-                    selected(page, id) || contour.is_some() && view.selected_edge == Some(id)
-                })
-            {
+            if let Some(id) = self.paint_page(
+                page,
+                screen_colors,
+                overlay.as_ref(),
+                &painter,
+                &mut view.cap_texture,
+                &mut view.text_galleys,
+                point,
+                scale,
+                select_pointer,
+                contour,
+                |id| selected(page, id) || contour.is_some() && view.selected_edge == Some(id),
+            ) {
                 if contour.is_some() {
                     view.selected_edge = Some(id);
                 } else {
@@ -1877,6 +1928,7 @@ impl Preview {
         preview: Option<&DimensionOverlay>,
         painter: &egui::Painter,
         cap: &mut Option<egui::TextureHandle>,
+        text_galleys: &mut crate::fonts::GalleyCache,
         point: impl Fn([f64; 2]) -> Pos2,
         scale: f32,
         pointer: Option<Pos2>,
@@ -1899,6 +1951,7 @@ impl Preview {
         let caps_slot = painter.add(egui::Shape::Noop);
         let mut caps = egui::Mesh::default();
         let mut cap_points = HashSet::new();
+        let mut chain_pts = Vec::new();
         // epaint uses its font atlas up to this physical radius.
         let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
         let placed = page.strokes.iter().cloned().zip(&page.sources).enumerate().map(|(index, (stroke, &source))| {
@@ -1974,7 +2027,107 @@ impl Preview {
                         painter.circle_filled(from, width / 2.0, ink());
                         continue;
                     }
-                    vec![from, to]
+                    if let Some((start, mut tail)) = round_cap_line(&stroke)
+                        && !active
+                        && let Some((next_stroke, next_source, next_active)) = strokes.peek()
+                        && *next_source == source
+                        && *next_active == active
+                        && same_round_cap_style(&stroke, next_stroke)
+                        && let Some((nf, nt)) = round_cap_line(next_stroke)
+                        && (same_sheet_point(tail, nf) || same_sheet_point(tail, nt))
+                    {
+                        let mut tail_screen = to;
+                        let first_next = tail;
+                        let mut prev = start;
+                        chain_pts.clear();
+                        chain_pts.push(from);
+                        chain_pts.push(tail_screen);
+                        let mut closed = false;
+                        while let Some((cand, cand_source, cand_active)) = strokes.peek()
+                            && *cand_source == source
+                            && *cand_active == active
+                            && same_round_cap_style(&stroke, cand)
+                            && let Some((cf, ct)) = round_cap_line(cand)
+                        {
+                            let next = if same_sheet_point(tail, cf) {
+                                ct
+                            } else if same_sheet_point(tail, ct) {
+                                cf
+                            } else {
+                                break;
+                            };
+                            let next_screen = point(next);
+                            if !stroke_clip.intersects(Rect::from_two_pos(tail_screen, next_screen)) {
+                                break;
+                            }
+                            if next_screen == tail_screen {
+                                break;
+                            }
+                            if turn_below_cos(prev, tail, next, MIN_CHAIN_TURN_COS) {
+                                break;
+                            }
+                            if same_sheet_point(next, start)
+                                && chain_pts.len() + 1 >= 4
+                                && turn_below_cos(tail, start, first_next, MIN_CHAIN_TURN_COS)
+                            {
+                                break;
+                            }
+                            strokes.next();
+                            prev = tail;
+                            tail = next;
+                            tail_screen = next_screen;
+                            chain_pts.push(next_screen);
+                            if same_sheet_point(tail, start) && chain_pts.len() >= 4 {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if chain_pts.len() >= 3 {
+                            let ink = ink();
+                            let pen = Stroke::new(width, ink);
+                            if let (Some(pointer), Some(id)) = (pointer, source) {
+                                for segment in chain_pts.windows(2) {
+                                    if !stroke_clip.intersects(Rect::from_two_pos(segment[0], segment[1])) {
+                                        continue;
+                                    }
+                                    let near = path_distance_sq(pointer, segment);
+                                    if near < distance {
+                                        pick = Some(id);
+                                        distance = near;
+                                    }
+                                }
+                            }
+                            if closed {
+                                chain_pts.pop();
+                                paint_chain_caps(painter, &mut caps, &mut cap_points, &chain_pts, pen, ink, clip, pixel, small_cap_radius);
+                                painter.add(egui::Shape::closed_line(chain_pts.clone(), pen));
+                            } else {
+                                paint_chain_caps(painter, &mut caps, &mut cap_points, &chain_pts, pen, ink, clip, pixel, small_cap_radius);
+                                painter.add(egui::Shape::line(chain_pts.clone(), pen));
+                            }
+                            continue;
+                        }
+                    }
+                    let ink = ink();
+                    let pen = Stroke::new(width, ink);
+                    if let (Some(pointer), Some(id)) = (pointer, source) {
+                        let near = path_distance_sq(pointer, &[from, to]);
+                        if near < distance {
+                            pick = Some(id);
+                            distance = near;
+                        }
+                    }
+                    if active {
+                        painter.line_segment([from, to], pen);
+                    } else if stroke.dash_mm.is_empty() {
+                        if stroke.round_caps {
+                            paint_round_caps(painter, &mut caps, &mut cap_points, [from, to], pen, ink, clip, pixel, small_cap_radius);
+                        }
+                        painter.line_segment([from, to], pen);
+                    } else {
+                        dash(painter, &[from, to], pen, stroke.dash_mm, stroke.dash_phase_mm, scale);
+                    }
+                    continue;
                 }
                 Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
                     let bounds = Rect::from_center_size(point(center), Vec2::splat(2.0 * radius_mm as f32 * scale));
@@ -1997,18 +2150,17 @@ impl Preview {
                 painter.line_segment([*from, *to], pen);
             } else if stroke.dash_mm.is_empty() {
                 if stroke.round_caps {
-                    let radius = pen.width / 2.0;
-                    let cap_clip = clip.expand(radius + pixel);
-                    for center in [points[0], points[points.len() - 1]] {
-                        if !cap_clip.contains(center) {
-                            continue;
-                        }
-                        if radius <= small_cap_radius {
-                            painter.circle_filled(center, radius, ink);
-                        } else if cap_points.insert((center.x.to_bits(), center.y.to_bits(), radius.to_bits(), ink)) {
-                            add_cap(&mut caps, center, radius, ink);
-                        }
-                    }
+                    paint_round_caps(
+                        painter,
+                        &mut caps,
+                        &mut cap_points,
+                        [points[0], points[points.len() - 1]],
+                        pen,
+                        ink,
+                        clip,
+                        pixel,
+                        small_cap_radius,
+                    );
                 }
                 painter.add(egui::Shape::line(points, pen));
             } else {
@@ -2026,7 +2178,7 @@ impl Preview {
             let Ok(face) = self.fonts.resolve_style(&text.style) else { continue };
             let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
             if let Some(family) = family {
-                crate::fonts::paint_placed(
+                crate::fonts::paint_placed_cached(
                     painter,
                     face,
                     family.clone(),
@@ -2034,6 +2186,7 @@ impl Preview {
                     point(text.anchor),
                     scale,
                     if active { SELECTED } else { color(text.element) },
+                    text_galleys,
                 );
             }
         }
@@ -2063,6 +2216,65 @@ fn add_cap(mesh: &mut egui::Mesh, center: Pos2, radius: f32, ink: Color32) {
     let side = radius * CAP_TEXTURE_SIZE as f32 / CAP_TEXTURE_RADIUS;
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     mesh.add_rect_with_uv(Rect::from_center_size(center, Vec2::splat(side)), uv, ink);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_round_caps(
+    painter: &egui::Painter,
+    caps: &mut egui::Mesh,
+    cap_points: &mut HashSet<(u32, u32, u32, Color32)>,
+    ends: [Pos2; 2],
+    pen: Stroke,
+    ink: Color32,
+    clip: Rect,
+    pixel: f32,
+    small_cap_radius: f32,
+) {
+    let radius = pen.width / 2.0;
+    let cap_clip = clip.expand(radius + pixel);
+    for center in ends {
+        emit_round_cap(painter, caps, cap_points, center, radius, ink, cap_clip, small_cap_radius);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_chain_caps(
+    painter: &egui::Painter,
+    caps: &mut egui::Mesh,
+    cap_points: &mut HashSet<(u32, u32, u32, Color32)>,
+    points: &[Pos2],
+    pen: Stroke,
+    ink: Color32,
+    clip: Rect,
+    pixel: f32,
+    small_cap_radius: f32,
+) {
+    let radius = pen.width / 2.0;
+    let cap_clip = clip.expand(radius + pixel);
+    for &center in points {
+        emit_round_cap(painter, caps, cap_points, center, radius, ink, cap_clip, small_cap_radius);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_round_cap(
+    painter: &egui::Painter,
+    caps: &mut egui::Mesh,
+    cap_points: &mut HashSet<(u32, u32, u32, Color32)>,
+    center: Pos2,
+    radius: f32,
+    ink: Color32,
+    cap_clip: Rect,
+    small_cap_radius: f32,
+) {
+    if !cap_clip.contains(center) {
+        return;
+    }
+    if radius <= small_cap_radius {
+        painter.circle_filled(center, radius, ink);
+    } else if cap_points.insert((center.x.to_bits(), center.y.to_bits(), radius.to_bits(), ink)) {
+        add_cap(caps, center, radius, ink);
+    }
 }
 
 fn dash(painter: &egui::Painter, points: &[Pos2], pen: Stroke, pattern: &[f64], phase_mm: f64, scale: f32) {

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter, Pos2, Rect};
-use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, FontFace, FontStore, Slant, TextStyle};
+use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, FontFace, FontHash, FontStore, Slant, TextStyle};
 
 /// egui family of the upright GOST 2.304-81 Type B face.
 pub const REGULAR_FAMILY: &str = "GOST 2.304-81 Type B";
@@ -283,62 +283,170 @@ pub fn paint_placed(
     px_per_mm: f32,
     color: Color32,
 ) {
-    let Some(em) = em_px(face, text.style.height_mm, px_per_mm) else { return };
+    let Some(layout) = placed_layout(painter, face, text, px_per_mm) else { return };
+    let Some(galley) = shape(painter, layout.raster_em, layout.width_factor, &text.text, family) else { return };
+    let galley_baseline = baseline(&galley);
+    let mesh_bounds = galley.mesh_bounds;
+    let Some(position) = placed_position(painter, galley_baseline, mesh_bounds, layout.scaling, text.style.angle_deg, anchor) else {
+        return;
+    };
+    let galley = scale_galley(galley, layout.scaling);
+    draw_placed_galley(painter, &galley, position, text.style.angle_deg, color);
+}
+
+/// [`paint_placed`] reusing the galleys in `cache`; the cache belongs to the egui context's view.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_placed_cached(
+    painter: &Painter,
+    face: &FontFace,
+    family: FontFamily,
+    text: &mcadr_drawing::sheet::PlacedText,
+    anchor: egui::Pos2,
+    px_per_mm: f32,
+    color: Color32,
+    cache: &mut GalleyCache,
+) {
+    let Some(layout) = placed_layout(painter, face, text, px_per_mm) else { return };
+    let Some(cached) = cache.get_or_shape(painter, face, family, &text.text, layout.raster_em, layout.width_factor, layout.scaling) else {
+        return;
+    };
+    let Some(position) = placed_position(painter, cached.baseline, cached.mesh_bounds, layout.scaling, text.style.angle_deg, anchor) else {
+        return;
+    };
+    draw_placed_galley(painter, &cached.galley, position, text.style.angle_deg, color);
+}
+
+struct PlacedLayout {
+    raster_em: f32,
+    scaling: f32,
+    width_factor: f64,
+}
+
+fn placed_layout(painter: &Painter, face: &FontFace, text: &mcadr_drawing::sheet::PlacedText, px_per_mm: f32) -> Option<PlacedLayout> {
+    let em = em_px(face, text.style.height_mm, px_per_mm)?;
     // At high zoom, rasterize at a few stable resolutions and scale the glyph mesh to the exact
     // size. Otherwise every scroll tick inserts another set of large glyphs into the font atlas.
     let pixels_per_point = painter.pixels_per_point();
     let physical_em = em * pixels_per_point;
     let raster_em = if physical_em > 48.0 { (physical_em.ceil().min(256.0) as u32).next_power_of_two() as f32 / pixels_per_point } else { em };
-    let Some(galley) = shape(painter, raster_em, text.style.width_factor, &text.text, family) else { return };
-    let scaling = em / raster_em;
-    let angle = -text.style.angle_deg.to_radians();
+    Some(PlacedLayout { raster_em, scaling: em / raster_em, width_factor: text.style.width_factor })
+}
+
+fn placed_position(painter: &Painter, galley_baseline: f32, mesh_bounds: Rect, scaling: f32, angle_deg: f64, anchor: Pos2) -> Option<Pos2> {
+    let angle = -angle_deg.to_radians();
     let (sin, cos) = libm::sincos(angle);
-    let offset = egui::vec2(-(sin as f32), cos as f32) * (baseline(&galley) * scaling);
-    let mut drawn = egui::epaint::TextShape::new(Pos2::ZERO, galley, color).with_angle(angle as f32);
+    let offset = egui::vec2(-(sin as f32), cos as f32) * (galley_baseline * scaling);
     let position = anchor - offset;
-    let bounds = drawn.visual_bounding_rect();
+    let bounds = mesh_bounds.rotate_bb(egui::emath::Rot2::from_angle(angle as f32));
     let bounds = Rect::from_min_max(position + scaling * bounds.min.to_vec2(), position + scaling * bounds.max.to_vec2());
-    if !painter.clip_rect().expand(pixels_per_point.recip()).intersects(bounds) {
-        return;
+    painter.clip_rect().expand(painter.pixels_per_point().recip()).intersects(bounds).then_some(position)
+}
+
+fn scale_galley(galley: Arc<Galley>, scaling: f32) -> Arc<Galley> {
+    if scaling == 1.0 {
+        return galley;
     }
-    if scaling != 1.0 {
-        drawn.transform(egui::emath::TSTransform::from_scaling(scaling));
-    }
+    let mut drawn = egui::epaint::TextShape::new(Pos2::ZERO, galley, Color32::PLACEHOLDER);
+    drawn.transform(egui::emath::TSTransform::from_scaling(scaling));
+    drawn.galley
+}
+
+fn draw_placed_galley(painter: &Painter, galley: &Arc<Galley>, position: Pos2, angle_deg: f64, color: Color32) {
+    let angle = -angle_deg.to_radians();
+    let mut drawn = egui::epaint::TextShape::new(Pos2::ZERO, galley.clone(), color).with_angle(angle as f32);
     drawn.pos = position;
     painter.add(drawn);
 }
 
-/// The galleys of the drawing text, built once per distinct (text, pixel size) and reused every
-/// frame: egui caches a laid-out galley only while it is asked for, and building its layout job
-/// (one [`LayoutSection`] per character) every frame is what showed up as a slowdown.
-#[derive(Default)]
-pub struct TextPainter {
-    galleys: BTreeMap<(Box<str>, u32), Arc<Galley>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GalleyStyleKey {
+    face: FontHash,
+    raster_em: u32,
+    width_factor: u64,
+    scaling: u32,
+    pixels_per_point: u32,
 }
 
-impl TextPainter {
+#[derive(Clone)]
+struct CachedGalley {
+    galley: Arc<Galley>,
+    baseline: f32,
+    mesh_bounds: Rect,
+}
+
+/// The galleys of the drawing text, built once per distinct (face, text, raster size, width factor,
+/// scale) and reused every frame: egui caches a laid-out galley only while it is asked for, and
+/// building its layout job (one [`LayoutSection`] per character) every frame is what showed up as
+/// a slowdown. The cache belongs to an egui context's view; the galleys die with that context.
+#[derive(Default)]
+pub(crate) struct GalleyCache {
+    galleys: BTreeMap<Box<str>, BTreeMap<GalleyStyleKey, CachedGalley>>,
+    count: usize,
+}
+
+impl GalleyCache {
     /// The most distinct galleys a cache holds; past it, the whole cache resets (a zoom change
     /// starts new sizes anyway, and the editor's texts are bounded).
     const LIMIT: usize = 4096;
 
+    fn clear_if_full(&mut self) {
+        if self.count > Self::LIMIT {
+            self.galleys.clear();
+            self.count = 0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape(
+        &mut self,
+        painter: &Painter,
+        face: &FontFace,
+        family: FontFamily,
+        text: &str,
+        raster_em: f32,
+        width_factor: f64,
+        scaling: f32,
+    ) -> Option<CachedGalley> {
+        if text.is_empty() {
+            return None;
+        }
+        self.clear_if_full();
+        let key = GalleyStyleKey {
+            face: face.hash(),
+            raster_em: raster_em.to_bits(),
+            width_factor: width_factor.to_bits(),
+            scaling: scaling.to_bits(),
+            pixels_per_point: painter.pixels_per_point().to_bits(),
+        };
+        if let Some(cached) = self.galleys.get(text).and_then(|styles| styles.get(&key)) {
+            return Some(cached.clone());
+        }
+        let galley = shape(painter, raster_em, width_factor, text, family)?;
+        let baseline = baseline(&galley);
+        let mesh_bounds = galley.mesh_bounds;
+        let cached = CachedGalley { galley: scale_galley(galley, scaling), baseline, mesh_bounds };
+        self.count += 1;
+        self.galleys.entry(Box::from(text)).or_default().insert(key, cached.clone());
+        Some(cached)
+    }
+}
+
+/// The galleys of the drawing text, laid out once per distinct (text, pixel size) and reused every
+/// frame (D378).
+#[derive(Default)]
+pub struct TextPainter {
+    galleys: GalleyCache,
+}
+
+impl TextPainter {
     /// [`paint_styled`] with the default style, cached. The caller (the table editor) owns the
     /// cache, so the galleys die with the context that laid them out.
     pub fn paint(&mut self, painter: &Painter, box_rect: Rect, px_per_mm: f32, height_mm: f64, text: &str, color: Color32) -> Option<Rect> {
         let face = default_face()?;
-        if self.galleys.len() > Self::LIMIT {
-            self.galleys.clear();
-        }
         let em_px = em_px(face, height_mm, px_per_mm)?;
-        let key = (Box::from(text), em_px.to_bits());
-        let galley = match self.galleys.get(&key) {
-            Some(galley) => galley.clone(),
-            None => {
-                let galley = shape(painter, em_px, drawing_style(height_mm).width_factor, text, egui_family(Slant::Slanted))?;
-                self.galleys.insert(key, galley.clone());
-                galley
-            }
-        };
-        Some(draw(painter, box_rect, px_per_mm, height_mm, 0.0, &galley, color))
+        let galley =
+            self.galleys.get_or_shape(painter, face, egui_family(Slant::Slanted), text, em_px, drawing_style(height_mm).width_factor, 1.0)?;
+        Some(draw(painter, box_rect, px_per_mm, height_mm, 0.0, &galley.galley, color))
     }
 }
 
