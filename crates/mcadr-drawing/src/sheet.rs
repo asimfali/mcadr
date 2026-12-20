@@ -676,12 +676,19 @@ fn default_section_excluded_letters() -> String {
     "ЙОХЪЫЬ".into()
 }
 
+fn default_bend_stroke_length_mm() -> f64 {
+    6.0
+}
+
 /// Section designation parameters (GOST 2.305-2008 cl. 5.8, 6.5-6.7).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SectionMarkStyle {
     /// Length of each end stroke of the open section line on paper, millimetres.
     pub stroke_length_mm: f64,
+    /// Length of each bend stroke arm at a complex section corner on paper, millimetres.
+    #[serde(default = "default_bend_stroke_length_mm")]
+    pub bend_stroke_length_mm: f64,
     /// Thickness of section-line strokes and arrows as a factor of the standard's thick line.
     pub stroke_width_factor: f64,
     /// Gap between the view contour and the end strokes, and between a stroke end and its arrow.
@@ -706,6 +713,7 @@ impl Default for SectionMarkStyle {
     fn default() -> Self {
         Self {
             stroke_length_mm: 10.0,
+            bend_stroke_length_mm: default_bend_stroke_length_mm(),
             stroke_width_factor: 1.5,
             offset_mm: 2.5,
             arrow_length_mm: 5.0,
@@ -737,6 +745,8 @@ impl SectionMarkStyle {
         }
         self.stroke_length_mm.is_finite()
             && (8.0..=20.0).contains(&self.stroke_length_mm)
+            && self.bend_stroke_length_mm.is_finite()
+            && (2.0..=15.0).contains(&self.bend_stroke_length_mm)
             && positive(self.stroke_width_factor)
             && self.offset_mm.is_finite()
             && (0.0..=10.0).contains(&self.offset_mm)
@@ -2358,6 +2368,7 @@ mod tests {
             defaults,
             SectionMarkStyle {
                 stroke_length_mm: 10.0,
+                bend_stroke_length_mm: 6.0,
                 stroke_width_factor: 1.5,
                 offset_mm: 2.5,
                 arrow_length_mm: 5.0,

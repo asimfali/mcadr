@@ -504,6 +504,51 @@ fn screen_color(page: &DrawingPage, screen_colors: &BTreeMap<String, [u8; 3]>, e
     Color32::from_rgb(r, g, b)
 }
 
+fn same_sheet_point(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6
+}
+
+fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2], min_dot: f64) -> bool {
+    let ax = corner[0] - prev[0];
+    let ay = corner[1] - prev[1];
+    let bx = next[0] - corner[0];
+    let by = next[1] - corner[1];
+    let la = libm::hypot(ax, ay);
+    let lb = libm::hypot(bx, by);
+    if la <= 1e-12 || lb <= 1e-12 {
+        return false;
+    }
+    (ax * bx + ay * by) / (la * lb) > min_dot
+}
+
+fn pair_join(a0: [f64; 2], b0: [f64; 2], nf: [f64; 2], nt: [f64; 2]) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
+    if same_sheet_point(b0, nf) && not_hairpin(a0, b0, nt, -0.95) {
+        Some((a0, b0, nt))
+    } else if same_sheet_point(b0, nt) && not_hairpin(a0, b0, nf, -0.95) {
+        Some((a0, b0, nf))
+    } else if same_sheet_point(a0, nf) && not_hairpin(b0, a0, nt, -0.95) {
+        Some((b0, a0, nt))
+    } else if same_sheet_point(a0, nt) && not_hairpin(b0, a0, nf, -0.95) {
+        Some((b0, a0, nf))
+    } else {
+        None
+    }
+}
+
+fn butt_line(stroke: &mcadr_drawing::pdf::Stroke<'_>) -> Option<([f64; 2], [f64; 2])> {
+    if stroke.round_caps || !stroke.dash_mm.is_empty() {
+        return None;
+    }
+    match stroke.geometry {
+        Geometry::Line { from, to } if !same_sheet_point(from, to) => Some((from, to)),
+        _ => None,
+    }
+}
+
+fn same_butt_style(a: &mcadr_drawing::pdf::Stroke<'_>, b: &mcadr_drawing::pdf::Stroke<'_>) -> bool {
+    a.element == b.element && a.width_mm.to_bits() == b.width_mm.to_bits() && !b.round_caps && b.dash_mm.is_empty()
+}
+
 /// Paints section designation strokes and texts with the sheet fonts, as `paint_page` does.
 pub(crate) fn paint_section_mark(
     painter: &egui::Painter,
@@ -514,9 +559,39 @@ pub(crate) fn paint_section_mark(
     point: impl Fn([f64; 2]) -> Pos2,
     scale: f32,
 ) {
-    for stroke in &mark.strokes {
+    let mut iter = mark.strokes.iter().peekable();
+    while let Some(stroke) = iter.next() {
         let color = screen_color(page, screen_colors, stroke.element);
         let width = stroke.width_mm as f32 * scale;
+        if let Some((a0, b0)) = butt_line(stroke)
+            && let Some(next) = iter.peek()
+            && same_butt_style(stroke, next)
+            && let Some((nf, nt)) = butt_line(next)
+            && let Some((p0, p1, p2)) = pair_join(a0, b0, nf, nt)
+        {
+            iter.next();
+            let mut pts = vec![point(p0), point(p1), point(p2)];
+            let mut prev = p1;
+            let mut tail = p2;
+            while let Some(cand) = iter.peek()
+                && same_butt_style(stroke, cand)
+                && let Some((cf, ct)) = butt_line(cand)
+            {
+                let next_pt = if same_sheet_point(tail, cf) && not_hairpin(prev, tail, ct, -0.95) {
+                    ct
+                } else if same_sheet_point(tail, ct) && not_hairpin(prev, tail, cf, -0.95) {
+                    cf
+                } else {
+                    break;
+                };
+                iter.next();
+                prev = tail;
+                tail = next_pt;
+                pts.push(point(next_pt));
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+            continue;
+        }
         match stroke.geometry {
             Geometry::Line { from, to } => {
                 painter.line_segment([point(from), point(to)], Stroke::new(width, color));
@@ -1830,11 +1905,57 @@ impl Preview {
             let source = if page.unfold.is_some() || contour.is_some_and(|range| range.contains(&index)) { source } else { None };
             (stroke, source, false)
         });
-        let strokes = preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none()));
-        for (stroke, source, active) in strokes {
+        let mut strokes =
+            preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none())).peekable();
+        while let Some((stroke, source, active)) = strokes.next() {
             let width = stroke.width_mm as f32 * scale;
             let stroke_clip = clip.expand((width + pixel).max(if pointer.is_some() { 6.0 } else { 0.0 }));
             let ink = || if active || source.is_some_and(&selected) { SELECTED } else { color(stroke.element) };
+            // Join consecutive butt-capped solid lines (section bends, leader elbows) without
+            // allocating per frame for the common single-line / round-cap contour path.
+            if let Some((a0, b0)) = butt_line(&stroke)
+                && let Some((next_stroke, next_source, next_active)) = strokes.peek()
+                && *next_source == source
+                && *next_active == active
+                && same_butt_style(&stroke, next_stroke)
+                && let Some((nf, nt)) = butt_line(next_stroke)
+                && let Some((p0, p1, p2)) = pair_join(a0, b0, nf, nt)
+            {
+                strokes.next();
+                let mut pts = vec![point(p0), point(p1), point(p2)];
+                let mut prev = p1;
+                let mut tail = p2;
+                while let Some((cand, cand_source, cand_active)) = strokes.peek()
+                    && *cand_source == source
+                    && *cand_active == active
+                    && same_butt_style(&stroke, cand)
+                    && let Some((cf, ct)) = butt_line(cand)
+                {
+                    let next_pt = if same_sheet_point(tail, cf) && not_hairpin(prev, tail, ct, -0.95) {
+                        ct
+                    } else if same_sheet_point(tail, ct) && not_hairpin(prev, tail, cf, -0.95) {
+                        cf
+                    } else {
+                        break;
+                    };
+                    strokes.next();
+                    prev = tail;
+                    tail = next_pt;
+                    pts.push(point(next_pt));
+                }
+                if pts.windows(2).any(|w| stroke_clip.intersects(Rect::from_two_pos(w[0], w[1]))) {
+                    let ink = ink();
+                    if let (Some(pointer), Some(id)) = (pointer, source) {
+                        let near = path_distance_sq(pointer, &pts);
+                        if near < distance {
+                            pick = Some(id);
+                            distance = near;
+                        }
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(width, ink)));
+                }
+                continue;
+            }
             let points = match stroke.geometry {
                 Geometry::Triangle { points } => {
                     let points = points.map(&point);

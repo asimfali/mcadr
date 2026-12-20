@@ -138,6 +138,7 @@ impl DrawingView {
             direction,
             parent: None,
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -317,6 +318,7 @@ pub(super) fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &
         }
         SupportError::InvalidLocalSection => i18n.t("drawing-local-section-invalid", "The local section boundary or cut plane is invalid."),
         SupportError::InvalidPartBreak => i18n.t("drawing-part-break-invalid", "The part break bounds or style are invalid."),
+        SupportError::InvalidComplexSection => i18n.t("drawing-complex-section-invalid", "The complex section path or parameters are invalid."),
     }
 }
 
@@ -355,6 +357,7 @@ impl Tool {
                     plane: None,
                     parent: Some(key),
                     section: None,
+                    complex_section: None,
                     auxiliary: None,
                     local: None,
                     detail: None,

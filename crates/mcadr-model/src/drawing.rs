@@ -8,8 +8,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
 use mcadr_brep::{
-    Body, BrepError, STANDARD_FRAMES, SectionCylinder, SectionRegion, TopoId, ViewBody, classify_section_regions, plane_section,
-    projections_of_bodies_in_frames, section_projection_regions,
+    Body, BrepError, STANDARD_FRAMES, SectionCylinder, SectionRegion, SteppedStrip, TopoId, ViewBody, broken_section, classify_section_regions,
+    detect_longitudinal_ribs, plane_section, projections_of_bodies_in_frames, section_projection_regions, stepped_section,
+    subtract_exclusions_from_regions,
 };
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
@@ -1870,6 +1871,7 @@ pub enum SupportError {
     MissingLocalSectionReference,
     InvalidLocalSection,
     InvalidPartBreak,
+    InvalidComplexSection,
 }
 
 impl ViewReference {
@@ -2205,6 +2207,54 @@ pub struct PartBreakImpact {
     pub lost_dimensions: usize,
 }
 
+/// Cutting path for a complex (stepped or broken) or general planar section view
+/// (GOST 2.305-2008 cl. 6.3, 6.5, 6.11, figs. 15–16, 19–20), in parent view-local coordinates.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComplexSectionPath {
+    /// Parallel cutting planes connected by perpendicular transitions: `[p0, p1, p2, p3, ...]`,
+    /// where each `(points[2k], points[2k+1])` is a cutting segment.
+    Stepped { points: Vec<[f64; 2]>, arrow_dir: [f64; 2] },
+    /// Two intersecting cutting planes `[start, pivot, end]`; the inclined plane unfolds into the
+    /// base plane around `pivot`.
+    Broken { points: [[f64; 2]; 3], arrow_dir: [f64; 2] },
+    /// Single planar cutting plane `[start, end]` with arbitrary orientation.
+    Planar { points: [[f64; 2]; 2], arrow_dir: [f64; 2] },
+}
+
+/// Explicit unhatched region exclusion on a complex section view (GOST 2.305-2008 cl. 9.6).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UnhatchedExclusion {
+    /// Planar face of the body whose projected outer loop is left unhatched.
+    Face { id: ViewReference },
+    /// Explicit polygon in the section view's local model coordinates left unhatched.
+    Polygon { vertices: Vec<[f64; 2]> },
+}
+
+fn default_max_rib_thickness_mm() -> f64 {
+    12.0
+}
+
+/// Complex (stepped/broken) or general planar section view derived from a parent orthographic view.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComplexSection {
+    pub path: ComplexSectionPath,
+    /// Unique designation letter across the document (e.g. `А`, `Б`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+    /// Automatically detect and omit hatching on thin longitudinal stiffening ribs (cl. 9.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_unhatch_ribs: bool,
+    /// Maximum rib thickness in model millimetres when `auto_unhatch_ribs` is enabled.
+    #[serde(default = "default_max_rib_thickness_mm")]
+    pub max_rib_thickness_mm: f64,
+    /// Additional explicit exclusions (e.g. spokes, walls) left unhatched by engineer choice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unhatched: Vec<UnhatchedExclusion>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
@@ -2217,6 +2267,8 @@ pub struct DrawingView {
     /// Section contours derive their plane from the parent view, not from a fake projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<SectionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complex_section: Option<ComplexSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auxiliary: Option<AuxiliaryView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2266,6 +2318,10 @@ impl DrawingView {
 
     pub fn is_section(&self) -> bool {
         self.section.is_some()
+    }
+
+    pub fn is_complex_section(&self) -> bool {
+        self.complex_section.is_some()
     }
 
     pub fn is_auxiliary(&self) -> bool {
@@ -2373,18 +2429,26 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
                 return Err("detail views require a parent view".into());
             }
         }
+        if v.complex_section.is_some() {
+            if v.id.is_none() {
+                return Err("complex sections require an instance ID".into());
+            }
+            if v.parent.is_none() {
+                return Err("complex sections require a parent view".into());
+            }
+        }
         if let Some(parent) = v.parent {
             if (v.support.is_some() || v.plane.is_some()) && v.auxiliary.is_none() {
                 return Err("only root views can reference a face or plane".into());
             }
             let Some(&j) = indices.get(&parent) else {
-                if v.section.is_some() || v.detail.is_some() {
+                if v.section.is_some() || v.detail.is_some() || v.complex_section.is_some() {
                     ready.push(i);
                     continue;
                 }
                 return Err(format!("missing parent {parent:?}"));
             };
-            if v.detail.is_some() || v.auxiliary.is_some() || v.local.is_some() {
+            if v.detail.is_some() || v.auxiliary.is_some() || v.local.is_some() || v.complex_section.is_some() {
                 ready.push(i);
                 continue;
             }
@@ -5195,6 +5259,7 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             plane: None,
             parent: (i != 0).then_some(DimensionView::Front),
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -5273,7 +5338,7 @@ fn layout_body(
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let mut directions = if editing { ProjectionDirection::STANDARD[..3].to_vec() } else { Vec::new() };
     for v in &placements {
-        if v.is_section() || v.is_detail() {
+        if v.is_section() || v.is_detail() || v.is_complex_section() {
             continue;
         }
         if !directions.contains(&v.direction) {
@@ -5292,7 +5357,7 @@ fn layout_body(
     let mut unbroken_dim_views: BTreeMap<DimensionView, DimensionGeometry> = BTreeMap::new();
     for i in 0..page.views.len() {
         let placement = page.views[i].clone();
-        if placement.is_section() || placement.is_detail() {
+        if placement.is_section() || placement.is_detail() || placement.is_complex_section() {
             continue;
         }
         let view = placement.key();
@@ -6105,6 +6170,252 @@ fn layout_body(
             }
         }
     }
+    // Complex (stepped/broken) and general planar sections (GOST 2.305-2008 cl. 6.3, 6.5, 6.11, 9.6).
+    for i in 0..page.views.len() {
+        let placement = page.views[i].clone();
+        let Some(cs) = placement.complex_section.clone() else { continue };
+        let view = placement.key();
+        let Some(parent_key) = placement.parent else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned() else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        let Some(parent_frame) = parent_view.direction.frame().ok() else {
+            page.lost_supports.insert(view, SupportError::UnsupportedParent);
+            continue;
+        };
+        let Some((mut ps, base_frame, base_depth, arrow_end_2d)) = evaluate_complex_section(body, parent_frame, &cs.path) else {
+            page.lost_supports.insert(view, SupportError::InvalidComplexSection);
+            continue;
+        };
+        if ps.regions.is_empty() && ps.projection.lines.is_empty() {
+            page.lost_supports.insert(view, SupportError::EmptySection);
+            continue;
+        }
+        // Compute tight bounding box in section view model coordinates.
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut extend = |p: Vec2| {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        };
+        for r in &ps.regions {
+            for &p in &r.outer {
+                extend(p);
+            }
+            for h in &r.holes {
+                for &p in h {
+                    extend(p);
+                }
+            }
+        }
+        for &[a, b] in &ps.projection.lines {
+            extend(a);
+            extend(b);
+        }
+        if !min_x.is_finite() || !max_x.is_finite() {
+            page.lost_supports.insert(view, SupportError::EmptySection);
+            continue;
+        }
+        let transform = ViewTransform::affine(placement.origin, [min_x, min_y], placement.scale);
+        let point = |p: Vec2| transform.paper(p.into());
+        let section_size = [(max_x - min_x) / placement.scale, (max_y - min_y) / placement.scale];
+
+        // Collect all contour lines: projection lines behind cut + cut region boundaries.
+        let mut draw_lines: Vec<([Vec2; 2], Option<TopoId>)> =
+            ps.projection.lines.iter().zip(&ps.projection.line_sources).map(|(&seg, &src)| (seg, src)).collect();
+        for r in &ps.regions {
+            for edge in polygon_edges(&r.outer) {
+                draw_lines.push((edge, None));
+            }
+            for h in &r.holes {
+                for edge in polygon_edges(h) {
+                    draw_lines.push((edge, None));
+                }
+            }
+        }
+
+        // Collect unhatched exclusions (GOST 2.305-2008 cl. 9.6): longitudinal ribs + explicit exclusions.
+        let mut exclusions: Vec<Vec<Vec2>> = Vec::new();
+        if cs.auto_unhatch_ribs {
+            for rib in detect_longitudinal_ribs(body, base_frame, base_depth, cs.max_rib_thickness_mm) {
+                exclusions.push(rib.polygon);
+            }
+        }
+        for ex in &cs.unhatched {
+            match ex {
+                UnhatchedExclusion::Face { id } => {
+                    if let Some(poly) = project_face_to_frame(body, id.0, base_frame) {
+                        exclusions.push(poly);
+                    }
+                }
+                UnhatchedExclusion::Polygon { vertices } => {
+                    if vertices.len() >= 3 {
+                        exclusions.push(vertices.iter().map(|&p| Vec2::from(p)).collect());
+                    }
+                }
+            }
+        }
+        let hatched_regions = if exclusions.is_empty() {
+            ps.regions.clone()
+        } else {
+            // Emit exclusion polygon edges as solid contour lines to separate unhatched ribs from body.
+            for ex in &exclusions {
+                for edge in polygon_edges(ex) {
+                    draw_lines.push((edge, None));
+                }
+            }
+            subtract_exclusions_from_regions(&ps.regions, &exclusions).unwrap_or_else(|_| ps.regions.clone())
+        };
+
+        // Optional local sections inside a complex section view (e.g. drilling in a rib, cl. 9.6, figs. 21–22).
+        let mut extra_hatches: Vec<LocalSectionHatch> = Vec::new();
+        for ls in &placement.local_sections {
+            if ls.boundary.len() < 3 {
+                page.lost_supports.insert(view, SupportError::InvalidLocalSection);
+                continue;
+            }
+            let ls_depth = match resolve_local_section_depth(body, base_frame, &ls.depth) {
+                Ok(d) => d,
+                Err(err) => {
+                    page.lost_supports.insert(view, err);
+                    continue;
+                }
+            };
+            let Ok(ls_ps) = plane_section(body, base_frame, ls_depth) else {
+                page.lost_supports.insert(view, SupportError::InvalidLocalSection);
+                continue;
+            };
+            let ls_poly = local_section_polygon(&ls.boundary, ls.style, placement.scale);
+            if ls_poly.len() < 3 {
+                page.lost_supports.insert(view, SupportError::InvalidLocalSection);
+                continue;
+            }
+            draw_lines = draw_lines
+                .into_iter()
+                .flat_map(|([a, b], src)| clip_segment_outside_polygon(a, b, &ls_poly).into_iter().map(move |seg| (seg, src)))
+                .collect();
+            for (&[a, b], &src) in ls_ps.projection.lines.iter().zip(&ls_ps.projection.line_sources) {
+                for seg in clip_segment_to_polygon(a, b, &ls_poly) {
+                    draw_lines.push((seg, src));
+                }
+            }
+            for r in &ls_ps.regions {
+                for edge in polygon_edges(&r.outer) {
+                    for seg in clip_segment_to_polygon(edge[0], edge[1], &ls_poly) {
+                        draw_lines.push((seg, None));
+                    }
+                }
+                for h in &r.holes {
+                    for edge in polygon_edges(h) {
+                        for seg in clip_segment_to_polygon(edge[0], edge[1], &ls_poly) {
+                            draw_lines.push((seg, None));
+                        }
+                    }
+                }
+            }
+            let ls_poly_paper: Vec<Vec2> = ls_poly.iter().map(|&p| Vec2::from(point(p))).collect();
+            let hatch_regs: Vec<HatchRegion> = ls_ps
+                .regions
+                .iter()
+                .map(|r| HatchRegion {
+                    outer: r.outer.iter().map(|&p| point(p)).collect(),
+                    holes: r.holes.iter().map(|h| h.iter().map(|&p| point(p)).collect()).collect(),
+                })
+                .collect();
+            extra_hatches.push((hatch_regs, ls_poly_paper, None));
+            let thin = template.resolved_layer(DrawingElement::Thin);
+            let sil = if ls_ps.silhouette.is_empty() { &ps.silhouette } else { &ls_ps.silhouette };
+            for edge in polygon_edges(&ls_poly) {
+                let segs = if sil.is_empty() { vec![edge] } else { clip_segment_to_silhouette(edge[0], edge[1], sil) };
+                for [a, b] in segs {
+                    page.dimensions.masked_lines.push((
+                        Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Line { from: point(a), to: point(b) },
+                            width_mm: thin.width_mm,
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: true,
+                        },
+                        None,
+                    ));
+                }
+            }
+        }
+
+        // Emit hatched regions for the complex section view.
+        if !hatched_regions.is_empty() {
+            let main_hatch: Vec<HatchRegion> = hatched_regions
+                .iter()
+                .map(|r| HatchRegion {
+                    outer: r.outer.iter().map(|&p| point(p)).collect(),
+                    holes: r.holes.iter().map(|h| h.iter().map(|&p| point(p)).collect()).collect(),
+                })
+                .collect();
+            let outer_clip = vec![
+                Vec2::from(point(Vec2::new(min_x - 1.0, min_y - 1.0))),
+                Vec2::from(point(Vec2::new(max_x + 1.0, min_y - 1.0))),
+                Vec2::from(point(Vec2::new(max_x + 1.0, max_y + 1.0))),
+                Vec2::from(point(Vec2::new(min_x - 1.0, max_y + 1.0))),
+            ];
+            page.local_section_hatches.push((main_hatch, outer_clip, None));
+        }
+        page.local_section_hatches.extend(extra_hatches);
+
+        let start = page.dimensions.contours.len();
+        for ([a, b], src) in draw_lines {
+            page.dimensions.contours.push((
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Line { from: point(a), to: point(b) },
+                    width_mm: contour.width_mm,
+                    dash_mm: contour.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: contour.dash_mm.is_empty(),
+                },
+                src,
+            ));
+        }
+        page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
+        let sec_targets = DimensionGeometry::projection_targets(&mut ps.projection);
+        page.dimension_views.insert(view, DimensionGeometry::orthographic(sec_targets, transform.clone(), template, style.clone()));
+        view_transforms.insert(view, transform);
+
+        // Emit GOST 2.305-2008 cl. 6.5–6.6 trace marks on parent and caption above section view.
+        if let Some(face) = page.label_face.clone() {
+            let parent_transform = if let Some(t) = view_transforms.get(&parent_key) {
+                t.clone()
+            } else if let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) {
+                page.projections[parent_idx].transform(&parent_view)
+            } else {
+                continue;
+            };
+            let mark = emit_complex_section_mark(page, &parent_transform, &placement, &cs, arrow_end_2d, section_size, &face);
+            if data.is_some() {
+                if !preview_fits(page, &placement, section_size) {
+                    return Err(format!("view {view:?} lies outside the sheet"));
+                }
+                if let Some([x0, y0, x1, y1]) = mark.bounds {
+                    let frame = page.sheet.frame;
+                    if x0 < frame.x || y0 < frame.y || x1 > frame.x + frame.w || y1 > frame.y + frame.h {
+                        return Err(format!("section mark for {view:?} lies outside the sheet frame"));
+                    }
+                }
+            }
+            if !mark.texts.is_empty() {
+                page.sheet.append_texts(mark.texts.clone());
+            }
+            page.section_marks.insert(view, mark);
+        }
+    }
     // Designations are computed after every section geometry exists so the no-intermediate-images
     // rule sees all views on the sheet. Their texts enter `sheet.texts` before hatching masks.
     let mut marks = Vec::new();
@@ -6146,6 +6457,253 @@ fn layout_body(
         }
     }
     Ok(())
+}
+
+fn norm2(v: [f64; 2]) -> Option<Vec2> {
+    let len = libm::sqrt(v[0] * v[0] + v[1] * v[1]);
+    if !len.is_finite() || len <= 1e-9 { None } else { Some(Vec2::new(v[0] / len, v[1] / len)) }
+}
+
+fn project_face_to_frame(body: &Body, face_id: TopoId, frame: [Vec3; 3]) -> Option<Vec<Vec2>> {
+    let fi = body.faces().iter().position(|f| f.id == face_id)?;
+    let outer = body.face_loops(fi as mcadr_brep::Ix).next()?;
+    let [right, up, _] = frame;
+    let pts: Vec<Vec2> = body
+        .loop_half_edges(outer)
+        .map(|h| body.vertices()[body.half_edges()[h as usize].origin as usize].point)
+        .map(|p| Vec2::new(p.dot(right), p.dot(up)))
+        .collect();
+    (pts.len() >= 3).then_some(pts)
+}
+
+fn norm3(v: Vec3) -> Option<Vec3> {
+    let len = libm::sqrt(v.dot(v));
+    if !len.is_finite() || len <= 1e-9 { None } else { Some(Vec3::new(v.x / len, v.y / len, v.z / len)) }
+}
+
+/// Evaluate a [`ComplexSectionPath`] into a [`mcadr_brep::PlaneSection`], its base orthonormal
+/// frame and depth, and the end-arrow direction in parent 2D coordinates.
+fn evaluate_complex_section(
+    body: &Body,
+    parent_frame: [Vec3; 3],
+    path: &ComplexSectionPath,
+) -> Option<(mcadr_brep::PlaneSection, [Vec3; 3], f64, [f64; 2])> {
+    let [px, py, pz] = parent_frame;
+    let to_3d = |p: [f64; 2]| px * p[0] + py * p[1];
+    let build_base_frame = |arrow_dir: [f64; 2]| -> Option<([Vec3; 3], Vec2)> {
+        let a2 = norm2(arrow_dir)?;
+        let arrow_3d = norm3(px * a2.x + py * a2.y)?;
+        let eye = -arrow_3d;
+        let up = pz;
+        let right = norm3(up.cross(eye))?;
+        Some(([right, up, eye], a2))
+    };
+
+    match path {
+        ComplexSectionPath::Planar { points, arrow_dir } => {
+            let (frame, a2) = build_base_frame(*arrow_dir)?;
+            let p0 = to_3d(points[0]);
+            let p1 = to_3d(points[1]);
+            let diff = p1 - p0;
+            if libm::sqrt(diff.dot(diff)) <= 1e-6 {
+                return None;
+            }
+            let depth = p0.dot(frame[2]);
+            let ps = plane_section(body, frame, depth).ok()?;
+            Some((ps, frame, depth, [a2.x, a2.y]))
+        }
+        ComplexSectionPath::Stepped { points, arrow_dir } => {
+            if points.len() < 4 || !points.len().is_multiple_of(2) {
+                return None;
+            }
+            let (frame, a2) = build_base_frame(*arrow_dir)?;
+            let right = frame[0];
+            let eye = frame[2];
+            let mut segs: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len() / 2);
+            for pair in points.as_chunks::<2>().0 {
+                let p0 = to_3d(pair[0]);
+                let p1 = to_3d(pair[1]);
+                let u0 = p0.dot(right);
+                let u1 = p1.dot(right);
+                let d0 = p0.dot(eye);
+                let d1 = p1.dot(eye);
+                if (d1 - d0).abs() > 1e-4 || (u1 - u0).abs() <= 1e-6 {
+                    return None;
+                }
+                segs.push((u0.min(u1), u0.max(u1), (d0 + d1) * 0.5));
+            }
+            segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut strips = Vec::with_capacity(segs.len());
+            for (k, &(_, u_hi, depth)) in segs.iter().enumerate() {
+                let u_min = if k == 0 {
+                    f64::NEG_INFINITY
+                } else {
+                    let prev_hi = segs[k - 1].1;
+                    let cur_lo = segs[k].0;
+                    (prev_hi + cur_lo) * 0.5
+                };
+                let u_max = if k + 1 == segs.len() {
+                    f64::INFINITY
+                } else {
+                    let next_lo = segs[k + 1].0;
+                    (u_hi + next_lo) * 0.5
+                };
+                strips.push(SteppedStrip { u_min, u_max, depth });
+            }
+            let base_depth = strips[0].depth;
+            let ps = stepped_section(body, frame, &strips).ok()?;
+            Some((ps, frame, base_depth, [a2.x, a2.y]))
+        }
+        ComplexSectionPath::Broken { points, arrow_dir } => {
+            let (base_frame, _) = build_base_frame(*arrow_dir)?;
+            let p0 = to_3d(points[0]);
+            let p1 = to_3d(points[1]);
+            let u0 = p0.dot(base_frame[0]);
+            let pivot_u = p1.dot(base_frame[0]);
+            let base_depth = p1.dot(base_frame[2]);
+            if (u0 - pivot_u).abs() <= 1e-6 {
+                return None;
+            }
+            let base_is_left = u0 <= pivot_u;
+            let d1_2d = norm2([points[2][0] - points[1][0], points[2][1] - points[1][1]])?;
+            let d1_3d = norm3(px * d1_2d.x + py * d1_2d.y)?;
+            let right_1 = if base_is_left { d1_3d } else { -d1_3d };
+            let up = pz;
+            let eye_1 = norm3(right_1.cross(up))?;
+            let inc_frame = [right_1, up, eye_1];
+            let inc_pivot_u = p1.dot(right_1);
+            let inc_depth = p1.dot(eye_1);
+            let arrow_end_3d = -eye_1;
+            let arrow_end_2d = [arrow_end_3d.dot(px), arrow_end_3d.dot(py)];
+            let ps = broken_section(body, base_frame, base_depth, pivot_u, base_is_left, inc_frame, inc_depth, inc_pivot_u).ok()?;
+            Some((ps, base_frame, base_depth, arrow_end_2d))
+        }
+    }
+}
+
+/// Build trace strokes (end strokes, bend strokes per cl. 6.5, arrows, stems, letters) on the
+/// parent view and the `А—А` caption above a complex section view.
+fn emit_complex_section_mark(
+    page: &DrawingPage,
+    parent_transform: &ViewTransform,
+    view: &DrawingView,
+    cs: &ComplexSection,
+    arrow_end_2d: [f64; 2],
+    section_size: [f64; 2],
+    face: &FontFace,
+) -> SectionMarkGeometry {
+    let mut geometry = SectionMarkGeometry::default();
+    let mark = &page.section_mark;
+    let width_mm = mark.stroke_width_factor * page.thick_line_mm;
+    let mut bounds: Option<[f64; 4]> = None;
+    let add_line = |from: [f64; 2], to: [f64; 2], width: f64, geometry: &mut SectionMarkGeometry, bounds: &mut Option<[f64; 4]>| {
+        geometry.strokes.push(Stroke {
+            element: DrawingElement::Contour,
+            geometry: Geometry::Line { from, to },
+            width_mm: width,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        });
+        *bounds = Some(rect_union(*bounds, [from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])]));
+    };
+
+    let (pts_local, arrow_start_raw): (Vec<[f64; 2]>, [f64; 2]) = match &cs.path {
+        ComplexSectionPath::Stepped { points, arrow_dir } => (points.clone(), *arrow_dir),
+        ComplexSectionPath::Broken { points, arrow_dir } => (points.to_vec(), *arrow_dir),
+        ComplexSectionPath::Planar { points, arrow_dir } => (points.to_vec(), *arrow_dir),
+    };
+    let pts: Vec<[f64; 2]> = pts_local.iter().map(|&p| parent_transform.paper(p)).collect();
+    if pts.len() < 2 {
+        return geometry;
+    }
+    let Some(a_start) = norm2(arrow_start_raw) else { return geometry };
+    let Some(a_end) = norm2(arrow_end_2d) else { return geometry };
+    let letter = cs.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
+    let letter_style = section_mark_text_style(&page.label_style, mark);
+    let letter_width = face.measure_width_mm(&letter, letter_style.height_mm, letter_style.width_factor);
+
+    // End stroke at start (outside the contour, extending away from pts[1]).
+    let start_dir = norm2([pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]]).unwrap_or(Vec2::new(-1.0, 0.0));
+    let s_inner = [pts[0][0] + start_dir.x * mark.offset_mm, pts[0][1] + start_dir.y * mark.offset_mm];
+    let s_outer = [s_inner[0] + start_dir.x * mark.stroke_length_mm, s_inner[1] + start_dir.y * mark.stroke_length_mm];
+    add_line(s_outer, s_inner, width_mm, &mut geometry, &mut bounds);
+
+    // End stroke at end (outside the contour, extending away from pts[n-2]).
+    let n = pts.len();
+    let end_dir = norm2([pts[n - 1][0] - pts[n - 2][0], pts[n - 1][1] - pts[n - 2][1]]).unwrap_or(Vec2::new(1.0, 0.0));
+    let e_inner = [pts[n - 1][0] + end_dir.x * mark.offset_mm, pts[n - 1][1] + end_dir.y * mark.offset_mm];
+    let e_outer = [e_inner[0] + end_dir.x * mark.stroke_length_mm, e_inner[1] + end_dir.y * mark.stroke_length_mm];
+    add_line(e_inner, e_outer, width_mm, &mut geometry, &mut bounds);
+
+    // Bend strokes at interior corners (GOST 2.305-2008 cl. 6.5), chained through `curr` so PDF
+    // and screen render a single mitered corner with no gap or notch.
+    for k in 1..(n - 1) {
+        let prev = pts[k - 1];
+        let curr = pts[k];
+        let next = pts[k + 1];
+        let len_in = libm::sqrt((prev[0] - curr[0]).powi(2) + (prev[1] - curr[1]).powi(2));
+        let len_out = libm::sqrt((next[0] - curr[0]).powi(2) + (next[1] - curr[1]).powi(2));
+        if let Some(d_in) = norm2([prev[0] - curr[0], prev[1] - curr[1]]) {
+            let l = mark.bend_stroke_length_mm.min(len_in * 0.45);
+            add_line([curr[0] + d_in.x * l, curr[1] + d_in.y * l], curr, width_mm, &mut geometry, &mut bounds);
+        }
+        if let Some(d_out) = norm2([next[0] - curr[0], next[1] - curr[1]]) {
+            let l = mark.bend_stroke_length_mm.min(len_out * 0.45);
+            add_line(curr, [curr[0] + d_out.x * l, curr[1] + d_out.y * l], width_mm, &mut geometry, &mut bounds);
+        }
+    }
+
+    // Arrows, stems, and end letters.
+    for (tip, a_dir, outer_end, out_dir) in [
+        ([s_outer[0] - start_dir.x * mark.offset_mm, s_outer[1] - start_dir.y * mark.offset_mm], a_start, s_outer, start_dir),
+        ([e_outer[0] - end_dir.x * mark.offset_mm, e_outer[1] - end_dir.y * mark.offset_mm], a_end, e_outer, end_dir),
+    ] {
+        let perp = Vec2::new(-a_dir.y, a_dir.x);
+        let base = [tip[0] - a_dir.x * mark.arrow_length_mm, tip[1] - a_dir.y * mark.arrow_length_mm];
+        let half = mark.arrow_width_mm * 0.5;
+        let points = [tip, [base[0] + perp.x * half, base[1] + perp.y * half], [base[0] - perp.x * half, base[1] - perp.y * half]];
+        geometry.strokes.push(Stroke {
+            element: DrawingElement::Contour,
+            geometry: Geometry::Triangle { points },
+            width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        });
+        let stem_end = [base[0] - a_dir.x * mark.arrow_stem_mm, base[1] - a_dir.y * mark.arrow_stem_mm];
+        add_line(base, stem_end, page.thick_line_mm, &mut geometry, &mut bounds);
+        // Place the letter box strictly outside `outer_end` along `out_dir` using its exact
+        // support extent so rotated arrows never collide with the letter at any angle.
+        let p_ref = [outer_end[0] - a_dir.x * mark.arrow_length_mm, outer_end[1] - a_dir.y * mark.arrow_length_mm];
+        let half_extent = 0.5 * (letter_width * out_dir.x.abs() + letter_style.height_mm * out_dir.y.abs());
+        let center = [p_ref[0] + out_dir.x * (mark.offset_mm + half_extent), p_ref[1] + out_dir.y * (mark.offset_mm + half_extent)];
+        let anchor = [center[0] - 0.5 * letter_width, center[1] - 0.5 * letter_style.height_mm];
+        geometry.texts.push(PlacedText {
+            element: DrawingElement::Text,
+            text: letter.clone(),
+            anchor,
+            width_mm: letter_width,
+            style: letter_style.clone(),
+            align: Align::Left,
+            compressed: false,
+        });
+        bounds = Some(rect_union(bounds, text_box(anchor, letter_width, letter_style.height_mm)));
+    }
+
+    let label = section_label_layout(page, view, section_size, face, &page.label_style, mark, &letter);
+    geometry.texts.push(PlacedText {
+        element: DrawingElement::Text,
+        text: label.text,
+        anchor: label.anchor,
+        width_mm: label.width_mm,
+        style: label.style,
+        align: Align::Center,
+        compressed: false,
+    });
+    geometry.bounds = bounds;
+    geometry.label_bounds = Some(label.bounds);
+    geometry
 }
 
 fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, letter: &str, slot: usize, template: &StandardTemplate, face: &FontFace) {
@@ -8413,6 +8971,7 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -8432,6 +8991,7 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -8545,6 +9105,7 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -8604,6 +9165,7 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -8858,6 +9420,7 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -9407,6 +9970,7 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -11452,19 +12016,67 @@ mod tests {
         let widths =
             |pdf: &[u8]| String::from_utf8_lossy(pdf).lines().filter_map(|line| line.strip_suffix(" w")?.parse::<f32>().ok()).collect::<Vec<_>>();
         let expected = |thin: Option<bool>| {
-            layouts
-                .iter()
-                .flat_map(|page| {
-                    let settings = page.sheet.pdf;
-                    let factor = if thin.unwrap_or(settings.thin_lines) { settings.thin_factor } else { 1.0 };
-                    page.sheet
-                        .lines
-                        .iter()
-                        .map(|line| line.width_mm)
-                        .chain(page.strokes.iter().filter(|s| !matches!(s.geometry, Geometry::Triangle { .. })).map(|s| s.width_mm))
-                        .map(move |w| (w * factor) as f32)
-                })
-                .collect::<Vec<_>>()
+            let same_pt = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6;
+            let not_hairpin = |prev: [f64; 2], corner: [f64; 2], next: [f64; 2]| {
+                let (ax, ay) = (corner[0] - prev[0], corner[1] - prev[1]);
+                let (bx, by) = (next[0] - corner[0], next[1] - corner[1]);
+                let (la, lb) = (libm::hypot(ax, ay), libm::hypot(bx, by));
+                la > 1e-12 && lb > 1e-12 && (ax * bx + ay * by) / (la * lb) > -0.95
+            };
+            let mut out = Vec::new();
+            for page in &layouts {
+                let settings = page.sheet.pdf;
+                let factor = if thin.unwrap_or(settings.thin_lines) { settings.thin_factor } else { 1.0 };
+                for line in &page.sheet.lines {
+                    out.push((line.width_mm * factor) as f32);
+                }
+                let mut i = 0;
+                while i < page.strokes.len() {
+                    let s = &page.strokes[i];
+                    if matches!(s.geometry, Geometry::Triangle { .. }) {
+                        i += 1;
+                        continue;
+                    }
+                    out.push((s.width_mm * factor) as f32);
+                    if !s.round_caps
+                        && s.dash_mm.is_empty()
+                        && let Geometry::Line { from: a0, to: b0 } = s.geometry
+                        && !same_pt(a0, b0)
+                    {
+                        let mut pts = vec![a0, b0];
+                        let mut j = i + 1;
+                        while j < page.strokes.len() {
+                            let n = &page.strokes[j];
+                            if n.element != s.element || n.width_mm.to_bits() != s.width_mm.to_bits() || n.round_caps || !n.dash_mm.is_empty() {
+                                break;
+                            }
+                            let Geometry::Line { from: nf, to: nt } = n.geometry else { break };
+                            let Some(&tail) = pts.last() else { break };
+                            let prev = pts[pts.len() - 2];
+                            if same_pt(tail, nf) && not_hairpin(prev, tail, nt) {
+                                pts.push(nt);
+                            } else if same_pt(tail, nt) && not_hairpin(prev, tail, nf) {
+                                pts.push(nf);
+                            } else if pts.len() == 2 && same_pt(pts[0], nf) && not_hairpin(pts[1], pts[0], nt) {
+                                pts.reverse();
+                                pts.push(nt);
+                            } else if pts.len() == 2 && same_pt(pts[0], nt) && not_hairpin(pts[1], pts[0], nf) {
+                                pts.reverse();
+                                pts.push(nf);
+                            } else {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if pts.len() >= 3 {
+                            i = j;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            out
         };
         assert_eq!(widths(&defaults), expected(None));
         for monochrome in [false, true] {
@@ -12596,6 +13208,7 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -12704,6 +13317,7 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -13263,6 +13877,7 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -14704,6 +15319,300 @@ mod tests {
                 mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
             });
             assert_eq!(pdf_n, pdf_1, "V7 dual break PDF differs at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn v8_stepped_section_pocket_boss_render() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let views = json!([
+            {"id": 1, "direction": "top", "origin": [55.0, 155.0], "scale": 1.0},
+            {
+                "id": 2, "direction": "front", "parent": {"instance": 1}, "origin": [55.0, 95.0], "scale": 1.0,
+                "complex_section": {
+                    "letter": "А",
+                    "path": {
+                        "kind": "stepped",
+                        "arrow_dir": [0.0, 1.0],
+                        "points": [[0.0, 15.0], [77.0, 15.0], [77.0, 45.0], [100.0, 45.0]]
+                    }
+                }
+            }
+        ]);
+        let build = || {
+            let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/pocket_boss.json")).unwrap();
+            model["features"].as_array_mut().unwrap().push(json!({
+                "name": "sheet",
+                "op": "drawing_sheet",
+                "inputs": ["window"],
+                "standard": "ESKD",
+                "format": "A4",
+                "metadata": { (VIEWS_KEY): views }
+            }));
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+
+        let page = build();
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        assert!(!page.dimensions.hatch.is_empty(), "expected stepped section hatch strokes");
+        assert!(page.section_marks.contains_key(&DimensionView::Instance(2)));
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("А—А")), "expected А—А caption in {texts:?}");
+
+        // Verify no false vertical seam contour line inside the stepped section at transition X = 77.
+        let sec_range = page.dimensions.contour_views.iter().find(|(k, _)| *k == DimensionView::Instance(2)).unwrap().1.clone();
+        let seam_x = 55.0 + 77.0;
+        let has_seam = page.dimensions.contours[sec_range].iter().any(|(s, _)| match s.geometry {
+            Geometry::Line { from, to } => (from[0] - seam_x).abs() < 0.05 && (to[0] - seam_x).abs() < 0.05 && (from[1] - to[1]).abs() > 0.5,
+            _ => false,
+        });
+        assert!(!has_seam, "false vertical seam must not appear at transition X = 77");
+
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v8-stepped.pdf"), &pdf_1).unwrap();
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build();
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "V8 stepped section PDF differs at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn v8_broken_section_vs_inclined_render() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let s2 = 10.0 * libm::sqrt(2.0);
+        let views = json!([
+            {"id": 1, "direction": "top", "origin": [50.0, 125.0], "scale": 1.0},
+            {
+                "id": 2, "direction": "front", "parent": {"instance": 1}, "origin": [50.0, 76.0], "scale": 1.0,
+                "complex_section": {
+                    "letter": "А",
+                    "path": {
+                        "kind": "broken",
+                        "arrow_dir": [0.0, 1.0],
+                        "points": [[0.0, 0.0], [40.0, 0.0], [67.07106781186548, 27.071067811865476]]
+                    }
+                }
+            },
+            {"id": 3, "direction": "top", "origin": [170.0, 125.0], "scale": 1.0},
+            {
+                "id": 4, "direction": "front", "parent": {"instance": 3}, "origin": [170.0, 76.0], "scale": 1.0,
+                "complex_section": {
+                    "letter": "Б",
+                    "path": {
+                        "kind": "planar",
+                        "arrow_dir": [-0.7071067811865475, 0.7071067811865475],
+                        "points": [[30.0, -10.0], [67.07106781186548, 27.071067811865476]]
+                    }
+                }
+            }
+        ]);
+        let build = || {
+            let model = json!({
+                "format": "datum/1",
+                "features": [
+                    {
+                        "name": "outline", "op": "sketch",
+                        "sketch": {
+                            "points": {
+                                "p0": [0, -10],
+                                "p1": [40.0 + s2 - 10.0, -10],
+                                "p2": [40.0 + s2 - 10.0 + 30.0, 20.0],
+                                "p3": [60.0, 20.0 + s2],
+                                "p4": [40.0 - s2 + 10.0, 10.0],
+                                "p5": [0, 10],
+                                "h1": [20, 0],
+                                "h2": [55, 15]
+                            },
+                            "lines": {
+                                "l0": {"from": "p0", "to": "p1"},
+                                "l1": {"from": "p1", "to": "p2"},
+                                "l2": {"from": "p2", "to": "p3"},
+                                "l3": {"from": "p3", "to": "p4"},
+                                "l4": {"from": "p4", "to": "p5"},
+                                "l5": {"from": "p5", "to": "p0"}
+                            },
+                            "circles": {
+                                "c1": {"center": "h1", "diameter": 8},
+                                "c2": {"center": "h2", "diameter": 10}
+                            }
+                        }
+                    },
+                    {"name": "bracket", "op": "extrude", "inputs": ["outline"], "z0": 0, "z1": 12},
+                    {
+                        "name": "sheet", "op": "drawing_sheet", "inputs": ["bracket"],
+                        "standard": "ESKD", "format": "A4", "orientation": "landscape",
+                        "metadata": { (VIEWS_KEY): views }
+                    }
+                ]
+            });
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+
+        let page = build();
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        assert!(!page.dimensions.hatch.is_empty(), "expected hatch strokes for broken and inclined sections");
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("А—А")), "expected А—А caption in {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Б—Б")), "expected Б—Б caption in {texts:?}");
+        let frame = page.sheet.frame;
+        for (k, mark) in &page.section_marks {
+            if let Some([x0, y0, x1, y1]) = mark.bounds {
+                assert!(
+                    x0 >= frame.x && y0 >= frame.y && x1 <= frame.x + frame.w && y1 <= frame.y + frame.h,
+                    "section mark for {k:?} ({x0:.1}, {y0:.1})..({x1:.1}, {y1:.1}) lies outside frame ({:.1}, {:.1})..({:.1}, {:.1})",
+                    frame.x,
+                    frame.y,
+                    frame.x + frame.w,
+                    frame.y + frame.h
+                );
+            }
+        }
+
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v8-broken.pdf"), &pdf_1).unwrap();
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build();
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "V8 broken section PDF differs at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn v8_longitudinal_rib_and_local_drilling_render() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let make_views = |auto_unhatch: bool| {
+            json!([
+                {"id": 1, "direction": "front", "origin": [55.0, 175.0], "scale": 1.0},
+                {
+                    "id": 2, "direction": "top", "parent": {"instance": 1}, "origin": [55.0, 85.0], "scale": 1.0,
+                    "complex_section": {
+                        "letter": "А",
+                        "auto_unhatch_ribs": auto_unhatch,
+                        "max_rib_thickness_mm": 8.0,
+                        "path": {
+                            "kind": "planar",
+                            "arrow_dir": [0.0, 1.0],
+                            "points": [[0.0, 10.0], [80.0, 10.0]]
+                        }
+                    },
+                    "local_sections": [
+                        {
+                            "style": "wavy",
+                            "depth": {"kind": "offset", "value": -10.0},
+                            "boundary": [[21.0, -25.0], [35.0, -25.0], [35.0, -13.0], [21.0, -13.0]]
+                        }
+                    ]
+                }
+            ])
+        };
+        let build = |views: Value| {
+            let mut base_features = json!([
+                {
+                    "name": "base_sk", "op": "sketch",
+                    "sketch": {
+                        "points": {"a": [0, 0], "b": [80, 0], "c": [80, 12], "d": [12, 12], "e": [12, 48], "f": [0, 48]},
+                        "lines": {
+                            "l0": {"from": "a", "to": "b"},
+                            "l1": {"from": "b", "to": "c"},
+                            "l2": {"from": "c", "to": "d"},
+                            "l3": {"from": "d", "to": "e"},
+                            "l4": {"from": "e", "to": "f"},
+                            "l5": {"from": "f", "to": "a"}
+                        }
+                    }
+                },
+                {"name": "angle", "op": "extrude", "inputs": ["base_sk"], "z0": 0, "z1": 20},
+                {
+                    "name": "rib_sk", "op": "sketch",
+                    "sketch": {
+                        "points": {"r0": [12, 12], "r1": [68, 12], "r2": [12, 44]},
+                        "lines": {
+                            "rl0": {"from": "r0", "to": "r1"},
+                            "rl1": {"from": "r1", "to": "r2"},
+                            "rl2": {"from": "r2", "to": "r0"}
+                        }
+                    }
+                },
+                {"name": "rib", "op": "extrude", "inputs": ["angle", "rib_sk"], "mode": "join", "z0": 7, "z1": 13}
+            ]);
+            let pre_graph = crate::parse(&json!({"format": "datum/1", "features": base_features}).to_string()).unwrap();
+            let pre_eval = Evaluator::default().evaluate(&pre_graph);
+            let rib_body = pre_eval.results[pre_graph.find("rib").unwrap() as usize].as_ref().unwrap().body().unwrap();
+            let rib_top_face = rib_body
+                .faces()
+                .iter()
+                .find(|f| f.surface.plane().is_some_and(|p| p.normal.z > 0.99 && (p.origin.z - 13.0).abs() < 1e-6))
+                .expect("rib z=13 face")
+                .id;
+            base_features.as_array_mut().unwrap().extend([
+                json!({
+                    "name": "drill_sk", "op": "sketch",
+                    "inputs": ["rib"],
+                    "face": format!("{rib_top_face:?}"),
+                    "sketch": {
+                        "points": {"d0": [28, 19]},
+                        "circles": {"dc": {"center": "d0", "diameter": 6}}
+                    }
+                }),
+                json!({"name": "drilled", "op": "extrude", "inputs": ["rib", "drill_sk"], "mode": "cut", "z0": 0, "z1": -3.5}),
+                json!({
+                    "name": "sheet", "op": "drawing_sheet", "inputs": ["drilled"],
+                    "standard": "ESKD", "format": "A4",
+                    "metadata": { (VIEWS_KEY): views }
+                }),
+            ]);
+            let model = json!({"format": "datum/1", "features": base_features});
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+
+        let page_unhatched = build(make_views(true));
+        let page_full_hatch = build(make_views(false));
+        assert!(page_unhatched.lost_supports.is_empty(), "{:?}", page_unhatched.lost_supports);
+        assert!(page_full_hatch.lost_supports.is_empty(), "{:?}", page_full_hatch.lost_supports);
+        assert!(!page_unhatched.dimensions.hatch.is_empty(), "expected hatch strokes for body and local drilling section");
+        let hatch_length = |p: &DrawingPage| -> f64 {
+            p.strokes[p.dimensions.hatch.clone()]
+                .iter()
+                .filter_map(|s| match s.geometry {
+                    Geometry::Line { from, to } => Some(libm::hypot(to[0] - from[0], to[1] - from[1])),
+                    _ => None,
+                })
+                .sum()
+        };
+        let len_unhatched = hatch_length(&page_unhatched);
+        let len_full = hatch_length(&page_full_hatch);
+        assert!(len_unhatched < len_full, "auto_unhatch_ribs must reduce total hatch length on the rib ({len_unhatched} vs {len_full})");
+
+        let pdf_1 =
+            mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page_unhatched.sheet, strokes: &page_unhatched.strokes }], &fonts)
+                .unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v8-rib.pdf"), &pdf_1).unwrap();
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(make_views(true));
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "V8 rib section PDF differs at {threads} threads");
         }
     }
 }
