@@ -12016,19 +12016,67 @@ mod tests {
         let widths =
             |pdf: &[u8]| String::from_utf8_lossy(pdf).lines().filter_map(|line| line.strip_suffix(" w")?.parse::<f32>().ok()).collect::<Vec<_>>();
         let expected = |thin: Option<bool>| {
-            layouts
-                .iter()
-                .flat_map(|page| {
-                    let settings = page.sheet.pdf;
-                    let factor = if thin.unwrap_or(settings.thin_lines) { settings.thin_factor } else { 1.0 };
-                    page.sheet
-                        .lines
-                        .iter()
-                        .map(|line| line.width_mm)
-                        .chain(page.strokes.iter().filter(|s| !matches!(s.geometry, Geometry::Triangle { .. })).map(|s| s.width_mm))
-                        .map(move |w| (w * factor) as f32)
-                })
-                .collect::<Vec<_>>()
+            let same_pt = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6;
+            let not_hairpin = |prev: [f64; 2], corner: [f64; 2], next: [f64; 2]| {
+                let (ax, ay) = (corner[0] - prev[0], corner[1] - prev[1]);
+                let (bx, by) = (next[0] - corner[0], next[1] - corner[1]);
+                let (la, lb) = (libm::hypot(ax, ay), libm::hypot(bx, by));
+                la > 1e-12 && lb > 1e-12 && (ax * bx + ay * by) / (la * lb) > -0.95
+            };
+            let mut out = Vec::new();
+            for page in &layouts {
+                let settings = page.sheet.pdf;
+                let factor = if thin.unwrap_or(settings.thin_lines) { settings.thin_factor } else { 1.0 };
+                for line in &page.sheet.lines {
+                    out.push((line.width_mm * factor) as f32);
+                }
+                let mut i = 0;
+                while i < page.strokes.len() {
+                    let s = &page.strokes[i];
+                    if matches!(s.geometry, Geometry::Triangle { .. }) {
+                        i += 1;
+                        continue;
+                    }
+                    out.push((s.width_mm * factor) as f32);
+                    if !s.round_caps
+                        && s.dash_mm.is_empty()
+                        && let Geometry::Line { from: a0, to: b0 } = s.geometry
+                        && !same_pt(a0, b0)
+                    {
+                        let mut pts = vec![a0, b0];
+                        let mut j = i + 1;
+                        while j < page.strokes.len() {
+                            let n = &page.strokes[j];
+                            if n.element != s.element || n.width_mm.to_bits() != s.width_mm.to_bits() || n.round_caps || !n.dash_mm.is_empty() {
+                                break;
+                            }
+                            let Geometry::Line { from: nf, to: nt } = n.geometry else { break };
+                            let Some(&tail) = pts.last() else { break };
+                            let prev = pts[pts.len() - 2];
+                            if same_pt(tail, nf) && not_hairpin(prev, tail, nt) {
+                                pts.push(nt);
+                            } else if same_pt(tail, nt) && not_hairpin(prev, tail, nf) {
+                                pts.push(nf);
+                            } else if pts.len() == 2 && same_pt(pts[0], nf) && not_hairpin(pts[1], pts[0], nt) {
+                                pts.reverse();
+                                pts.push(nt);
+                            } else if pts.len() == 2 && same_pt(pts[0], nt) && not_hairpin(pts[1], pts[0], nf) {
+                                pts.reverse();
+                                pts.push(nf);
+                            } else {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if pts.len() >= 3 {
+                            i = j;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            out
         };
         assert_eq!(widths(&defaults), expected(None));
         for monochrome in [false, true] {
