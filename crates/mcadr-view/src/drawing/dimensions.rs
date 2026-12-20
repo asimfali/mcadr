@@ -1071,6 +1071,7 @@ fn hole_group_candidate_label(i18n: &crate::i18n::I18n, candidate: &HoleGroupCan
     let kind = match candidate.kind {
         HoleGroupKind::CircularRow => i18n.t("drawing-hole-group-kind-circular", "circular row"),
         HoleGroupKind::Grid => i18n.t("drawing-hole-group-kind-grid", "grid"),
+        HoleGroupKind::LinearRow => i18n.t("drawing-hole-group-kind-linear", "linear row"),
     };
     let dia = format!("{:.0}", candidate.diameter_mm);
     if let Some(pitch) = candidate.pitch_diameter_mm {
