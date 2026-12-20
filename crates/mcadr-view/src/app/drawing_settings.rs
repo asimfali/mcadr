@@ -35,20 +35,20 @@ enum DrawingSettingsSection {
     Pdf,
 }
 
-const APPEARANCE_SECTIONS: &[DrawingSettingsSection] = &[
+const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::SheetFrame,
     DrawingSettingsSection::TitleBlock,
     DrawingSettingsSection::Layers,
     DrawingSettingsSection::Fonts,
     DrawingSettingsSection::Dimensions,
     DrawingSettingsSection::Leaders,
-    DrawingSettingsSection::Hatch,
-    DrawingSettingsSection::SectionMark,
-    DrawingSettingsSection::PartBreak,
-    DrawingSettingsSection::TechReq,
-    DrawingSettingsSection::Tables,
-    DrawingSettingsSection::Pdf,
 ];
+
+const VIEW_SECTIONS: &[DrawingSettingsSection] =
+    &[DrawingSettingsSection::Hatch, DrawingSettingsSection::SectionMark, DrawingSettingsSection::PartBreak];
+
+const APPEARANCE_AFTER_VIEWS: &[DrawingSettingsSection] =
+    &[DrawingSettingsSection::TechReq, DrawingSettingsSection::Tables, DrawingSettingsSection::Pdf];
 
 impl DrawingSettingsSection {
     fn label(self, i18n: &I18n) -> String {
@@ -352,12 +352,29 @@ impl DrawingSettings {
                 state.show_tree_item(ui, DrawingSettingsSection::Standard, state.section_overrides_count(DrawingSettingsSection::Standard), i18n);
                 let header = i18n.t("drawing-settings-tree-appearance", "Appearance");
                 egui::CollapsingHeader::new(header).default_open(true).show(ui, |ui| {
-                    for &sec in APPEARANCE_SECTIONS {
+                    let show_item = |ui: &mut egui::Ui, state: &mut Self, sec: DrawingSettingsSection| {
                         let count = state.section_overrides_count(sec);
                         if state.only_overridden && count == 0 && state.section != sec {
-                            continue;
+                            return;
                         }
                         state.show_tree_item(ui, sec, count, i18n);
+                    };
+                    for &sec in APPEARANCE_BEFORE_VIEWS {
+                        show_item(ui, state, sec);
+                    }
+                    let views_overrides: usize = VIEW_SECTIONS.iter().map(|&sec| state.section_overrides_count(sec)).sum();
+                    let views_active = VIEW_SECTIONS.contains(&state.section);
+                    if !state.only_overridden || views_overrides > 0 || views_active {
+                        let base = i18n.t("drawing-settings-tree-views", "Views & sections");
+                        let views_header = if views_overrides > 0 { format!("{base} ({views_overrides})") } else { base.to_owned() };
+                        egui::CollapsingHeader::new(views_header).id_salt("drawing-settings-tree-views").default_open(true).show(ui, |ui| {
+                            for &sec in VIEW_SECTIONS {
+                                show_item(ui, state, sec);
+                            }
+                        });
+                    }
+                    for &sec in APPEARANCE_AFTER_VIEWS {
+                        show_item(ui, state, sec);
                     }
                 });
                 ui.separator();
