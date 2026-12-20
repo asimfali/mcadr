@@ -508,7 +508,7 @@ fn same_sheet_point(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6
 }
 
-fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2]) -> bool {
+fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2], min_dot: f64) -> bool {
     let ax = corner[0] - prev[0];
     let ay = corner[1] - prev[1];
     let bx = next[0] - corner[0];
@@ -518,7 +518,7 @@ fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2]) -> bool {
     if la <= 1e-12 || lb <= 1e-12 {
         return false;
     }
-    (ax * bx + ay * by) / (la * lb) > -0.95
+    (ax * bx + ay * by) / (la * lb) > min_dot
 }
 
 fn chain_solid_line_points<T>(
@@ -527,22 +527,24 @@ fn chain_solid_line_points<T>(
     get: impl Fn(&T) -> (&mcadr_drawing::pdf::Stroke<'_>, Option<TopoId>, bool),
 ) -> Option<(Vec<[f64; 2]>, usize)> {
     let (first, first_src, first_active) = get(&items[start]);
-    // Only chain butt-capped solid lines (section bends, leader elbows); `round_caps` contour
-    // and tessellated arc chords already join seamlessly with caps and may backtrack.
-    if first.round_caps || !first.dash_mm.is_empty() {
+    if !first.dash_mm.is_empty() {
         return None;
     }
     let Geometry::Line { from: a0, to: b0 } = first.geometry else { return None };
     if same_sheet_point(a0, b0) {
         return None;
     }
+    // Smooth arc/circle chords (`round_caps`) chain only on gentle turns (`dot > 0.2`) so they
+    // render as one uniform-width polyline with zero overlapping AA caps and zero miter spikes.
+    // Butt-capped bends/elbows (`!round_caps`) chain across 90°/135° corners (`dot > -0.95`).
+    let min_dot = if first.round_caps { 0.2 } else { -0.95 };
     let mut chain = vec![a0, b0];
     let mut next = start + 1;
     while next < items.len() {
         let (cand, cand_src, cand_active) = get(&items[next]);
         if cand.element != first.element
             || cand.width_mm.to_bits() != first.width_mm.to_bits()
-            || cand.round_caps
+            || cand.round_caps != first.round_caps
             || !cand.dash_mm.is_empty()
             || cand_src != first_src
             || cand_active != first_active
@@ -555,14 +557,14 @@ fn chain_solid_line_points<T>(
         }
         let Some(&tail) = chain.last() else { break };
         let prev = chain[chain.len() - 2];
-        if same_sheet_point(tail, nf) && not_hairpin(prev, tail, nt) {
+        if same_sheet_point(tail, nf) && not_hairpin(prev, tail, nt, min_dot) {
             chain.push(nt);
-        } else if same_sheet_point(tail, nt) && not_hairpin(prev, tail, nf) {
+        } else if same_sheet_point(tail, nt) && not_hairpin(prev, tail, nf, min_dot) {
             chain.push(nf);
-        } else if chain.len() == 2 && same_sheet_point(chain[0], nf) && not_hairpin(chain[1], chain[0], nt) {
+        } else if chain.len() == 2 && same_sheet_point(chain[0], nf) && not_hairpin(chain[1], chain[0], nt, min_dot) {
             chain.reverse();
             chain.push(nt);
-        } else if chain.len() == 2 && same_sheet_point(chain[0], nt) && not_hairpin(chain[1], chain[0], nf) {
+        } else if chain.len() == 2 && same_sheet_point(chain[0], nt) && not_hairpin(chain[1], chain[0], nf, min_dot) {
             chain.reverse();
             chain.push(nf);
         } else {
