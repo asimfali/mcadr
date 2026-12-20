@@ -508,13 +508,28 @@ fn same_sheet_point(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6
 }
 
+fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2]) -> bool {
+    let ax = corner[0] - prev[0];
+    let ay = corner[1] - prev[1];
+    let bx = next[0] - corner[0];
+    let by = next[1] - corner[1];
+    let la = libm::hypot(ax, ay);
+    let lb = libm::hypot(bx, by);
+    if la <= 1e-12 || lb <= 1e-12 {
+        return false;
+    }
+    (ax * bx + ay * by) / (la * lb) > -0.95
+}
+
 fn chain_solid_line_points<T>(
     items: &[T],
     start: usize,
     get: impl Fn(&T) -> (&mcadr_drawing::pdf::Stroke<'_>, Option<TopoId>, bool),
 ) -> Option<(Vec<[f64; 2]>, usize)> {
     let (first, first_src, first_active) = get(&items[start]);
-    if !first.dash_mm.is_empty() {
+    // Only chain butt-capped solid lines (section bends, leader elbows); `round_caps` contour
+    // and tessellated arc chords already join seamlessly with caps and may backtrack.
+    if first.round_caps || !first.dash_mm.is_empty() {
         return None;
     }
     let Geometry::Line { from: a0, to: b0 } = first.geometry else { return None };
@@ -527,7 +542,7 @@ fn chain_solid_line_points<T>(
         let (cand, cand_src, cand_active) = get(&items[next]);
         if cand.element != first.element
             || cand.width_mm.to_bits() != first.width_mm.to_bits()
-            || cand.round_caps != first.round_caps
+            || cand.round_caps
             || !cand.dash_mm.is_empty()
             || cand_src != first_src
             || cand_active != first_active
@@ -539,14 +554,15 @@ fn chain_solid_line_points<T>(
             break;
         }
         let Some(&tail) = chain.last() else { break };
-        if same_sheet_point(tail, nf) {
+        let prev = chain[chain.len() - 2];
+        if same_sheet_point(tail, nf) && not_hairpin(prev, tail, nt) {
             chain.push(nt);
-        } else if same_sheet_point(tail, nt) {
+        } else if same_sheet_point(tail, nt) && not_hairpin(prev, tail, nf) {
             chain.push(nf);
-        } else if chain.len() == 2 && same_sheet_point(chain[0], nf) {
+        } else if chain.len() == 2 && same_sheet_point(chain[0], nf) && not_hairpin(chain[1], chain[0], nt) {
             chain.reverse();
             chain.push(nt);
-        } else if chain.len() == 2 && same_sheet_point(chain[0], nt) {
+        } else if chain.len() == 2 && same_sheet_point(chain[0], nt) && not_hairpin(chain[1], chain[0], nf) {
             chain.reverse();
             chain.push(nf);
         } else {

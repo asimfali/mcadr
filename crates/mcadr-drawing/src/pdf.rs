@@ -272,14 +272,30 @@ fn solid_line(stroke: &Stroke<'_>) -> Option<([f64; 2], [f64; 2])> {
     }
 }
 
-fn same_line_style(a: &Stroke<'_>, b: &Stroke<'_>) -> bool {
-    a.element == b.element && a.width_mm.to_bits() == b.width_mm.to_bits() && a.round_caps == b.round_caps
+fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2]) -> bool {
+    let ax = corner[0] - prev[0];
+    let ay = corner[1] - prev[1];
+    let bx = next[0] - corner[0];
+    let by = next[1] - corner[1];
+    let la = libm::hypot(ax, ay);
+    let lb = libm::hypot(bx, by);
+    if la <= 1e-12 || lb <= 1e-12 {
+        return false;
+    }
+    (ax * bx + ay * by) / (la * lb) > -0.95
 }
 
-/// Group consecutive solid lines sharing an endpoint and style into one polyline so PDF emits a
-/// single mitered corner instead of two butt-capped rectangles with a wedge gap.
+fn same_line_style(a: &Stroke<'_>, b: &Stroke<'_>) -> bool {
+    a.element == b.element && a.width_mm.to_bits() == b.width_mm.to_bits() && !b.round_caps
+}
+
+/// Group consecutive butt-capped solid lines sharing an endpoint and style into one polyline so
+/// PDF emits a single mitered corner instead of two butt-capped rectangles with a wedge gap.
 fn chain_solid_lines(strokes: &[Stroke<'_>], start: usize) -> Option<(Vec<[f64; 2]>, usize)> {
     let first = &strokes[start];
+    if first.round_caps {
+        return None;
+    }
     let (a0, b0) = solid_line(first)?;
     let mut points = vec![a0, b0];
     let mut idx = start + 1;
@@ -290,14 +306,15 @@ fn chain_solid_lines(strokes: &[Stroke<'_>], start: usize) -> Option<(Vec<[f64; 
         }
         let Some((na, nb)) = solid_line(next) else { break };
         let Some(&tail) = points.last() else { break };
-        if same_point(tail, na) {
+        let prev = points[points.len() - 2];
+        if same_point(tail, na) && not_hairpin(prev, tail, nb) {
             points.push(nb);
-        } else if same_point(tail, nb) {
+        } else if same_point(tail, nb) && not_hairpin(prev, tail, na) {
             points.push(na);
-        } else if points.len() == 2 && same_point(points[0], na) {
+        } else if points.len() == 2 && same_point(points[0], na) && not_hairpin(points[1], points[0], nb) {
             points.reverse();
             points.push(nb);
-        } else if points.len() == 2 && same_point(points[0], nb) {
+        } else if points.len() == 2 && same_point(points[0], nb) && not_hairpin(points[1], points[0], na) {
             points.reverse();
             points.push(na);
         } else {
