@@ -2,9 +2,9 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-## Задача
+**[Вкладки чертежей, печать, цвета], ветка `feat/print-pdf-ctrl-p`.** Несколько самостоятельных вкладок-чертежей (`drawings`, `tab_order: Model|Drawing`), общая полоса вкладок, переключение/закрытие/Undo/Save и несохранённые по каждой. Ctrl+P (`file.print`) печатает все открытые вкладки-чертежи в `pdf/<stem>.pdf` без диалога (перезапись); `File → Экспорт PDF…` с диалогом без клавиши. Цвета фона вкладок: `ui_tab_colors` в `settings.json`, «Настройки → Интерфейс» (`part`/`drawing`/`assembly`, «По теме», сброс), применяются сразу, PDF/модель не меняют. `scripts/check.sh` зелёный. В Windows проверить 2–3 `.mdw`, Ctrl+P и цвета вкладок.
 
-**[Отрисовка чертежа: оптимизация], ветка `feat/drawing-paint-optimization`.** `mcadr-view`: `Geometry::Line` без `Vec`; кэш галлер `GalleyCache` (`fonts.rs`, общий с `TextPainter`); слияние сплошных round-cap `Line`-цепочек в `Shape::line`/`closed_line` с одним кап-диском в каждой вершине, порог поворота `cos < 0.9`, `active` не сливаются, клип внутри цепочки. Профиль (временный стенд, не в коммите): `flange fit full 0.474→0.29 мс`, `round-perforation 1.886→1.02`, `example 0.155→0.10`; `paint_alloc` 889→120 / 3387→472 / 433→141. `scripts/check.sh` зелёный. В Windows сверить стыки round-cap и зум (один диск вместо двух — AA чуть светлее; PDF не менялся).
+**Отрисовка чертежа, #405 (влит).** `Geometry::Line` без `Vec`; кэш галлер `GalleyCache`; слияние сплошных round-cap `Line`-цепочек с одним кап-диском на вершину (порог `cos < 0.9`, `active` не сливаются, клип в цепочке). `flange fit full 0.474→0.29 мс`, `round-perforation 1.886→1.02`, `example 0.155→0.10`. В Windows сверить стыки и зум.
 
 **В8, D499** влит (#403): сложные разрезы. **В2–В7, D492–D498** влиты (#397–#401); UI/UX отдельно.
 
@@ -32,11 +32,7 @@
 
 **Windows 7 (D374).** Работает на Win7 (таргет `x86_64-win7-windows-msvc`, бэкенд `VULKAN|GL`); Win7-сборка и архив — только в `release.yml`. Осталась приёмка GT 710 и релиз. [План](status/win7-support.md).
 
-**Редактор уроков (D333, пауза).** При возобновлении — сбой «Дойти до шага». [План](status/lesson-editor.md).
-
 **Метаданные (D308–D310).** F12 покрывает эскиз и дерево; далее — штампы, тела, рёбра и грани.
-
-Пилот v2.3: 3 задачи приняты (`status/journal.jsonl`). [Разбиение архитектуры](status/architecture-split.md). Модели: `C:\develop\datum-test\Детали\`.
 
 **Windows CI.** #310/#312 — разброс CPU раннера; Linux 5:16 → 3:15, Windows 4:18. [Замеры](status/windows-ci.md).
 

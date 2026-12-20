@@ -19,7 +19,9 @@
 //! said, never dropped silently. Section `metadata_presets` (D277) is read by the presets'
 //! command, not here: it only names sets of properties the metadata editor offers. Sections
 //! `fillet_presets` and `chamfer_presets` (D283) are the sizes the fillet tool offers: radiuses,
-//! and chamfers (one length, two lengths, or a length and an angle).
+//! and chamfers (one length, two lengths, or a length and an angle). Section `drawing_screen_colors`
+//! holds personal screen colours of drawing elements; section `ui_tab_colors` holds background
+//! colours of document tabs by kind: `part`, `drawing`, `assembly`, each `#RRGGBB`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -81,10 +83,18 @@ pub(crate) fn chamfer_problem(i: usize) -> String {
 pub(crate) const CHAMFER_LIST_PROBLEM: &str = "`chamfer_presets`: a list of numbers or pairs (the defaults stand)";
 
 const SCREEN_COLORS: &str = "drawing_screen_colors";
+const TAB_COLORS: &str = "ui_tab_colors";
+const TAB_COLOR_KEYS: [&str; 3] = ["part", "drawing", "assembly"];
 
 pub(crate) fn save_screen_colors(path: &std::path::Path, colors: &BTreeMap<String, [u8; 3]>) -> Result<(), String> {
     let entries = colors.iter().map(|(name, &rgb)| (name.clone(), Json::String(format_hex_color(rgb)))).collect();
     save(path, &[(SCREEN_COLORS.into(), Json::Object(entries))])
+}
+
+/// Saves `ui_tab_colors`: only the keys present in `colors`, leaving other sections as they are.
+pub(crate) fn save_tab_colors(path: &std::path::Path, colors: &BTreeMap<String, [u8; 3]>) -> Result<(), String> {
+    let entries = colors.iter().map(|(name, &rgb)| (name.clone(), Json::String(format_hex_color(rgb)))).collect();
+    save(path, &[(TAB_COLORS.into(), Json::Object(entries))])
 }
 
 /// What the file says, and what could not be applied.
@@ -104,6 +114,8 @@ pub struct Settings {
     pub default_view_mm: f64,
     /// Personal drawing colors by element. Missing entries follow each sheet's standard.
     pub screen_colors: BTreeMap<String, [u8; 3]>,
+    /// Personal tab background colors by document kind (`part`, `drawing`, `assembly`).
+    pub tab_colors: BTreeMap<String, [u8; 3]>,
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
     pub fillet_presets: Vec<f64>,
     /// The chamfers' presets of the same tool (D283): the sizes, sorted, without repeats. A pair
@@ -123,6 +135,7 @@ impl Default for Settings {
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             default_view_mm: DEFAULT_VIEW_MM,
             screen_colors: BTreeMap::new(),
+            tab_colors: BTreeMap::new(),
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
             problems: Vec::new(),
@@ -148,7 +161,7 @@ pub(crate) fn parse(text: &str) -> Settings {
     settings.problems = sections
         .keys()
         .filter(|k| {
-            !["keys", "language", "theme", "table", "ui", SCREEN_COLORS, "metadata_presets", "fillet_presets", "chamfer_presets"]
+            !["keys", "language", "theme", "table", "ui", SCREEN_COLORS, TAB_COLORS, "metadata_presets", "fillet_presets", "chamfer_presets"]
                 .contains(&k.as_str())
         })
         .map(|k| format!("`{k}`: no such section"))
@@ -166,6 +179,21 @@ pub(crate) fn parse(text: &str) -> Settings {
             }
         } else {
             settings.problems.push(format!("`{SCREEN_COLORS}`: expected an object"));
+        }
+    }
+    if let Some(colors) = sections.get(TAB_COLORS) {
+        if let Some(entries) = colors.as_object() {
+            for (name, value) in entries {
+                if TAB_COLOR_KEYS.contains(&name.as_str())
+                    && let Some(rgb) = value.as_str().and_then(parse_hex_color)
+                {
+                    settings.tab_colors.insert(name.clone(), rgb);
+                } else {
+                    settings.problems.push(format!("`{TAB_COLORS}`: expected part, drawing or assembly and #RRGGBB for `{name}`"));
+                }
+            }
+        } else {
+            settings.problems.push(format!("`{TAB_COLORS}`: expected an object"));
         }
     }
     match sections.get("language").map(|l| l.as_str().filter(|c| crate::i18n::known(c))) {
@@ -536,6 +564,50 @@ mod tests {
         assert_eq!(saved.theme, Some(egui::ThemePreference::Dark));
         save_screen_colors(&path, &BTreeMap::new()).unwrap();
         assert!(load(Some(&path)).screen_colors.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tab_colors_are_parsed_with_valid_keys_and_colors() {
+        let def = parse("{}");
+        assert!(def.tab_colors.is_empty());
+        let valid = parse(r##"{"ui_tab_colors":{"part":"#112233","drawing":"#01abFF","assembly":"#FF00aa"}}"##);
+        assert!(valid.problems.is_empty(), "{:?}", valid.problems);
+        assert_eq!(
+            valid.tab_colors,
+            BTreeMap::from([("part".into(), [17, 34, 51]), ("drawing".into(), [1, 171, 255]), ("assembly".into(), [255, 0, 170])])
+        );
+        let bad = parse(r##"{"ui_tab_colors":{"part":"#112233","drawing":"red","unknown":"#aabbcc","assembly":7}}"##);
+        assert_eq!(bad.tab_colors, BTreeMap::from([("part".into(), [17, 34, 51])]), "valid entries stay");
+        assert_eq!(bad.problems.len(), 3, "{:?}", bad.problems);
+        assert!(bad.problems.iter().all(|p| p.starts_with("`ui_tab_colors`:")));
+        assert!(bad.problems.iter().any(|p| p.contains("drawing")));
+        assert!(bad.problems.iter().any(|p| p.contains("unknown")));
+        assert!(bad.problems.iter().any(|p| p.contains("assembly")));
+        let not_object = parse(r#"{"ui_tab_colors":[]}"#);
+        assert!(not_object.tab_colors.is_empty());
+        assert!(not_object.problems.join("\n").contains("`ui_tab_colors`: expected an object"));
+    }
+
+    #[test]
+    fn tab_colors_round_trip_and_keep_other_sections() {
+        let path = std::env::temp_dir().join(format!("datum-tab-colors-{}.json", std::process::id()));
+        std::fs::write(&path, r##"{"theme":"dark","drawing_screen_colors":{"dimension_line":"#01abFF"},"ui":{"font_size":16}}"##).unwrap();
+        let colors = BTreeMap::from([("part".into(), [10, 20, 30]), ("drawing".into(), [40, 50, 60])]);
+        save_tab_colors(&path, &colors).unwrap();
+        let loaded = load(Some(&path));
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.tab_colors, colors, "only the chosen keys are saved");
+        assert_eq!(loaded.theme, Some(egui::ThemePreference::Dark), "other sections kept");
+        assert_eq!(loaded.screen_colors, BTreeMap::from([("dimension_line".into(), [1, 171, 255])]));
+        assert_eq!(loaded.ui_font_size, 16.0);
+        let raw: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["ui_tab_colors"], json!({"part": "#0a141e", "drawing": "#28323c"}));
+        save_tab_colors(&path, &BTreeMap::new()).unwrap();
+        let cleared = load(Some(&path));
+        assert!(cleared.tab_colors.is_empty());
+        assert_eq!(cleared.theme, Some(egui::ThemePreference::Dark), "other sections still kept");
+        assert_eq!(cleared.screen_colors, loaded.screen_colors);
         std::fs::remove_file(path).unwrap();
     }
 
