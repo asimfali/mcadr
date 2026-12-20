@@ -1562,6 +1562,15 @@ impl DrawingSettings {
             );
             grid.row(
                 ui,
+                "bend_stroke_length_mm",
+                i18n.t("drawing-settings-section-mark-bend-stroke-length", "Bend stroke length, mm"),
+                |m| &mut m.bend_stroke_length_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.5).range(2.0..=15.0).min_decimals(1).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
                 "stroke_width_factor",
                 i18n.t("drawing-settings-section-mark-stroke-width", "Stroke width factor"),
                 |m| &mut m.stroke_width_factor,
@@ -2565,6 +2574,7 @@ mod tests {
             template.section_mark,
             SectionMarkStyle {
                 stroke_length_mm: 12.0,
+                bend_stroke_length_mm: 6.0,
                 stroke_width_factor: 1.6,
                 offset_mm: 3.0,
                 arrow_length_mm: 3.0,

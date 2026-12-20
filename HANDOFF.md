@@ -4,6 +4,8 @@
 
 ## Задача
 
+**[В8](status/ESKD/views.md), D499.** Ветка `feat/eskd-v8-complex-sections`: сложные разрезы (`mcadr-brep`/`mcadr-model`), `bend_stroke_length_mm` в СТП, полилинии `MiterJoin` в PDF и `paint_section_mark` (без замедления `paint_page`), вынос букв и рамка. Рендеры `render/eskd.X1voMWjb/`. Ждёт приёмки.
+
 **[В7](status/ESKD/views.md), D498.** PR `feat/eskd-v7-part-break`: `PartBreak` (3 стиля, СТП), `LinearRow`, согласованные и двойные разрывы. Принято по PDF.
 
 **[В6](status/ESKD/views.md), D497.** Влит (#400): `plane_section`, обрыв (`ViewBreak`), местный разрез (`LocalSection`). Принято по PDF.

@@ -394,6 +394,7 @@ impl DrawingDocument {
             scale: parent.scale,
             parent: Some(key),
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,
@@ -660,7 +661,7 @@ impl DrawingDocument {
             let Some(views) = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else { continue };
             let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
             for (position, view) in views.iter().enumerate() {
-                let Some(section) = view.get("section").and_then(Value::as_object) else { continue };
+                let Some(section) = view.get("section").or_else(|| view.get("complex_section")).and_then(Value::as_object) else { continue };
                 let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
                 let Some(letter) = letter.as_str() else {
                     return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
@@ -743,7 +744,7 @@ impl DrawingDocument {
             let Some(views) = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else { continue };
             let allowed = allowed_per_sheet[index].as_deref().ok_or("missing views")?;
             for (position, view) in views.iter().enumerate() {
-                let Some(section) = view.get("section").and_then(Value::as_object) else { continue };
+                let Some(section) = view.get("section").or_else(|| view.get("complex_section")).and_then(Value::as_object) else { continue };
                 let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
                 let Some(letter) = letter.as_str() else {
                     return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
@@ -763,7 +764,11 @@ impl DrawingDocument {
             };
             let allowed = allowed.ok_or("missing views")?;
             for (position, view) in views.iter_mut().enumerate() {
-                let Some(section) = view.as_object_mut().and_then(|object| object.get_mut("section")).and_then(Value::as_object_mut) else {
+                let Some(section) = view
+                    .as_object_mut()
+                    .and_then(|object| if object.contains_key("section") { object.get_mut("section") } else { object.get_mut("complex_section") })
+                    .and_then(Value::as_object_mut)
+                else {
                     continue;
                 };
                 match section.get("letter").filter(|value| !value.is_null()) {
@@ -787,7 +792,7 @@ impl DrawingDocument {
             let Some(views) = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else { continue };
             let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
             for (position, view) in views.iter().enumerate() {
-                let Some(section) = view.get("section").and_then(Value::as_object) else { continue };
+                let Some(section) = view.get("section").or_else(|| view.get("complex_section")).and_then(Value::as_object) else { continue };
                 let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
                 let Some(letter) = letter.as_str() else {
                     return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
@@ -2722,6 +2727,7 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            complex_section: None,
             auxiliary: None,
             local: None,
             detail: None,

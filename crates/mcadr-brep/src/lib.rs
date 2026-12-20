@@ -31,8 +31,8 @@ pub use prism::{Region, cuboid, extrude, prism};
 pub use profile::{Box2, ProfileArc, ProfileLoop, overlap, overlapping};
 pub use revolve::{Axis, revolve};
 pub use section::{
-    CylindricalSection, PlaneSection, SectionCylinder, SectionRegion, classify_section_regions, plane_section, section_projection,
-    section_projection_regions,
+    CylindricalSection, PlaneSection, RibCandidate, SectionCylinder, SectionRegion, SteppedStrip, broken_section, classify_section_regions,
+    detect_longitudinal_ribs, plane_section, section_projection, section_projection_regions, stepped_section, subtract_exclusions_from_regions,
 };
 pub use step::{DEVIATION, Step, inexact_faces, step};
 pub use terrain::{Grid, terrain};

@@ -77,7 +77,9 @@ pub fn hatch_regions(regions: &[HatchRegion], style: &HatchStyle, masks: &[[f64;
     let mut out = Vec::new();
     for index in order {
         let region = &regions[index];
-        let narrow = style.narrow_fill_mm > 0.0 && material_width_estimate(region).is_some_and(|width| width < style.narrow_fill_mm);
+        let narrow = style.narrow_fill_mm > 0.0
+            && hydraulic_thickness(region).is_some_and(|h| h < style.narrow_fill_mm)
+            && material_width_estimate(region).is_some_and(|width| width < style.narrow_fill_mm);
         if narrow {
             narrow_fill(region, &mut out);
         } else {
@@ -227,6 +229,49 @@ fn scanline_intersections(rings: &[&[[f64; 2]]], across: f64, along_axis: [f64; 
 
 /// Smallest positive material interval across scanlines dropped midway between consecutive vertex
 /// projections on every unique normalized edge normal. Returns `None` for degenerate regions.
+fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    sum * 0.5
+}
+
+fn ring_perimeter(ring: &[[f64; 2]]) -> f64 {
+    let n = ring.len();
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        sum += libm::hypot(b[0] - a[0], b[1] - a[1]);
+    }
+    sum
+}
+
+fn hydraulic_thickness(region: &HatchRegion) -> Option<f64> {
+    if region.outer.len() < 3 {
+        return None;
+    }
+    let mut area = ring_signed_area(&region.outer).abs();
+    let mut perimeter = ring_perimeter(&region.outer);
+    for hole in &region.holes {
+        if hole.len() >= 3 {
+            area -= ring_signed_area(hole).abs();
+            perimeter += ring_perimeter(hole);
+        }
+    }
+    if !area.is_finite() || !perimeter.is_finite() || area <= 0.0 || perimeter <= 0.0 {
+        return None;
+    }
+    Some(2.0 * area / perimeter)
+}
+
 fn material_width_estimate(region: &HatchRegion) -> Option<f64> {
     if region.outer.len() < 3 {
         return None;

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use flate2::{Compression, write::ZlibEncoder};
-use pdf_writer::types::{CidFontType, FontFlags, LineCapStyle, SystemInfo, UnicodeCmap};
+use pdf_writer::types::{CidFontType, FontFlags, LineCapStyle, LineJoinStyle, SystemInfo, UnicodeCmap};
 use pdf_writer::{Content, Filter, Name, Pdf, Rect, Ref, Str};
 
 use schemars::JsonSchema;
@@ -180,7 +180,15 @@ pub fn export_with_options(sheets: &[Page<'_>], fonts: &FontStore, options: PdfO
         if !page.strokes.is_empty() {
             content.save_state();
             let mut arrow_rgb = fill_rgb;
-            for stroke in page.strokes {
+            let mut idx = 0;
+            while idx < page.strokes.len() {
+                let stroke = &page.strokes[idx];
+                if let Some((points, next_idx)) = chain_solid_lines(page.strokes, idx) {
+                    set_color(&mut content, &mut stroke_rgb, ink(stroke.element), false);
+                    draw_polyline(&mut content, &points, stroke, scale)?;
+                    idx = next_idx;
+                    continue;
+                }
                 let color = ink(stroke.element);
                 if matches!(stroke.geometry, Geometry::Triangle { .. }) {
                     set_color(&mut content, &mut arrow_rgb, color, true);
@@ -188,6 +196,7 @@ pub fn export_with_options(sheets: &[Page<'_>], fonts: &FontStore, options: PdfO
                     set_color(&mut content, &mut stroke_rgb, color, false);
                 }
                 draw_stroke(&mut content, stroke, scale)?;
+                idx += 1;
             }
             content.restore_state();
         }
@@ -247,6 +256,74 @@ fn pdf_width(mm: f64) -> Result<f32, String> {
     let width = mm as f32;
     // PDF width zero means a device hairline, which would lose the requested ratio.
     if width.is_finite() && width > 0.0 { Ok(width) } else { Err("invalid PDF line width".into()) }
+}
+
+fn same_point(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6
+}
+
+fn solid_line(stroke: &Stroke<'_>) -> Option<([f64; 2], [f64; 2])> {
+    if !stroke.dash_mm.is_empty() {
+        return None;
+    }
+    match stroke.geometry {
+        Geometry::Line { from, to } if !same_point(from, to) => Some((from, to)),
+        _ => None,
+    }
+}
+
+fn same_line_style(a: &Stroke<'_>, b: &Stroke<'_>) -> bool {
+    a.element == b.element && a.width_mm.to_bits() == b.width_mm.to_bits() && a.round_caps == b.round_caps
+}
+
+/// Group consecutive solid lines sharing an endpoint and style into one polyline so PDF emits a
+/// single mitered corner instead of two butt-capped rectangles with a wedge gap.
+fn chain_solid_lines(strokes: &[Stroke<'_>], start: usize) -> Option<(Vec<[f64; 2]>, usize)> {
+    let first = &strokes[start];
+    let (a0, b0) = solid_line(first)?;
+    let mut points = vec![a0, b0];
+    let mut idx = start + 1;
+    while idx < strokes.len() {
+        let next = &strokes[idx];
+        if !same_line_style(first, next) {
+            break;
+        }
+        let Some((na, nb)) = solid_line(next) else { break };
+        let Some(&tail) = points.last() else { break };
+        if same_point(tail, na) {
+            points.push(nb);
+        } else if same_point(tail, nb) {
+            points.push(na);
+        } else if points.len() == 2 && same_point(points[0], na) {
+            points.reverse();
+            points.push(nb);
+        } else if points.len() == 2 && same_point(points[0], nb) {
+            points.reverse();
+            points.push(na);
+        } else {
+            break;
+        }
+        idx += 1;
+    }
+    (points.len() >= 3).then_some((points, idx))
+}
+
+fn draw_polyline(content: &mut Content, points: &[[f64; 2]], stroke: &Stroke<'_>, scale: f64) -> Result<(), String> {
+    let finite = |n: f64| (n as f32).is_finite();
+    if points.iter().any(|p| !finite(p[0]) || !finite(p[1])) {
+        return Err("invalid drawing polyline".into());
+    }
+    content
+        .set_line_width(pdf_width(stroke.width_mm * scale)?)
+        .set_line_cap(if stroke.round_caps { LineCapStyle::RoundCap } else { LineCapStyle::ButtCap })
+        .set_line_join(LineJoinStyle::MiterJoin)
+        .set_dash_pattern(std::iter::empty::<f32>(), 0.0);
+    content.move_to(points[0][0] as f32, points[0][1] as f32);
+    for p in &points[1..] {
+        content.line_to(p[0] as f32, p[1] as f32);
+    }
+    content.stroke();
+    Ok(())
 }
 
 fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>, scale: f64) -> Result<(), String> {
@@ -485,5 +562,60 @@ mod tests {
         assert!(syntax.contains("0 J\n[8 2 1 2] 0 d"));
         assert_eq!(syntax.lines().filter(|line| line.ends_with(" c")).count(), 4);
         assert!(syntax.lines().any(|line| line.trim() == "f"));
+    }
+
+    #[test]
+    fn consecutive_solid_lines_chain_into_one_mitered_polyline() {
+        let fonts = FontStore::new();
+        let sheet = SheetLayout {
+            pdf: PdfSettings::default(),
+            colors: BTreeMap::new(),
+            format: "A4".into(),
+            size_mm: [210.0, 297.0],
+            origin_x_mm: 0.0,
+            frame: SheetRect { x: 20.0, y: 5.0, w: 185.0, h: 287.0 },
+            lines: Vec::new(),
+            texts: Vec::new(),
+            hash: [0; 32],
+        };
+        // Forward-chained bend corner AND reversed leader-to-shelf corner.
+        let strokes = [
+            Stroke {
+                element: DrawingElement::Contour,
+                geometry: Geometry::Line { from: [10.0, 10.0], to: [16.0, 10.0] },
+                width_mm: 0.9,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            },
+            Stroke {
+                element: DrawingElement::Contour,
+                geometry: Geometry::Line { from: [16.0, 10.0], to: [16.0, 16.0] },
+                width_mm: 0.9,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            },
+            Stroke {
+                element: DrawingElement::DimensionLine,
+                geometry: Geometry::Line { from: [30.0, 20.0], to: [35.0, 25.0] },
+                width_mm: 0.25,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            },
+            Stroke {
+                element: DrawingElement::DimensionLine,
+                geometry: Geometry::Line { from: [45.0, 25.0], to: [35.0, 25.0] },
+                width_mm: 0.25,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            },
+        ];
+        let pdf = export(&[Page { sheet: &sheet, strokes: &strokes }], &fonts).unwrap();
+        let syntax = String::from_utf8_lossy(&pdf);
+        assert!(syntax.contains("0 j\n[] 0 d\n10 10 m\n16 10 l\n16 16 l\nS"), "expected joined bend polyline in:\n{syntax}");
+        assert!(syntax.contains("0 j\n[] 0 d\n30 20 m\n35 25 l\n45 25 l\nS"), "expected joined leader elbow in:\n{syntax}");
     }
 }

@@ -514,10 +514,47 @@ pub(crate) fn paint_section_mark(
     point: impl Fn([f64; 2]) -> Pos2,
     scale: f32,
 ) {
-    for stroke in &mark.strokes {
+    let same_pt = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6;
+    let mut idx = 0;
+    while idx < mark.strokes.len() {
+        let stroke = &mark.strokes[idx];
         let color = screen_color(page, screen_colors, stroke.element);
         let width = stroke.width_mm as f32 * scale;
         match stroke.geometry {
+            Geometry::Line { from, to } if stroke.dash_mm.is_empty() && !same_pt(from, to) => {
+                let mut chain = vec![from, to];
+                let mut next = idx + 1;
+                while next < mark.strokes.len() {
+                    let cand = &mark.strokes[next];
+                    if cand.element != stroke.element || cand.width_mm.to_bits() != stroke.width_mm.to_bits() || !cand.dash_mm.is_empty() {
+                        break;
+                    }
+                    let Geometry::Line { from: nf, to: nt } = cand.geometry else { break };
+                    let Some(&tail) = chain.last() else { break };
+                    if same_pt(tail, nf) {
+                        chain.push(nt);
+                    } else if same_pt(tail, nt) {
+                        chain.push(nf);
+                    } else if chain.len() == 2 && same_pt(chain[0], nf) {
+                        chain.reverse();
+                        chain.push(nt);
+                    } else if chain.len() == 2 && same_pt(chain[0], nt) {
+                        chain.reverse();
+                        chain.push(nf);
+                    } else {
+                        break;
+                    }
+                    next += 1;
+                }
+                if chain.len() >= 3 {
+                    let pts = chain.into_iter().map(&point).collect();
+                    painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+                } else {
+                    painter.line_segment([point(from), point(to)], Stroke::new(width, color));
+                }
+                idx = next;
+                continue;
+            }
             Geometry::Line { from, to } => {
                 painter.line_segment([point(from), point(to)], Stroke::new(width, color));
             }
@@ -529,6 +566,7 @@ pub(crate) fn paint_section_mark(
                 painter.add(egui::Shape::line(points, Stroke::new(width, color)));
             }
         }
+        idx += 1;
     }
     let mut families = BTreeMap::new();
     for text in &mark.texts {
