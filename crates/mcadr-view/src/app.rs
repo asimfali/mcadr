@@ -19853,8 +19853,8 @@ mod tests {
         assert!(v.pdf_export.is_none());
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))), "model tabs are not printed");
         assert!(!pdf_dir.join("flange-a.pdf").exists(), "a model with drawing sheets gets no batch PDF");
-        for index in 0..2 {
-            assert!(v.drawings[index].error_text().is_none(), "{:?}", v.drawings[index].error_text());
+        for drawing in v.drawings.iter().take(2) {
+            assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
         }
         let first_bytes = std::fs::read(&first_pdf).unwrap();
         assert!(first_bytes.starts_with(b"%PDF-"));
