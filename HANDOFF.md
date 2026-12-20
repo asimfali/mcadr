@@ -4,13 +4,9 @@
 
 ## Задача
 
-**[В8](status/ESKD/views.md), D499.** Ветка `feat/eskd-v8-complex-sections`: сложные разрезы (`mcadr-brep`/`mcadr-model`), `bend_stroke_length_mm` в СТП, полилинии `MiterJoin` в PDF и `paint_section_mark` (без замедления `paint_page`), вынос букв и рамка. Рендеры `render/eskd.X1voMWjb/`. Ждёт приёмки.
+**[В8](status/ESKD/views.md), D499.** Ветка `feat/eskd-v8-complex-sections`: сложные разрезы, `bend_stroke_length_mm` в СТП, `MiterJoin` в PDF и `paint_page` (безаллокационный `peekable()`), вынос букв и рамка. Рендеры `render/eskd.X1voMWjb/`.
 
-**[В7](status/ESKD/views.md), D498.** PR `feat/eskd-v7-part-break`: `PartBreak` (3 стиля, СТП), `LinearRow`, согласованные и двойные разрывы. Принято по PDF.
-
-**[В6](status/ESKD/views.md), D497.** Влит (#400): `plane_section`, обрыв (`ViewBreak`), местный разрез (`LocalSection`). Принято по PDF.
-
-**[В2–В5](status/ESKD/views.md), D492–D496.** Влиты (#397–#399): обозначение разреза, настройка размеров/выносок, группы рис. 61, сечения, совмещение, доп./местные виды и выносные элементы. Приняты по PDF; UI/UX отдельно.
+**[В2–В7](status/ESKD/views.md), D492–D498.** Влиты (#397–#401): обозначение, настройки размеров, рис. 61, сечения, совмещение, выносные, обрыв, местный разрез, разрыв длинной детали. Приняты по PDF; UI/UX отдельно.
 
 **[В1.5 §5](status/drawing-documents.md), D485–D487.** Вынос вверх, параллельные проекции и кэш контуров. Замеры Criterion в плане. В Windows проверить перенос за верхней кромкой и D483–D484 на копии drawing.mdw с test25.json.
 
