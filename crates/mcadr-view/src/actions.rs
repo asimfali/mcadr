@@ -43,6 +43,7 @@ pub enum Act {
     CloseProject,
     ExportStep,
     ExportPdf,
+    Print,
     Drawing,
     Home,
     LookAt,
@@ -127,7 +128,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Model, Sketch};
 
-pub const ACTIONS: [Action; 76] = [
+pub const ACTIONS: [Action; 77] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -271,6 +272,14 @@ pub const ACTIONS: [Action; 76] = [
         Anywhere,
     ),
     action(Act::ExportPdf, "file.export_pdf", "Export PDF…", "Export the drawing sheets as a vector PDF", None, Anywhere),
+    action(
+        Act::Print,
+        "file.print",
+        "Print",
+        "Print PDF books of all open standalone drawing tabs into the project's pdf folder without a dialog; existing files are overwritten",
+        ctrl(Key::P),
+        Anywhere,
+    ),
     action(Act::Drawing, "view.drawing", "Drawing", "Show sheets and their unfold views", None, Anywhere),
     action(
         Act::Home,
@@ -637,6 +646,15 @@ mod tests {
         let keys = Keys::default();
         assert_eq!(keys.with(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N)), [Act::New]);
         assert_eq!(keys.with(&KeyboardShortcut::new(Modifiers::COMMAND, Key::D)), [Act::NewDrawing]);
+    }
+
+    #[test]
+    fn ctrl_p_prints_without_export_dialog_shortcut() {
+        let keys = Keys::default();
+        let key = KeyboardShortcut::new(Modifiers::COMMAND, Key::P);
+        assert_eq!(keys.with(&key), [Act::Print]);
+        assert_eq!(keys.get(Act::ExportPdf), None);
+        assert_eq!(Act::Print.action().context, Context::Anywhere);
     }
 
     #[test]

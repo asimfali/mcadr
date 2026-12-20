@@ -1883,8 +1883,13 @@ struct Viewer {
     worked_in: Option<PathBuf>,
     recent: Vec<PathBuf>,
     last_opened: Option<PathBuf>,
-    standalone: Option<crate::drawing::Standalone>,
-    /// The standalone drawing tab has the focus of the window: its commands, title and undo.
+    /// The open standalone drawings, and the one shown in the Drawing pane.
+    drawings: Vec<crate::drawing::Standalone>,
+    /// The drawing shown in the Drawing pane and selected by its tab; valid while `drawings` is not empty.
+    active_drawing: usize,
+    /// Tabs in strip order: models and drawings mixed as they were opened.
+    tab_order: Vec<TabRef>,
+    /// The drawing tab has the focus of the window: its commands, title and undo.
     drawing_focus: bool,
     drawing_documents: BTreeSet<PathBuf>,
     /// The open Export PDF dialog, remembering the document it was opened for.
@@ -1928,6 +1933,11 @@ struct Viewer {
     ui_font_size: f32,
     default_view_mm: f64,
     screen_colors: BTreeMap<String, [u8; 3]>,
+    /// Personal tab background colours by document kind (`part`, `drawing`, `assembly`).
+    tab_colors: BTreeMap<String, [u8; 3]>,
+    /// The tab-colour controls changed since the last write; written once the pointer is released.
+    tab_colors_dirty: bool,
+    tab_colors_error: Option<String>,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
@@ -3029,6 +3039,13 @@ enum DrawingClose {
     Cancel,
 }
 
+/// A tab in the strip: a model or a standalone drawing (assemblies will join here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabRef {
+    Model(usize),
+    Drawing(usize),
+}
+
 /// The document an open PDF export dialog belongs to; switching tabs does not redirect it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PdfExportTarget {
@@ -3050,6 +3067,17 @@ enum DrawingFieldAction {
 impl Viewer {
     fn new(path: Option<PathBuf>, project: Option<PathBuf>, ctx: egui::Context) -> Self {
         let settings = crate::settings::path();
+        let loaded = crate::settings::load(settings.as_deref());
+        Self::with_settings(path, project, ctx, settings, loaded)
+    }
+
+    fn with_settings(
+        path: Option<PathBuf>,
+        project: Option<PathBuf>,
+        ctx: egui::Context,
+        settings: Option<PathBuf>,
+        loaded: crate::settings::Settings,
+    ) -> Self {
         let crate::settings::Settings {
             keys,
             language,
@@ -3059,10 +3087,11 @@ impl Viewer {
             ui_font_size,
             default_view_mm,
             screen_colors,
+            tab_colors,
             fillet_presets,
             chamfer_presets,
             problems: settings_problems,
-        } = crate::settings::load(settings.as_deref());
+        } = loaded;
         let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx);
         if path.is_none() {
             doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(default_view_mm) };
@@ -3115,7 +3144,9 @@ impl Viewer {
             worked_in: None,
             recent: Vec::new(),
             last_opened: None,
-            standalone: None,
+            drawings: Vec::new(),
+            active_drawing: 0,
+            tab_order: Vec::from([TabRef::Model(0)]),
             drawing_focus: false,
             drawing_documents: BTreeSet::new(),
             pdf_export: None,
@@ -3141,6 +3172,9 @@ impl Viewer {
             ui_font_size,
             default_view_mm,
             screen_colors,
+            tab_colors,
+            tab_colors_dirty: false,
+            tab_colors_error: None,
             drawing_settings: None,
             shown: 0,
             maximized: false,
@@ -3176,7 +3210,7 @@ impl Viewer {
     }
 
     fn clear_drawing_selection(&mut self) {
-        if let Some(drawing) = &mut self.standalone {
+        if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
             drawing.clear_selection();
             self.drawn = None;
         }
@@ -3186,7 +3220,7 @@ impl Viewer {
         if self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some()) {
             self.leave();
         }
-        if let Some(drawing) = &mut self.standalone {
+        if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
             drawing.cancel_command();
         }
         self.drawing_focus = false;
@@ -3196,15 +3230,44 @@ impl Viewer {
         self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some())
     }
 
+    fn local_draft_owner_index(&self) -> Option<usize> {
+        let edit = self.docs.get(self.active)?.local_sketch.as_ref()?;
+        self.drawing_index_by_path(&edit.owner)
+    }
+
+    fn local_draft_modified_for(&self, index: usize) -> bool {
+        let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) else {
+            return false;
+        };
+        let Some(drawing) = self.drawings.get(index) else {
+            return false;
+        };
+        Self::drawing_document_key(drawing.path()) == Self::drawing_document_key(&edit.owner) && drawing.doc() != Some(edit.session.doc())
+    }
+
     fn local_draft_modified(&self) -> bool {
         let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) else {
             return false;
         };
-        self.standalone.as_ref().and_then(|drawing| drawing.doc()).is_none_or(|doc| doc != edit.session.doc())
+        match self.drawing_index_by_path(&edit.owner).and_then(|index| self.drawings.get(index)) {
+            Some(drawing) => drawing.doc() != Some(edit.session.doc()),
+            None => true,
+        }
     }
 
+    /// Whether drawing `index` has unsaved changes, including a local sketch draft owned by it.
+    fn drawing_dirty_at(&self, index: usize) -> bool {
+        self.drawings.get(index).is_some_and(crate::drawing::Standalone::is_modified) || self.local_draft_modified_for(index)
+    }
+
+    /// Whether the selected drawing has unsaved changes.
     fn drawing_dirty(&self) -> bool {
-        self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) || self.local_draft_modified()
+        !self.drawings.is_empty() && self.drawing_dirty_at(self.active_drawing)
+    }
+
+    /// Whether any open drawing has unsaved changes: closing the window checks every one.
+    fn any_drawing_dirty(&self) -> bool {
+        (0..self.drawings.len()).any(|index| self.drawings[index].is_modified()) || self.local_draft_modified()
     }
 
     fn create_local_fragment(&mut self) -> Result<(), String> {
@@ -3212,7 +3275,7 @@ impl Viewer {
             return Err(self.i18n.t("drawing-sketch-busy", "Finish the open sketch first").into());
         }
         let (id, sketch, scratch, owner) = {
-            let drawing = self.standalone.as_ref().ok_or("the drawing is not open")?;
+            let drawing = self.shown_drawing().ok_or("the drawing is not open")?;
             let session = drawing.session().ok_or("the drawing is not open")?;
             let owner = session.doc().path().to_path_buf();
             let id = (1..).map(|k| format!("fragment{k}")).find(|id| session.doc().local_sketch(id).is_none()).ok_or("no free local sketch ID")?;
@@ -3220,7 +3283,7 @@ impl Viewer {
             let sketch = scratch.doc().local_sketch(&id).ok_or("missing scratch local sketch")?.clone();
             (id, sketch, scratch, owner)
         };
-        if let Some(drawing) = self.standalone.as_mut() {
+        if let Some(drawing) = self.shown_drawing_mut() {
             drawing.select_fragment(Some(id.clone()));
         }
         self.open_local_sketch_edit(id, sketch, scratch, owner)
@@ -3231,7 +3294,7 @@ impl Viewer {
             return Err(self.i18n.t("drawing-sketch-busy", "Finish the open sketch first").into());
         }
         let (sketch, scratch, owner) = {
-            let drawing = self.standalone.as_ref().ok_or("the drawing is not open")?;
+            let drawing = self.shown_drawing().ok_or("the drawing is not open")?;
             let session = drawing.session().ok_or("the drawing is not open")?;
             let sketch = session.doc().local_sketch(&id).ok_or_else(|| format!("unknown local sketch `{id}`"))?.clone();
             let owner = session.doc().path().to_path_buf();
@@ -3258,7 +3321,7 @@ impl Viewer {
         doc.menu = None;
         doc.entering = None;
         doc.forming_owner = None;
-        if let Some(drawing) = self.standalone.as_mut() {
+        if let Some(drawing) = self.shown_drawing_mut() {
             drawing.toggle_fragment_place(None);
         }
         self.side_bar.visible = true;
@@ -3319,13 +3382,9 @@ impl Viewer {
             return true;
         };
         let result = if let Some(sketch) = sketch {
-            if self.standalone.as_ref().is_none_or(|drawing| drawing.path() != owner.as_path()) {
-                Err("the local sketch draft belongs to another drawing".to_owned())
-            } else {
-                self.standalone
-                    .as_mut()
-                    .ok_or_else(|| "the drawing is not open".to_owned())
-                    .and_then(|drawing| drawing.commit_local_sketch(&id, sketch))
+            match self.drawing_index_by_path(&owner) {
+                Some(index) => self.drawings[index].commit_local_sketch(&id, sketch),
+                None => Err("the local sketch draft belongs to another drawing".to_owned()),
             }
         } else {
             Err(format!("local sketch `{id}` is missing from the draft"))
@@ -3339,7 +3398,9 @@ impl Viewer {
                 if let Some(sk) = self.docs.get_mut(self.active).and_then(|doc| doc.sketch.as_mut()) {
                     sk.notice = Some(error.clone());
                 }
-                if let Some(drawing) = self.standalone.as_mut() {
+                if let Some(index) = self.drawing_index_by_path(&owner).or_else(|| (!self.drawings.is_empty()).then_some(self.active_drawing))
+                    && let Some(drawing) = self.drawings.get_mut(index)
+                {
                     drawing.report_error(error);
                 }
                 false
@@ -3373,76 +3434,174 @@ impl Viewer {
     }
 
     fn drawing_active(&self) -> bool {
-        self.drawing_focus && self.standalone.is_some()
+        self.drawing_focus && self.drawings.get(self.active_drawing).is_some()
+    }
+
+    /// The drawing tab with the window's focus; none while a model tab is active.
+    fn active_drawing(&self) -> Option<&crate::drawing::Standalone> {
+        if self.drawing_active() { self.drawings.get(self.active_drawing) } else { None }
+    }
+
+    fn active_drawing_mut(&mut self) -> Option<&mut crate::drawing::Standalone> {
+        if self.drawing_active() { self.drawings.get_mut(self.active_drawing) } else { None }
+    }
+
+    /// The drawing the Drawing pane shows: the selected drawing even while a model tab is active.
+    fn shown_drawing(&self) -> Option<&crate::drawing::Standalone> {
+        self.drawings.get(self.active_drawing)
+    }
+
+    fn shown_drawing_mut(&mut self) -> Option<&mut crate::drawing::Standalone> {
+        self.drawings.get_mut(self.active_drawing)
+    }
+
+    fn drawing_index_by_path(&self, path: &Path) -> Option<usize> {
+        self.drawing_index_by_key(&Self::drawing_document_key(path))
+    }
+
+    fn drawing_index_by_key(&self, key: &Path) -> Option<usize> {
+        self.drawings.iter().position(|drawing| Self::drawing_document_key(drawing.path()) == key)
+    }
+
+    fn active_tab(&self) -> TabRef {
+        if self.drawing_active() { TabRef::Drawing(self.active_drawing) } else { TabRef::Model(self.active) }
+    }
+
+    /// The settings key of a tab's background colour: parts are models, drawings are drawings.
+    fn tab_color_key(tab: TabRef) -> &'static str {
+        match tab {
+            TabRef::Model(_) => "part",
+            TabRef::Drawing(_) => "drawing",
+        }
+    }
+
+    /// The user's background colour for `tab`, if one is set.
+    fn tab_color(&self, tab: TabRef) -> Option<[u8; 3]> {
+        self.tab_colors.get(Self::tab_color_key(tab)).copied()
+    }
+
+    fn activate_tab(&mut self, tab: TabRef) {
+        match tab {
+            TabRef::Model(index) => self.activate(index),
+            TabRef::Drawing(index) => self.activate_drawing(index),
+        }
+    }
+
+    fn push_model_tab(&mut self, doc: Document) -> usize {
+        let index = self.docs.len();
+        self.docs.push(doc);
+        self.tab_order.push(TabRef::Model(index));
+        index
+    }
+
+    fn drawing_tab_name(&self, index: usize) -> String {
+        self.drawings
+            .get(index)
+            .and_then(|drawing| drawing.path().file_name())
+            .map_or_else(|| self.i18n.t("tab-untitled", "Untitled").to_string(), |name| name.to_string_lossy().to_string())
     }
 
     fn title_path(&self) -> Option<&Path> {
-        if self.drawing_active() { self.standalone.as_ref().map(crate::drawing::Standalone::path) } else { self.docs[self.active].path.as_deref() }
+        if self.drawing_active() {
+            self.drawings.get(self.active_drawing).map(crate::drawing::Standalone::path)
+        } else {
+            self.docs[self.active].path.as_deref()
+        }
     }
 
-    fn show_drawing(&mut self, drawing: crate::drawing::Standalone) {
+    /// Finishes a local sketch edit before another drawing is shown in the pane: commits it to
+    /// its owner drawing (or drops a stale draft) without asking about other drawings.
+    fn finish_local_sketch_before_switch(&mut self) {
+        if !self.local_sketch_editing() {
+            return;
+        }
+        if self.local_draft_owner_index().is_some() {
+            let _ = self.commit_local_sketch_edit();
+        }
+        if self.local_sketch_editing() {
+            self.discard_local_sketch_edit();
+        }
+    }
+
+    /// Opens `drawing` as a new tab at the end of the strip and focuses it.
+    fn add_drawing_tab(&mut self, drawing: crate::drawing::Standalone) -> usize {
+        self.finish_local_sketch_before_switch();
         self.clear_drawing_selection();
         self.cancel_stamp_placement();
-        if let Some(doc) = self.docs.get_mut(self.active)
-            && doc.local_sketch.is_some()
-        {
-            doc.sketch = None;
-            doc.local_sketch = None;
-            doc.menu = None;
-        }
         self.drawn = None;
-        self.standalone = Some(drawing);
+        let index = self.drawings.len();
+        self.drawings.push(drawing);
+        self.tab_order.push(TabRef::Drawing(index));
+        self.active_drawing = index;
         self.drawing_focus = true;
         crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+        index
     }
 
-    fn drawing_replace_choice(&mut self, choice: DrawingClose) -> bool {
-        if self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some()) {
-            match choice {
-                DrawingClose::Cancel => return false,
-                DrawingClose::Save => {
-                    if !self.commit_local_sketch_edit() {
-                        return false;
-                    }
-                }
-                DrawingClose::Discard => self.discard_local_sketch_edit(),
-            }
+    /// Shows the drawing tab `index`: its commands, title and undo become the window's.
+    fn activate_drawing(&mut self, index: usize) {
+        if index >= self.drawings.len() {
+            return;
         }
-        if self.standalone.as_ref().is_none_or(|drawing| !drawing.is_modified()) {
-            return true;
+        if self.drawing_active() && self.active_drawing == index {
+            return;
+        }
+        let previous = self.active_drawing;
+        if previous != index {
+            self.finish_local_sketch_before_switch();
+            if let Some(drawing) = self.drawings.get_mut(previous) {
+                drawing.cancel_command();
+            }
+            self.playing = None;
+        }
+        self.cancel_stamp_placement();
+        self.active_drawing = index;
+        self.drawing_focus = true;
+        crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+        self.drawn = None;
+    }
+
+    /// Applies the local-sketch close choice for drawing `index`: cancel keeps everything.
+    fn commit_or_discard_local_draft(&mut self, index: usize, choice: DrawingClose) -> Result<(), DrawingClose> {
+        if self.local_draft_owner_index() != Some(index) {
+            return Ok(());
         }
         match choice {
-            DrawingClose::Cancel => false,
-            DrawingClose::Discard => true,
-            DrawingClose::Save => self.standalone.as_mut().is_some_and(|drawing| drawing.save().is_ok()),
+            DrawingClose::Cancel => Err(DrawingClose::Cancel),
+            DrawingClose::Save => {
+                if self.commit_local_sketch_edit() {
+                    Ok(())
+                } else {
+                    Err(DrawingClose::Cancel)
+                }
+            }
+            DrawingClose::Discard => {
+                self.discard_local_sketch_edit();
+                Ok(())
+            }
         }
     }
 
-    fn open_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, choice: DrawingClose) -> bool {
-        if !self.drawing_replace_choice(choice) {
-            return false;
+    fn open_drawing(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if let Some(index) = self.drawing_index_by_path(&path) {
+            self.activate_drawing(index);
+            return;
         }
         let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
-            if let Some(current) = &mut self.standalone {
+            if self.drawings.is_empty() {
+                self.add_drawing_tab(drawing);
+            } else if let Some(current) = self.drawings.get_mut(self.active_drawing) {
                 current.report_error(error);
-            } else {
-                self.show_drawing(drawing);
             }
-            return false;
+            return;
         }
-        self.show_drawing(drawing);
-        true
-    }
-
-    fn open_drawing(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
-        self.open_drawing_with(ctx, path, choice);
+        self.add_drawing_tab(drawing);
     }
 
     fn toggle_drawing_with(&mut self, choice: DrawingClose) -> bool {
-        if self.standalone.is_some() {
+        if !self.drawings.is_empty() {
             return self.apply_drawing_close(choice);
         }
         self.set_drawing_open(!self.docs[self.active].drawing_open);
@@ -3452,9 +3611,10 @@ impl Viewer {
     }
 
     fn toggle_drawing(&mut self) {
-        if self.standalone.is_some() {
-            let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
-            self.apply_drawing_close(choice);
+        if !self.drawings.is_empty() {
+            let index = self.active_drawing;
+            let choice = if self.drawing_dirty() { self.ask_close_drawing_for(index) } else { DrawingClose::Discard };
+            self.apply_drawing_close_at(index, choice);
         } else {
             self.toggle_drawing_with(DrawingClose::Discard);
         }
@@ -3476,17 +3636,26 @@ impl Viewer {
     }
 
     fn close_drawing(&mut self) -> bool {
-        if self.standalone.is_none() {
+        if self.drawings.is_empty() {
             return true;
         }
-        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
-        self.apply_drawing_close(choice)
+        let index = self.active_drawing;
+        let choice = if self.drawing_dirty() { self.ask_close_drawing_for(index) } else { DrawingClose::Discard };
+        self.apply_drawing_close_at(index, choice)
     }
 
-    fn ask_close_drawing(&self) -> DrawingClose {
+    fn close_drawing_tab(&mut self, index: usize) {
+        if index >= self.drawings.len() {
+            return;
+        }
+        let choice = if self.drawing_dirty_at(index) { self.ask_close_drawing_for(index) } else { DrawingClose::Discard };
+        self.apply_drawing_close_at(index, choice);
+    }
+
+    fn ask_close_drawing_for(&self, index: usize) -> DrawingClose {
         let file = self
-            .standalone
-            .as_ref()
+            .drawings
+            .get(index)
             .and_then(|drawing| drawing.path().file_name())
             .map_or_else(|| "drawing".to_string(), |name| name.to_string_lossy().to_string());
         let answer = rfd::MessageDialog::new()
@@ -3502,8 +3671,21 @@ impl Viewer {
     }
 
     fn apply_drawing_close(&mut self, choice: DrawingClose) -> bool {
-        if self.standalone.is_none() {
+        if self.drawings.is_empty() {
             return true;
+        }
+        let index = self.active_drawing;
+        self.apply_drawing_close_at(index, choice)
+    }
+
+    fn apply_drawing_close_at(&mut self, index: usize, choice: DrawingClose) -> bool {
+        if index >= self.drawings.len() {
+            return true;
+        }
+        let was_active = self.drawing_active() && self.active_drawing == index;
+        if self.commit_or_discard_local_draft(index, choice).is_err() {
+            self.restore_drawing_dock();
+            return false;
         }
         match choice {
             DrawingClose::Cancel => {
@@ -3511,22 +3693,64 @@ impl Viewer {
                 return false;
             }
             DrawingClose::Save => {
-                if self.local_sketch_editing() && !self.commit_local_sketch_edit() {
-                    self.restore_drawing_dock();
-                    return false;
-                }
-                if self.standalone.as_mut().is_none_or(|drawing| drawing.save().is_err()) {
+                if self.drawings[index].is_modified() && self.drawings[index].save().is_err() {
                     self.restore_drawing_dock();
                     return false;
                 }
             }
-            DrawingClose::Discard => self.discard_local_sketch_edit(),
+            DrawingClose::Discard => {}
         }
-        self.clear_drawing_selection();
-        self.discard_local_sketch_edit();
-        self.standalone = None;
-        self.focus_model();
+        let pos = self.tab_order.iter().position(|tab| *tab == TabRef::Drawing(index));
+        self.drawings.remove(index);
+        self.tab_order.retain(|tab| *tab != TabRef::Drawing(index));
+        for tab in &mut self.tab_order {
+            if let TabRef::Drawing(j) = tab
+                && *j > index
+            {
+                *j -= 1;
+            }
+        }
         self.drawn = None;
+        if self.drawings.is_empty() {
+            self.active_drawing = 0;
+            if was_active {
+                self.focus_model();
+            }
+            self.discard_local_sketch_edit();
+            self.drawing_focus = false;
+            self.restore_drawing_dock();
+            return true;
+        }
+        if index < self.active_drawing {
+            self.active_drawing -= 1;
+        } else if index == self.active_drawing {
+            self.active_drawing = index.min(self.drawings.len() - 1);
+        }
+        if was_active {
+            self.cancel_stamp_placement();
+            self.playing = None;
+            let next = pos.and_then(|pos| {
+                if self.tab_order.is_empty() {
+                    None
+                } else if pos < self.tab_order.len() {
+                    Some(self.tab_order[pos])
+                } else {
+                    Some(self.tab_order[self.tab_order.len() - 1])
+                }
+            });
+            match next {
+                Some(TabRef::Drawing(j)) if j < self.drawings.len() => {
+                    self.active_drawing = j;
+                    self.drawing_focus = true;
+                    crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+                }
+                Some(TabRef::Model(m)) => {
+                    self.drawing_focus = false;
+                    self.activate(m);
+                }
+                _ => {}
+            }
+        }
         self.restore_drawing_dock();
         true
     }
@@ -3553,28 +3777,23 @@ impl Viewer {
         );
         let Some(path) = self.drawings().set_title(title).set_file_name(default_name).save_file() else { return };
         let Some(path) = self.new_drawing_path(path, |path| self.ask_overwrite_drawing(path)) else { return };
-        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
-        if let Err(error) = self.create_drawing_with(ctx, path, model.as_deref(), choice) {
+        if let Err(error) = self.create_drawing_with(ctx, path, model.as_deref()) {
             rfd::MessageDialog::new().set_title("MCADR").set_description(error).show();
         }
     }
 
     #[cfg(test)]
     fn create_drawing(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>) -> Result<(), String> {
-        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
-        self.create_drawing_with(ctx, path, model, choice).map(|_| ())
+        self.create_drawing_with(ctx, path, model).map(|_| ())
     }
 
-    fn create_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>, choice: DrawingClose) -> Result<bool, String> {
+    fn create_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>) -> Result<usize, String> {
         let path = normalize_drawing_path(path);
-        if matches!(choice, DrawingClose::Save)
-            && self.drawing_dirty()
-            && self.standalone.as_ref().is_some_and(|drawing| Self::drawing_document_key(drawing.path()) == Self::drawing_document_key(&path))
+        let existing = self.drawing_index_by_path(&path);
+        if let Some(index) = existing
+            && self.drawing_dirty_at(index)
         {
             return Err(self.i18n.t("drawing-same-path", "Choose a different file to keep the current drawing.").to_owned());
-        }
-        if !self.drawing_replace_choice(choice) {
-            return Ok(false);
         }
         let mut session = match model {
             Some(model) => mcadr_model::drawing::DrawingSession::new_from_model(&path, model)?,
@@ -3585,8 +3804,20 @@ impl Viewer {
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
         }
-        self.show_drawing(drawing);
-        Ok(true)
+        if let Some(index) = existing {
+            self.finish_local_sketch_before_switch();
+            self.clear_drawing_selection();
+            self.cancel_stamp_placement();
+            self.playing = None;
+            self.drawn = None;
+            self.drawings[index] = drawing;
+            self.active_drawing = index;
+            self.drawing_focus = true;
+            crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+            Ok(index)
+        } else {
+            Ok(self.add_drawing_tab(drawing))
+        }
     }
 
     /// The model's file, and with it the project whose library elements are listed.
@@ -3706,42 +3937,59 @@ impl Viewer {
         }
     }
 
-    /// The dialog to export as `kind` (`dxf`, …): in that folder of the source's project, named
-    /// after `source`, or after `feature` while there is no file (D133).
-    fn exported(&self, kind: &str, source: Option<&Path>, feature: &str) -> rfd::FileDialog {
-        let stem = source
+    /// The file stem for a dialog or quick export of `kind` from `source`, or `feature` while
+    /// there is no file: PDF drops a `.drawing` suffix (D133).
+    fn export_stem(source: Option<&Path>, kind: &str, feature: &str) -> String {
+        source
             .and_then(Path::file_stem)
             .map(|stem| {
                 let stem = stem.to_string_lossy();
                 if kind.eq_ignore_ascii_case("pdf") { stem.trim_end_matches(".drawing").to_string() } else { stem.to_string() }
             })
             .filter(|stem| !stem.is_empty())
-            .unwrap_or_else(|| feature.to_string());
+            .unwrap_or_else(|| feature.to_string())
+    }
+
+    /// The folder where exports of `kind` from `source` go: its project's folder, made if absent.
+    fn export_folder(&self, kind: &str, source: Option<&Path>) -> Option<PathBuf> {
         let project = mcadr_model::workspace::project_of(source, self.project.as_deref());
+        kept_in(project.as_deref(), kind)
+    }
+
+    /// The default path of a dialog-less export of `kind` from `source`: what the dialog offers.
+    fn export_path(&self, kind: &str, source: Option<&Path>, feature: &str) -> Option<PathBuf> {
+        Some(self.export_folder(kind, source)?.join(format!("{}.{kind}", Self::export_stem(source, kind, feature))))
+    }
+
+    /// The dialog to export as `kind` (`dxf`, …): in that folder of the source's project, named
+    /// after `source`, or after `feature` while there is no file (D133).
+    fn exported(&self, kind: &str, source: Option<&Path>, feature: &str) -> rfd::FileDialog {
+        let stem = Self::export_stem(source, kind, feature);
         let dialog = rfd::FileDialog::new().add_filter(kind.to_uppercase(), &[kind]).set_file_name(format!("{stem}.{kind}"));
-        match kept_in(project.as_deref(), kind) {
+        match self.export_folder(kind, source) {
             Some(d) => dialog.set_directory(d),
             None => dialog,
         }
     }
 
-    /// Exports the open standalone drawing with the same command handler and options as CLI/MCP;
-    /// unsaved drawing edits and modified source models are refused rather than exporting a stale
+    /// Exports drawing `index` with the same command handler and options as CLI/MCP; unsaved
+    /// edits of that drawing and modified source models are refused rather than exporting a stale
     /// PDF from disk.
-    fn export_drawing_pdf(&mut self, path: &Path, options: mcadr_model::drawing::PdfOverrides) -> Result<usize, String> {
+    fn export_drawing_pdf(&mut self, index: usize, path: &Path, options: mcadr_model::drawing::PdfOverrides) -> Result<usize, String> {
         let save_drawing = self.i18n.t("drawing-save-before-pdf", "Save the drawing before exporting PDF").to_owned();
         let save_model = self.i18n.t("drawing-save-model-before-pdf", "Save the modified source model before exporting PDF").to_owned();
-        let dirty = self.drawing_dirty();
-        let Some(drawing) = &mut self.standalone else { return Err("the drawing is not open".into()) };
-        if dirty {
-            drawing.report_error(save_drawing.clone());
+        if index >= self.drawings.len() {
+            return Err("the drawing is not open".into());
+        }
+        if self.drawing_dirty_at(index) {
+            self.drawings[index].report_error(save_drawing.clone());
             return Err(save_drawing);
         }
-        let drawing_path = drawing.path().to_path_buf();
-        let sources = match drawing.doc().map(mcadr_model::drawing::DrawingDocument::source_paths) {
+        let drawing_path = self.drawings[index].path().to_path_buf();
+        let sources = match self.drawings[index].doc().map(mcadr_model::drawing::DrawingDocument::source_paths) {
             Some(Ok(paths)) => paths,
             Some(Err(error)) => {
-                drawing.report_error(error.clone());
+                self.drawings[index].report_error(error.clone());
                 return Err(error);
             }
             None => Vec::new(),
@@ -3756,9 +4004,7 @@ impl Viewer {
                 .map(|(index, _)| index)
                 .is_some_and(|index| self.dirty(index));
             if dirty {
-                if let Some(drawing) = self.standalone.as_mut() {
-                    drawing.report_error(save_model.clone());
-                }
+                self.drawings[index].report_error(save_model.clone());
                 return Err(save_model);
             }
         }
@@ -3772,17 +4018,33 @@ impl Viewer {
         };
         match mcadr_model::drawing::run_drawing(&command) {
             Ok(reply) => {
-                if let Some(drawing) = self.standalone.as_mut() {
-                    drawing.clear_error();
-                }
+                self.drawings[index].clear_error();
                 Ok(reply["pages"].as_u64().unwrap_or(0) as usize)
             }
             Err(error) => {
-                if let Some(drawing) = self.standalone.as_mut() {
-                    drawing.report_error(error.clone());
-                }
+                self.drawings[index].report_error(error.clone());
                 Err(error)
             }
+        }
+    }
+
+    /// Prints the PDF books of every open standalone drawing tab without dialogs (Ctrl+P), each
+    /// into the pdf folder of its project. Existing files are overwritten; a refusal stays in that
+    /// drawing and does not stop the others. Model tabs are never printed here.
+    fn print_pdfs(&mut self) {
+        let order: Vec<usize> = self
+            .tab_order
+            .iter()
+            .filter_map(|tab| match tab {
+                TabRef::Drawing(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        for index in order {
+            let Some(drawing) = self.drawings.get(index) else { continue };
+            let source = drawing.path().to_path_buf();
+            let Some(path) = self.export_path("pdf", Some(&source), "drawing") else { continue };
+            let _ = self.export_drawing_pdf(index, &path, mcadr_model::drawing::PdfOverrides::default());
         }
     }
 
@@ -3799,9 +4061,8 @@ impl Viewer {
                 }
             }
             PdfExportTarget::Drawing(key) => {
-                let target = self.standalone.as_ref().is_some_and(|drawing| Self::drawing_document_key(drawing.path()) == key);
-                if target {
-                    let _ = self.export_drawing_pdf(&path, options);
+                if let Some(index) = self.drawing_index_by_key(&key) {
+                    let _ = self.export_drawing_pdf(index, &path, options);
                 }
             }
         }
@@ -3841,11 +4102,9 @@ impl Viewer {
             }
             let source = match &target {
                 PdfExportTarget::Model(id) => self.docs.iter().find(|doc| doc.id == *id).map(|doc| doc.path.clone()),
-                PdfExportTarget::Drawing(key) => self
-                    .standalone
-                    .as_ref()
-                    .filter(|drawing| Self::drawing_document_key(drawing.path()) == *key)
-                    .map(|drawing| Some(drawing.path().to_path_buf())),
+                PdfExportTarget::Drawing(key) => {
+                    self.drawing_index_by_key(key).and_then(|index| self.drawings.get(index)).map(|drawing| Some(drawing.path().to_path_buf()))
+                }
             };
             if let Some(source) = source
                 && let Some(path) = self.exported("pdf", source.as_deref(), "drawing").save_file()
@@ -4054,8 +4313,8 @@ impl Viewer {
     fn new_tab(&mut self, ctx: &egui::Context) {
         let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, ctx);
         doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(self.default_view_mm) };
-        self.docs.push(doc);
-        self.activate(self.docs.len() - 1);
+        let index = self.push_model_tab(doc);
+        self.activate(index);
     }
 
     /// The tab's name: its file's, else "Untitled".
@@ -4067,24 +4326,16 @@ impl Viewer {
             .map_or_else(|| self.i18n.t("tab-untitled", "Untitled").to_string(), |s| s.to_string_lossy().to_string())
     }
 
-    /// Shows the tab `step` away, round: Ctrl+Tab and Ctrl+Shift+Tab. A standalone drawing is
-    /// the last tab in the strip.
+    /// Shows the tab `step` away, round: Ctrl+Tab and Ctrl+Shift+Tab, in strip order.
     fn cycle_tab(&mut self, step: isize) {
-        let models = self.docs.len();
-        if self.standalone.is_none() {
-            let n = models as isize;
-            self.activate((self.active as isize + step).rem_euclid(n) as usize);
+        if self.tab_order.is_empty() {
             return;
         }
-        let total = (models + 1) as isize;
-        let current = if self.drawing_active() { models as isize } else { self.active as isize };
-        let next = (current + step).rem_euclid(total) as usize;
-        if next < models {
-            self.activate(next);
-        } else {
-            self.drawing_focus = true;
-            self.cancel_stamp_placement();
-        }
+        let current = self.active_tab();
+        let at = self.tab_order.iter().position(|tab| *tab == current).unwrap_or(0) as isize;
+        let next = (at + step).rem_euclid(self.tab_order.len() as isize) as usize;
+        let tab = self.tab_order[next];
+        self.activate_tab(tab);
     }
 
     /// Opens `path` (D134): the tab that already shows it, the active tab while it is intact, or
@@ -4143,26 +4394,67 @@ impl Viewer {
         }
     }
 
-    /// Closes tab `i` (×, middle click, Ctrl+W): its changes asked about, then it goes; the last
-    /// tab is emptied the way Close always did.
+    /// Closes model tab `i` (×, middle click, Ctrl+W): its changes asked about, then it goes; the
+    /// last model tab is emptied the way Close always did. Drawing tabs stay open.
     fn close_tab(&mut self, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
         self.cancel_stamp_placement();
-        let was = self.active;
+        let was = self.active_tab();
+        let closing_active = was == TabRef::Model(i);
         let lesson = self.playing.take();
         self.activate(i);
         if self.docs.len() == 1 {
+            let closed = self.close();
             self.playing = lesson;
-            self.close();
+            if !closing_active || !closed {
+                self.activate_tab(was);
+            }
             return;
         }
         if !self.may_leave() {
-            self.activate(was);
+            self.activate_tab(was);
             self.playing = lesson;
             return;
         }
+        let pos = self.tab_order.iter().position(|tab| *tab == TabRef::Model(i));
         self.docs.remove(i);
+        self.tab_order.retain(|tab| *tab != TabRef::Model(i));
+        for tab in &mut self.tab_order {
+            if let TabRef::Model(j) = tab
+                && *j > i
+            {
+                *j -= 1;
+            }
+        }
         if self.active >= self.docs.len() {
             self.active = self.docs.len() - 1;
+        }
+        self.drawing_focus = false;
+        if closing_active {
+            let next = pos.and_then(|pos| {
+                if self.tab_order.is_empty() {
+                    None
+                } else if pos < self.tab_order.len() {
+                    Some(self.tab_order[pos])
+                } else {
+                    Some(self.tab_order[self.tab_order.len() - 1])
+                }
+            });
+            match next {
+                Some(TabRef::Model(m)) => self.activate(m),
+                Some(TabRef::Drawing(d)) => self.activate_drawing(d),
+                None => {}
+            }
+        } else {
+            match was {
+                TabRef::Model(m) => {
+                    let m = if m > i { m - 1 } else { m };
+                    self.activate(m);
+                }
+                TabRef::Drawing(d) => self.activate_drawing(d),
+            }
         }
         self.restore_drawing_dock();
         // The window shows another tab: a lesson on the closed one ends.
@@ -4207,20 +4499,20 @@ impl Viewer {
                 saved = false;
             }
         }
-        if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified())
-            && self.standalone.as_mut().is_some_and(|drawing| drawing.save().is_err())
-        {
-            saved = false;
+        for drawing in &mut self.drawings {
+            if drawing.is_modified() && drawing.save().is_err() {
+                saved = false;
+            }
         }
         saved
     }
 
     fn unsaved_names(&self) -> Vec<String> {
         let mut names: Vec<String> = (0..self.docs.len()).filter(|&i| self.dirty(i)).map(|i| self.tab_name(i)).collect();
-        if self.drawing_dirty()
-            && let Some(drawing) = self.standalone.as_ref()
-        {
-            names.push(drawing.path().file_name().map_or_else(|| "drawing".to_string(), |name| name.to_string_lossy().to_string()));
+        for index in 0..self.drawings.len() {
+            if self.drawing_dirty_at(index) {
+                names.push(self.drawings[index].path().file_name().map_or_else(|| "drawing".to_string(), |name| name.to_string_lossy().to_string()));
+            }
         }
         names
     }
@@ -4263,69 +4555,80 @@ impl Viewer {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut activate = None;
         let mut close = None;
-        let mut drawing_focus = false;
-        let mut drawing_close = false;
+        let order = self.tab_order.clone();
+        let current = self.active_tab();
         egui::ScrollArea::horizontal().id_salt("datum_tabs_scroll").show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for i in 0..self.docs.len() {
-                    let name = self.tab_name(i);
-                    let label = if self.dirty(i) { format!("• {name}") } else { name };
-                    ui.horizontal(|ui| {
-                        let r = ui.selectable_label(i == self.active && !self.drawing_active(), label);
-                        if r.clicked() {
-                            activate = Some(i);
+                for tab in order {
+                    let (name, dirty) = match tab {
+                        TabRef::Model(i) => (self.tab_name(i), self.dirty(i)),
+                        TabRef::Drawing(i) => (self.drawing_tab_name(i), self.drawing_dirty_at(i)),
+                    };
+                    let label = if dirty { format!("• {name}") } else { name };
+                    let color = self.tab_color(tab);
+                    let text_color = color.map(contrast_text_color);
+                    let mut frame = egui::Frame::NONE;
+                    if let Some(rgb) = color {
+                        frame = frame
+                            .fill(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(4, 2));
+                        if tab == current {
+                            frame = frame.stroke(egui::Stroke::new(1.5, ui.visuals().selection.stroke.color));
                         }
-                        if r.middle_clicked() {
-                            close = Some(i);
-                        }
-                        let x = ui.add(egui::Button::new(egui::RichText::new("×").size(14.0)).frame(false).min_size(egui::vec2(12.0, 0.0)));
-                        // No frame while inactive: an outline is the only sign of keyboard focus.
-                        if x.has_focus() {
-                            ui.painter().rect_stroke(x.rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
-                        }
-                        if x.on_hover_text(self.i18n.t("tab-close", "Close the tab")).clicked() {
-                            close = Some(i);
-                        }
+                    }
+                    let mut clicked = false;
+                    let mut middle = false;
+                    let mut closed = false;
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let r = if let Some(text_color) = text_color {
+                                let rich = egui::RichText::new(label).color(text_color);
+                                ui.add(egui::Button::new(rich).frame(false).selected(tab == current))
+                            } else {
+                                ui.selectable_label(tab == current, label)
+                            };
+                            if r.clicked() {
+                                clicked = true;
+                            }
+                            if r.middle_clicked() {
+                                middle = true;
+                            }
+                            let x_text = match text_color {
+                                Some(color) => egui::RichText::new("×").size(14.0).color(color),
+                                None => egui::RichText::new("×").size(14.0),
+                            };
+                            let x = ui.add(egui::Button::new(x_text).frame(false).min_size(egui::vec2(12.0, 0.0)));
+                            // No frame while inactive: an outline is the only sign of keyboard focus.
+                            if x.has_focus() {
+                                ui.painter().rect_stroke(x.rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                            }
+                            if x.on_hover_text(self.i18n.t("tab-close", "Close the tab")).clicked() {
+                                closed = true;
+                            }
+                        });
                     });
-                }
-                if let Some(drawing) = &self.standalone {
-                    let name = drawing
-                        .path()
-                        .file_name()
-                        .map_or_else(|| self.i18n.t("tab-untitled", "Untitled").to_string(), |name| name.to_string_lossy().to_string());
-                    let label = if self.drawing_dirty() { format!("• {name}") } else { name };
-                    ui.horizontal(|ui| {
-                        let r = ui.selectable_label(self.drawing_active(), label);
-                        if r.clicked() {
-                            drawing_focus = true;
-                        }
-                        if r.middle_clicked() {
-                            drawing_close = true;
-                        }
-                        let x = ui.add(egui::Button::new(egui::RichText::new("×").size(14.0)).frame(false).min_size(egui::vec2(12.0, 0.0)));
-                        if x.has_focus() {
-                            ui.painter().rect_stroke(x.rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
-                        }
-                        if x.on_hover_text(self.i18n.t("tab-close", "Close the tab")).clicked() {
-                            drawing_close = true;
-                        }
-                    });
+                    if clicked {
+                        activate = Some(tab);
+                    }
+                    if middle {
+                        close = Some(tab);
+                    }
+                    if closed {
+                        close = Some(tab);
+                    }
                 }
             });
         });
-        if drawing_focus {
-            self.drawing_focus = true;
-            self.cancel_stamp_placement();
+        if let Some(tab) = activate {
+            self.activate_tab(tab);
         }
-        if let Some(i) = activate {
-            self.activate(i);
-        }
-        if let Some(i) = close {
-            self.close_tab(i);
-        }
-        if drawing_close {
-            self.close_drawing();
+        if let Some(tab) = close {
+            match tab {
+                TabRef::Model(i) => self.close_tab(i),
+                TabRef::Drawing(i) => self.close_drawing_tab(i),
+            }
         }
     }
 
@@ -5715,7 +6018,7 @@ impl Viewer {
                     if let Some(sk) = self.docs.get_mut(i).and_then(|doc| doc.sketch.as_mut()) {
                         sk.notice = Some(error.clone());
                     }
-                    if let Some(drawing) = self.standalone.as_mut() {
+                    if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
                         drawing.report_error(error);
                     }
                     return;
@@ -6089,7 +6392,7 @@ impl Viewer {
     fn drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
         if self.drawing_active() {
             self.standalone_drawing_sheet_fields(ui);
-            if let Some(drawing) = &mut self.standalone {
+            if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
                 drawing.toolbar(ui, &self.i18n);
             }
             return;
@@ -6187,7 +6490,7 @@ impl Viewer {
     }
 
     fn standalone_drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
-        let Some(drawing) = self.standalone.as_mut() else { return };
+        let Some(drawing) = self.drawings.get_mut(self.active_drawing) else { return };
         let i18n = &self.i18n;
         let landscape = matches!(drawing.selected_orientation(), Some(mcadr_drawing::sheet::Orientation::Landscape));
         let selected_view = drawing.selected_view().map(|(_, view)| view);
@@ -6264,7 +6567,7 @@ impl Viewer {
             }
         }
         if let Some(action) = action {
-            let Some(drawing) = self.standalone.as_mut() else { return };
+            let Some(drawing) = self.drawings.get_mut(self.active_drawing) else { return };
             match action {
                 DrawingFieldAction::Scale(scale, update_selected) => {
                     drawing.set_view_scale(scale);
@@ -6710,11 +7013,12 @@ impl Viewer {
         let local = self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some());
         if self.drawing_active() && !local {
             let active = self.active;
-            let before = self.standalone.as_ref().and_then(|drawing| drawing.selection());
-            if let Some(drawing) = self.standalone.as_mut() {
+            let index = self.active_drawing;
+            let before = self.drawings.get(index).and_then(|drawing| drawing.selection());
+            if let Some(drawing) = self.drawings.get_mut(index) {
                 drawing.show_tree(ui, &self.i18n);
             }
-            if let Some(drawing) = self.standalone.as_mut()
+            if let Some(drawing) = self.drawings.get_mut(index)
                 && before != drawing.selection()
             {
                 drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[active]));
@@ -8013,11 +8317,16 @@ impl Viewer {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.docs[self.active].viewport = rect;
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
-        let selected_edge = self.standalone.as_ref().and_then(|drawing| drawing.selected_edge());
-        let picking = self.standalone.as_ref().is_some_and(|drawing| drawing.picking_direction());
-        let work_planes = if picking { self.standalone.as_ref().map(|drawing| drawing.work_planes_3d()).unwrap_or_default() } else { Vec::new() };
+        let shown = (!self.drawings.is_empty()).then_some(self.active_drawing);
+        let selected_edge = shown.and_then(|index| self.drawings.get(index)).and_then(|drawing| drawing.selected_edge());
+        let picking = shown.and_then(|index| self.drawings.get(index)).is_some_and(|drawing| drawing.picking_direction());
+        let work_planes = if picking {
+            shown.and_then(|index| self.drawings.get(index)).map(|drawing| drawing.work_planes_3d()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut render = None;
-        if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.visible_output()) {
+        if let Some(isolated) = shown.and_then(|index| self.drawings.get_mut(index)).and_then(|drawing| drawing.visible_output()) {
             if !isolated.fitted || r.double_clicked() {
                 isolated.camera.fit(isolated.scene.bounds, aspect);
                 isolated.fitted = true;
@@ -8038,7 +8347,7 @@ impl Viewer {
         if let Some((frame, label, anchor, view_projection)) = render {
             self.paint_frame(ui, rs, rect, frame);
             let mut picked = None;
-            if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.visible_output()) {
+            if let Some(isolated) = shown.and_then(|index| self.drawings.get_mut(index)).and_then(|drawing| drawing.visible_output()) {
                 if picking {
                     let size = crate::origin::half(isolated.scene.bounds);
                     let work_squares: Vec<_> = work_planes.iter().map(|(name, plane)| crate::origin::square(name, plane, anchor)).collect();
@@ -8111,7 +8420,7 @@ impl Viewer {
                 crate::drawing::SELECTED,
             );
             if let Some(pick) = picked {
-                if let Some(drawing) = &mut self.standalone {
+                if let Some(drawing) = shown.and_then(|index| self.drawings.get_mut(index)) {
                     match pick {
                         crate::drawing::DirectionPick::Cube(d) => {
                             drawing.cube_direction(d);
@@ -8995,7 +9304,7 @@ impl Viewer {
                     _ => return,
                 };
                 if standalone_pick {
-                    if let Some(drawing) = &mut self.standalone {
+                    if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
                         drawing.pick_direction(pick);
                     }
                 } else {
@@ -9139,6 +9448,60 @@ impl Viewer {
         self.fillet_presets_editor = (!close).then_some(ed);
     }
 
+    /// The tab-colour controls under the interface settings table: a colour for each document
+    /// kind, "Match theme" per row and a reset of all. Changes apply live; the file is written once
+    /// the pointer is released.
+    fn tab_colors_controls(
+        ui: &mut egui::Ui,
+        i18n: &crate::i18n::I18n,
+        colors: &mut BTreeMap<String, [u8; 3]>,
+        dirty: &mut bool,
+        error: &mut Option<String>,
+        path: Option<&Path>,
+    ) {
+        ui.heading(i18n.t("settings-tab-colors-title", "Tab background colors"));
+        ui.label(i18n.t(
+            "settings-tab-colors-hint",
+            "These colors tell open parts, drawings and assemblies apart. Models, drawings and PDF output stay unchanged.",
+        ));
+        let default = ui.visuals().panel_fill;
+        let theme_color = [default.r(), default.g(), default.b()];
+        let follow = i18n.t("settings-tab-colors-theme", "Match theme");
+        egui::Grid::new("datum_settings_tab_colors_grid").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+            for (key, label) in [
+                ("part", i18n.t("settings-tab-colors-part", "Parts")),
+                ("drawing", i18n.t("settings-tab-colors-drawing", "Drawings")),
+                ("assembly", i18n.t("settings-tab-colors-assembly", "Assemblies")),
+            ] {
+                ui.label(label);
+                let mut rgb = colors.get(key).copied().unwrap_or(theme_color);
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    colors.insert(key.into(), rgb);
+                    *dirty = true;
+                }
+                if ui.add_enabled(colors.contains_key(key), egui::Button::new(follow)).clicked() {
+                    colors.remove(key);
+                    *dirty = true;
+                }
+                ui.end_row();
+            }
+        });
+        if ui.add_enabled(!colors.is_empty(), egui::Button::new(i18n.t("settings-tab-colors-reset", "Reset tab colors"))).clicked() {
+            colors.clear();
+            *dirty = true;
+        }
+        if *dirty && !ui.input(|input| input.pointer.any_down()) {
+            *dirty = false;
+            *error = match path {
+                Some(path) => crate::settings::save_tab_colors(path, colors).err(),
+                None => Some(i18n.t("presets-no-file", "The settings file is not found").to_owned()),
+            };
+        }
+        if let Some(error) = error.as_ref() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
     /// The settings window (D376): every action with its key in force, the interface's settings
     /// and the settings file, as an editable table of its own. An edit applies at once — as the
     /// menu does — and the sections it touched are written into `settings.json`; what the file
@@ -9169,6 +9532,9 @@ impl Viewer {
         let width = table.as_ref().map_or(780.0, |table| mcadr_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
         let drawing_settings = &mut self.drawing_settings;
+        let tab_colors = &mut self.tab_colors;
+        let tab_colors_dirty = &mut self.tab_colors_dirty;
+        let tab_colors_error = &mut self.tab_colors_error;
         let mut drawing_saved = false;
         let (keys, i18n) = (&self.keys, &self.i18n);
         let hover = |row: usize, column: usize| -> String {
@@ -9205,7 +9571,11 @@ impl Viewer {
         let editable = |row: usize, column: usize| crate::table::editable_settings(section, row, column);
         let exists = path.is_some_and(|p| p.exists());
         let (mut open, mut create, mut tab, mut out) = (false, false, None, Default::default());
-        let default_size = if section == SettingsSection::Drawings { egui::vec2(width, 560.0) } else { egui::vec2(width, 500.0) };
+        let default_size = match section {
+            SettingsSection::Drawings => egui::vec2(width, 560.0),
+            SettingsSection::Interface => egui::vec2(width, 640.0),
+            SettingsSection::Keys => egui::vec2(width, 500.0),
+        };
         let closed = self.native_windows.show(
             ctx,
             frame,
@@ -9218,6 +9588,12 @@ impl Viewer {
                     ui.set_style(ui.ctx().global_style());
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
+                    if section == SettingsSection::Interface {
+                        egui::Panel::bottom("datum_settings_tab_colors").frame(egui::Frame::NONE).show(ui, |ui| {
+                            ui.separator();
+                            Self::tab_colors_controls(ui, i18n, tab_colors, tab_colors_dirty, tab_colors_error, path);
+                        });
+                    }
                     ui.horizontal(|ui| {
                         for (s, label) in [
                             (SettingsSection::Interface, i18n.t("settings-tab-interface", "Interface")),
@@ -11732,7 +12108,7 @@ impl Viewer {
         self.docs[self.active].model.is_some()
             && self.docs[self.active].sketch.is_none()
             && self.docs[self.active].picking.is_none()
-            && self.standalone.as_ref().is_some_and(|drawing| drawing.wants_3d_pick(self.docs[self.active].path.as_deref()))
+            && self.shown_drawing().is_some_and(|drawing| drawing.wants_3d_pick(self.docs[self.active].path.as_deref()))
     }
 
     fn drawing_direction(&mut self, pick: crate::drawing::DirectionPick) {
@@ -11757,7 +12133,7 @@ impl Viewer {
         let standalone_pick = self.standalone_direction_pick();
         match crate::cube::show(ui, rect, &self.docs[self.active].camera, &self.i18n) {
             Some(crate::cube::Ask::Look(d)) if standalone_pick => {
-                if let Some(drawing) = &mut self.standalone {
+                if let Some(drawing) = self.shown_drawing_mut() {
                     drawing.pick_direction(crate::drawing::DirectionPick::Cube(d));
                 }
             }
@@ -13091,6 +13467,11 @@ impl Viewer {
         }
     }
 
+    /// Whether the batch print has a standalone drawing tab to print.
+    fn has_printable(&self) -> bool {
+        !self.drawings.is_empty()
+    }
+
     /// Whether `a` can run now: where the window is, and what it needs.
     fn available(&self, a: &Action) -> bool {
         use crate::actions::Context;
@@ -13099,34 +13480,34 @@ impl Viewer {
         }
         if self.drawing_active() {
             match a.act {
-                Act::Save => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
+                Act::Save => return self.active_drawing().is_some_and(|drawing| drawing.session().is_some()),
                 Act::SaveAs => return false,
                 Act::Undo => {
                     return if let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) {
                         edit.session.can_undo()
                     } else {
-                        self.standalone.as_ref().is_some_and(|drawing| drawing.can_undo())
+                        self.active_drawing().is_some_and(|drawing| drawing.can_undo())
                     };
                 }
                 Act::Redo => {
                     return if let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) {
                         edit.session.can_redo()
                     } else {
-                        self.standalone.as_ref().is_some_and(|drawing| drawing.can_redo())
+                        self.active_drawing().is_some_and(|drawing| drawing.can_redo())
                     };
                 }
                 Act::Close => return true,
                 Act::NewDrawing => return true,
                 Act::DrawingFromModel => return self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
-                Act::ExportPdf => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
-                Act::DrawingSheetAdd => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
+                Act::ExportPdf => return self.active_drawing().is_some_and(|drawing| drawing.session().is_some()),
+                Act::Print => return self.has_printable(),
+                Act::DrawingSheetAdd => return self.active_drawing().is_some_and(|drawing| drawing.session().is_some()),
                 Act::DrawingSheetRemove => {
                     return self
-                        .standalone
-                        .as_ref()
+                        .active_drawing()
                         .is_some_and(|drawing| drawing.session().is_some() && drawing.doc().is_some_and(|doc| doc.sheets().len() > 1));
                 }
-                Act::DrawingReload => return self.standalone.is_some(),
+                Act::DrawingReload => return self.active_drawing().is_some(),
                 Act::New
                 | Act::Open
                 | Act::Exit
@@ -13165,6 +13546,7 @@ impl Viewer {
             | Act::Rib
             | Act::Loft => self.docs[self.active].model.is_some(),
             Act::NewDrawing => true,
+            Act::Print => self.has_printable(),
             Act::DrawingFromModel => self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
             Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload => false,
             Act::EdgeFinish => {
@@ -13271,20 +13653,20 @@ impl Viewer {
             Act::NewDrawing => self.new_drawing(false, ui.ctx()),
             Act::DrawingFromModel => self.new_drawing(true, ui.ctx()),
             Act::DrawingSheetAdd => {
-                if let Some(drawing) = &mut self.standalone {
+                if let Some(drawing) = self.active_drawing_mut() {
                     let _ = drawing.add_sheet_copy();
-                    self.drawn = None;
                 }
+                self.drawn = None;
             }
             Act::DrawingSheetRemove => {
-                if let Some(drawing) = &mut self.standalone {
+                if let Some(drawing) = self.active_drawing_mut() {
                     let _ = drawing.remove_selected_sheet();
                 }
                 self.drawn = None;
             }
             Act::DrawingReload => {
                 let sources = OpenModels::capture(&self.docs, self.active);
-                if let Some(drawing) = &mut self.standalone {
+                if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
                     drawing.refresh(ui.ctx(), &self.i18n, sources);
                 }
                 self.drawn = None;
@@ -13292,7 +13674,7 @@ impl Viewer {
             Act::Save => {
                 if self.drawing_active() {
                     if (!self.local_sketch_editing() || self.commit_local_sketch_edit())
-                        && let Some(drawing) = &mut self.standalone
+                        && let Some(drawing) = self.drawings.get_mut(self.active_drawing)
                     {
                         let _ = drawing.save();
                     }
@@ -13317,7 +13699,7 @@ impl Viewer {
             Act::Drawing => self.toggle_drawing(),
             Act::ExportPdf => {
                 let target = if self.drawing_active() {
-                    self.standalone.as_ref().map(|drawing| PdfExportTarget::Drawing(Self::drawing_document_key(drawing.path())))
+                    self.active_drawing().map(|drawing| PdfExportTarget::Drawing(Self::drawing_document_key(drawing.path())))
                 } else {
                     Some(PdfExportTarget::Model(self.docs[self.active].id))
                 };
@@ -13325,6 +13707,7 @@ impl Viewer {
                     self.pdf_export = Some(PdfExport { target, options: mcadr_model::drawing::PdfOverrides::default() });
                 }
             }
+            Act::Print => self.print_pdfs(),
             Act::ExportStep => self.export_step(),
             Act::Exit => ui.send_viewport_cmd(egui::ViewportCommand::Close),
             Act::NewProject => self.project_by_dialog(true),
@@ -13346,7 +13729,7 @@ impl Viewer {
                         }
                     }
                 } else if self.drawing_active() {
-                    if let Some(drawing) = &mut self.standalone {
+                    if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
                         let _ = drawing.undo();
                     }
                 } else {
@@ -13369,7 +13752,7 @@ impl Viewer {
                         }
                     }
                 } else if self.drawing_active() {
-                    if let Some(drawing) = &mut self.standalone {
+                    if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
                         let _ = drawing.redo();
                     }
                 } else {
@@ -13653,6 +14036,7 @@ impl Viewer {
             ui.separator();
             self.item(ui, Act::ExportStep, true);
             self.item(ui, Act::ExportPdf, true);
+            self.item(ui, Act::Print, true);
             ui.separator();
             self.item(ui, Act::Exit, true);
         });
@@ -13835,6 +14219,12 @@ fn orientation_name(orientation: mcadr_ops::DrawingOrientation) -> &'static str 
     }
 }
 
+/// Text colour that reads on a tab background `bg`: dark on light colours, light on dark.
+fn contrast_text_color(bg: [u8; 3]) -> egui::Color32 {
+    let brightness = 0.299 * f32::from(bg[0]) + 0.587 * f32::from(bg[1]) + 0.114 * f32::from(bg[2]);
+    if brightness > 150.0 { egui::Color32::from_rgb(20, 20, 20) } else { egui::Color32::from_rgb(245, 245, 245) }
+}
+
 fn scale_name(scale: f64) -> &'static str {
     mcadr_model::drawing::DRAWING_SCALES.iter().find(|&&(value, _)| value == scale).map_or("—", |&(_, label)| label)
 }
@@ -13956,7 +14346,7 @@ impl Viewer {
 
     fn restore_drawing_dock(&mut self) {
         use crate::dock::{Pane, close, is_open, open};
-        if self.standalone.is_some() || self.docs[self.active].drawing_open {
+        if !self.drawings.is_empty() || self.docs[self.active].drawing_open {
             if !is_open(&self.dock, Pane::Drawing) {
                 open(&mut self.dock, Pane::Drawing);
             }
@@ -13982,7 +14372,7 @@ impl Viewer {
     }
 
     fn drawing_local_fragment_controls(&mut self, ui: &mut egui::Ui) {
-        let Some(drawing) = self.standalone.as_ref() else { return };
+        let Some(drawing) = self.shown_drawing() else { return };
         let Some(doc) = drawing.doc() else { return };
         let ids: Vec<String> = doc.local_sketches().keys().cloned().collect();
         let selected = drawing.fragment_selected(doc);
@@ -14028,7 +14418,7 @@ impl Viewer {
             }
         });
         if let Some(id) = chosen
-            && let Some(drawing) = self.standalone.as_mut()
+            && let Some(drawing) = self.shown_drawing_mut()
         {
             drawing.select_fragment(Some(id.clone()));
             if placing {
@@ -14037,20 +14427,20 @@ impl Viewer {
         }
         if create {
             if let Err(error) = self.create_local_fragment()
-                && let Some(drawing) = self.standalone.as_mut()
+                && let Some(drawing) = self.shown_drawing_mut()
             {
                 drawing.report_error(error);
             }
         } else if edit {
             if let Some(id) = selected
                 && let Err(error) = self.begin_local_sketch_edit(id)
-                && let Some(drawing) = self.standalone.as_mut()
+                && let Some(drawing) = self.shown_drawing_mut()
             {
                 drawing.report_error(error);
             }
         } else if place
             && let Some(id) = selected
-            && let Some(drawing) = self.standalone.as_mut()
+            && let Some(drawing) = self.shown_drawing_mut()
         {
             let stop = drawing.fragment_placing();
             drawing.toggle_fragment_place(if stop { None } else { Some(id) });
@@ -14076,24 +14466,21 @@ impl Viewer {
             self.local_sketch_pane(ui);
             return;
         }
-        if self.standalone.is_some() {
+        let index = self.active_drawing;
+        if self.drawings.get(index).is_some() {
             self.drawing_local_fragment_controls(ui);
             if self.local_sketch_editing() {
                 self.local_sketch_pane(ui);
                 return;
             }
         }
-        if let Some(drawing) = &mut self.standalone {
+        if let Some(drawing) = self.drawings.get_mut(index) {
             let before = drawing.selection();
-            drawing.show(
-                ui,
-                &self.screen_colors,
-                &self.i18n,
-                |folder| Self::models_in(folder).pick_file(),
-                || OpenModels::capture(&self.docs, self.active),
-            );
+            let docs = &self.docs;
+            let active = self.active;
+            drawing.show(ui, &self.screen_colors, &self.i18n, |folder| Self::models_in(folder).pick_file(), || OpenModels::capture(docs, active));
             if before != drawing.selection() {
-                drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
+                drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &docs[active]));
                 self.drawn = None;
                 ui.ctx().request_repaint();
             }
@@ -14423,7 +14810,7 @@ impl eframe::App for Viewer {
 impl Viewer {
     /// One frame of the whole window; no render state: all but the 3D picture.
     fn window(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
-        if self.standalone.as_ref().is_some_and(|drawing| drawing.selection().is_some())
+        if self.shown_drawing().is_some_and(|drawing| drawing.selection().is_some())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.clear_drawing_selection();
@@ -14442,9 +14829,9 @@ impl Viewer {
         self.spots.clear();
         // eframe delivers Close as a new close request, which must pass once exit is confirmed.
         let ready_to_quit = self.quitting == Some(false)
-            || (self.quitting == Some(true) && (0..self.docs.len()).all(|i| !self.docs[i].busy && !self.dirty(i)) && !self.drawing_dirty());
+            || (self.quitting == Some(true) && (0..self.docs.len()).all(|i| !self.docs[i].busy && !self.dirty(i)) && !self.any_drawing_dirty());
         if ui.input(|i| i.viewport().close_requested()) {
-            let changed = (0..self.docs.len()).any(|i| self.dirty(i)) || self.drawing_dirty();
+            let changed = (0..self.docs.len()).any(|i| self.dirty(i)) || self.any_drawing_dirty();
             if !ready_to_quit && (changed || self.quitting_dialog || self.quitting.is_some()) {
                 ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if changed && self.quitting.is_none() {
@@ -14503,7 +14890,7 @@ impl Viewer {
         // The panes, docked where the engineer put them (D161).
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             // A temporary viewport leaves the user's dock and active tabs intact.
-            if self.standalone.as_ref().is_some_and(|drawing| drawing.picking_direction()) {
+            if self.shown_drawing().is_some_and(|drawing| drawing.picking_direction()) {
                 self.viewport(ui, frame.and_then(eframe::Frame::wgpu_render_state));
                 return;
             }
@@ -14515,7 +14902,7 @@ impl Viewer {
             self.dock = dock;
         });
         let drawing_open = crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing);
-        if self.standalone.is_some() {
+        if !self.drawings.is_empty() {
             if !drawing_open {
                 self.close_drawing();
             }
@@ -14536,7 +14923,7 @@ impl Viewer {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
 
@@ -14700,7 +15087,9 @@ mod tests {
             worked_in: None,
             recent: Vec::new(),
             last_opened: None,
-            standalone: None,
+            drawings: Vec::new(),
+            active_drawing: 0,
+            tab_order: Vec::from([TabRef::Model(0)]),
             drawing_focus: false,
             drawing_documents: BTreeSet::new(),
             pdf_export: None,
@@ -14726,6 +15115,9 @@ mod tests {
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
             screen_colors: BTreeMap::new(),
+            tab_colors: BTreeMap::new(),
+            tab_colors_dirty: false,
+            tab_colors_error: None,
             drawing_settings: None,
             shown: 0,
             maximized: false,
@@ -18560,12 +18952,12 @@ mod tests {
     fn standalone_drawing_stays_beside_models_without_replacing_them() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let (second, _other) = document("parametric.json");
-        v.docs.push(second);
+        v.push_model_tab(second);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
         v.open_path(&egui::Context::default(), path);
         assert_eq!(v.docs.len(), 2);
         assert_eq!(v.active, 0);
-        assert!(v.standalone.is_some());
+        assert!(v.shown_drawing().is_some());
         v.activate(1);
         assert!(crate::dock::is_open(&v.dock, crate::dock::Pane::Drawing));
         assert!(v.docs.iter().all(|d| !d.drawing_open));
@@ -18591,7 +18983,7 @@ mod tests {
         assert_eq!(v.docs[0].path.as_deref(), Some(model_path.as_path()));
         assert_eq!(std::fs::read(&model_path).unwrap(), model_bytes);
         {
-            let drawing = v.standalone.as_mut().unwrap();
+            let drawing = v.shown_drawing_mut().unwrap();
             assert_eq!(drawing.doc().unwrap().source(), None);
             assert!(!drawing.is_modified());
             assert_eq!(drawing.doc().unwrap().sheets().len(), 1);
@@ -18611,11 +19003,15 @@ mod tests {
         let from_model_path = dir.join("part.drawing.json");
         v.create_drawing(&ctx, from_model_path.clone(), Some(&model_path)).unwrap();
         assert!(v.drawing_active());
+        assert_eq!(v.drawings.len(), 2, "the new drawing opens beside the existing one");
+        assert_eq!(v.drawings[0].path(), empty_path.as_path());
+        assert_eq!(v.drawings[1].path(), from_model_path.as_path());
+        assert_eq!(v.active_drawing, 1);
         assert_eq!(v.docs[0].path.as_deref(), Some(model_path.as_path()));
         assert_eq!(std::fs::read(&model_path).unwrap(), model_bytes);
         assert!(from_model_path.exists());
         {
-            let drawing = v.standalone.as_ref().unwrap();
+            let drawing = v.shown_drawing().unwrap();
             assert_eq!(drawing.doc().unwrap().source(), Some(Path::new("part.json")));
             assert_eq!(drawing.doc().unwrap().sheets().len(), 1);
             assert!(!drawing.is_modified());
@@ -18655,21 +19051,21 @@ mod tests {
         h.get_by_label("symmetric_plate").click();
         h.run();
         assert!(!h.state().drawing_active());
-        assert!(h.state().standalone.is_some(), "switching to the model keeps the drawing");
+        assert!(h.state().shown_drawing().is_some(), "switching to the model keeps the drawing");
         assert_eq!(h.state().title_path(), Some(model_path.as_path()));
         h.get_by_label("standalone.drawing.json").click();
         h.run();
         assert!(h.state().drawing_active());
         assert_eq!(h.state().title_path(), Some(path.as_path()));
-        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        h.state_mut().shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
         h.run();
         h.get_by_label("• standalone.drawing.json");
-        h.state_mut().standalone.as_mut().unwrap().save().unwrap();
+        h.state_mut().shown_drawing_mut().unwrap().save().unwrap();
         h.run();
         let close = h.get_all_by_label("×").last().unwrap();
         close.click();
         h.run();
-        assert!(h.state().standalone.is_none());
+        assert!(h.state().shown_drawing().is_none());
         assert!(!h.state().drawing_active());
         assert!(!is_open(&h.state().dock, Pane::Drawing));
 
@@ -18681,36 +19077,36 @@ mod tests {
         };
         h.state_mut().open_path(&ctx, path.clone());
         assert!(h.state().drawing_active());
-        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        h.state_mut().shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
         assert!(h.state().available(Act::Undo.action()));
         run_action(h.state_mut(), Act::Undo);
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets().len(), 2);
         assert!(h.state().available(Act::Redo.action()));
         assert!(inbox.try_iter().next().is_none(), "drawing undo is not a model command");
         run_action(h.state_mut(), Act::Redo);
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 3);
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets().len(), 3);
         run_action(h.state_mut(), Act::Save);
-        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
+        assert!(!h.state().shown_drawing().unwrap().is_modified());
         assert!(inbox.try_iter().next().is_none(), "drawing save is not a model command");
 
         h.state_mut().activate(0);
         assert!(!h.state().drawing_active());
-        assert!(h.state().standalone.is_some(), "the drawing stays open beside the model");
+        assert!(h.state().shown_drawing().is_some(), "the drawing stays open beside the model");
         run_action(h.state_mut(), Act::Save);
         assert!(inbox.try_iter().any(|request| matches!(request, Request::Command("save", _))), "the model saves");
-        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
-        let before = h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().to_vec();
+        h.state_mut().shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        let before = h.state().shown_drawing().unwrap().doc().unwrap().sheets().to_vec();
         run_action(h.state_mut(), Act::Undo);
         assert!(inbox.try_iter().any(|request| matches!(request, Request::Command("undo", _))), "the model undoes");
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), before.as_slice(), "the drawing was not undone");
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets(), before.as_slice(), "the drawing was not undone");
 
         h.state_mut().drawing_focus = true;
         run_action(h.state_mut(), Act::Undo);
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 3);
-        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets().len(), 3);
+        assert!(!h.state().shown_drawing().unwrap().is_modified());
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("undo", _))));
         run_action(h.state_mut(), Act::Close);
-        assert!(h.state().standalone.is_none());
+        assert!(h.state().shown_drawing().is_none());
         assert!(!h.state().drawing_active());
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Close)));
         drop(h);
@@ -18730,26 +19126,26 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
 
         close(&mut v.dock, Pane::Drawing);
         assert!(!is_open(&v.dock, Pane::Drawing));
         assert!(!v.apply_drawing_close(DrawingClose::Cancel));
-        assert!(v.standalone.is_some(), "cancel keeps the drawing");
+        assert!(v.shown_drawing().is_some(), "cancel keeps the drawing");
         assert!(is_open(&v.dock, Pane::Drawing), "cancel reopens the drawing pane");
         assert_eq!(std::fs::read(&path).unwrap(), original, "cancel writes nothing");
 
         close(&mut v.dock, Pane::Drawing);
         assert!(v.apply_drawing_close(DrawingClose::Discard));
-        assert!(v.standalone.is_none());
+        assert!(v.shown_drawing().is_none());
         assert!(!is_open(&v.dock, Pane::Drawing));
         assert_eq!(std::fs::read(&path).unwrap(), original, "discard writes nothing");
 
         v.open_path(&ctx, path.clone());
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
         close(&mut v.dock, Pane::Drawing);
         assert!(v.apply_drawing_close(DrawingClose::Save));
-        assert!(v.standalone.is_none());
+        assert!(v.shown_drawing().is_none());
         let saved: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["sheets"].as_array().unwrap().len(), 2);
 
@@ -18758,10 +19154,10 @@ mod tests {
         close(&mut v.dock, Pane::Drawing);
         let mut h = egui_kittest::Harness::builder().with_size([800.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.step();
-        assert!(h.state().standalone.is_none(), "an unmodified drawing closes with its pane");
+        assert!(h.state().shown_drawing().is_none(), "an unmodified drawing closes with its pane");
         assert!(!is_open(&h.state().dock, Pane::Drawing));
         h.step();
-        assert!(h.state().standalone.is_none());
+        assert!(h.state().shown_drawing().is_none());
         assert!(!is_open(&h.state().dock, Pane::Drawing), "the closed pane stays closed");
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
@@ -18778,7 +19174,7 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
         assert!(v.unsaved_names().contains(&"standalone.drawing.json".to_string()));
 
         let mut h = egui_kittest::Harness::builder().with_size([800.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
@@ -18791,20 +19187,20 @@ mod tests {
         h.input_mut().viewports.get_mut(&root).unwrap().events.clear();
         h.state_mut().quit(Quit::SaveAll);
         assert_eq!(h.state().quitting, Some(true));
-        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
+        assert!(!h.state().shown_drawing().unwrap().is_modified());
         let saved: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["sheets"].as_array().unwrap().len(), 2);
         h.step();
         assert!(h.output().viewport_output[&root].commands.contains(&egui::ViewportCommand::Close));
 
-        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
-        assert!(h.state().standalone.as_ref().unwrap().is_modified());
+        h.state_mut().shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(h.state().shown_drawing().unwrap().is_modified());
         h.state_mut().quitting = None;
         h.state_mut().quitting_dialog = true;
         std::fs::remove_dir_all(&dir).unwrap();
         h.state_mut().quit(Quit::SaveAll);
         assert_eq!(h.state().quitting, None, "a save error cancels leaving");
-        assert!(h.state().standalone.as_ref().unwrap().is_modified());
+        assert!(h.state().shown_drawing().unwrap().is_modified());
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -18821,19 +19217,19 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
         v.quitting_dialog = true;
         v.quit(Quit::Discard);
         assert_eq!(v.quitting, Some(false));
         assert_eq!(std::fs::read(&path).unwrap(), original, "discard writes nothing");
-        assert!(v.standalone.as_ref().unwrap().is_modified());
+        assert!(v.shown_drawing().unwrap().is_modified());
         drop(v);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn replacing_a_changed_drawing_checks_close_choice_before_opening_or_creating() {
-        let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-replace-{}", std::process::id()));
+    fn opening_and_creating_drawings_add_tabs_and_keep_open_ones() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-tabs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
@@ -18846,55 +19242,420 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
 
-        assert!(v.open_drawing_with(&ctx, a_path.clone(), DrawingClose::Discard));
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.open_path(&ctx, a_path.clone());
+        assert!(v.drawing_active());
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(v.drawings[0].is_modified());
 
-        assert!(v.create_drawing_with(&ctx, a_path.clone(), None, DrawingClose::Save).is_err());
-        assert!(v.standalone.as_ref().unwrap().is_modified());
+        // Opening another drawing adds a tab and leaves the dirty one alone.
+        v.open_path(&ctx, b_path.clone());
+        assert_eq!(v.drawings.len(), 2);
+        assert_eq!(v.active_drawing, 1);
+        assert!(v.drawing_active());
+        assert_eq!(v.drawings[0].path(), a_path.as_path());
+        assert!(v.drawings[0].is_modified());
+        assert_eq!(v.drawings[1].path(), b_path.as_path());
+        assert!(!v.drawings[1].is_modified());
+        assert_eq!(v.tab_order, [TabRef::Model(0), TabRef::Drawing(0), TabRef::Drawing(1)]);
         assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
-        assert!(!v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Cancel));
-        assert_eq!(v.standalone.as_ref().unwrap().path(), a_path.as_path());
-        assert!(v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+
+        // Opening a file already open focuses its tab instead of opening another.
+        v.open_path(&ctx, a_path.clone());
+        assert_eq!(v.drawings.len(), 2);
+        assert!(v.drawing_active());
+        assert_eq!(v.active_drawing, 0);
+        assert_eq!(v.title_path(), Some(a_path.as_path()));
+        assert!(v.drawings[0].is_modified());
+
+        // Creating at the path of a dirty open drawing is refused and changes nothing.
+        assert!(v.create_drawing_with(&ctx, a_path.clone(), None).is_err());
+        assert_eq!(v.drawings.len(), 2);
+        assert_eq!(v.drawings[0].path(), a_path.as_path());
+        assert!(v.drawings[0].is_modified());
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
+
+        // Creating at a new path adds a third tab.
+        let c_path = dir.join("c.drawing.json");
+        assert_eq!(v.create_drawing_with(&ctx, c_path.clone(), None).unwrap(), 2);
+        assert_eq!(v.drawings.len(), 3);
+        assert_eq!(v.active_drawing, 2);
+        assert!(v.drawing_active());
+        assert!(c_path.exists());
         assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
         assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
 
-        let temp = a_path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::create_dir_all(&temp).unwrap();
-        assert!(!v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Save));
-        assert_eq!(v.standalone.as_ref().unwrap().path(), a_path.as_path());
-        assert!(v.standalone.as_ref().unwrap().is_modified());
+        // Creating at the path of an open clean drawing replaces that tab only.
+        assert_eq!(v.create_drawing_with(&ctx, b_path.clone(), None).unwrap(), 1);
+        assert_eq!(v.drawings.len(), 3);
+        assert_eq!(v.active_drawing, 1);
+        assert_eq!(v.title_path(), Some(b_path.as_path()));
+        assert!(v.drawings[0].is_modified());
+        assert_eq!(v.drawings[2].path(), c_path.as_path());
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
+        let saved_b: Json = serde_json::from_slice(&std::fs::read(&b_path).unwrap()).unwrap();
+        assert_eq!(saved_b["sheets"].as_array().unwrap().len(), 1);
+        assert_eq!(v.tab_order, [TabRef::Model(0), TabRef::Drawing(0), TabRef::Drawing(1), TabRef::Drawing(2)]);
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_drawing_tabs_switch_in_order_and_keep_independent_state() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-two-drawings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        let model_path = reference_model("symmetric_plate.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path.clone());
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, a_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.open_path(&ctx, b_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.drawings.len(), 2);
+        assert_eq!(v.tab_order, [TabRef::Model(0), TabRef::Drawing(0), TabRef::Drawing(1)]);
+        assert!(v.drawing_active());
+        assert_eq!(v.active_drawing, 1);
+        assert_eq!(v.title_path(), Some(b_path.as_path()));
+
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 60.0]).build_ui_state(|ui, v: &mut Viewer| v.tab_bar(ui), v);
+        h.run();
+        h.get_by_label("a.drawing.json").click();
+        h.run();
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().active_drawing, 0);
+        assert_eq!(h.state().title_path(), Some(a_path.as_path()));
+        h.get_by_label("symmetric_plate").click();
+        h.run();
+        assert!(!h.state().drawing_active());
+        assert_eq!(h.state().active, 0);
+        assert_eq!(h.state().title_path(), Some(model_path.as_path()));
+        assert!(h.state().shown_drawing().is_some(), "the selected drawing stays beside the model");
+        h.get_by_label("b.drawing.json").click();
+        h.run();
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().active_drawing, 1);
+
+        // Ctrl+Tab / Ctrl+Shift+Tab follow the strip order: model, a, b.
+        h.state_mut().cycle_tab(1);
+        assert!(!h.state().drawing_active());
+        assert_eq!(h.state().active, 0);
+        h.state_mut().cycle_tab(1);
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().active_drawing, 0);
+        h.state_mut().cycle_tab(1);
+        assert_eq!(h.state().active_drawing, 1);
+        h.state_mut().cycle_tab(-1);
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().active_drawing, 0);
+        h.state_mut().cycle_tab(-1);
+        assert!(!h.state().drawing_active());
+        assert_eq!(h.state().active, 0);
+        let mut v = h.into_state();
+
+        let run_action = |v: &mut Viewer, act: Act| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, act));
+            output.textures_delta.clear();
+        };
+
+        // Independent edits, undo/redo and save on each drawing tab.
+        v.activate_drawing(0);
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(v.drawings[0].is_modified());
+        assert!(!v.drawings[1].is_modified());
+        assert!(v.drawing_dirty_at(0) && !v.drawing_dirty_at(1));
+        run_action(&mut v, Act::Save);
+        assert!(!v.drawings[0].is_modified());
+        assert_eq!(v.drawings[0].doc().unwrap().sheets().len(), 2);
+        assert_eq!(v.drawings[1].doc().unwrap().sheets().len(), 1);
+
+        v.activate_drawing(1);
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(v.drawings[1].is_modified());
+        assert!(!v.drawings[0].is_modified());
+        run_action(&mut v, Act::Undo);
+        assert_eq!(v.drawings[1].doc().unwrap().sheets().len(), 1);
+        assert_eq!(v.drawings[0].doc().unwrap().sheets().len(), 2, "undo touched only the active drawing");
+        run_action(&mut v, Act::Redo);
+        assert_eq!(v.drawings[1].doc().unwrap().sheets().len(), 2);
+        run_action(&mut v, Act::Save);
+        assert!(!v.drawings[1].is_modified());
+        let saved_a: Json = serde_json::from_slice(&std::fs::read(&a_path).unwrap()).unwrap();
+        let saved_b: Json = serde_json::from_slice(&std::fs::read(&b_path).unwrap()).unwrap();
+        assert_eq!(saved_a["sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(saved_b["sheets"].as_array().unwrap().len(), 2);
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tab_bar_paints_configured_colors_and_keeps_switching_and_closing() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-tab-colors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("colored.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let model_path = reference_model("symmetric_plate.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path);
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.tab_colors.insert("part".into(), [230, 200, 60]);
+        v.tab_colors.insert("drawing".into(), [20, 40, 90]);
+        assert_eq!(v.tab_color(TabRef::Model(0)), Some([230, 200, 60]));
+        assert_eq!(v.tab_color(TabRef::Drawing(0)), Some([20, 40, 90]));
+        let mut h = egui_kittest::Harness::builder().with_size([700.0, 60.0]).build_ui_state(|ui, v: &mut Viewer| v.tab_bar(ui), v);
+        h.run();
+        assert_eq!(h.state().tab_color(TabRef::Model(0)), Some([230, 200, 60]));
+        assert_eq!(h.state().tab_color(TabRef::Drawing(0)), Some([20, 40, 90]));
+        assert!(h.state().drawing_active());
+        h.get_by_label("symmetric_plate").click();
+        h.run();
+        assert!(!h.state().drawing_active());
+        h.get_by_label("colored.drawing.json").click();
+        h.run();
+        assert!(h.state().drawing_active());
+        h.get_all_by_label("×").last().unwrap().click();
+        h.run();
+        assert!(h.state().drawings.is_empty(), "the × button closes the colored tab");
+        assert!(!h.state().drawing_active());
+        h.state_mut().open_path(&ctx, path);
+        h.run();
+        assert!(h.state().drawing_active());
+        h.get_by_label("colored.drawing.json").click_button(egui::PointerButton::Middle);
+        h.run();
+        assert!(h.state().drawings.is_empty(), "the middle click closes the colored tab");
+        assert!(!h.state().drawing_active());
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_a_drawing_tab_keeps_the_other_and_chooses_neighbour() {
+        use crate::dock::{Pane, is_open};
+        let dir = std::env::temp_dir().join(format!("mcadr-view-close-drawing-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        let model_path = reference_model("symmetric_plate.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path.clone());
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, a_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.open_path(&ctx, b_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.active_drawing, 1);
+        assert!(v.drawing_active());
+
+        let run_action = |v: &mut Viewer, act: Act| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, act));
+            output.textures_delta.clear();
+        };
+        run_action(&mut v, Act::Close);
+        assert_eq!(v.drawings.len(), 1);
+        assert_eq!(v.drawings[0].path(), a_path.as_path());
+        assert_eq!(v.active_drawing, 0);
+        assert!(v.drawing_active());
+        assert_eq!(v.title_path(), Some(a_path.as_path()));
+        assert_eq!(v.tab_order, [TabRef::Model(0), TabRef::Drawing(0)]);
+        assert!(is_open(&v.dock, Pane::Drawing));
+
+        run_action(&mut v, Act::Close);
+        assert!(v.drawings.is_empty());
+        assert!(!v.drawing_active());
+        assert_eq!(v.active, 0);
+        assert_eq!(v.title_path(), Some(model_path.as_path()));
+        assert_eq!(v.tab_order, [TabRef::Model(0)]);
+        assert!(!is_open(&v.dock, Pane::Drawing));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_a_dirty_drawing_asks_and_changes_only_that_tab() {
+        use crate::dock::{Pane, is_open};
+        let dir = std::env::temp_dir().join(format!("mcadr-view-close-dirty-drawing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        let a_original = std::fs::read(&a_path).unwrap();
+        let b_original = std::fs::read(&b_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, a_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.open_path(&ctx, b_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(v.drawing_dirty_at(0) && v.drawing_dirty_at(1));
+        assert_eq!(v.active_drawing, 1);
+
+        assert!(!v.apply_drawing_close(DrawingClose::Cancel));
+        assert_eq!(v.drawings.len(), 2);
+        assert!(v.drawing_dirty_at(0) && v.drawing_dirty_at(1));
+        assert_eq!(v.active_drawing, 1);
+        assert!(v.drawing_active());
         assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
         assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
-        std::fs::remove_dir_all(&temp).unwrap();
 
-        assert!(v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Save));
-        assert_eq!(v.standalone.as_ref().unwrap().path(), b_path.as_path());
-        assert!(!v.standalone.as_ref().unwrap().is_modified());
+        assert!(v.apply_drawing_close(DrawingClose::Discard));
+        assert_eq!(v.drawings.len(), 1);
+        assert_eq!(v.drawings[0].path(), a_path.as_path());
+        assert!(v.drawings[0].is_modified(), "the other dirty drawing stays so");
+        assert_eq!(v.active_drawing, 0);
+        assert!(v.drawing_active());
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+
+        assert!(v.apply_drawing_close(DrawingClose::Save));
+        assert!(v.drawings.is_empty());
+        assert!(!v.drawing_active());
+        assert!(!is_open(&v.dock, Pane::Drawing));
         let saved_a: Json = serde_json::from_slice(&std::fs::read(&a_path).unwrap()).unwrap();
         assert_eq!(saved_a["sheets"].as_array().unwrap().len(), 2);
-        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original, "discarded drawing was not written");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
-        let c_path = dir.join("c.drawing.json");
-        assert!(!v.create_drawing_with(&ctx, c_path.clone(), None, DrawingClose::Cancel).unwrap());
-        assert!(!c_path.exists());
-        assert_eq!(v.standalone.as_ref().unwrap().path(), b_path.as_path());
-        assert!(v.standalone.as_ref().unwrap().is_modified());
-        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+    #[test]
+    fn closing_a_model_tab_keeps_drawing_tabs_and_tab_order() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-close-model-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let (second, _other) = document("parametric.json");
+        v.push_model_tab(second);
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, a_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.open_path(&ctx, b_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.tab_order, [TabRef::Model(0), TabRef::Model(1), TabRef::Drawing(0), TabRef::Drawing(1)]);
+        assert_eq!(v.active_drawing, 1);
 
-        assert!(v.create_drawing_with(&ctx, c_path.clone(), None, DrawingClose::Discard).unwrap());
-        assert!(c_path.exists());
-        assert_eq!(v.standalone.as_ref().unwrap().path(), c_path.as_path());
-        assert_eq!(std::fs::read(&b_path).unwrap(), b_original, "discard does not write the replaced drawing");
+        v.close_tab(1);
+        assert_eq!(v.docs.len(), 1);
+        assert_eq!(v.drawings.len(), 2);
+        assert!(v.drawing_active());
+        assert_eq!(v.active_drawing, 1);
+        assert_eq!(v.shown_drawing().unwrap().path(), b_path.as_path());
+        assert_eq!(v.tab_order, [TabRef::Model(0), TabRef::Drawing(0), TabRef::Drawing(1)]);
 
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
-        let d_path = dir.join("d.drawing.json");
-        assert!(v.create_drawing_with(&ctx, d_path.clone(), None, DrawingClose::Save).unwrap());
-        assert_eq!(v.standalone.as_ref().unwrap().path(), d_path.as_path());
-        let saved_c: Json = serde_json::from_slice(&std::fs::read(&c_path).unwrap()).unwrap();
-        assert_eq!(saved_c["sheets"].as_array().unwrap().len(), 2);
-        assert!(d_path.exists());
+        // Closing the only model tab empties it and keeps the drawing focus and tabs.
+        v.close_tab(0);
+        assert_eq!(v.docs.len(), 1);
+        assert!(v.docs[0].path.is_none());
+        assert!(inbox.try_iter().any(|request| matches!(request, Request::Close)));
+        assert_eq!(v.drawings.len(), 2);
+        assert!(v.drawing_active());
+        assert_eq!(v.active_drawing, 1);
+        assert_eq!(v.tab_order, [TabRef::Model(0), TabRef::Drawing(0), TabRef::Drawing(1)]);
         drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_all_and_window_close_account_for_every_drawing_tab() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-save-all-drawings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, a_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.open_path(&ctx, b_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.drawings[0].add_sheet("ESKD", "A3").unwrap();
+        v.drawings[1].add_sheet("ESKD", "A3").unwrap();
+        let names = v.unsaved_names();
+        assert!(names.contains(&"a.drawing.json".to_string()), "{names:?}");
+        assert!(names.contains(&"b.drawing.json".to_string()), "{names:?}");
+
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        let root = egui::ViewportId::ROOT;
+        h.input_mut().viewports.get_mut(&root).unwrap().events.push(egui::ViewportEvent::Close);
+        h.step();
+        assert!(h.state().quitting_dialog);
+        assert!(h.output().viewport_output[&root].commands.contains(&egui::ViewportCommand::CancelClose));
+        h.input_mut().viewports.get_mut(&root).unwrap().events.clear();
+
+        h.state_mut().quit(Quit::SaveAll);
+        assert_eq!(h.state().quitting, Some(true));
+        assert!(h.state().drawings.iter().all(|drawing| !drawing.is_modified()));
+        for path in [&a_path, &b_path] {
+            let saved: Json = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(saved["sheets"].as_array().unwrap().len(), 2, "{}", path.display());
+        }
+        h.step();
+        assert!(h.output().viewport_output[&root].commands.contains(&egui::ViewportCommand::Close));
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_the_drawing_pane_with_other_drawings_keeps_them_open() {
+        use crate::dock::{Pane, close, is_open};
+        let dir = std::env::temp_dir().join(format!("mcadr-view-close-drawing-pane-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, a_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.open_path(&ctx, b_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.active_drawing, 1);
+
+        close(&mut v.dock, Pane::Drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert_eq!(h.state().drawings.len(), 1, "the pane's close removes the drawing it showed");
+        assert_eq!(h.state().shown_drawing().unwrap().path(), a_path.as_path());
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().active_drawing, 0);
+        assert!(is_open(&h.state().dock, Pane::Drawing), "another drawing keeps the pane open");
+
+        close(&mut h.state_mut().dock, Pane::Drawing);
+        h.run();
+        assert!(h.state().drawings.is_empty());
+        assert!(!h.state().drawing_active());
+        assert!(!is_open(&h.state().dock, Pane::Drawing));
+        h.run();
+        assert!(h.state().drawings.is_empty());
+        assert!(!is_open(&h.state().dock, Pane::Drawing));
+        drop(h);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -18922,11 +19683,11 @@ mod tests {
         assert!(!chosen.exists());
         let normalized = sub.join("plan.mdw");
         assert!(normalized.exists());
-        assert_eq!(v.standalone.as_ref().unwrap().path(), normalized.as_path());
+        assert_eq!(v.shown_drawing().unwrap().path(), normalized.as_path());
         let (mut reopened, _second) = viewer("symmetric_plate.json");
         reopened.open_path(&ctx, normalized.clone());
-        assert!(reopened.standalone.is_some() && reopened.drawing_active());
-        assert_eq!(reopened.standalone.as_ref().unwrap().path(), normalized.as_path());
+        assert!(reopened.shown_drawing().is_some() && reopened.drawing_active());
+        assert_eq!(reopened.shown_drawing().unwrap().path(), normalized.as_path());
         drop(v);
         drop(reopened);
         let _ = std::fs::remove_dir_all(dir);
@@ -18945,12 +19706,12 @@ mod tests {
         let (mut v, inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
-        v.standalone.as_mut().unwrap().wait_preview();
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
 
         close(&mut v.dock, Pane::Drawing);
         assert!(!v.toggle_drawing_with(DrawingClose::Cancel));
-        assert!(v.standalone.is_some());
+        assert!(v.shown_drawing().is_some());
         assert!(is_open(&v.dock, Pane::Drawing));
         assert_eq!(std::fs::read(&path).unwrap(), original);
 
@@ -18958,7 +19719,7 @@ mod tests {
         std::fs::create_dir_all(&temp).unwrap();
         close(&mut v.dock, Pane::Drawing);
         assert!(!v.toggle_drawing_with(DrawingClose::Save));
-        assert!(v.standalone.is_some());
+        assert!(v.shown_drawing().is_some());
         assert!(is_open(&v.dock, Pane::Drawing));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_dir_all(&temp).unwrap();
@@ -18971,15 +19732,15 @@ mod tests {
         v.pdf_export = None;
         let pdf = dir.join("standalone.pdf");
         let options = mcadr_model::drawing::PdfOverrides { monochrome: Some(true), thin_lines: None };
-        let error = v.export_drawing_pdf(&pdf, options).unwrap_err();
+        let error = v.export_drawing_pdf(0, &pdf, options).unwrap_err();
         assert!(error.contains("Save the drawing"), "{error}");
         assert!(!pdf.exists(), "a stale PDF was written for unsaved edits");
-        assert!(v.standalone.as_ref().unwrap().error_text().is_some());
+        assert!(v.shown_drawing().unwrap().error_text().is_some());
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
 
-        v.standalone.as_mut().unwrap().save().unwrap();
-        assert!(!v.standalone.as_ref().unwrap().is_modified());
-        assert_eq!(v.export_drawing_pdf(&pdf, options).unwrap(), 2);
+        v.shown_drawing_mut().unwrap().save().unwrap();
+        assert!(!v.shown_drawing().unwrap().is_modified());
+        assert_eq!(v.export_drawing_pdf(0, &pdf, options).unwrap(), 2);
         let bytes = std::fs::read(&pdf).unwrap();
         assert!(bytes.starts_with(b"%PDF-"), "PDF signature expected");
         assert_ne!(std::fs::read(&path).unwrap(), original, "save wrote the edited drawing");
@@ -18992,6 +19753,154 @@ mod tests {
         assert!(v.pdf_export.is_some());
         drop(v);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn press_ctrl_p(v: &mut Viewer) {
+        let mut h = egui_kittest::Harness::builder().with_size([200.0, 80.0]).build_ui(|ui| v.shortcuts(ui));
+        h.event(egui::Event::Key { key: egui::Key::P, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.run();
+    }
+
+    #[test]
+    fn print_is_available_only_with_a_drawing_tab() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-print-available-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let (mut v, _inbox) = viewer("drawing-flange.json");
+        assert!(!v.available(Act::Print.action()), "a model with drawing sheets is not batch-printed");
+        v.open_path(&egui::Context::default(), path);
+        assert!(v.available(Act::Print.action()));
+        v.activate(0);
+        assert!(!v.drawing_active());
+        assert!(v.available(Act::Print.action()), "batch print works from the model tab too");
+        assert!(v.apply_drawing_close(DrawingClose::Discard));
+        assert!(!v.available(Act::Print.action()));
+        v.print_pdfs();
+        assert!(v.pdf_export.is_none());
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_p_prints_standalone_pdf_book_without_dialog() {
+        let root = project_root("print-standalone");
+        let drawings = root.join("drawings");
+        std::fs::create_dir_all(&drawings).unwrap();
+        let path = drawings.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        assert!(v.drawing_active());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().save().unwrap();
+        std::fs::create_dir_all(root.join("pdf")).unwrap();
+        let pdf = root.join("pdf/standalone.pdf");
+        std::fs::write(&pdf, b"stale").unwrap();
+        assert!(v.available(Act::Print.action()));
+
+        press_ctrl_p(&mut v);
+        assert!(v.pdf_export.is_none(), "Ctrl+P prints without the export dialog");
+        assert!(v.shown_drawing().unwrap().error_text().is_none());
+        let bytes = std::fs::read(&pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&bytes).contains("/Count 2"), "both sheets are in the PDF book");
+        drop(v);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ctrl_p_prints_each_drawing_tab_into_its_own_pdf_book() {
+        let root = project_root("print-all");
+        let models = root.join("models");
+        let drawings = root.join("drawings");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
+        let model = models.join("flange-a.json");
+        std::fs::copy(fixtures.join("models/drawing-flange.json"), &model).unwrap();
+        let first = drawings.join("first.drawing.json");
+        let second = drawings.join("second.drawing.json");
+        std::fs::copy(fixtures.join("drawings/standalone.drawing.json"), &first).unwrap();
+        std::fs::copy(fixtures.join("drawings/standalone.drawing.json"), &second).unwrap();
+
+        let (mut v, inbox) = viewer("drawing-flange.json");
+        v.docs[0].path = Some(model);
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, first.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().save().unwrap();
+        v.open_path(&ctx, second.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.drawings.len(), 2);
+        assert!(v.drawing_active());
+        assert!(v.available(Act::Print.action()));
+
+        let pdf_dir = root.join("pdf");
+        std::fs::create_dir_all(&pdf_dir).unwrap();
+        let first_pdf = pdf_dir.join("first.pdf");
+        let second_pdf = pdf_dir.join("second.pdf");
+        std::fs::write(&first_pdf, b"stale first").unwrap();
+        std::fs::write(&second_pdf, b"stale second").unwrap();
+
+        press_ctrl_p(&mut v);
+        assert!(v.pdf_export.is_none());
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))), "model tabs are not printed");
+        assert!(!pdf_dir.join("flange-a.pdf").exists(), "a model with drawing sheets gets no batch PDF");
+        for index in 0..2 {
+            assert!(v.drawings[index].error_text().is_none(), "{:?}", v.drawings[index].error_text());
+        }
+        let first_bytes = std::fs::read(&first_pdf).unwrap();
+        assert!(first_bytes.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&first_bytes).contains("/Count 2"), "the first book has its two sheets");
+        let second_bytes = std::fs::read(&second_pdf).unwrap();
+        assert!(second_bytes.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&second_bytes).contains("/Count 1"), "the second book has its one sheet");
+        drop(v);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn print_refuses_unsaved_drawing_and_still_prints_the_clean_one() {
+        let root = project_root("print-dirty");
+        let drawings = root.join("drawings");
+        std::fs::create_dir_all(&drawings).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let dirty = drawings.join("dirty.drawing.json");
+        let clean = drawings.join("clean.drawing.json");
+        std::fs::copy(&fixture, &dirty).unwrap();
+        std::fs::copy(&fixture, &clean).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, dirty.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        std::fs::create_dir_all(root.join("pdf")).unwrap();
+        let dirty_pdf = root.join("pdf/dirty.pdf");
+        let clean_pdf = root.join("pdf/clean.pdf");
+        std::fs::write(&dirty_pdf, b"old pdf").unwrap();
+        std::fs::write(&clean_pdf, b"stale").unwrap();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(v.drawing_dirty());
+        v.open_path(&ctx, clean.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.drawings.len(), 2);
+        assert!(v.available(Act::Print.action()));
+
+        press_ctrl_p(&mut v);
+        assert!(v.pdf_export.is_none());
+        assert_eq!(std::fs::read(&dirty_pdf).unwrap(), b"old pdf", "unsaved edits do not overwrite the PDF");
+        assert!(v.drawings[0].error_text().is_some());
+        assert!(v.drawings[1].error_text().is_none(), "{:?}", v.drawings[1].error_text());
+        let clean_bytes = std::fs::read(&clean_pdf).unwrap();
+        assert!(clean_bytes.starts_with(b"%PDF-"), "a dirty drawing does not stop the clean one");
+        drop(v);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -19020,21 +19929,21 @@ mod tests {
 
         let pdf = dir.join("out.pdf");
         let options = mcadr_model::drawing::PdfOverrides::default();
-        let error = v.export_drawing_pdf(&pdf, options).unwrap_err();
+        let error = v.export_drawing_pdf(0, &pdf, options).unwrap_err();
         assert!(error.contains("source model"), "{error}");
         assert!(!pdf.exists(), "a stale PDF was written from the modified source model");
-        assert!(v.standalone.as_ref().unwrap().error_text().is_some());
-        assert!(!v.standalone.as_ref().unwrap().is_modified());
+        assert!(v.shown_drawing().unwrap().error_text().is_some());
+        assert!(!v.shown_drawing().unwrap().is_modified());
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
 
         v.docs[0].model.as_mut().unwrap().inspect["modified"] = json!(false);
         assert!(!v.dirty(0));
         let (other_doc, _other_inbox) = document("parametric.json");
-        v.docs.push(other_doc);
+        v.push_model_tab(other_doc);
         v.docs[1].path = Some(other);
         v.docs[1].model.as_mut().unwrap().inspect["modified"] = json!(true);
         assert!(v.dirty(1));
-        assert_eq!(v.export_drawing_pdf(&pdf, options).unwrap(), 1);
+        assert_eq!(v.export_drawing_pdf(0, &pdf, options).unwrap(), 1);
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
         assert_eq!(std::fs::read(&drawing).unwrap(), std::fs::read(drawing_fixture).unwrap());
         assert_eq!(std::fs::read(&model).unwrap(), std::fs::read(model_fixture).unwrap());
@@ -19048,7 +19957,7 @@ mod tests {
         let (mut v, first_inbox) = viewer("symmetric_plate.json");
         let (second, second_inbox) = document("parametric.json");
         let first_id = v.docs[0].id;
-        v.docs.push(second);
+        v.push_model_tab(second);
         let ctx = egui::Context::default();
         v.activate(0);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
@@ -19075,7 +19984,7 @@ mod tests {
         std::fs::copy(&fixture, &b_path).unwrap();
         v.activate(0);
         v.open_path(&ctx, a_path.clone());
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
         output.textures_delta.clear();
         let state = v.pdf_export.take().unwrap();
@@ -19093,12 +20002,27 @@ mod tests {
         output.textures_delta.clear();
         let state = v.pdf_export.take().unwrap();
         assert_eq!(state.target, PdfExportTarget::Drawing(drawing_document_key(&a_path)));
-        assert!(v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Discard));
-        let redirected = dir.join("redirected.pdf");
-        v.export_pdf_to(state, redirected.clone());
-        assert!(!redirected.exists(), "the dialog exported to another drawing");
+        v.open_path(&ctx, b_path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.drawings.len(), 2);
+        assert_eq!(v.active_drawing, 1);
+        let a_again = dir.join("a-again.pdf");
+        v.export_pdf_to(state, a_again.clone());
+        assert!(std::fs::read(&a_again).unwrap().starts_with(b"%PDF-"), "the dialog exports the drawing it was opened for");
+        assert!(!dir.join("b.pdf").exists());
         assert!(!first_inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
         assert!(!second_inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+
+        v.activate_drawing(0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
+        output.textures_delta.clear();
+        let state = v.pdf_export.take().unwrap();
+        assert_eq!(state.target, PdfExportTarget::Drawing(drawing_document_key(&a_path)));
+        assert!(v.apply_drawing_close(DrawingClose::Discard));
+        assert_eq!(v.drawings.len(), 1);
+        let gone = dir.join("gone.pdf");
+        v.export_pdf_to(state, gone.clone());
+        assert!(!gone.exists(), "a closed target does not redirect to another drawing");
         drop(v);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -19115,7 +20039,7 @@ mod tests {
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
         assert!(v.drawing_active());
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         h.run();
         assert!(h.query_by_label("Scale").is_some());
@@ -19128,26 +20052,26 @@ mod tests {
         h.run();
         h.get_by_label("1:1").click();
         h.run();
-        assert_eq!(h.state().standalone.as_ref().unwrap().view_scale(), Some(1.0));
+        assert_eq!(h.state().shown_drawing().unwrap().view_scale(), Some(1.0));
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))));
 
         h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
         h.run();
         h.get_by_label("A3").click();
         h.run();
-        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        let sheet = &h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0];
         assert_eq!(sheet["format"], json!("A3"));
         assert_eq!(sheet["orientation"], json!("portrait"), "format keeps the current orientation");
 
         h.get_by_label("Landscape").click();
         h.run();
-        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        let sheet = &h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0];
         assert_eq!(sheet["format"], json!("A3"), "orientation keeps the format");
         assert_eq!(sheet["orientation"], json!("landscape"));
 
         h.key_press(egui::Key::V);
         h.run();
-        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        let sheet = &h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0];
         assert_eq!(sheet["orientation"], json!("portrait"));
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))));
         drop(h);
@@ -19161,15 +20085,15 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path);
-        v.standalone.as_mut().unwrap().wait_preview();
-        v.standalone.as_mut().unwrap().select_view(0, DimensionView::Front);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().select_view(0, DimensionView::Front);
         let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         h.run();
         h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
         h.run();
         h.get_by_label("1:1").click();
         h.run();
-        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        let sheet = &h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0];
         let views = sheet["metadata"]["drawing.views"].as_array().unwrap();
         assert_eq!(views[0]["scale"], json!(1.0));
         assert_eq!(views[1]["scale"], json!(1.0), "a child view follows its parent");
@@ -19193,8 +20117,8 @@ mod tests {
         assert!(v.drawing_active());
         v.activate(0);
         assert!(!v.drawing_active());
-        assert!(v.standalone.is_some());
-        let drawing_before = v.standalone.as_ref().unwrap().doc().unwrap().sheets().to_vec();
+        assert!(v.shown_drawing().is_some());
+        let drawing_before = v.shown_drawing().unwrap().doc().unwrap().sheets().to_vec();
         let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         h.run();
         assert!(h.query_by_label("Scale").is_some());
@@ -19211,7 +20135,7 @@ mod tests {
             sent.iter().any(|request| matches!(request, Request::Command("update_sheet_format", params) if params["sheet"] == page_name && params["orientation"] == "landscape")),
             "{sent:?}"
         );
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
         h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
         h.run();
         h.get_by_label("A3").click();
@@ -19221,7 +20145,7 @@ mod tests {
             sent.iter().any(|request| matches!(request, Request::Command("update_sheet_format", params) if params["sheet"] == page_name && params["format"] == "A3")),
             "{sent:?}"
         );
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
         drop(h);
     }
 
@@ -19237,7 +20161,7 @@ mod tests {
         make_pristine(&mut v);
         let ctx = egui::Context::default();
         v.open_path(&ctx, model_path.clone());
-        assert!(v.standalone.is_none());
+        assert!(v.shown_drawing().is_none());
         assert!(!v.drawing_active());
         assert_eq!(v.title_path(), Some(model_path.as_path()));
         assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Drawing));
@@ -19256,7 +20180,7 @@ mod tests {
         v.set_drawing_open(true);
         v.restore_drawing_dock();
         v.remember_drawing();
-        v.docs.push(second);
+        v.push_model_tab(second);
         v.docs[1].path = Some(reference_model("parametric.json"));
 
         v.activate(1);
@@ -21896,7 +22820,7 @@ mod tests {
     #[test]
     fn the_tabs_go_round() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         v.active = 0;
         v.cycle_tab(1);
         assert_eq!(v.active, 1);
@@ -21909,7 +22833,7 @@ mod tests {
     #[test]
     fn the_tabs_go_round_through_the_drawing_tab() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         v.active = 0;
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
         v.open_path(&egui::Context::default(), path);
@@ -21997,6 +22921,29 @@ mod tests {
         assert!(h.state().settings_editor.is_none(), "the action again closes it");
     }
 
+    #[test]
+    fn tab_colors_load_from_settings_and_pick_by_tab_kind() {
+        let path = std::env::temp_dir().join(format!("datum-viewer-tab-colors-{}.json", std::process::id()));
+        std::fs::write(&path, r##"{"theme":"dark","ui_tab_colors":{"part":"#112233","drawing":"#445566","assembly":"#778899"}}"##).unwrap();
+        let loaded = crate::settings::load(Some(&path));
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let mut v = Viewer::with_settings(None, None, egui::Context::default(), Some(path.clone()), loaded);
+        assert_eq!(
+            v.tab_colors,
+            BTreeMap::from([("part".into(), [0x11, 0x22, 0x33]), ("drawing".into(), [0x44, 0x55, 0x66]), ("assembly".into(), [0x77, 0x88, 0x99])])
+        );
+        assert_eq!(Viewer::tab_color_key(TabRef::Model(0)), "part");
+        assert_eq!(Viewer::tab_color_key(TabRef::Drawing(0)), "drawing");
+        assert_eq!(v.tab_color(TabRef::Model(0)), Some([0x11, 0x22, 0x33]));
+        assert_eq!(v.tab_color(TabRef::Drawing(0)), Some([0x44, 0x55, 0x66]));
+        v.tab_colors.remove("drawing");
+        assert_eq!(v.tab_color(TabRef::Drawing(0)), None, "no color follows the theme");
+        assert!(contrast_text_color([255, 255, 255]).r() < 100, "dark text on light");
+        assert!(contrast_text_color([0, 0, 0]).r() > 200, "light text on dark");
+        drop(v);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// The settings window edits at once (D376): a key typed in its cell applies and is written
     /// into the file, a bad one changes nothing and is said, and the zoom applies too.
     #[test]
@@ -22047,6 +22994,87 @@ mod tests {
         let read = crate::settings::load(Some(&path));
         assert_eq!(read.table_zoom, 2.5, "written");
         assert_eq!(read.keys.get(Act::Save), Some(&ctrl_shift_z), "the keys section kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_interface_shows_tab_colors_and_controls() {
+        use crate::table::SettingsSection;
+        let dir = std::env::temp_dir().join(format!("datum-settings-tab-colors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r##"{"theme":"dark","drawing_screen_colors":{"dimension_line":"#01abFF"}}"##).unwrap();
+        let (mut v, _inbox) = viewer("parametric.json");
+        v.i18n = crate::i18n::I18n::of("ru");
+        v.settings_editor = Some(Default::default());
+        v.settings_tab = SettingsSection::Interface;
+        v.tab_colors.insert("part".into(), [200, 30, 30]);
+        v.tab_colors.insert("drawing".into(), [30, 120, 200]);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        assert!(h.query_by_label("Цвет фона вкладок").is_some(), "the tab-colors block is shown");
+        for label in ["Детали", "Сборки", "Сбросить цвета вкладок"] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        assert_eq!(h.query_all_by_label("Чертежи").count(), 2, "the row label and the tab");
+        let heading = h.get_by_label("Цвет фона вкладок").rect();
+        let reset = h.get_by_label("Сбросить цвета вкладок").rect();
+        assert!(heading.min.y > 0.0 && reset.max.y < 700.0, "the block is visible: {heading:?} {reset:?}");
+        assert_eq!(h.get_all_by_label("По теме").count(), 3);
+        assert!(!h.get_all_by_label("По теме").next().unwrap().accesskit_node().is_disabled());
+        assert!(!h.get_all_by_label("По теме").nth(1).unwrap().accesskit_node().is_disabled());
+        assert!(h.get_all_by_label("По теме").nth(2).unwrap().accesskit_node().is_disabled(), "assembly has no color set");
+
+        h.get_all_by_label("По теме").next().unwrap().click();
+        h.run();
+        assert!(!h.state().tab_colors.contains_key("part"));
+        assert_eq!(h.state().tab_colors.get("drawing"), Some(&[30, 120, 200]));
+        let saved = crate::settings::load(Some(&path));
+        assert!(saved.problems.is_empty(), "{:?}", saved.problems);
+        assert_eq!(saved.tab_colors, h.state().tab_colors, "the color is written on release");
+        assert_eq!(saved.theme, Some(egui::ThemePreference::Dark), "other sections kept");
+        assert_eq!(saved.screen_colors, BTreeMap::from([("dimension_line".into(), [1, 171, 255])]));
+
+        h.get_by_label("Сбросить цвета вкладок").click();
+        h.run();
+        assert!(h.state().tab_colors.is_empty());
+        assert!(h.get_by_label("Сбросить цвета вкладок").accesskit_node().is_disabled());
+        let cleared = crate::settings::load(Some(&path));
+        assert!(cleared.tab_colors.is_empty());
+        assert_eq!(cleared.theme, Some(egui::ThemePreference::Dark), "reset keeps other sections");
+        assert_eq!(cleared.screen_colors, saved.screen_colors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_tab_colors_show_a_write_error_under_the_controls() {
+        use crate::table::SettingsSection;
+        let dir = std::env::temp_dir().join(format!("datum-settings-tab-colors-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "not json").unwrap();
+        let (mut v, _inbox) = viewer("parametric.json");
+        v.settings_editor = Some(Default::default());
+        v.settings_tab = SettingsSection::Interface;
+        v.tab_colors.insert("part".into(), [200, 30, 30]);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        h.get_by_label("Reset tab colors").click();
+        h.run();
+        assert!(h.state().tab_colors.is_empty());
+        assert!(h.state().tab_colors_error.as_deref().is_some_and(|e| e.contains("not read")));
+        assert!(h.query_by_label_contains("not read").is_some(), "the write error is shown under the controls");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json", "the broken file stands");
+        drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -22250,7 +23278,7 @@ mod tests {
         use crate::table::Source;
         let (mut v, _inbox0) = viewer("parametric.json");
         let (doc1, _inbox1) = document("parametric.json");
-        v.docs.push(doc1);
+        v.push_model_tab(doc1);
         v.docs[0].table = Some((Source::Parameters, Default::default()));
         v.docs[1].table = Some((Source::Parameters, Default::default()));
         v.active = 0;
@@ -22268,7 +23296,7 @@ mod tests {
         use crate::table::Source;
         let (mut v, inbox0) = viewer("parametric.json");
         let (doc1, inbox1) = document("parametric.json");
-        v.docs.push(doc1);
+        v.push_model_tab(doc1);
         v.docs[1].table = Some((Source::Parameters, Default::default()));
         v.active = 0;
         let mut h = egui_kittest::Harness::builder().with_size([500.0, 500.0]).build_ui_state(|ui, v: &mut Viewer| v.table_window(ui.ctx(), None), v);
@@ -22297,7 +23325,7 @@ mod tests {
         use crate::table::Source;
         let (mut v, _inbox) = viewer("parametric.json");
         let (doc1, _inbox1) = document("parametric.json");
-        v.docs.push(doc1);
+        v.push_model_tab(doc1);
         v.docs[0].table = Some((Source::Parameters, Default::default()));
         v.docs[1].table = Some((Source::Parameters, Default::default()));
         v.active = 0;
@@ -22317,7 +23345,7 @@ mod tests {
     #[test]
     fn another_tab_ends_the_lesson() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         v.active = 0;
         v.playing = Some(Playing { lesson: 0, draft: None, step: 0, showing: None, lost: None });
         v.activate(0);
@@ -22332,7 +23360,7 @@ mod tests {
     fn a_background_answer_brings_the_library_records() {
         use crate::table::Source;
         let (mut v, _inbox) = viewer("parametric.json");
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         v.docs[1].table = Some((Source::Materials, Default::default()));
         let mut m = v.docs[1].model.take().unwrap();
         m.preview = Some((json!({"name": "x"}), Ok(json!({}))));
@@ -22385,7 +23413,7 @@ mod tests {
     #[test]
     fn a_background_sketch_follows_its_model() {
         let (mut v, inbox) = viewer_in_sketch();
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         // The parameter edited from the tab's own table.
         v.send_to(0, Request::SetParameter("w".into(), json!(42.0)));
         assert!(inbox.try_iter().any(|r| matches!(r, Request::SetParameter(n, _) if n == "w")));
@@ -22404,7 +23432,7 @@ mod tests {
         use crate::table::Source;
         let (mut v, inbox0) = viewer("parametric.json");
         let (doc1, inbox1) = document("parametric.json");
-        v.docs.push(doc1);
+        v.push_model_tab(doc1);
         v.docs[1].table = Some((Source::Materials, Default::default()));
         v.active = 0;
         let mut h = egui_kittest::Harness::builder().with_size([500.0, 500.0]).build_ui_state(|ui, v: &mut Viewer| v.table_window(ui.ctx(), None), v);
@@ -22426,7 +23454,7 @@ mod tests {
     #[test]
     fn the_tab_strip_shows_and_chooses_tabs() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         v.docs[0].path = Some(reference_model("symmetric_plate.json"));
         v.docs[1].path = Some(reference_model("parametric.json"));
         v.active = 0;
@@ -22451,7 +23479,7 @@ mod tests {
     #[test]
     fn closing_a_clean_tab_leaves_one_and_the_last_is_emptied() {
         let (mut v, inbox) = viewer("symmetric_plate.json");
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         v.active = 0;
         v.close_tab(1);
         assert_eq!((v.docs.len(), v.active), (1, 0), "the neighbour, its index and the tab vector kept");
@@ -22464,7 +23492,7 @@ mod tests {
     #[test]
     fn discarding_changes_allows_the_next_close_request() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
-        v.docs.push(document("parametric.json").0);
+        v.push_model_tab(document("parametric.json").0);
         for doc in &mut v.docs {
             doc.model.as_mut().unwrap().inspect["modified"] = json!(true);
         }
@@ -22524,22 +23552,22 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
         v.open_path(&egui::Context::default(), path);
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         let mut h = egui_kittest::Harness::builder().with_size([1800., 300.]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         h.run();
         for label in ["Create view", "Projected view", "Linear dimension", "Angular dimension", "Radius", "Diameter"] {
             h.get_by_label(label).click();
             h.run();
-            assert!(h.state().standalone.as_ref().unwrap().command_active());
+            assert!(h.state().shown_drawing().unwrap().command_active());
         }
         h.key_press(egui::Key::Escape);
         h.run();
-        assert!(!h.state().standalone.as_ref().unwrap().command_active());
+        assert!(!h.state().shown_drawing().unwrap().command_active());
         h.get_by_label("Create view").click();
         h.run();
-        assert!(h.state().standalone.as_ref().unwrap().command_active());
+        assert!(h.state().shown_drawing().unwrap().command_active());
         h.state_mut().activate(0);
-        let drawing = h.state().standalone.as_ref().unwrap();
+        let drawing = h.state().shown_drawing().unwrap();
         assert!(!drawing.command_active());
         assert!(!drawing.can_undo());
         assert!(!drawing.is_modified());
@@ -22555,7 +23583,7 @@ mod tests {
         let ctx = egui::Context::default();
         v.open_path(&ctx, path);
         assert!(v.drawing_active());
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         assert_eq!(v.side_bar, side_bar, "opening the drawing keeps the model's side bar state");
 
         let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
@@ -22639,42 +23667,42 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, drawing);
-        v.standalone.as_mut().unwrap().wait_preview();
-        v.standalone.as_mut().unwrap().select_view(0, DimensionView::Instance(1));
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().select_view(0, DimensionView::Instance(1));
         let mut h = egui_kittest::Harness::builder().with_size([1400., 900.]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
         assert!(h.state().drawing_active());
-        assert_eq!(h.state().standalone.as_ref().unwrap().selection(), Some((0, DimensionView::Instance(1))));
+        assert_eq!(h.state().shown_drawing().unwrap().selection(), Some((0, DimensionView::Instance(1))));
         let views = |h: &egui_kittest::Harness<'_, Viewer>| {
-            h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0]["metadata"]["drawing.views"].as_array().unwrap().len()
+            h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0]["metadata"]["drawing.views"].as_array().unwrap().len()
         };
 
         h.get_by_label("Base view orientation").click();
         h.run();
         h.get_by_label("Isometric").click();
         h.run();
-        h.state_mut().standalone.as_mut().unwrap().wait_preview();
+        h.state_mut().shown_drawing_mut().unwrap().wait_preview();
         h.run();
-        assert_eq!(h.state().standalone.as_ref().unwrap().pages()[0].views[0].direction, ProjectionDirection::from_cube([1, -1, 1]));
-        h.state_mut().standalone.as_mut().unwrap().undo().unwrap();
+        assert_eq!(h.state().shown_drawing().unwrap().pages()[0].views[0].direction, ProjectionDirection::from_cube([1, -1, 1]));
+        h.state_mut().shown_drawing_mut().unwrap().undo().unwrap();
         h.run();
-        h.state_mut().standalone.as_mut().unwrap().wait_preview();
+        h.state_mut().shown_drawing_mut().unwrap().wait_preview();
         h.run();
-        assert_eq!(h.state().standalone.as_ref().unwrap().pages()[0].views[0].direction, ProjectionDirection::Top);
-        h.state_mut().standalone.as_mut().unwrap().select_view(0, DimensionView::Instance(1));
+        assert_eq!(h.state().shown_drawing().unwrap().pages()[0].views[0].direction, ProjectionDirection::Top);
+        h.state_mut().shown_drawing_mut().unwrap().select_view(0, DimensionView::Instance(1));
         h.run();
 
         for (index, key) in [egui::Key::ArrowLeft, egui::Key::ArrowRight].into_iter().enumerate() {
             if index == 1 {
                 h.get_by_label("Projected view").click();
                 h.run();
-                assert!(h.state().standalone.as_ref().unwrap().creation_active());
+                assert!(h.state().shown_drawing().unwrap().creation_active());
             }
             h.key_press(key);
             h.run();
-            h.state_mut().standalone.as_mut().unwrap().wait_preview();
+            h.state_mut().shown_drawing_mut().unwrap().wait_preview();
             h.run();
-            let drawing = h.state().standalone.as_ref().unwrap();
+            let drawing = h.state().shown_drawing().unwrap();
             assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
             assert_eq!(views(&h), index + 2);
             assert!(!drawing.creation_active());
@@ -22691,7 +23719,7 @@ mod tests {
         // Text input keeps the arrows: editing the sheet name must neither project nor report.
         h.get_by_label("Projected view").click();
         h.run();
-        assert!(h.state().standalone.as_ref().unwrap().creation_active());
+        assert!(h.state().shown_drawing().unwrap().creation_active());
         h.get_by_label("Rename").click();
         h.run();
         h.get_by_role(egui::accesskit::Role::TextInput).focus();
@@ -22702,8 +23730,8 @@ mod tests {
             h.run();
             assert!(h.ctx.text_edit_focused(), "the rename field lost focus on {key:?}");
             assert_eq!(views(&h), 3, "text input arrow created a view");
-            assert!(h.state().standalone.as_ref().unwrap().error_text().is_none(), "text input arrow reported an error");
-            assert!(h.state().standalone.as_ref().unwrap().creation_active(), "text input arrow finished the command");
+            assert!(h.state().shown_drawing().unwrap().error_text().is_none(), "text input arrow reported an error");
+            assert!(h.state().shown_drawing().unwrap().creation_active(), "text input arrow finished the command");
         }
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
@@ -22715,7 +23743,7 @@ mod tests {
         let (mut v, inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path);
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         inbox.try_iter().for_each(drop);
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 700.0]).build_ui_state(
             |ui, v: &mut Viewer| {
@@ -22726,11 +23754,11 @@ mod tests {
         h.run();
         h.get_by_label("Add sheet").click();
         h.run();
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
-        assert!(h.state().standalone.as_ref().unwrap().is_modified());
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets().len(), 2);
+        assert!(h.state().shown_drawing().unwrap().is_modified());
         h.get_by_label("Remove sheet").click();
         h.run();
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 1);
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets().len(), 1);
         h.get_by_label("Rename").click();
         h.run();
         h.get_by_role(egui::accesskit::Role::TextInput).focus();
@@ -22740,7 +23768,7 @@ mod tests {
         h.run();
         h.get_by_label("Rename").click();
         h.run();
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0]["name"], json!("main"));
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0]["name"], json!("main"));
         let sent: Vec<Request> = inbox.try_iter().collect();
         assert!(!sent.iter().any(|request| matches!(request, Request::Command(..))), "{sent:?}");
     }
@@ -22752,7 +23780,7 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path);
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         let mut side = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 egui::Panel::left("datum_side").min_size(400.0).show(ui, |ui| v.side(ui));
@@ -22762,8 +23790,8 @@ mod tests {
         side.run();
         side.get_by_label("compare — ESKD A4").click();
         side.run();
-        assert_eq!(side.state().standalone.as_ref().unwrap().selected_sheet(), 1);
-        assert!(side.state().standalone.as_ref().unwrap().selection().is_none());
+        assert_eq!(side.state().shown_drawing().unwrap().selected_sheet(), 1);
+        assert!(side.state().shown_drawing().unwrap().selection().is_none());
         let v = side.into_state();
         let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         top.run();
@@ -22772,12 +23800,12 @@ mod tests {
         top.run();
         top.get_by_label("A3").click();
         top.run();
-        let sheets = &top.state().standalone.as_ref().unwrap().doc().unwrap().sheets();
+        let sheets = &top.state().shown_drawing().unwrap().doc().unwrap().sheets();
         assert_eq!(sheets[0]["format"], json!("A4"), "the first sheet stays as it was");
         assert_eq!(sheets[1]["format"], json!("A3"));
         top.get_by_label("Landscape").click();
         top.run();
-        let sheets = &top.state().standalone.as_ref().unwrap().doc().unwrap().sheets();
+        let sheets = &top.state().shown_drawing().unwrap().doc().unwrap().sheets();
         assert_eq!(sheets[0]["format"], json!("A4"));
         assert_eq!(sheets[0].get("orientation"), None);
         assert_eq!(sheets[1]["orientation"], json!("landscape"));
@@ -22792,8 +23820,8 @@ mod tests {
         side.run();
         side.get_by_label_contains("FRONT #2").click();
         side.run();
-        assert_eq!(side.state().standalone.as_ref().unwrap().selection(), Some((1, DimensionView::Instance(2))));
-        assert_eq!(side.state().standalone.as_ref().unwrap().selected_sheet(), 1);
+        assert_eq!(side.state().shown_drawing().unwrap().selection(), Some((1, DimensionView::Instance(2))));
+        assert_eq!(side.state().shown_drawing().unwrap().selected_sheet(), 1);
         let v = side.into_state();
         let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         top.run();
@@ -22801,7 +23829,7 @@ mod tests {
         top.run();
         top.get_by_label("1:2").click();
         top.run();
-        let sheets = &top.state().standalone.as_ref().unwrap().doc().unwrap().sheets();
+        let sheets = &top.state().shown_drawing().unwrap().doc().unwrap().sheets();
         let compare = sheets[1]["metadata"]["drawing.views"].as_array().unwrap();
         assert_eq!(compare[1]["id"], json!(2));
         assert_eq!(compare[1]["scale"], json!(2.0));
@@ -22840,26 +23868,26 @@ mod tests {
         ] {
             assert!(v.available(act.action()), "{:?}", act);
         }
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         inbox.try_iter().for_each(drop);
         let run_action = |v: &mut Viewer, act: Act| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, act));
             output.textures_delta.clear();
         };
         run_action(&mut v, Act::DrawingReload);
-        v.standalone.as_mut().unwrap().wait_preview();
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 1);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().sheets().len(), 1);
         run_action(&mut v, Act::DrawingSheetAdd);
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
-        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 1);
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().sheets().len(), 2);
+        assert_eq!(v.shown_drawing().unwrap().selected_sheet(), 1);
         assert!(v.available(Act::DrawingSheetRemove.action()));
-        v.standalone.as_mut().unwrap().select_sheet(0);
-        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 0);
-        v.standalone.as_mut().unwrap().select_sheet(1);
-        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 1);
+        v.shown_drawing_mut().unwrap().select_sheet(0);
+        assert_eq!(v.shown_drawing().unwrap().selected_sheet(), 0);
+        v.shown_drawing_mut().unwrap().select_sheet(1);
+        assert_eq!(v.shown_drawing().unwrap().selected_sheet(), 1);
         run_action(&mut v, Act::DrawingSheetRemove);
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 1);
-        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 0);
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().sheets().len(), 1);
+        assert_eq!(v.shown_drawing().unwrap().selected_sheet(), 0);
         assert!(!v.available(Act::DrawingSheetRemove.action()));
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))), "drawing actions are not model commands");
         v.activate(0);
@@ -22963,8 +23991,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut drawing = crate::drawing::Standalone::open(drawing_path.clone(), ctx.clone(), OpenModels::default());
         drawing.wait_preview();
-        v.standalone = Some(drawing);
-        v.drawing_focus = true;
+        let _ = v.add_drawing_tab(drawing);
         crate::dock::open(&mut v.dock, Pane::Drawing);
 
         let mut h = egui_kittest::Harness::builder().with_size([1400., 900.]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
@@ -22973,7 +24000,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             h.step();
-            if h.state().standalone.as_ref().is_some_and(|drawing| drawing.creation_loaded()) {
+            if h.state().shown_drawing().is_some_and(|drawing| drawing.creation_loaded()) {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "source did not load");
@@ -22981,7 +24008,7 @@ mod tests {
         }
         h.run();
         {
-            let drawing = h.state().standalone.as_ref().unwrap();
+            let drawing = h.state().shown_drawing().unwrap();
             assert_eq!(drawing.creation_direction(), Some(expected_default), "the open model camera gives the start direction");
             assert_eq!(drawing.creation_draft().expect("default preview").direction, expected_default);
         }
@@ -23002,7 +24029,7 @@ mod tests {
         };
         click(&mut h, top);
         assert_eq!(h.state().docs[0].camera, camera, "picking a direction on the cube must not turn the model camera");
-        assert_eq!(h.state().standalone.as_ref().unwrap().creation_direction(), Some(ProjectionDirection::Top));
+        assert_eq!(h.state().shown_drawing().unwrap().creation_direction(), Some(ProjectionDirection::Top));
 
         let (anchor, radius, aspect) = {
             let m = h.state().docs[0].model.as_ref().unwrap();
@@ -23061,7 +24088,7 @@ mod tests {
 
         click(&mut h, face_point);
         {
-            let drawing = h.state().standalone.as_ref().unwrap();
+            let drawing = h.state().shown_drawing().unwrap();
             assert_eq!(drawing.creation_direction(), Some(face_direction));
             let draft = drawing.creation_draft().expect("face preview");
             assert_eq!(draft.direction, face_direction);
@@ -23071,7 +24098,7 @@ mod tests {
         let origin_direction = ProjectionDirection::from_plane(&origin_plane.plane());
         click(&mut h, origin_point);
         {
-            let drawing = h.state().standalone.as_ref().unwrap();
+            let drawing = h.state().shown_drawing().unwrap();
             assert_eq!(drawing.creation_direction(), Some(origin_direction));
             let draft = drawing.creation_draft().expect("origin plane preview");
             assert_eq!(draft.direction, origin_direction);
@@ -23081,12 +24108,12 @@ mod tests {
         // Esc leaves the command and keeps the open 3D layout and document untouched.
         h.key_press(egui::Key::Escape);
         h.run();
-        assert!(!h.state().standalone.as_ref().unwrap().creation_active());
+        assert!(!h.state().shown_drawing().unwrap().creation_active());
         assert!(h.state().docs[0].picking.is_none());
         assert!(crate::dock::is_open(&h.state().dock, Pane::Drawing));
         assert!(crate::dock::is_open(&h.state().dock, Pane::Model));
-        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
-        assert!(h.state().standalone.as_ref().unwrap().pages()[0].views.is_empty());
+        assert!(!h.state().shown_drawing().unwrap().is_modified());
+        assert!(h.state().shown_drawing().unwrap().pages()[0].views.is_empty());
         assert_eq!(std::fs::read(&model_path).unwrap(), original);
         drop(h);
         drop(responder);
@@ -23105,7 +24132,7 @@ mod tests {
         let model_features = v.docs[v.active].model.as_ref().unwrap().inspect["features"].clone();
         v.create_drawing(&ctx, path.clone(), None).unwrap();
         assert!(v.drawing_active());
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         let _ = inbox.try_iter().count();
         let sketch_point = |h: &egui_kittest::Harness<'static, Viewer>, q: [f64; 2]| -> egui::Pos2 {
             let doc = &h.state().docs[h.state().active];
@@ -23115,7 +24142,7 @@ mod tests {
             rect.center() + egui::vec2(x as f32, y as f32)
         };
         let radii = |v: &Viewer| {
-            let mut radii: Vec<f64> = v.standalone.as_ref().unwrap().pages()[0]
+            let mut radii: Vec<f64> = v.shown_drawing().unwrap().pages()[0]
                 .strokes
                 .iter()
                 .filter_map(|stroke| match stroke.geometry {
@@ -23127,7 +24154,7 @@ mod tests {
             radii
         };
         let line_lengths = |v: &Viewer| {
-            let mut lengths: Vec<f64> = v.standalone.as_ref().unwrap().pages()[0]
+            let mut lengths: Vec<f64> = v.shown_drawing().unwrap().pages()[0]
                 .strokes
                 .iter()
                 .filter_map(|stroke| match stroke.geometry {
@@ -23159,7 +24186,7 @@ mod tests {
             h.state().docs[active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().circles.contains_key("c1"),
             "circle edit reached the scratch session"
         );
-        assert!(h.state().standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty(), "the main drawing is unchanged until Done");
+        assert!(h.state().shown_drawing().unwrap().doc().unwrap().local_sketches().is_empty(), "the main drawing is unchanged until Done");
 
         let v = h.into_state();
         let mut h = egui_kittest::Harness::builder().with_size([300.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
@@ -23168,25 +24195,25 @@ mod tests {
         h.run();
         let v = h.into_state();
         assert!(!v.local_sketch_editing());
-        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().circles.contains_key("c1"));
+        assert!(v.shown_drawing().unwrap().doc().unwrap().local_sketch(&id).unwrap().circles.contains_key("c1"));
 
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
         h.run();
         h.get_by_label("Place fragment").click();
         h.run();
-        assert!(h.state().standalone.as_ref().unwrap().fragment_placing());
+        assert!(h.state().shown_drawing().unwrap().fragment_placing());
         h.key_press(egui::Key::Escape);
         h.run();
-        assert!(!h.state().standalone.as_ref().unwrap().fragment_placing(), "Esc stops placing the fragment");
+        assert!(!h.state().shown_drawing().unwrap().fragment_placing(), "Esc stops placing the fragment");
         click_with(&mut h, egui::pos2(450.0, 310.0), egui::Modifiers::NONE);
         h.run();
-        assert!(h.state().standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap().is_empty(), "no click after Esc places");
+        assert!(h.state().shown_drawing().unwrap().doc().unwrap().local_fragments(0).unwrap().is_empty(), "no click after Esc places");
         h.get_by_label("Place fragment").click();
         h.run();
         click_with(&mut h, egui::pos2(450.0, 310.0), egui::Modifiers::NONE);
         h.run();
         let v = h.into_state();
-        let placed = v.standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap();
+        let placed = v.shown_drawing().unwrap().doc().unwrap().local_fragments(0).unwrap();
         assert_eq!(placed.len(), 1);
         assert_eq!((placed[0].sketch.as_str(), placed[0].scale), (id.as_str(), 1.0));
         assert!(placed[0].origin.iter().all(|value| value.is_finite()));
@@ -23199,14 +24226,14 @@ mod tests {
         h.get_by_label("1:2").click();
         h.run();
         let v = h.into_state();
-        assert_eq!(v.standalone.as_ref().unwrap().view_scale(), Some(2.0));
+        assert_eq!(v.shown_drawing().unwrap().view_scale(), Some(2.0));
 
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
         h.run();
         click_with(&mut h, egui::pos2(420.0, 260.0), egui::Modifiers::NONE);
         h.run();
         let v = h.into_state();
-        let placed = v.standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap();
+        let placed = v.shown_drawing().unwrap().doc().unwrap().local_fragments(0).unwrap();
         assert_eq!(placed.len(), 2);
         assert_eq!(placed[1].scale, 2.0);
         assert_ne!(placed[1].origin, first);
@@ -23214,7 +24241,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
         h.run();
         let mut v = h.into_state();
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         assert!(approx(radii(&v), &[4.0, 8.0]));
 
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
@@ -23234,17 +24261,13 @@ mod tests {
             1,
             "line edit in the scratch session"
         );
-        assert_eq!(
-            v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(),
-            0,
-            "main drawing still unchanged while editing"
-        );
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 0, "main drawing still unchanged while editing");
         let before = v.docs[v.active].sketch.as_ref().unwrap().json["sketch"]["lines"].clone();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Undo));
         output.textures_delta.clear();
         assert!(v.local_sketch_editing());
         assert_eq!(v.docs[v.active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().lines.len(), 0);
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 0);
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 0);
         assert!(v.docs[v.active].sketch.as_ref().unwrap().json["sketch"]["lines"].as_object().is_none_or(|lines| lines.is_empty()));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Redo));
         output.textures_delta.clear();
@@ -23256,23 +24279,23 @@ mod tests {
         h.run();
         let mut v = h.into_state();
         assert!(!v.local_sketch_editing());
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 1);
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 1);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Undo));
         output.textures_delta.clear();
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 0, "confirm is one history step");
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 0, "confirm is one history step");
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Redo));
         output.textures_delta.clear();
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 1);
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 1);
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
         h.run();
         let mut v = h.into_state();
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         assert!(approx(radii(&v), &[4.0, 8.0]));
         assert!(approx(line_lengths(&v), &[12.0, 24.0]));
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Save));
         output.textures_delta.clear();
-        assert!(!v.standalone.as_ref().unwrap().is_modified());
+        assert!(!v.shown_drawing().unwrap().is_modified());
         assert_eq!(v.docs[v.active].model.as_ref().unwrap().inspect["features"], model_features, "the active part was not touched");
         assert!(
             !inbox.try_iter().any(|request| matches!(
@@ -23288,7 +24311,7 @@ mod tests {
 
         let mut reopened = Viewer::new(None, None, ctx.clone());
         reopened.open_path(&ctx, path.clone());
-        reopened.standalone.as_mut().unwrap().wait_preview();
+        reopened.shown_drawing_mut().unwrap().wait_preview();
         assert!(approx(radii(&reopened), &[4.0, 8.0]));
         assert!(approx(line_lengths(&reopened), &[12.0, 24.0]));
 
@@ -23307,11 +24330,11 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = Viewer::new(None, None, ctx.clone());
         v.create_drawing(&ctx, path, None).unwrap();
-        v.standalone.as_mut().unwrap().wait_preview();
-        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
-        v.standalone.as_mut().unwrap().undo().unwrap();
-        assert!(v.standalone.as_ref().unwrap().can_redo(), "a redo step exists before the new fragment");
-        let sheets_before = v.standalone.as_ref().unwrap().doc().unwrap().sheets().to_vec();
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.shown_drawing_mut().unwrap().undo().unwrap();
+        assert!(v.shown_drawing().unwrap().can_redo(), "a redo step exists before the new fragment");
+        let sheets_before = v.shown_drawing().unwrap().doc().unwrap().sheets().to_vec();
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
         h.run();
         h.get_by_label("Local fragment").click();
@@ -23331,8 +24354,8 @@ mod tests {
         click_with(&mut h, center, egui::Modifiers::NONE);
         click_with(&mut h, rim, egui::Modifiers::NONE);
         assert!(h.state().docs[active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().circles.contains_key("c1"));
-        assert!(h.state().standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty(), "a new fragment stays in the draft");
-        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), sheets_before.as_slice());
+        assert!(h.state().shown_drawing().unwrap().doc().unwrap().local_sketches().is_empty(), "a new fragment stays in the draft");
+        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets(), sheets_before.as_slice());
         let v = h.into_state();
         let mut h = egui_kittest::Harness::builder().with_size([300.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
         h.run();
@@ -23341,13 +24364,13 @@ mod tests {
         let mut v = h.into_state();
         assert!(!v.local_sketch_editing());
         assert!(v.docs[v.active].sketch.is_none());
-        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty(), "Cancel discards the new sketch completely");
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets(), sheets_before.as_slice());
-        assert!(!v.standalone.as_ref().unwrap().can_undo(), "Cancel added no history step");
-        assert!(v.standalone.as_ref().unwrap().can_redo(), "Cancel preserved Redo");
-        v.standalone.as_mut().unwrap().redo().unwrap();
-        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
-        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty());
+        assert!(v.shown_drawing().unwrap().doc().unwrap().local_sketches().is_empty(), "Cancel discards the new sketch completely");
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().sheets(), sheets_before.as_slice());
+        assert!(!v.shown_drawing().unwrap().can_undo(), "Cancel added no history step");
+        assert!(v.shown_drawing().unwrap().can_redo(), "Cancel preserved Redo");
+        v.shown_drawing_mut().unwrap().redo().unwrap();
+        assert_eq!(v.shown_drawing().unwrap().doc().unwrap().sheets().len(), 2);
+        assert!(v.shown_drawing().unwrap().doc().unwrap().local_sketches().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -23367,7 +24390,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = Viewer::new(None, None, ctx.clone());
         v.open_path(&ctx, path.clone());
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         assert!(!v.drawing_dirty(), "a freshly opened saved drawing is clean");
 
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
@@ -23385,19 +24408,20 @@ mod tests {
             .edit_local_sketch(&id, json!({"points": {"o": [0, 0]}, "circles": {"c": {"center": "o", "diameter": 10}}}).as_object().unwrap())
             .unwrap();
         let mut v = h.into_state();
-        assert!(!v.standalone.as_ref().unwrap().is_modified(), "the saved drawing itself was not edited");
+        assert!(!v.shown_drawing().unwrap().is_modified(), "the saved drawing itself was not edited");
         assert!(v.local_draft_modified());
         assert!(v.drawing_dirty());
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(v.unsaved_names().contains(&name));
 
         let pdf = dir.join("refused.pdf");
-        assert!(v.export_drawing_pdf(&pdf, mcadr_model::drawing::PdfOverrides::default()).is_err());
+        assert!(v.export_drawing_pdf(0, &pdf, mcadr_model::drawing::PdfOverrides::default()).is_err());
         assert!(!pdf.exists());
-        assert!(!v.drawing_replace_choice(DrawingClose::Cancel));
+        assert!(!v.apply_drawing_close(DrawingClose::Cancel));
         assert!(v.local_sketch_editing());
-        assert!(v.drawing_replace_choice(DrawingClose::Discard));
+        assert!(v.apply_drawing_close(DrawingClose::Discard));
         assert!(!v.local_sketch_editing());
+        assert!(v.drawings.is_empty());
         assert!(!v.drawing_dirty());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         let _ = std::fs::remove_dir_all(dir);
@@ -23416,7 +24440,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = Viewer::new(None, None, ctx.clone());
         v.open_path(&ctx, path);
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
         h.run();
         h.get_by_label("Place fragment").click();
@@ -23425,10 +24449,10 @@ mod tests {
         h.run();
         h.get_by_label("b").click();
         h.run();
-        assert!(h.state().standalone.as_ref().unwrap().fragment_placing());
+        assert!(h.state().shown_drawing().unwrap().fragment_placing());
         click_with(&mut h, egui::pos2(450.0, 310.0), egui::Modifiers::NONE);
         h.run();
-        let placed = h.state().standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap();
+        let placed = h.state().shown_drawing().unwrap().doc().unwrap().local_fragments(0).unwrap();
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].sketch, "b", "the placement follows the newly selected fragment");
         let _ = std::fs::remove_dir_all(dir);
@@ -23448,7 +24472,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = Viewer::new(None, None, ctx.clone());
         v.open_path(&ctx, a.clone());
-        v.standalone.as_mut().unwrap().wait_preview();
+        v.shown_drawing_mut().unwrap().wait_preview();
 
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
         h.run();
@@ -23466,45 +24490,31 @@ mod tests {
         let mut v = h.into_state();
         let owner = v.docs[active].local_sketch.as_ref().unwrap().owner.clone();
         v.docs[active].local_sketch.as_mut().unwrap().owner = b.clone();
-        assert!(!v.commit_local_sketch_edit(), "a draft from another drawing cannot be committed");
+        assert!(!v.commit_local_sketch_edit(), "a draft owned by an unopened drawing cannot be committed");
         assert!(v.local_sketch_editing());
-        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty());
+        assert!(v.shown_drawing().unwrap().doc().unwrap().local_sketches().is_empty());
         v.docs[active].local_sketch.as_mut().unwrap().owner = owner;
 
-        assert!(!v.open_drawing_with(&ctx, b.clone(), DrawingClose::Cancel), "Cancel keeps the open editor and drawing");
-        assert_eq!(v.standalone.as_ref().unwrap().path(), a.as_path());
-        assert!(v.local_sketch_editing());
-        assert!(v.docs[active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().circles.contains_key("c"));
-        assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
-
-        assert!(v.open_drawing_with(&ctx, b.clone(), DrawingClose::Discard));
-        assert_eq!(v.standalone.as_ref().unwrap().path(), b.as_path());
+        // Opening another drawing adds a tab and commits the local draft to its owner drawing.
+        v.open_path(&ctx, b.clone());
+        assert_eq!(v.drawings.len(), 2);
+        assert_eq!(v.active_drawing, 1);
+        assert_eq!(v.shown_drawing().unwrap().path(), b.as_path());
         assert!(!v.local_sketch_editing());
-        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty());
-        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap().is_empty());
+        assert!(v.drawings[0].doc().unwrap().local_sketch(&id).is_some());
+        assert!(v.drawings[0].is_modified());
+        assert!(v.drawings[1].doc().unwrap().local_sketches().is_empty());
+        assert!(v.drawings[1].doc().unwrap().local_fragments(0).unwrap().is_empty());
         assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
-        assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "the draft was not written to the other drawing");
+        assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "the draft was not written to the file");
 
-        v.open_path(&ctx, a.clone());
-        v.standalone.as_mut().unwrap().wait_preview();
-        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
-        h.run();
-        h.get_by_label("Local fragment").click();
-        h.run();
-        let active = h.state().active;
-        let id = h.state().docs[active].local_sketch.as_ref().unwrap().id.clone();
-        h.state_mut().docs[active]
-            .local_sketch
-            .as_mut()
-            .unwrap()
-            .session
-            .edit_local_sketch(&id, json!({"points": {"o": [0, 0]}, "circles": {"c": {"center": "o", "diameter": 20}}}).as_object().unwrap())
-            .unwrap();
-        let mut v = h.into_state();
-        assert!(v.apply_drawing_close(DrawingClose::Discard));
-        assert!(v.standalone.is_none());
+        assert!(v.apply_drawing_close_at(0, DrawingClose::Discard));
+        assert_eq!(v.drawings.len(), 1);
+        assert_eq!(v.shown_drawing().unwrap().path(), b.as_path());
         assert!(!v.local_sketch_editing());
+        assert!(v.shown_drawing().unwrap().doc().unwrap().local_sketches().is_empty());
         assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "closing discarded the local draft");
+        assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
