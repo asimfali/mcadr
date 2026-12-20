@@ -4,7 +4,9 @@
 
 ## Задача
 
-**[В6](status/ESKD/views.md), D497.** В `feat/eskd-v6-break-local-section` (PR): `plane_section`, обрыв вида/разреза (`ViewBreak`), местный разрез (`LocalSection`), обрезка контуров, прямых/дуговых осевых и штриховки. Принято по PDF.
+**[В7](status/ESKD/views.md), D498.** PR `feat/eskd-v7-part-break`: `PartBreak` (3 стиля, СТП), `LinearRow`, согласованные и двойные разрывы. Принято по PDF.
+
+**[В6](status/ESKD/views.md), D497.** Влит (#400): `plane_section`, обрыв (`ViewBreak`), местный разрез (`LocalSection`). Принято по PDF.
 
 **[В2–В5](status/ESKD/views.md), D492–D496.** Влиты (#397–#399): обозначение разреза, настройка размеров/выносок, группы рис. 61, сечения, совмещение, доп./местные виды и выносные элементы. Приняты по PDF; UI/UX отдельно.
 

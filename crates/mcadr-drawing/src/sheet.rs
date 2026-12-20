@@ -749,6 +749,46 @@ impl SectionMarkStyle {
     }
 }
 
+/// Visual style of a long-part break boundary (GOST 2.305-2008 cl. 9.10, figs. 59–61).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PartBreakStyle {
+    /// Solid wavy line connecting opposite contour edges (fig. 60).
+    #[default]
+    Wavy,
+    /// Thin zigzag line with 2–4 mm overrun beyond contour edges (cl. 9.10a, fig. 59).
+    Zigzag,
+    /// Break terminated by hatch lines without an explicit boundary stroke (fig. 61).
+    Hatch,
+}
+
+/// Long-part break parameters in the standard template (GOST 2.305-2008 cl. 9.10).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartBreakSettings {
+    /// Paper gap between the two brought-together halves of a broken view, millimetres.
+    pub gap_mm: f64,
+    /// Overrun of zigzag break lines past contour edges on paper, millimetres (cl. 9.10a: 2–4 mm).
+    pub zigzag_overrun_mm: f64,
+    /// Default break boundary style when a view break does not override it.
+    pub default_style: PartBreakStyle,
+}
+
+impl Default for PartBreakSettings {
+    fn default() -> Self {
+        Self { gap_mm: 3.0, zigzag_overrun_mm: 3.0, default_style: PartBreakStyle::Wavy }
+    }
+}
+
+impl PartBreakSettings {
+    pub fn valid(&self) -> bool {
+        self.gap_mm.is_finite()
+            && (0.5..=20.0).contains(&self.gap_mm)
+            && self.zigzag_overrun_mm.is_finite()
+            && (2.0..=4.0).contains(&self.zigzag_overrun_mm)
+    }
+}
+
 /// Built-in line types (dash patterns in sheet millimetres; empty means continuous solid line).
 pub const BUILTIN_LINE_TYPES: &[(&str, &[f64])] =
     &[("solid", &[]), ("dashed", &[3.0, 1.5]), ("dash_dot", &[5.0, 1.0, 1.0, 1.0]), ("dash_double_dot", &[6.0, 1.0, 0.8, 1.0, 0.8, 1.0])];
@@ -963,6 +1003,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub section_mark: SectionMarkStyle,
     #[serde(default)]
+    pub part_break: PartBreakSettings,
+    #[serde(default)]
     pub table_pagination: TablePaginationRule,
     #[serde(default)]
     pub pdf: crate::pdf::PdfSettings,
@@ -1017,6 +1059,11 @@ impl StandardTemplate {
         if !self.section_mark.valid() {
             return Err(SheetError::InvalidTemplate(
                 "invalid section mark parameters: stroke length must be in 8..=20 mm, offset in 0..=10 mm and less than the stroke length, factors, arrows and stem positive, alphabet and excluded letters unique uppercase letters with at least one letter allowed".into(),
+            ));
+        }
+        if !self.part_break.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid part break parameters: gap must be in 0.5..=20 mm and zigzag overrun in 2..=4 mm".into(),
             ));
         }
         if !self.pdf.valid() {

@@ -143,6 +143,7 @@ impl DrawingView {
             detail: None,
             crop: None,
             local_sections: Vec::new(),
+            breaks: Vec::new(),
             side: None,
             legacy_key: None,
             detached: false,
@@ -315,6 +316,7 @@ pub(super) fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &
             i18n.t("drawing-local-section-missing-ref", "The local section depth reference disappeared. Pick a new face, edge, or vertex.")
         }
         SupportError::InvalidLocalSection => i18n.t("drawing-local-section-invalid", "The local section boundary or cut plane is invalid."),
+        SupportError::InvalidPartBreak => i18n.t("drawing-part-break-invalid", "The part break bounds or style are invalid."),
     }
 }
 
@@ -358,6 +360,7 @@ impl Tool {
                     detail: None,
                     crop: None,
                     local_sections: Vec::new(),
+                    breaks: Vec::new(),
                     side,
                     legacy_key: None,
                     direction,

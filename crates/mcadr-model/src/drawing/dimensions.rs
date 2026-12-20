@@ -241,6 +241,7 @@ impl DrawingAnnotation {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Hole {
     id: TopoId,
     point: [f64; 2],
@@ -252,6 +253,7 @@ struct Hole {
 pub enum HoleGroupKind {
     CircularRow,
     Grid,
+    LinearRow,
 }
 
 #[derive(Clone, Debug)]
@@ -318,6 +320,7 @@ fn hole_group_id(face: Option<TopoId>, kind: HoleGroupKind, index: usize) -> Top
     let mut derived = TopoId::derive(match kind {
         HoleGroupKind::CircularRow => "drawing.hole_group.circular",
         HoleGroupKind::Grid => "drawing.hole_group.grid",
+        HoleGroupKind::LinearRow => "drawing.hole_group.linear",
     });
     if let Some(face_id) = face {
         derived = derived.id(face_id);
@@ -453,41 +456,75 @@ impl HolePatterns {
             let n = 1 + remaining[1..].iter().take_while(|h| h.face == face && mcadr_ops::within_rounding(h.radius - radius, radius)).count();
             let (holes, rest) = remaining.split_at_mut(n);
             remaining = rest;
-            if holes.len() < 4 {
-                continue;
-            }
-            holes.sort_unstable_by(|a, b| a.point[0].total_cmp(&b.point[0]).then(a.point[1].total_cmp(&b.point[1])));
-            if holes.windows(2).any(|w| w[0].point == w[1].point) {
-                continue;
-            }
-            let axes: [Vec<_>; 2] = std::array::from_fn(|i| {
-                let mut values: Vec<_> = holes.iter().map(|h| h.point[i]).collect();
-                if i == 1 {
-                    values.sort_unstable_by(f64::total_cmp);
+            if holes.len() >= 4 {
+                holes.sort_unstable_by(|a, b| a.point[0].total_cmp(&b.point[0]).then(a.point[1].total_cmp(&b.point[1])));
+                if !holes.windows(2).any(|w| w[0].point == w[1].point) {
+                    let axes: [Vec<_>; 2] = std::array::from_fn(|i| {
+                        let mut values: Vec<_> = holes.iter().map(|h| h.point[i]).collect();
+                        if i == 1 {
+                            values.sort_unstable_by(f64::total_cmp);
+                        }
+                        values.dedup();
+                        values
+                    });
+                    if axes[0].len().checked_mul(axes[1].len()) == Some(holes.len())
+                        && axes.iter().all(|axis| axis.len() >= 2 && axis.windows(2).all(|w| w[1] - w[0] == axis[1] - axis[0]))
+                        && let Ok(count) = u32::try_from(holes.len())
+                    {
+                        let mut member_ids: Vec<TopoId> = holes.iter().map(|h| h.id).collect();
+                        member_ids.sort_unstable();
+                        let grid_idx = result.grids.len();
+                        let group_id = hole_group_id(face, HoleGroupKind::Grid, grid_idx);
+                        for &Hole { id, point, .. } in holes.iter() {
+                            result.counts.insert(id, count);
+                            result.member_groups.entry(id).or_default().push(group_id);
+                            result.centers.entry(point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(grid_idx));
+                        }
+                        result.groups.insert(
+                            group_id,
+                            HoleGroup { id: group_id, members: member_ids, count, radius, pitch_radius: None, face, kind: HoleGroupKind::Grid },
+                        );
+                        result.grids.push(axes);
+                        continue;
+                    }
                 }
-                values.dedup();
-                values
-            });
-            if axes[0].len().checked_mul(axes[1].len()) != Some(holes.len())
-                || axes.iter().any(|axis| axis.len() < 2 || axis.windows(2).any(|w| w[1] - w[0] != axis[1] - axis[0]))
-            {
-                continue;
             }
-            let Ok(count) = u32::try_from(holes.len()) else { continue };
-            let mut member_ids: Vec<TopoId> = holes.iter().map(|h| h.id).collect();
-            member_ids.sort_unstable();
-            let grid_idx = result.grids.len();
-            let group_id = hole_group_id(face, HoleGroupKind::Grid, grid_idx);
-            for &Hole { id, point, .. } in holes.iter() {
-                result.counts.insert(id, count);
-                result.member_groups.entry(id).or_default().push(group_id);
-                result.centers.entry(point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(grid_idx));
+            // Detect uniform 1D linear rows of >= 3 holes along X or Y (GOST 2.307 fig. 65),
+            // only when all equal-radius holes on the face are collinear (so a damaged 2D grid
+            // is never misclassified as a linear row).
+            if holes.len() >= 3 {
+                let single_axis = (0..2).find(|&axis| {
+                    let across = 1 - axis;
+                    holes.iter().all(|h| coordinate_key(h.point[across]) == coordinate_key(holes[0].point[across]))
+                });
+                if let Some(axis) = single_axis {
+                    let across = 1 - axis;
+                    holes.sort_unstable_by(|a, b| a.point[axis].total_cmp(&b.point[axis]));
+                    let values: Vec<f64> = holes.iter().map(|h| h.point[axis]).collect();
+                    let step = values[1] - values[0];
+                    if step > 0.0
+                        && !holes.windows(2).any(|w| w[0].point == w[1].point)
+                        && values.windows(2).all(|w| mcadr_ops::within_rounding((w[1] - w[0]) - step, step))
+                        && let Ok(count) = u32::try_from(holes.len())
+                    {
+                        let mut member_ids: Vec<TopoId> = holes.iter().map(|h| h.id).collect();
+                        member_ids.sort_unstable();
+                        let grid_idx = result.grids.len();
+                        let group_id = hole_group_id(face, HoleGroupKind::LinearRow, grid_idx);
+                        for &Hole { id, point, .. } in holes.iter() {
+                            result.counts.insert(id, count);
+                            result.member_groups.entry(id).or_default().push(group_id);
+                            result.centers.entry(point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(grid_idx));
+                        }
+                        let axes = if axis == 0 { [values, vec![holes[0].point[across]]] } else { [vec![holes[0].point[across]], values] };
+                        result.groups.insert(
+                            group_id,
+                            HoleGroup { id: group_id, members: member_ids, count, radius, pitch_radius: None, face, kind: HoleGroupKind::LinearRow },
+                        );
+                        result.grids.push(axes);
+                    }
+                }
             }
-            result.groups.insert(
-                group_id,
-                HoleGroup { id: group_id, members: member_ids, count, radius, pitch_radius: None, face, kind: HoleGroupKind::Grid },
-            );
-            result.grids.push(axes);
         }
         result
     }
@@ -800,6 +837,116 @@ impl ProjectionTargets {
             out.section_hole_links.entry(id).or_insert(link);
         }
         out
+    }
+
+    /// Clips targets and visible segments to the complement of `x_breaks` and `y_breaks`,
+    /// keeping `hole_patterns` intact so hidden holes remain part of their group (GOST 2.307 cl. 5.48).
+    pub(super) fn clipped_to_breaks(&self, x_breaks: &[(f64, f64)], y_breaks: &[(f64, f64)]) -> Self {
+        let is_hidden_val = |v: f64, breaks: &[(f64, f64)]| breaks.iter().any(|&(s, e)| v > s && v < e);
+        let is_hidden_pt = |p: [f64; 2]| is_hidden_val(p[0], x_breaks) || is_hidden_val(p[1], y_breaks);
+        let clip_seg = |[a, b]: [Vec2; 2]| -> Vec<[Vec2; 2]> {
+            let mut ts: Vec<f64> = vec![0.0, 1.0];
+            for (axis, breaks) in [(0usize, x_breaks), (1usize, y_breaks)] {
+                let (v0, v1) = if axis == 0 { (a.x, b.x) } else { (a.y, b.y) };
+                let dv = v1 - v0;
+                if dv == 0.0 {
+                    continue;
+                }
+                for &(s, e) in breaks {
+                    for bound in [s, e] {
+                        let t = (bound - v0) / dv;
+                        if t > 0.0 && t < 1.0 {
+                            ts.push(t);
+                        }
+                    }
+                }
+            }
+            ts.sort_by(f64::total_cmp);
+            ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
+            let mut out = Vec::new();
+            for w in ts.windows(2) {
+                let tmid = 0.5 * (w[0] + w[1]);
+                let mid = [a.x + (b.x - a.x) * tmid, a.y + (b.y - a.y) * tmid];
+                if !is_hidden_pt(mid) {
+                    let p0 = if w[0] == 0.0 { a } else { Vec2::new(a.x + (b.x - a.x) * w[0], a.y + (b.y - a.y) * w[0]) };
+                    let p1 = if w[1] == 1.0 { b } else { Vec2::new(a.x + (b.x - a.x) * w[1], a.y + (b.y - a.y) * w[1]) };
+                    if p0 != p1 {
+                        out.push([p0, p1]);
+                    }
+                }
+            }
+            out
+        };
+
+        let mut straight_edges = BTreeMap::new();
+        for (&id, edge) in &self.straight_edges {
+            let visible: Vec<[Vec2; 2]> = edge.visible.iter().flat_map(|&s| clip_seg(s)).collect();
+            if !visible.is_empty() {
+                straight_edges.insert(id, ProjectedStraightEdge { endpoints: edge.endpoints, visible });
+            }
+        }
+        let mut targets = BTreeMap::new();
+        for (&(id, kind), &pts) in &self.targets {
+            if kind == AnchorKind::Edge {
+                if straight_edges.contains_key(&id) {
+                    targets.insert((id, kind), pts);
+                }
+            } else if !is_hidden_pt(pts[0]) && !is_hidden_pt(pts[1]) {
+                targets.insert((id, kind), pts);
+            }
+        }
+        let mut projected_circles = BTreeMap::new();
+        for (&id, circle) in &self.projected_circles {
+            if !is_hidden_pt(circle.center.into()) {
+                let visible: Vec<[Vec2; 2]> = circle.visible.iter().flat_map(|&s| clip_seg(s)).collect();
+                projected_circles.insert(id, ProjectedCircle { center: circle.center, radius: circle.radius, visible });
+            }
+        }
+        let circles: Vec<(Vec2, f64)> = self.circles.iter().copied().filter(|&(c, _)| !is_hidden_pt(c.into())).collect();
+        let mut arcs = BTreeMap::new();
+        for (&id, arc) in &self.arcs {
+            if arc.visible.is_empty() {
+                if !is_hidden_pt(arc.center.into()) {
+                    arcs.insert(id, ProjectedArc { center: arc.center, radius: arc.radius, start: arc.start, sweep: arc.sweep, visible: Vec::new() });
+                }
+            } else {
+                let visible: Vec<[Vec2; 2]> = arc.visible.iter().flat_map(|&s| clip_seg(s)).collect();
+                if !visible.is_empty() {
+                    arcs.insert(id, ProjectedArc { center: arc.center, radius: arc.radius, start: arc.start, sweep: arc.sweep, visible });
+                }
+            }
+        }
+        let mut cylinders = BTreeMap::new();
+        for (&id, cyl) in &self.cylinders {
+            let sides: [Vec<[Vec2; 2]>; 2] = std::array::from_fn(|i| cyl.visible_sides[i].iter().flat_map(|&s| clip_seg(s)).collect());
+            if !sides[0].is_empty() || !sides[1].is_empty() {
+                cylinders
+                    .insert(id, ProjectedCylinder { axis_origin: cyl.axis_origin, axis_dir: cyl.axis_dir, radius: cyl.radius, visible_sides: sides });
+            }
+        }
+        let corners = self
+            .corners
+            .iter()
+            .filter(|(_, pts)| !is_hidden_pt(pts[0].into()) && !is_hidden_pt(pts[1].into()))
+            .map(|(&id, &pts)| (id, pts))
+            .collect();
+        let small_fillet_corners = self.small_fillet_corners.iter().filter(|(_, p)| !is_hidden_pt((**p).into())).map(|(&id, &p)| (id, p)).collect();
+        let spheres = self.spheres.iter().copied().filter(|id| projected_circles.contains_key(id)).collect();
+        let section_hole_links =
+            self.section_hole_links.iter().filter(|(id, _)| cylinders.contains_key(id)).map(|(&id, link)| (id, link.clone())).collect();
+        Self {
+            targets,
+            straight_edges,
+            arcs,
+            circles,
+            hole_patterns: self.hole_patterns.clone(),
+            projected_circles,
+            cylinders,
+            spheres,
+            corners,
+            small_fillet_corners,
+            section_hole_links,
+        }
     }
 
     /// Rough retained size of the dynamic target tables and visible fragments for cache limits.
@@ -1216,7 +1363,22 @@ impl DimensionGeometry {
         Self {
             data: std::sync::Arc::new(self.data.merged_with_local_section(section, poly)),
             chamfer_legs: self.chamfer_legs.clone(),
-            transform: self.transform,
+            transform: self.transform.clone(),
+            style: self.style,
+            leaders: self.leaders,
+            dim_line: self.dim_line,
+            arrow: self.arrow,
+            ext_line: self.ext_line,
+            centerline: self.centerline,
+            text_style: self.text_style.clone(),
+        }
+    }
+
+    pub(super) fn with_breaks(&self, x_breaks: &[(f64, f64)], y_breaks: &[(f64, f64)], transform: super::ViewTransform) -> Self {
+        Self {
+            data: std::sync::Arc::new(self.data.clipped_to_breaks(x_breaks, y_breaks)),
+            chamfer_legs: self.chamfer_legs.clone(),
+            transform,
             style: self.style,
             leaders: self.leaders,
             dim_line: self.dim_line,
@@ -2469,4 +2631,82 @@ fn cylinder_axial_bounds(cyl: &ProjectedCylinder) -> Option<(f64, f64)> {
         }
     }
     (min_t.is_finite() && max_t.is_finite()).then_some((min_t, max_t))
+}
+
+/// Reports holes hidden by or intersected by `breaks`, and dimensions on `view` that lose a support.
+pub(super) fn analyze_part_break_impact(
+    unbroken: &ProjectionTargets,
+    annotations: &[DrawingAnnotation],
+    view: DimensionView,
+    breaks: &[super::PartBreak],
+    transform: &super::ViewTransform,
+) -> super::PartBreakImpact {
+    let mut x_breaks: Vec<(f64, f64)> = Vec::new();
+    let mut y_breaks: Vec<(f64, f64)> = Vec::new();
+    for b in breaks {
+        if !(b.start.is_finite() && b.end.is_finite() && b.start < b.end) {
+            continue;
+        }
+        match b.axis {
+            super::BreakAxis::Horizontal => x_breaks.push((b.start, b.end)),
+            super::BreakAxis::Vertical => y_breaks.push((b.start, b.end)),
+        }
+    }
+    let mut hidden_holes = Vec::new();
+    let mut partial_holes = Vec::new();
+    for (&id, circle) in &unbroken.projected_circles {
+        let mut hidden = false;
+        let mut partial = false;
+        for (coord, list) in [(circle.center.x, &x_breaks), (circle.center.y, &y_breaks)] {
+            for &(s, e) in list {
+                if coord - circle.radius >= s && coord + circle.radius <= e {
+                    hidden = true;
+                } else if coord + circle.radius > s && coord - circle.radius < e {
+                    partial = true;
+                }
+            }
+        }
+        if hidden {
+            hidden_holes.push(id);
+        } else if partial {
+            partial_holes.push(id);
+        }
+    }
+    let _ = transform;
+    let clipped = unbroken.clipped_to_breaks(&x_breaks, &y_breaks);
+    let lost_dimensions = annotations
+        .iter()
+        .filter(|ann| ann.view() == view)
+        .filter(|ann| match ann {
+            DrawingAnnotation::Linear(d) => d.anchors.iter().any(|a| {
+                let Some(id) = TopoId::parse(&a.id) else { return false };
+                unbroken.targets.contains_key(&(id, a.kind)) && !clipped.targets.contains_key(&(id, a.kind))
+            }),
+            DrawingAnnotation::Angular(d) => d.edges.iter().any(|e| {
+                let Some(id) = TopoId::parse(e) else { return false };
+                unbroken.straight_edges.contains_key(&id) && !clipped.straight_edges.contains_key(&id)
+            }),
+            DrawingAnnotation::ArcLength(d) => {
+                TopoId::parse(&d.arc).is_some_and(|id| unbroken.arcs.contains_key(&id) && !clipped.arcs.contains_key(&id))
+            }
+            DrawingAnnotation::Radius(d) => TopoId::parse(&d.arc).is_some_and(|id| {
+                (unbroken.arcs.contains_key(&id) && !clipped.arcs.contains_key(&id))
+                    || (unbroken.projected_circles.contains_key(&id) && !clipped.projected_circles.contains_key(&id))
+            }),
+            DrawingAnnotation::Diameter(d) => TopoId::parse(&d.diameter_target).is_some_and(|id| {
+                (unbroken.projected_circles.contains_key(&id) && !clipped.projected_circles.contains_key(&id))
+                    || (unbroken.cylinders.contains_key(&id) && !clipped.cylinders.contains_key(&id))
+            }),
+            DrawingAnnotation::RectSection(d) => d.rect_edges.iter().any(|e| {
+                let Some(id) = TopoId::parse(e) else { return false };
+                unbroken.straight_edges.contains_key(&id) && !clipped.straight_edges.contains_key(&id)
+            }),
+            DrawingAnnotation::Chamfer(d) => TopoId::parse(&d.chamfer_edge)
+                .is_some_and(|id| unbroken.straight_edges.contains_key(&id) && !clipped.straight_edges.contains_key(&id)),
+            DrawingAnnotation::Slope(d) => {
+                TopoId::parse(&d.slope_edge).is_some_and(|id| unbroken.straight_edges.contains_key(&id) && !clipped.straight_edges.contains_key(&id))
+            }
+        })
+        .count();
+    super::PartBreakImpact { hidden_holes, partial_holes, lost_dimensions }
 }

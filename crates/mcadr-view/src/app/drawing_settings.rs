@@ -6,8 +6,8 @@ use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use mcadr_drawing::sheet::{
     BUILTIN_LINE_TYPES, ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingElement, FormatSpec, HatchStyle, LayerAssignments,
-    LayerStyle, LeaderEnding, Margins, Orientation, SectionMarkStyle, SheetSpec, StandardTemplate, Strokes, TableTemplate, default_layers,
-    format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
+    LayerStyle, LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, StandardTemplate, Strokes,
+    TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -29,6 +29,7 @@ enum DrawingSettingsSection {
     Leaders,
     Hatch,
     SectionMark,
+    PartBreak,
     TechReq,
     Tables,
     Pdf,
@@ -43,6 +44,7 @@ const APPEARANCE_SECTIONS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Leaders,
     DrawingSettingsSection::Hatch,
     DrawingSettingsSection::SectionMark,
+    DrawingSettingsSection::PartBreak,
     DrawingSettingsSection::TechReq,
     DrawingSettingsSection::Tables,
     DrawingSettingsSection::Pdf,
@@ -61,6 +63,7 @@ impl DrawingSettingsSection {
             Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
+            Self::PartBreak => i18n.t("drawing-settings-sec-part-break", "Part breaks").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
             Self::Tables => i18n.t("drawing-settings-sec-tables", "Tables").to_owned(),
             Self::Pdf => i18n.t("drawing-settings-sec-pdf", "PDF output").to_owned(),
@@ -203,6 +206,7 @@ impl DrawingSettings {
         let valid_leaders = state.draft.leaders.valid();
         let valid_hatch = state.draft.hatch.valid();
         let valid_section_mark = state.draft.section_mark.valid();
+        let valid_part_break = state.draft.part_break.valid();
         let valid_pagination = state.draft.valid_pagination();
         let valid_pdf = state.draft.pdf.valid();
         let valid_margins = state.draft.margins_mm.is_valid();
@@ -219,6 +223,7 @@ impl DrawingSettings {
             && valid_leaders
             && valid_hatch
             && valid_section_mark
+            && valid_part_break
             && valid_pagination
             && valid_pdf
             && valid_margins
@@ -292,6 +297,12 @@ impl DrawingSettings {
                     "drawing-settings-section-mark-error",
                     "Section line stroke length must be 8–20 mm, offset 0–10 mm and less than the stroke length, stroke width, arrow, stem and letter height factors positive, and alphabet/excluded letters unique uppercase letters leaving at least one allowed letter.",
                 ),
+            );
+        }
+        if !valid_part_break {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t("drawing-settings-part-break-error", "Break gap must be 0.5–20 mm, and zigzag overrun must be 2–4 mm."),
             );
         }
         if !valid_pagination {
@@ -370,6 +381,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
+                DrawingSettingsSection::PartBreak => state.show_part_break_section(ui, i18n),
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
                 DrawingSettingsSection::Tables => state.show_tables_section(ui, i18n),
                 DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
@@ -540,6 +552,7 @@ impl DrawingSettings {
             DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
+            DrawingSettingsSection::PartBreak => changed_fields("part_break", json!(d.part_break)),
             DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
             DrawingSettingsSection::Tables => {
                 let changed = d.tables.iter().filter(|(k, v)| prov.table_origin("tables", k, v) == ValueOrigin::Overridden).count();
@@ -1608,6 +1621,62 @@ impl DrawingSettings {
         }
     }
 
+    fn show_part_break_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "part_break",
+            draft: &mut self.draft.part_break,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.part_break),
+            shown: false,
+        };
+        show_param_grid("drawing-part-break-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "gap_mm",
+                i18n.t("drawing-settings-part-break-gap", "Gap between halves, mm"),
+                |b| &mut b.gap_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.1).range(0.5..=20.0).min_decimals(1).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "zigzag_overrun_mm",
+                i18n.t("drawing-settings-part-break-zigzag-overrun", "Zigzag overrun, mm"),
+                |b| &mut b.zigzag_overrun_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.1).range(2.0..=4.0).min_decimals(1).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "default_style",
+                i18n.t("drawing-settings-part-break-style", "Default break style"),
+                |b| &mut b.default_style,
+                |ui, v| {
+                    let wavy = i18n.t("drawing-settings-part-break-style-wavy", "Wavy");
+                    let zigzag = i18n.t("drawing-settings-part-break-style-zigzag", "Zigzag");
+                    let hatch = i18n.t("drawing-settings-part-break-style-hatch", "Hatch");
+                    let selected = match v {
+                        PartBreakStyle::Wavy => wavy,
+                        PartBreakStyle::Zigzag => zigzag,
+                        PartBreakStyle::Hatch => hatch,
+                    };
+                    egui::ComboBox::from_id_salt("part-break-style").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, PartBreakStyle::Wavy, wavy);
+                        ui.selectable_value(v, PartBreakStyle::Zigzag, zigzag);
+                        ui.selectable_value(v, PartBreakStyle::Hatch, hatch);
+                    });
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+    }
+
     fn show_tech_req_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
         ui.horizontal_wrapped(|ui| {
             show_save_scope(ui, &mut self.save_scope, self.project.is_some(), i18n);
@@ -2417,6 +2486,7 @@ fn placeholder_template() -> StandardTemplate {
         leaders: Default::default(),
         hatch: HatchStyle::default(),
         section_mark: SectionMarkStyle::default(),
+        part_break: PartBreakSettings::default(),
         table_pagination: Default::default(),
         pdf: PdfSettings::default(),
         layers: default_layers(),
@@ -2451,6 +2521,7 @@ mod tests {
             "arrow_length_mm": 3.0, "arrow_width_mm": 1.0, "arrow_stem_mm": 4.0, "letter_height_factor": 2.5,
             "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "excluded_letters": "IOQXZ"
         });
+        standard["part_break"] = json!({ "gap_mm": 4.5, "zigzag_overrun_mm": 2.5, "default_style": "zigzag" });
         let path = library::save_drawing_settings(&standard, None, Some(&root)).unwrap();
         assert_eq!(path, root.join("library/drawing/СТП/standard.json"));
         assert!(library::save_drawing_settings(&standard, None, Some(&root)).is_err());
@@ -2487,6 +2558,7 @@ mod tests {
                 excluded_letters: "IOQXZ".into(),
             }
         );
+        assert_eq!(template.part_break, PartBreakSettings { gap_mm: 4.5, zigzag_overrun_mm: 2.5, default_style: PartBreakStyle::Zigzag });
         let mut invalid_hatch = standard.clone();
         invalid_hatch["name"] = json!("bad-hatch");
         invalid_hatch["hatch"]["angle_deg"] = json!(0.0);
@@ -2507,17 +2579,28 @@ mod tests {
         invalid_section_excluded["name"] = json!("bad-section-excluded");
         invalid_section_excluded["section_mark"]["excluded_letters"] = json!("QQ");
         assert!(library::save_drawing_settings(&invalid_section_excluded, None, Some(&root)).is_err());
+        let mut invalid_part_break_gap = standard.clone();
+        invalid_part_break_gap["name"] = json!("bad-part-break-gap");
+        invalid_part_break_gap["part_break"]["gap_mm"] = json!(0.2);
+        assert!(library::save_drawing_settings(&invalid_part_break_gap, None, Some(&root)).is_err());
+        let mut invalid_part_break_overrun = standard.clone();
+        invalid_part_break_overrun["name"] = json!("bad-part-break-overrun");
+        invalid_part_break_overrun["part_break"]["zigzag_overrun_mm"] = json!(5.0);
+        assert!(library::save_drawing_settings(&invalid_part_break_overrun, None, Some(&root)).is_err());
         assert!(template.title_blocks["form1"].cells.iter().any(|cell| cell.text == "Разработал"));
         assert_eq!(std::fs::read_to_string(form_path).unwrap(), form_text);
         let legacy_path = root.join("library/drawing/legacy.json");
         standard["name"] = json!("legacy");
         let dimensions = standard.as_object_mut().unwrap().remove("dimensions").unwrap();
         let section_mark = standard.as_object_mut().unwrap().remove("section_mark").unwrap();
+        let part_break = standard.as_object_mut().unwrap().remove("part_break").unwrap();
         library::write(&legacy_path, &standard).unwrap();
         let legacy_defaults = mcadr_model::drawing::load_standard("legacy", Some(&root)).unwrap();
         assert_eq!(legacy_defaults.section_mark, SectionMarkStyle::default());
+        assert_eq!(legacy_defaults.part_break, PartBreakSettings::default());
         standard["dimensions"] = dimensions;
         standard["section_mark"] = section_mark;
+        standard["part_break"] = part_break;
         let library = library::load("drawing", Some(&root));
         standard["dimensions"]["bold"] = json!(true);
         library::save_drawing_settings(&standard, library.one("legacy").ok(), Some(&root)).unwrap();
@@ -2525,6 +2608,7 @@ mod tests {
         assert_eq!(legacy.strokes_mm, template.strokes_mm);
         assert_eq!(legacy.dimensions, DimensionStyle { bold: true, ..template.dimensions });
         assert_eq!(legacy.section_mark, template.section_mark);
+        assert_eq!(legacy.part_break, template.part_break);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2575,6 +2659,8 @@ mod tests {
         stp.section_mark.offset_mm = 3.0;
         stp.section_mark.alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
         stp.section_mark.excluded_letters = "IOQXZ".into();
+        stp.part_break.gap_mm = 5.0;
+        stp.part_break.default_style = PartBreakStyle::Zigzag;
         stp.table_pagination.max_body_rows = Some(16);
         stp.table_pagination.repeat_header = false;
         stp.pdf.thin_factor = 0.4;
@@ -2591,6 +2677,7 @@ mod tests {
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 1);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Hatch), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SectionMark), 4);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::PartBreak), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tables), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Pdf), 2);
         assert!(settings.draft.pdf.monochrome);
@@ -2608,8 +2695,10 @@ mod tests {
                 ..eskd.section_mark.clone()
             }
         );
+        assert_eq!(settings.draft.part_break, PartBreakSettings { gap_mm: 5.0, default_style: PartBreakStyle::Zigzag, ..eskd.part_break });
         assert_eq!(placeholder_template().hatch, HatchStyle::default());
         assert_eq!(placeholder_template().section_mark, SectionMarkStyle::default());
+        assert_eq!(placeholder_template().part_break, PartBreakSettings::default());
         assert_eq!(settings.draft.table_pagination.max_body_rows, Some(16));
         assert_eq!(settings.draft.view_gap_mm, 12.0);
 
@@ -2638,6 +2727,7 @@ mod tests {
             DrawingSettingsSection::Leaders,
             DrawingSettingsSection::Hatch,
             DrawingSettingsSection::SectionMark,
+            DrawingSettingsSection::PartBreak,
             DrawingSettingsSection::TechReq,
             DrawingSettingsSection::Tables,
             DrawingSettingsSection::Pdf,
@@ -2648,6 +2738,7 @@ mod tests {
         render(DrawingSettingsSection::Leaders, true);
         render(DrawingSettingsSection::Hatch, true);
         render(DrawingSettingsSection::SectionMark, true);
+        render(DrawingSettingsSection::PartBreak, true);
         render(DrawingSettingsSection::Tables, true);
         render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();

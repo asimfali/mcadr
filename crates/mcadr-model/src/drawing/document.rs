@@ -399,6 +399,7 @@ impl DrawingDocument {
             detail: None,
             crop: None,
             local_sections: Vec::new(),
+            breaks: Vec::new(),
             side: Some(side),
             legacy_key: None,
             origin: parent.origin,
@@ -512,6 +513,35 @@ impl DrawingDocument {
             }
         }
         resolve_view_links(&mut views)?;
+        let source = entries[position].as_object_mut().and_then(|object| object.remove("source"));
+        entries[position] = serde_json::to_value(&views[position]).map_err(|e| e.to_string())?;
+        if let Some(source) = source {
+            entries[position]["source"] = source;
+        }
+        Ok(())
+    }
+
+    /// Replace the long-part breaks on a view (empty `breaks` restores the full view length).
+    pub fn set_view_breaks(&mut self, index: usize, view: DimensionView, breaks: Vec<super::PartBreak>) -> Result<(), String> {
+        let sheet = self.file.sheets.get(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?;
+        let mut views = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut value = entry.clone();
+            if let Some(object) = value.as_object_mut() {
+                object.remove("source");
+            }
+            views.push(serde::Deserialize::deserialize(&value).map_err(|e: serde_json::Error| e.to_string())?);
+        }
+        resolve_view_links(&mut views)?;
+        let position = views.iter().position(|candidate| candidate.key() == view).ok_or("unknown view")?;
+        if views[position].breaks == breaks {
+            return Ok(());
+        }
+        views[position].breaks = breaks;
+        let target = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
+        let entries =
+            target.get_mut("metadata").and_then(|metadata| metadata.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
         let source = entries[position].as_object_mut().and_then(|object| object.remove("source"));
         entries[position] = serde_json::to_value(&views[position]).map_err(|e| e.to_string())?;
         if let Some(source) = source {
@@ -1225,6 +1255,11 @@ impl DrawingSession {
             doc.rename_section(index, view, letter)?;
             Self::check_section_view(doc, index, view, preview, lookup)
         })
+    }
+
+    /// Replace the long-part breaks on a view as one undoable edit (empty clears breaks).
+    pub fn set_view_breaks(&mut self, index: usize, view: DimensionView, breaks: Vec<super::PartBreak>) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_breaks(index, view, breaks))
     }
 
     pub fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
@@ -2692,6 +2727,7 @@ mod tests {
             detail: None,
             crop: None,
             local_sections: Vec::new(),
+            breaks: Vec::new(),
             detached: false,
             id: Some(1),
             direction: ProjectionDirection::Front,

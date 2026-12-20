@@ -100,6 +100,11 @@ pub enum DrawingEdit {
         view: DimensionView,
         letter: String,
     },
+    SetViewBreaks {
+        index: usize,
+        view: DimensionView,
+        breaks: Vec<super::PartBreak>,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -156,6 +161,9 @@ pub fn run_drawing(command: &DrawingCommand) -> Result<Value, String> {
             DrawingEdit::UpdateSheetStandard { index, standard } => session.update_sheet_standard(*index, standard)?,
             DrawingEdit::RenameSection { index, view, letter } => {
                 session.rename_section(*index, *view, letter, &mut preview, &|_| None)?;
+            }
+            DrawingEdit::SetViewBreaks { index, view, breaks } => {
+                session.set_view_breaks(*index, *view, breaks.clone())?;
             }
         }
     }
