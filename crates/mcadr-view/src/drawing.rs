@@ -521,58 +521,32 @@ fn not_hairpin(prev: [f64; 2], corner: [f64; 2], next: [f64; 2], min_dot: f64) -
     (ax * bx + ay * by) / (la * lb) > min_dot
 }
 
-fn chain_solid_line_points<T>(
-    items: &[T],
-    start: usize,
-    get: impl Fn(&T) -> (&mcadr_drawing::pdf::Stroke<'_>, Option<TopoId>, bool),
-) -> Option<(Vec<[f64; 2]>, usize)> {
-    let (first, first_src, first_active) = get(&items[start]);
-    if !first.dash_mm.is_empty() {
+fn pair_join(a0: [f64; 2], b0: [f64; 2], nf: [f64; 2], nt: [f64; 2]) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
+    if same_sheet_point(b0, nf) && not_hairpin(a0, b0, nt, -0.95) {
+        Some((a0, b0, nt))
+    } else if same_sheet_point(b0, nt) && not_hairpin(a0, b0, nf, -0.95) {
+        Some((a0, b0, nf))
+    } else if same_sheet_point(a0, nf) && not_hairpin(b0, a0, nt, -0.95) {
+        Some((b0, a0, nt))
+    } else if same_sheet_point(a0, nt) && not_hairpin(b0, a0, nf, -0.95) {
+        Some((b0, a0, nf))
+    } else {
+        None
+    }
+}
+
+fn butt_line(stroke: &mcadr_drawing::pdf::Stroke<'_>) -> Option<([f64; 2], [f64; 2])> {
+    if stroke.round_caps || !stroke.dash_mm.is_empty() {
         return None;
     }
-    let Geometry::Line { from: a0, to: b0 } = first.geometry else { return None };
-    if same_sheet_point(a0, b0) {
-        return None;
+    match stroke.geometry {
+        Geometry::Line { from, to } if !same_sheet_point(from, to) => Some((from, to)),
+        _ => None,
     }
-    // Smooth arc/circle chords (`round_caps`) chain only on gentle turns (`dot > 0.2`) so they
-    // render as one uniform-width polyline with zero overlapping AA caps and zero miter spikes.
-    // Butt-capped bends/elbows (`!round_caps`) chain across 90°/135° corners (`dot > -0.95`).
-    let min_dot = if first.round_caps { 0.2 } else { -0.95 };
-    let mut chain = vec![a0, b0];
-    let mut next = start + 1;
-    while next < items.len() {
-        let (cand, cand_src, cand_active) = get(&items[next]);
-        if cand.element != first.element
-            || cand.width_mm.to_bits() != first.width_mm.to_bits()
-            || cand.round_caps != first.round_caps
-            || !cand.dash_mm.is_empty()
-            || cand_src != first_src
-            || cand_active != first_active
-        {
-            break;
-        }
-        let Geometry::Line { from: nf, to: nt } = cand.geometry else { break };
-        if same_sheet_point(nf, nt) {
-            break;
-        }
-        let Some(&tail) = chain.last() else { break };
-        let prev = chain[chain.len() - 2];
-        if same_sheet_point(tail, nf) && not_hairpin(prev, tail, nt, min_dot) {
-            chain.push(nt);
-        } else if same_sheet_point(tail, nt) && not_hairpin(prev, tail, nf, min_dot) {
-            chain.push(nf);
-        } else if chain.len() == 2 && same_sheet_point(chain[0], nf) && not_hairpin(chain[1], chain[0], nt, min_dot) {
-            chain.reverse();
-            chain.push(nt);
-        } else if chain.len() == 2 && same_sheet_point(chain[0], nt) && not_hairpin(chain[1], chain[0], nf, min_dot) {
-            chain.reverse();
-            chain.push(nf);
-        } else {
-            break;
-        }
-        next += 1;
-    }
-    (chain.len() >= 3).then_some((chain, next))
+}
+
+fn same_butt_style(a: &mcadr_drawing::pdf::Stroke<'_>, b: &mcadr_drawing::pdf::Stroke<'_>) -> bool {
+    a.element == b.element && a.width_mm.to_bits() == b.width_mm.to_bits() && !b.round_caps && b.dash_mm.is_empty()
 }
 
 /// Paints section designation strokes and texts with the sheet fonts, as `paint_page` does.
@@ -585,15 +559,37 @@ pub(crate) fn paint_section_mark(
     point: impl Fn([f64; 2]) -> Pos2,
     scale: f32,
 ) {
-    let mut idx = 0;
-    while idx < mark.strokes.len() {
-        let stroke = &mark.strokes[idx];
+    let mut iter = mark.strokes.iter().peekable();
+    while let Some(stroke) = iter.next() {
         let color = screen_color(page, screen_colors, stroke.element);
         let width = stroke.width_mm as f32 * scale;
-        if let Some((chain, next)) = chain_solid_line_points(&mark.strokes, idx, |s| (s, None, false)) {
-            let pts = chain.into_iter().map(&point).collect();
+        if let Some((a0, b0)) = butt_line(stroke)
+            && let Some(next) = iter.peek()
+            && same_butt_style(stroke, next)
+            && let Some((nf, nt)) = butt_line(next)
+            && let Some((p0, p1, p2)) = pair_join(a0, b0, nf, nt)
+        {
+            iter.next();
+            let mut pts = vec![point(p0), point(p1), point(p2)];
+            let mut prev = p1;
+            let mut tail = p2;
+            while let Some(cand) = iter.peek()
+                && same_butt_style(stroke, cand)
+                && let Some((cf, ct)) = butt_line(cand)
+            {
+                let next_pt = if same_sheet_point(tail, cf) && not_hairpin(prev, tail, ct, -0.95) {
+                    ct
+                } else if same_sheet_point(tail, ct) && not_hairpin(prev, tail, cf, -0.95) {
+                    cf
+                } else {
+                    break;
+                };
+                iter.next();
+                prev = tail;
+                tail = next_pt;
+                pts.push(point(next_pt));
+            }
             painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
-            idx = next;
             continue;
         }
         match stroke.geometry {
@@ -608,7 +604,6 @@ pub(crate) fn paint_section_mark(
                 painter.add(egui::Shape::line(points, Stroke::new(width, color)));
             }
         }
-        idx += 1;
     }
     let mut families = BTreeMap::new();
     for text in &mark.texts {
@@ -1904,62 +1899,91 @@ impl Preview {
         let caps_slot = painter.add(egui::Shape::Noop);
         let mut caps = egui::Mesh::default();
         let mut cap_points = HashSet::new();
+        // epaint uses its font atlas up to this physical radius.
+        let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
         let placed = page.strokes.iter().cloned().zip(&page.sources).enumerate().map(|(index, (stroke, &source))| {
             let source = if page.unfold.is_some() || contour.is_some_and(|range| range.contains(&index)) { source } else { None };
             (stroke, source, false)
         });
-        let strokes: Vec<_> =
-            preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none())).collect();
-        let mut stroke_idx = 0;
-        while stroke_idx < strokes.len() {
-            let (stroke, source, active) = strokes[stroke_idx];
+        let mut strokes =
+            preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none())).peekable();
+        while let Some((stroke, source, active)) = strokes.next() {
             let width = stroke.width_mm as f32 * scale;
             let stroke_clip = clip.expand((width + pixel).max(if pointer.is_some() { 6.0 } else { 0.0 }));
             let ink = || if active || source.is_some_and(&selected) { SELECTED } else { color(stroke.element) };
-            let (points, next_idx) = if let Some((chain, next)) = chain_solid_line_points(&strokes, stroke_idx, |item| (&item.0, item.1, item.2)) {
-                let pts: Vec<Pos2> = chain.into_iter().map(&point).collect();
-                let visible = pts.windows(2).any(|w| stroke_clip.intersects(Rect::from_two_pos(w[0], w[1])));
-                if !visible {
-                    stroke_idx = next;
+            // Join consecutive butt-capped solid lines (section bends, leader elbows) without
+            // allocating per frame for the common single-line / round-cap contour path.
+            if let Some((a0, b0)) = butt_line(&stroke)
+                && let Some((next_stroke, next_source, next_active)) = strokes.peek()
+                && *next_source == source
+                && *next_active == active
+                && same_butt_style(&stroke, next_stroke)
+                && let Some((nf, nt)) = butt_line(next_stroke)
+                && let Some((p0, p1, p2)) = pair_join(a0, b0, nf, nt)
+            {
+                strokes.next();
+                let mut pts = vec![point(p0), point(p1), point(p2)];
+                let mut prev = p1;
+                let mut tail = p2;
+                while let Some((cand, cand_source, cand_active)) = strokes.peek()
+                    && *cand_source == source
+                    && *cand_active == active
+                    && same_butt_style(&stroke, cand)
+                    && let Some((cf, ct)) = butt_line(cand)
+                {
+                    let next_pt = if same_sheet_point(tail, cf) && not_hairpin(prev, tail, ct, -0.95) {
+                        ct
+                    } else if same_sheet_point(tail, ct) && not_hairpin(prev, tail, cf, -0.95) {
+                        cf
+                    } else {
+                        break;
+                    };
+                    strokes.next();
+                    prev = tail;
+                    tail = next_pt;
+                    pts.push(point(next_pt));
+                }
+                if pts.windows(2).any(|w| stroke_clip.intersects(Rect::from_two_pos(w[0], w[1]))) {
+                    let ink = ink();
+                    if let (Some(pointer), Some(id)) = (pointer, source) {
+                        let near = path_distance_sq(pointer, &pts);
+                        if near < distance {
+                            pick = Some(id);
+                            distance = near;
+                        }
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(width, ink)));
+                }
+                continue;
+            }
+            let points = match stroke.geometry {
+                Geometry::Triangle { points } => {
+                    let points = points.map(&point);
+                    let bounds = Rect::from_two_pos(points[0], points[1]).union(Rect::from_min_max(points[2], points[2]));
+                    if stroke_clip.intersects(bounds) {
+                        painter.add(egui::Shape::convex_polygon(points.to_vec(), ink(), Stroke::NONE));
+                    }
                     continue;
                 }
-                (pts, next)
-            } else {
-                let pts = match stroke.geometry {
-                    Geometry::Triangle { points } => {
-                        let points = points.map(&point);
-                        let bounds = Rect::from_two_pos(points[0], points[1]).union(Rect::from_min_max(points[2], points[2]));
-                        if stroke_clip.intersects(bounds) {
-                            painter.add(egui::Shape::convex_polygon(points.to_vec(), ink(), Stroke::NONE));
-                        }
-                        stroke_idx += 1;
+                Geometry::Line { from, to } => {
+                    let [from, to] = [point(from), point(to)];
+                    if !stroke_clip.intersects(Rect::from_two_pos(from, to)) {
                         continue;
                     }
-                    Geometry::Line { from, to } => {
-                        let [from, to] = [point(from), point(to)];
-                        if !stroke_clip.intersects(Rect::from_two_pos(from, to)) {
-                            stroke_idx += 1;
-                            continue;
-                        }
-                        if stroke.round_caps && from == to {
-                            painter.circle_filled(from, width / 2.0, ink());
-                            stroke_idx += 1;
-                            continue;
-                        }
-                        vec![from, to]
+                    if stroke.round_caps && from == to {
+                        painter.circle_filled(from, width / 2.0, ink());
+                        continue;
                     }
-                    Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
-                        let bounds = Rect::from_center_size(point(center), Vec2::splat(2.0 * radius_mm as f32 * scale));
-                        if !stroke_clip.intersects(bounds) {
-                            stroke_idx += 1;
-                            continue;
-                        }
-                        arc_points(center, radius_mm, start_rad, sweep_rad, &point)
+                    vec![from, to]
+                }
+                Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                    let bounds = Rect::from_center_size(point(center), Vec2::splat(2.0 * radius_mm as f32 * scale));
+                    if !stroke_clip.intersects(bounds) {
+                        continue;
                     }
-                };
-                (pts, stroke_idx + 1)
+                    arc_points(center, radius_mm, start_rad, sweep_rad, &point)
+                }
             };
-            stroke_idx = next_idx;
             let ink = ink();
             let pen = Stroke::new(width, ink);
             if let (Some(pointer), Some(id)) = (pointer, source) {
@@ -1974,14 +1998,15 @@ impl Preview {
             } else if stroke.dash_mm.is_empty() {
                 if stroke.round_caps {
                     let radius = pen.width / 2.0;
-                    // Use the exact-radius cap texture at all visible sizes (epaint's discrete font-atlas
-                    // circles cause visible bumps on tessellated arcs/circles). Skip sub-pixel caps.
-                    if radius * pixels_per_point >= 0.75 {
-                        let cap_clip = clip.expand(radius + pixel);
-                        for center in [points[0], points[points.len() - 1]] {
-                            if cap_clip.contains(center) && cap_points.insert((center.x.to_bits(), center.y.to_bits(), radius.to_bits(), ink)) {
-                                add_cap(&mut caps, center, radius, ink);
-                            }
+                    let cap_clip = clip.expand(radius + pixel);
+                    for center in [points[0], points[points.len() - 1]] {
+                        if !cap_clip.contains(center) {
+                            continue;
+                        }
+                        if radius <= small_cap_radius {
+                            painter.circle_filled(center, radius, ink);
+                        } else if cap_points.insert((center.x.to_bits(), center.y.to_bits(), radius.to_bits(), ink)) {
+                            add_cap(&mut caps, center, radius, ink);
                         }
                     }
                 }
