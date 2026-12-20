@@ -504,6 +504,59 @@ fn screen_color(page: &DrawingPage, screen_colors: &BTreeMap<String, [u8; 3]>, e
     Color32::from_rgb(r, g, b)
 }
 
+fn same_sheet_point(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6
+}
+
+fn chain_solid_line_points<T>(
+    items: &[T],
+    start: usize,
+    get: impl Fn(&T) -> (&mcadr_drawing::pdf::Stroke<'_>, Option<TopoId>, bool),
+) -> Option<(Vec<[f64; 2]>, usize)> {
+    let (first, first_src, first_active) = get(&items[start]);
+    if !first.dash_mm.is_empty() {
+        return None;
+    }
+    let Geometry::Line { from: a0, to: b0 } = first.geometry else { return None };
+    if same_sheet_point(a0, b0) {
+        return None;
+    }
+    let mut chain = vec![a0, b0];
+    let mut next = start + 1;
+    while next < items.len() {
+        let (cand, cand_src, cand_active) = get(&items[next]);
+        if cand.element != first.element
+            || cand.width_mm.to_bits() != first.width_mm.to_bits()
+            || cand.round_caps != first.round_caps
+            || !cand.dash_mm.is_empty()
+            || cand_src != first_src
+            || cand_active != first_active
+        {
+            break;
+        }
+        let Geometry::Line { from: nf, to: nt } = cand.geometry else { break };
+        if same_sheet_point(nf, nt) {
+            break;
+        }
+        let Some(&tail) = chain.last() else { break };
+        if same_sheet_point(tail, nf) {
+            chain.push(nt);
+        } else if same_sheet_point(tail, nt) {
+            chain.push(nf);
+        } else if chain.len() == 2 && same_sheet_point(chain[0], nf) {
+            chain.reverse();
+            chain.push(nt);
+        } else if chain.len() == 2 && same_sheet_point(chain[0], nt) {
+            chain.reverse();
+            chain.push(nf);
+        } else {
+            break;
+        }
+        next += 1;
+    }
+    (chain.len() >= 3).then_some((chain, next))
+}
+
 /// Paints section designation strokes and texts with the sheet fonts, as `paint_page` does.
 pub(crate) fn paint_section_mark(
     painter: &egui::Painter,
@@ -514,47 +567,18 @@ pub(crate) fn paint_section_mark(
     point: impl Fn([f64; 2]) -> Pos2,
     scale: f32,
 ) {
-    let same_pt = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6;
     let mut idx = 0;
     while idx < mark.strokes.len() {
         let stroke = &mark.strokes[idx];
         let color = screen_color(page, screen_colors, stroke.element);
         let width = stroke.width_mm as f32 * scale;
+        if let Some((chain, next)) = chain_solid_line_points(&mark.strokes, idx, |s| (s, None, false)) {
+            let pts = chain.into_iter().map(&point).collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+            idx = next;
+            continue;
+        }
         match stroke.geometry {
-            Geometry::Line { from, to } if stroke.dash_mm.is_empty() && !same_pt(from, to) => {
-                let mut chain = vec![from, to];
-                let mut next = idx + 1;
-                while next < mark.strokes.len() {
-                    let cand = &mark.strokes[next];
-                    if cand.element != stroke.element || cand.width_mm.to_bits() != stroke.width_mm.to_bits() || !cand.dash_mm.is_empty() {
-                        break;
-                    }
-                    let Geometry::Line { from: nf, to: nt } = cand.geometry else { break };
-                    let Some(&tail) = chain.last() else { break };
-                    if same_pt(tail, nf) {
-                        chain.push(nt);
-                    } else if same_pt(tail, nt) {
-                        chain.push(nf);
-                    } else if chain.len() == 2 && same_pt(chain[0], nf) {
-                        chain.reverse();
-                        chain.push(nt);
-                    } else if chain.len() == 2 && same_pt(chain[0], nt) {
-                        chain.reverse();
-                        chain.push(nf);
-                    } else {
-                        break;
-                    }
-                    next += 1;
-                }
-                if chain.len() >= 3 {
-                    let pts = chain.into_iter().map(&point).collect();
-                    painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
-                } else {
-                    painter.line_segment([point(from), point(to)], Stroke::new(width, color));
-                }
-                idx = next;
-                continue;
-            }
             Geometry::Line { from, to } => {
                 painter.line_segment([point(from), point(to)], Stroke::new(width, color));
             }
@@ -1868,39 +1892,58 @@ impl Preview {
             let source = if page.unfold.is_some() || contour.is_some_and(|range| range.contains(&index)) { source } else { None };
             (stroke, source, false)
         });
-        let strokes = preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none()));
-        for (stroke, source, active) in strokes {
+        let strokes: Vec<_> =
+            preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none())).collect();
+        let mut stroke_idx = 0;
+        while stroke_idx < strokes.len() {
+            let (stroke, source, active) = strokes[stroke_idx];
             let width = stroke.width_mm as f32 * scale;
             let stroke_clip = clip.expand((width + pixel).max(if pointer.is_some() { 6.0 } else { 0.0 }));
             let ink = || if active || source.is_some_and(&selected) { SELECTED } else { color(stroke.element) };
-            let points = match stroke.geometry {
-                Geometry::Triangle { points } => {
-                    let points = points.map(&point);
-                    let bounds = Rect::from_two_pos(points[0], points[1]).union(Rect::from_min_max(points[2], points[2]));
-                    if stroke_clip.intersects(bounds) {
-                        painter.add(egui::Shape::convex_polygon(points.to_vec(), ink(), Stroke::NONE));
-                    }
+            let (points, next_idx) = if let Some((chain, next)) = chain_solid_line_points(&strokes, stroke_idx, |item| (&item.0, item.1, item.2)) {
+                let pts: Vec<Pos2> = chain.into_iter().map(&point).collect();
+                let visible = pts.windows(2).any(|w| stroke_clip.intersects(Rect::from_two_pos(w[0], w[1])));
+                if !visible {
+                    stroke_idx = next;
                     continue;
                 }
-                Geometry::Line { from, to } => {
-                    let [from, to] = [point(from), point(to)];
-                    if !stroke_clip.intersects(Rect::from_two_pos(from, to)) {
+                (pts, next)
+            } else {
+                let pts = match stroke.geometry {
+                    Geometry::Triangle { points } => {
+                        let points = points.map(&point);
+                        let bounds = Rect::from_two_pos(points[0], points[1]).union(Rect::from_min_max(points[2], points[2]));
+                        if stroke_clip.intersects(bounds) {
+                            painter.add(egui::Shape::convex_polygon(points.to_vec(), ink(), Stroke::NONE));
+                        }
+                        stroke_idx += 1;
                         continue;
                     }
-                    if stroke.round_caps && from == to {
-                        painter.circle_filled(from, width / 2.0, ink());
-                        continue;
+                    Geometry::Line { from, to } => {
+                        let [from, to] = [point(from), point(to)];
+                        if !stroke_clip.intersects(Rect::from_two_pos(from, to)) {
+                            stroke_idx += 1;
+                            continue;
+                        }
+                        if stroke.round_caps && from == to {
+                            painter.circle_filled(from, width / 2.0, ink());
+                            stroke_idx += 1;
+                            continue;
+                        }
+                        vec![from, to]
                     }
-                    vec![from, to]
-                }
-                Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
-                    let bounds = Rect::from_center_size(point(center), Vec2::splat(2.0 * radius_mm as f32 * scale));
-                    if !stroke_clip.intersects(bounds) {
-                        continue;
+                    Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                        let bounds = Rect::from_center_size(point(center), Vec2::splat(2.0 * radius_mm as f32 * scale));
+                        if !stroke_clip.intersects(bounds) {
+                            stroke_idx += 1;
+                            continue;
+                        }
+                        arc_points(center, radius_mm, start_rad, sweep_rad, &point)
                     }
-                    arc_points(center, radius_mm, start_rad, sweep_rad, &point)
-                }
+                };
+                (pts, stroke_idx + 1)
             };
+            stroke_idx = next_idx;
             let ink = ink();
             let pen = Stroke::new(width, ink);
             if let (Some(pointer), Some(id)) = (pointer, source) {
