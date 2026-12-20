@@ -1902,8 +1902,6 @@ impl Preview {
         let caps_slot = painter.add(egui::Shape::Noop);
         let mut caps = egui::Mesh::default();
         let mut cap_points = HashSet::new();
-        // epaint uses its font atlas up to this physical radius.
-        let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
         let placed = page.strokes.iter().cloned().zip(&page.sources).enumerate().map(|(index, (stroke, &source))| {
             let source = if page.unfold.is_some() || contour.is_some_and(|range| range.contains(&index)) { source } else { None };
             (stroke, source, false)
@@ -1974,15 +1972,14 @@ impl Preview {
             } else if stroke.dash_mm.is_empty() {
                 if stroke.round_caps {
                     let radius = pen.width / 2.0;
-                    let cap_clip = clip.expand(radius + pixel);
-                    for center in [points[0], points[points.len() - 1]] {
-                        if !cap_clip.contains(center) {
-                            continue;
-                        }
-                        if radius <= small_cap_radius {
-                            painter.circle_filled(center, radius, ink);
-                        } else if cap_points.insert((center.x.to_bits(), center.y.to_bits(), radius.to_bits(), ink)) {
-                            add_cap(&mut caps, center, radius, ink);
+                    // Use the exact-radius cap texture at all visible sizes (epaint's discrete font-atlas
+                    // circles cause visible bumps on tessellated arcs/circles). Skip sub-pixel caps.
+                    if radius * pixels_per_point >= 0.75 {
+                        let cap_clip = clip.expand(radius + pixel);
+                        for center in [points[0], points[points.len() - 1]] {
+                            if cap_clip.contains(center) && cap_points.insert((center.x.to_bits(), center.y.to_bits(), radius.to_bits(), ink)) {
+                                add_cap(&mut caps, center, radius, ink);
+                            }
                         }
                     }
                 }
