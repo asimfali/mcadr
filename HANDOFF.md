@@ -2,11 +2,13 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**[ЕСКД, точные дуги](status/ESKD/exact-arcs.md), рабочее дерево.** `contour_arcs` и удаление хорд кругов из `lines` в `mcadr-brep`; аналитические обрезки, `Geometry::Arc` в видах/разрезах/деталях/разрывах/превью; адаптивная тесселяция. `scripts/check.sh` зелёный, PDF 1/4/16. Приёмка: `render/eskd.xDHGrkzU/`.
+**[Умный размер](status/ESKD/smart-dimension.md), план.** Одна кнопка «Размер»: контекст выбора и курсор, вторая геометрия меняет тип, `Enter`/`Пробел` — умное место, `Tab` — неоднозначности; первый срез: прямая, дуга/окружность, цилиндр, фаска, пара прямых.
 
-**ЕСКД 3.2, D501 (влит, #409).** Неполные круговые ряды и группы одного диаметра: `HolePatterns::detect`, `extension_mm`, `angular_pitch`, сетки; D443. PDF 1/4/16; `render/eskd.THfF5jsf/partial-ring-1.png`, `render/eskd.KnTqb484/incomplete-grid-1.png`. Ждёт приёмки в Windows.
+**ЕСКД, точные дуги (влит, #411).** Приёмка: `render/eskd.xDHGrkzU/`.
 
-**Вкладки чертежей, Ctrl+P и цвета (влит, #404).** В Windows проверить 2–3 `.mdw`, Ctrl+P и цвета вкладок.
+**ЕСКД 3.2, D501 (влит, #409).** Круговые ряды и группы одного диаметра: `HolePatterns::detect`, `extension_mm`, `angular_pitch`; D443. PDF 1/4/16; `render/eskd.THfF5jsf/partial-ring-1.png`, `render/eskd.KnTqb484/incomplete-grid-1.png`. Ждёт приёмки в Windows.
+
+**Вкладки чертежей, Ctrl+P и цвета (влит, #404).** В Windows проверить `.mdw`, Ctrl+P и цвета.
 
 **Отрисовка чертежа, #405 (влит).** `Geometry::Line` без `Vec`; кэш галлер `GalleyCache`; слияние сплошных round-cap `Line`-цепочек с одним кап-диском на вершину (порог `cos < 0.9`, `active` не сливаются, клип в цепочке). `flange fit full 0.474→0.29 мс`, `round-perforation 1.886→1.02`, `example 0.155→0.10`. В Windows сверить стыки и зум.
 
