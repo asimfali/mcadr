@@ -21,6 +21,9 @@ mod creation;
 mod dimensions;
 mod placement;
 mod sketch_view;
+// Stage 1 exposes the smart dimension resolver; stage 2 wires it into the tool.
+#[allow(dead_code)]
+mod smart_dimension;
 use dimensions::DimensionTool;
 pub(crate) use placement::{Control, DirectionPick};
 

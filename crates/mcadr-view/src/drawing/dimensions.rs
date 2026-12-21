@@ -14,8 +14,8 @@ const GROUP_HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(0x28, 0x99, 0x70)
 
 pub(super) const PICK_RADIUS_SQ: f32 = 100.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
     Linear(LinearDirection),
     Angular,
     ArcLength,
@@ -77,8 +77,8 @@ pub(super) fn annotation_label<'a>(lang: &'a crate::i18n::I18n, annotation: &Dra
     Mode::of(annotation).label(lang)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Target {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
     Anchor(TopoId, AnchorKind),
     Edge(TopoId),
     Arc(TopoId),
@@ -87,7 +87,7 @@ enum Target {
 }
 
 impl Target {
-    fn is_segment(self) -> bool {
+    pub(super) fn is_segment(self) -> bool {
         matches!(self, Self::Edge(_) | Self::Arc(_) | Self::Diameter(_) | Self::LeaderEdge(_) | Self::Anchor(_, AnchorKind::Bend))
     }
 }
@@ -624,7 +624,7 @@ impl DimensionTool {
         }
     }
 
-    fn same_support(first: Target, second: Target) -> bool {
+    pub(super) fn same_support(first: Target, second: Target) -> bool {
         match (first, second) {
             (Target::Edge(a), Target::Edge(b)) => a == b,
             (Target::Edge(a), Target::Anchor(b, _)) | (Target::Anchor(a, _), Target::Edge(b)) => a == b,

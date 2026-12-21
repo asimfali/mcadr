@@ -14,6 +14,7 @@ use mcadr_table::{Piece, Span, Table, layout_merged, pieces, place};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::dimension::{DiameterStyle, LinearDirection, RadiusStyle};
 use crate::font::{FontError, FontFace, FontStore, Slant, TextStyle};
 use crate::rich_text::{RichText, layout_rich_text};
 
@@ -583,6 +584,84 @@ impl Default for DimensionStyle {
     }
 }
 
+/// Rules of the smart dimension tool: candidate priority, orientation zones and defaults.
+///
+/// Placement offsets reuse [`DimensionStyle::first_offset_mm`] and [`DimensionStyle::spacing_mm`].
+/// All values have ESKD defaults and load from older standards without the field.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartDimensionRules {
+    /// Half-angle of the cursor zone along the measured direction, degrees.
+    pub direction_zone_deg: f64,
+    /// Direction chosen when the cursor is exactly at the midpoint of a diagonal span.
+    pub zero_offset_direction: LinearDirection,
+    /// Canonicalize an exactly horizontal or vertical span regardless of the cursor.
+    pub canonical_axis_edges: bool,
+    /// Offer a chamfer dimension for a chamfer edge.
+    pub chamfer_candidate: bool,
+    /// Offer the linear alternative for a chamfer edge (ambiguity for Tab).
+    pub chamfer_linear_alternative: bool,
+    /// Put chamfer before linear in the candidate order.
+    pub chamfer_before_linear: bool,
+    /// Dimension a cylinder side silhouette by its diameter.
+    pub cylinder_silhouette_diameter: bool,
+    /// Dimension an arc by its radius.
+    pub arc_radius: bool,
+    /// Dimension a full circle by its diameter.
+    pub circle_diameter: bool,
+    /// Dimension two parallel edges by the distance between them.
+    pub parallel_edges_distance: bool,
+    /// Dimension two non-parallel edges by their angle.
+    pub nonparallel_edges_angle: bool,
+    /// Diameter style of a full circle.
+    pub circle_diameter_style: DiameterStyle,
+    /// Diameter style of a side-view cylinder silhouette.
+    pub cylinder_diameter_style: DiameterStyle,
+    /// Radius style of an arc.
+    pub radius_style: RadiusStyle,
+    /// Omit the chamfer leg threshold (restore the corner) when placing.
+    pub chamfer_omitted: bool,
+    /// Keep the tool active after placing a dimension.
+    pub keep_active_after_placement: bool,
+    /// Replace the first pick with a pair when a second geometry is clicked.
+    pub switch_to_pair_on_second_click: bool,
+    /// Cycle candidates with Tab only when more than one candidate exists.
+    pub tab_only_on_ambiguity: bool,
+}
+
+impl SmartDimensionRules {
+    pub fn valid(&self) -> bool {
+        self.direction_zone_deg.is_finite()
+            && (0.0..=45.0).contains(&self.direction_zone_deg)
+            && matches!(self.cylinder_diameter_style, DiameterStyle::Outside | DiameterStyle::Stepped | DiameterStyle::Broken)
+    }
+}
+
+impl Default for SmartDimensionRules {
+    fn default() -> Self {
+        Self {
+            direction_zone_deg: 15.0,
+            zero_offset_direction: LinearDirection::Horizontal,
+            canonical_axis_edges: true,
+            chamfer_candidate: true,
+            chamfer_linear_alternative: true,
+            chamfer_before_linear: true,
+            cylinder_silhouette_diameter: true,
+            arc_radius: true,
+            circle_diameter: true,
+            parallel_edges_distance: true,
+            nonparallel_edges_angle: true,
+            circle_diameter_style: DiameterStyle::Inside,
+            cylinder_diameter_style: DiameterStyle::Outside,
+            radius_style: RadiusStyle::Short,
+            chamfer_omitted: false,
+            keep_active_after_placement: true,
+            switch_to_pair_on_second_click: true,
+            tab_only_on_ambiguity: true,
+        }
+    }
+}
+
 /// Appearance of callout leaders and shelves in sheet millimetres.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1007,6 +1086,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub dimensions: DimensionStyle,
     #[serde(default)]
+    pub smart_dimensions: SmartDimensionRules,
+    #[serde(default)]
     pub leaders: LeaderStyle,
     #[serde(default)]
     pub hatch: HatchStyle,
@@ -1057,6 +1138,12 @@ impl StandardTemplate {
         }
         if !self.dimensions.valid_rules() {
             return Err(SheetError::InvalidTemplate("invalid dimension spacing, precision, rounding or angle".into()));
+        }
+        if !self.smart_dimensions.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid smart dimension rules: direction zone must be in 0..=45 degrees and the cylinder diameter style must be outside, stepped or broken"
+                    .into(),
+            ));
         }
         if !self.leaders.valid() {
             return Err(SheetError::InvalidTemplate("invalid leader text gap, shelf overrun, minimum length or dot diameter".into()));
@@ -2359,6 +2446,56 @@ mod tests {
         assert!(style.valid());
         let eskd = eskd_template();
         assert_eq!(eskd.hatch, defaults);
+    }
+
+    #[test]
+    fn smart_dimension_rules_default_round_trip_and_validate_overrides() {
+        let defaults = SmartDimensionRules::default();
+        assert_eq!(defaults.direction_zone_deg, 15.0);
+        assert_eq!(defaults.zero_offset_direction, LinearDirection::Horizontal);
+        assert!(defaults.canonical_axis_edges);
+        assert!(defaults.chamfer_candidate && defaults.chamfer_linear_alternative && defaults.chamfer_before_linear);
+        assert!(defaults.cylinder_silhouette_diameter && defaults.arc_radius && defaults.circle_diameter);
+        assert!(defaults.parallel_edges_distance && defaults.nonparallel_edges_angle);
+        assert_eq!(defaults.circle_diameter_style, DiameterStyle::Inside);
+        assert_eq!(defaults.cylinder_diameter_style, DiameterStyle::Outside);
+        assert_eq!(defaults.radius_style, RadiusStyle::Short);
+        assert!(!defaults.chamfer_omitted);
+        assert!(defaults.keep_active_after_placement && defaults.switch_to_pair_on_second_click && defaults.tab_only_on_ambiguity);
+        assert!(defaults.valid());
+        assert_eq!(serde_json::from_str::<SmartDimensionRules>("{}").unwrap(), defaults);
+        assert!(serde_json::from_str::<SmartDimensionRules>(r#"{"direction_zone_deg":20,"unknown":1}"#).is_err());
+
+        let mut value = crate::standard_files::built_in_eskd().unwrap();
+        value.as_object_mut().unwrap().remove("smart_dimensions");
+        let legacy = StandardTemplate::from_json(&value.to_string()).unwrap();
+        assert_eq!(legacy.smart_dimensions, defaults);
+        let encoded = serde_json::to_string(&legacy).unwrap();
+        assert_eq!(StandardTemplate::from_json(&encoded).unwrap(), legacy);
+
+        let mut overridden = defaults;
+        overridden.direction_zone_deg = 30.0;
+        overridden.chamfer_before_linear = false;
+        overridden.cylinder_diameter_style = DiameterStyle::Stepped;
+        overridden.radius_style = RadiusStyle::Center;
+        overridden.zero_offset_direction = LinearDirection::Vertical;
+        assert!(overridden.valid());
+        let round_trip: SmartDimensionRules = serde_json::from_str(&serde_json::to_string(&overridden).unwrap()).unwrap();
+        assert_eq!(round_trip, overridden);
+
+        for invalid in [
+            SmartDimensionRules { direction_zone_deg: -1.0, ..defaults },
+            SmartDimensionRules { direction_zone_deg: 45.001, ..defaults },
+            SmartDimensionRules { direction_zone_deg: f64::NAN, ..defaults },
+            SmartDimensionRules { direction_zone_deg: f64::INFINITY, ..defaults },
+            SmartDimensionRules { cylinder_diameter_style: DiameterStyle::Inside, ..defaults },
+            SmartDimensionRules { cylinder_diameter_style: DiameterStyle::Holes, ..defaults },
+        ] {
+            assert!(!invalid.valid(), "{invalid:?}");
+        }
+        let mut invalid_template = eskd_template();
+        invalid_template.smart_dimensions.direction_zone_deg = 90.0;
+        assert!(invalid_template.validate().unwrap_err().to_string().contains("smart dimension"));
     }
 
     #[test]

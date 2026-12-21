@@ -6,8 +6,8 @@ use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use mcadr_drawing::sheet::{
     BUILTIN_LINE_TYPES, ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingElement, FormatSpec, HatchStyle, LayerAssignments,
-    LayerStyle, LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, StandardTemplate, Strokes,
-    TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
+    LayerStyle, LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules,
+    StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -2509,6 +2509,7 @@ fn placeholder_template() -> StandardTemplate {
             min_width_factor: 0.65,
         },
         dimensions: DimensionStyle::default(),
+        smart_dimensions: SmartDimensionRules::default(),
         leaders: Default::default(),
         hatch: HatchStyle::default(),
         section_mark: SectionMarkStyle::default(),

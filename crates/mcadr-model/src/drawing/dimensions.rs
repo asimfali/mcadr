@@ -10,7 +10,7 @@ use mcadr_drawing::dimension::{
 };
 use mcadr_drawing::font::{FontFace, TextStyle};
 use mcadr_drawing::pdf::{Geometry, Stroke};
-use mcadr_drawing::sheet::{DimensionStyle, DrawingElement, LeaderStyle, ResolvedLayer, StandardTemplate};
+use mcadr_drawing::sheet::{DimensionStyle, DrawingElement, LeaderStyle, ResolvedLayer, SmartDimensionRules, StandardTemplate};
 use mcadr_math::{Vec2, orient2d_det, parallel2d};
 use mcadr_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
@@ -1542,6 +1542,7 @@ pub struct DimensionGeometry {
     chamfer_legs: BTreeMap<TopoId, Option<f64>>,
     pub(super) transform: super::ViewTransform,
     pub(super) style: DimensionStyle,
+    pub(super) smart: SmartDimensionRules,
     pub(super) leaders: LeaderStyle,
     dim_line: ResolvedLayer,
     arrow: ResolvedLayer,
@@ -1664,6 +1665,7 @@ impl DimensionGeometry {
             }),
             transform,
             style: template.dimensions,
+            smart: template.smart_dimensions,
             leaders: template.leaders,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
@@ -1818,6 +1820,7 @@ impl DimensionGeometry {
             data: std::sync::Arc::new(ProjectionTargets { cylinders, section_hole_links, ..Default::default() }),
             transform,
             style: template.dimensions,
+            smart: template.smart_dimensions,
             leaders: template.leaders,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
@@ -1873,6 +1876,7 @@ impl DimensionGeometry {
             data,
             transform,
             style: template.dimensions,
+            smart: template.smart_dimensions,
             leaders: template.leaders,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
@@ -1888,6 +1892,7 @@ impl DimensionGeometry {
             chamfer_legs: self.chamfer_legs.clone(),
             transform,
             style: self.style,
+            smart: self.smart,
             leaders: self.leaders,
             dim_line: self.dim_line,
             arrow: self.arrow,
@@ -1903,6 +1908,7 @@ impl DimensionGeometry {
             chamfer_legs: self.chamfer_legs.clone(),
             transform,
             style: self.style,
+            smart: self.smart,
             leaders: self.leaders,
             dim_line: self.dim_line,
             arrow: self.arrow,
@@ -1918,6 +1924,7 @@ impl DimensionGeometry {
             chamfer_legs: self.chamfer_legs.clone(),
             transform: self.transform.clone(),
             style: self.style,
+            smart: self.smart,
             leaders: self.leaders,
             dim_line: self.dim_line,
             arrow: self.arrow,
@@ -1933,6 +1940,7 @@ impl DimensionGeometry {
             chamfer_legs: self.chamfer_legs.clone(),
             transform,
             style: self.style,
+            smart: self.smart,
             leaders: self.leaders,
             dim_line: self.dim_line,
             arrow: self.arrow,
@@ -1944,6 +1952,11 @@ impl DimensionGeometry {
 
     pub fn text_style(&self) -> &TextStyle {
         &self.text_style
+    }
+
+    /// Smart dimension rules inherited from the sheet standard.
+    pub fn smart_dimension_rules(&self) -> SmartDimensionRules {
+        self.smart
     }
 
     pub(super) fn width_mm(&self) -> f64 {
