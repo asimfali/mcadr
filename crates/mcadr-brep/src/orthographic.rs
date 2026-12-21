@@ -722,6 +722,39 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
                 }
                 let mut key = points.map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]);
                 key.sort_unstable();
+                if key[0] != key[1]
+                    && let Some(index) = edge.edge
+                {
+                    // Coincident projected edges (for example the near and far rims of a
+                    // hole) share one drawn line, but each loop still records its visible
+                    // fragments for picking and dimension targets.
+                    let (body_index, local) = prepared.edge(index);
+                    let view = prepared.bodies[body_index].view;
+                    let body = view.body;
+                    let source = &body.edges()[local as usize];
+                    if let Some(arc) = body.edge_arc(source) {
+                        let axis = project(view.vector(arc.axis));
+                        if axis.x == 0.0 && axis.y == 0.0 {
+                            let half = &body.half_edges()[source.half as usize];
+                            let target = arcs.entry(view.id(source.id)).or_insert_with(|| {
+                                let from_local = body.point(half.origin);
+                                let to_local = body.point(body.half_edges()[half.twin as usize].origin);
+                                let from = view.point(from_local);
+                                let to = view.point(to_local);
+                                let center = xy(project(view.point(arc.center)));
+                                let start = xy(project(if axis.z > 0.0 { from } else { to }));
+                                ProjectedArc {
+                                    center,
+                                    radius: arc.radius,
+                                    start: libm::atan2(start.y - center.y, start.x - center.x),
+                                    sweep: arc.sweep(from_local, to_local),
+                                    visible: Vec::new(),
+                                }
+                            });
+                            target.visible.push(points);
+                        }
+                    }
+                }
                 if key[0] != key[1] && seen.insert((edge.scope, key)) {
                     let edge_id = edge.edge.map(|index| prepared.edge_id(index));
                     let faces = if edge.edge.is_some() { edge.incident_faces } else { edge.silhouette_faces };
@@ -741,27 +774,6 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
                                 .push(points);
                         }
                         let half = &body.half_edges()[source.half as usize];
-                        if let Some(arc) = body.edge_arc(source) {
-                            let axis = project(view.vector(arc.axis));
-                            if axis.x == 0.0 && axis.y == 0.0 {
-                                let target = arcs.entry(view.id(source.id)).or_insert_with(|| {
-                                    let from_local = body.point(half.origin);
-                                    let to_local = body.point(body.half_edges()[half.twin as usize].origin);
-                                    let from = view.point(from_local);
-                                    let to = view.point(to_local);
-                                    let center = xy(project(view.point(arc.center)));
-                                    let start = xy(project(if axis.z > 0.0 { from } else { to }));
-                                    ProjectedArc {
-                                        center,
-                                        radius: arc.radius,
-                                        start: libm::atan2(start.y - center.y, start.x - center.x),
-                                        sweep: arc.sweep(from_local, to_local),
-                                        visible: Vec::new(),
-                                    }
-                                });
-                                target.visible.push(points);
-                            }
-                        }
                         for (end_index, vertex) in [half.origin, body.half_edges()[half.twin as usize].origin].into_iter().enumerate() {
                             let vertex = &body.vertices()[vertex as usize];
                             let projected = project(view.point(vertex.point));

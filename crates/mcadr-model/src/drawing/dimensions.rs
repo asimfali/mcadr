@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mcadr_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, TopoId};
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ChamferCallout, DiameterLine, DiameterStyle, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension,
-    LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix,
+    LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, angle_text,
 };
 use mcadr_drawing::font::{FontFace, TextStyle};
 use mcadr_drawing::pdf::{Geometry, Stroke};
@@ -301,13 +301,19 @@ pub(super) struct SectionCylinderView {
 #[derive(Clone)]
 pub(super) struct PitchCircle {
     pub circle: ProjectedCircle,
+    /// Hole angles in cyclic order along the occupied arc. A partial row starts
+    /// after its closing gap and may run past a full turn.
     pub angles: Vec<f64>,
+    pub step: f64,
+    pub partial: bool,
+    pub axis_ids: Vec<TopoId>,
 }
 
 #[derive(Clone, Default)]
 struct HolePatterns {
     rings: BTreeMap<TopoId, PitchCircle>,
     axes: BTreeMap<TopoId, ProjectedStraightEdge>,
+    axis_rings: BTreeMap<TopoId, (TopoId, usize)>,
     radial: BTreeMap<[u64; 2], f64>,
     counts: BTreeMap<TopoId, u32>,
     groups: BTreeMap<TopoId, HoleGroup>,
@@ -316,7 +322,7 @@ struct HolePatterns {
     grids: Vec<[Vec<f64>; 2]>,
 }
 
-fn hole_group_id(face: Option<TopoId>, kind: HoleGroupKind, index: usize) -> TopoId {
+fn hole_group_id(face: Option<TopoId>, kind: HoleGroupKind, members: &[TopoId]) -> TopoId {
     let mut derived = TopoId::derive(match kind {
         HoleGroupKind::CircularRow => "drawing.hole_group.circular",
         HoleGroupKind::Grid => "drawing.hole_group.grid",
@@ -325,206 +331,620 @@ fn hole_group_id(face: Option<TopoId>, kind: HoleGroupKind, index: usize) -> Top
     if let Some(face_id) = face {
         derived = derived.id(face_id);
     }
-    derived.index(index as u64).finish()
+    for &member in members {
+        derived = derived.id(member);
+    }
+    derived.finish()
 }
 
-impl HolePatterns {
-    // A complete regular polygon has its centroid at the pitch centre.
-    // Check every station, including the closing interval, before grouping.
-    // Supports multiple concentric circular rows on the same face.
-    fn circular_row(&mut self, holes: &[Hole], circles: &[(Vec2, f64)]) {
-        use mcadr_ops::within_rounding;
-        use std::f64::consts::TAU;
-        if holes.len() < 3 {
+fn candidate_rank(kind: HoleGroupKind) -> u8 {
+    match kind {
+        HoleGroupKind::CircularRow => 0,
+        HoleGroupKind::Grid => 1,
+        HoleGroupKind::LinearRow => 2,
+    }
+}
+
+fn same_point(a: Vec2, b: Vec2, scale: f64) -> bool {
+    mcadr_ops::within_rounding(a.x - b.x, scale) && mcadr_ops::within_rounding(a.y - b.y, scale)
+}
+
+fn normalized_angle(angle: f64) -> f64 {
+    let a = angle.rem_euclid(std::f64::consts::TAU);
+    if a == 0.0 || mcadr_ops::within_rounding(a - std::f64::consts::TAU, std::f64::consts::TAU) { 0.0 } else { a }
+}
+
+fn radius_groups(holes: &[Hole]) -> Vec<(f64, Vec<Hole>)> {
+    let mut sorted = holes.to_vec();
+    sorted.sort_unstable_by(|a, b| a.radius.total_cmp(&b.radius).then(a.id.cmp(&b.id)));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let base = sorted[i].radius;
+        let mut j = i + 1;
+        while j < sorted.len() && mcadr_ops::within_rounding(sorted[j].radius - base, base) {
+            j += 1;
+        }
+        out.push((base, sorted[i..j].to_vec()));
+        i = j;
+    }
+    out
+}
+
+enum CandidateData {
+    Circular {
+        center: Vec2,
+        radius: f64,
+        ordered: Vec<(f64, Hole)>,
+        step: f64,
+        partial: bool,
+        concentric: Option<(Vec2, f64)>,
+        equal: bool,
+        min_radius: f64,
+    },
+    Grid {
+        axes: [Vec<f64>; 2],
+        bbox: [f64; 4],
+    },
+    Linear {
+        axes: [Vec<f64>; 2],
+    },
+}
+
+struct Candidate {
+    kind: HoleGroupKind,
+    radius: f64,
+    members: Vec<Hole>,
+    member_ids: Vec<TopoId>,
+    data: CandidateData,
+}
+
+fn circular_candidates(face_holes: &[Hole], contours: &[(Vec2, f64)], face_scale: f64, dominated: &BTreeSet<TopoId>) -> Vec<Candidate> {
+    use mcadr_ops::within_rounding;
+    use std::f64::consts::TAU;
+    if face_holes.len() < 3 {
+        return Vec::new();
+    }
+    let mut centers: Vec<Vec2> = Vec::new();
+    let mut add_center = |c: Vec2| {
+        let c = Vec2::new(if c.x == 0.0 { 0.0 } else { c.x }, if c.y == 0.0 { 0.0 } else { c.y });
+        if !(c.x.is_finite() && c.y.is_finite()) {
             return;
         }
-        let face = holes[0].face;
-        let origin = holes[0].point;
-        let center: [f64; 2] = std::array::from_fn(|axis| {
-            let sum = holes.iter().fold(0., |sum, h| sum + (h.point[axis] - origin[axis]));
-            origin[axis] + sum / holes.len() as f64
-        });
-        let distance = |[x, y]: [f64; 2]| libm::hypot(x - center[0], y - center[1]);
-        let max_radius = holes.iter().map(|h| distance(h.point)).fold(0., f64::max);
-        if max_radius == 0. || !max_radius.is_finite() {
+        if centers.iter().any(|&p| same_point(p, c, face_scale)) {
             return;
         }
-        let mut by_radius: Vec<(f64, Vec<(f64, &Hole)>)> = Vec::new();
-        for h in holes {
-            let r = distance(h.point);
-            // Exclude a hole located at the center of the pattern (e.g. axial bore).
-            if within_rounding(r, max_radius) {
-                continue;
-            }
-            let angle = libm::atan2(h.point[1] - center[1], h.point[0] - center[0]);
-            if let Some((_, members)) = by_radius.iter_mut().find(|(ring_r, _)| within_rounding(r - *ring_r, (*ring_r).max(r))) {
-                members.push((angle, h));
-            } else {
-                by_radius.push((r, vec![(angle, h)]));
-            }
-        }
-        by_radius.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let concentric = circles.iter().filter(|(p, _)| within_rounding(distance((*p).into()), max_radius)).max_by(|a, b| a.1.total_cmp(&b.1));
-        let mut ring_index = 0usize;
-        for (radius, mut members) in by_radius {
-            let n = members.len();
-            if n < 3 {
-                continue;
-            }
-            // Prefer a 2x2 grid for an axis-aligned square without a concentric contour.
-            if n == 4 && (0..2).all(|i| members.iter().filter(|(_, h)| h.point[i] == members[0].1.point[i]).count() == 2) && concentric.is_none() {
-                continue;
-            }
-            members.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let pitch = TAU / n as f64;
-            if members.iter().enumerate().any(|(i, (angle, _))| !within_rounding((members[(i + 1) % n].0 - angle).rem_euclid(TAU) - pitch, TAU)) {
-                continue;
-            }
-            let min = members.iter().map(|(_, h)| h.radius).fold(f64::INFINITY, f64::min);
-            let equal = members.iter().all(|(_, h)| within_rounding(h.radius - min, min));
-            let Ok(count) = u32::try_from(n) else { continue };
-            let mut ids = Vec::with_capacity(n);
-            let mut angles = Vec::with_capacity(n);
-            for (angle, h) in members {
-                if equal {
-                    self.counts.insert(h.id, count);
+        centers.push(c);
+    };
+    for &(center, _) in contours {
+        add_center(center);
+    }
+    let mut ordered_holes: Vec<&Hole> = face_holes.iter().filter(|h| !dominated.contains(&h.id)).collect();
+    ordered_holes.sort_unstable_by(|a, b| a.point[0].total_cmp(&b.point[0]).then(a.point[1].total_cmp(&b.point[1])).then(a.id.cmp(&b.id)));
+    let count = ordered_holes.len();
+    for i in 0..count {
+        for j in (i + 1)..count {
+            for k in (j + 1)..count {
+                let (a, b, c) = (ordered_holes[i], ordered_holes[j], ordered_holes[k]);
+                if orient2d_det(Vec2::from(a.point), Vec2::from(b.point), Vec2::from(c.point)) == 0.0 {
+                    continue;
                 }
-                self.radial.insert(h.point.map(coordinate_key), angle);
+                let (ax, ay) = (a.point[0], a.point[1]);
+                let (bx, by) = (b.point[0], b.point[1]);
+                let (cx, cy) = (c.point[0], c.point[1]);
+                let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+                if d == 0.0 || !d.is_finite() {
+                    continue;
+                }
+                let a2 = ax * ax + ay * ay;
+                let b2 = bx * bx + by * by;
+                let c2 = cx * cx + cy * cy;
+                let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+                let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+                add_center(Vec2::new(ux, uy));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for center in centers {
+        let mut points: Vec<(f64, f64, Hole)> = face_holes
+            .iter()
+            .filter_map(|&h| {
+                let dx = h.point[0] - center.x;
+                let dy = h.point[1] - center.y;
+                let r = libm::hypot(dx, dy);
+                if r == 0.0 || !r.is_finite() {
+                    return None;
+                }
+                Some((r, normalized_angle(libm::atan2(dy, dx)), h))
+            })
+            .collect();
+        points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.id.cmp(&b.2.id)));
+        let mut start = 0;
+        while start < points.len() {
+            let base_r = points[start].0;
+            let mut end = start + 1;
+            while end < points.len() && within_rounding(points[end].0 - base_r, base_r) {
+                end += 1;
+            }
+            let group = &points[start..end];
+            start = end;
+            if group.len() < 3 {
+                continue;
+            }
+            let mut members: Vec<(f64, Hole)> = group.iter().map(|&(_, angle, hole)| (angle, hole)).collect();
+            members.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+            let n = members.len();
+            let gaps: Vec<f64> = (0..n).map(|i| (members[(i + 1) % n].0 - members[i].0).rem_euclid(TAU)).collect();
+            let full_pitch = TAU / n as f64;
+            let full = gaps.iter().all(|&gap| within_rounding(gap - full_pitch, TAU));
+            let (ordered, step, partial) = if full {
+                (members.clone(), full_pitch, false)
+            } else {
+                let mut max_idx = 0;
+                for i in 1..n {
+                    if gaps[i] > gaps[max_idx] {
+                        max_idx = i;
+                    }
+                }
+                let closing = gaps[max_idx];
+                let alpha = (TAU - closing) / (n - 1) as f64;
+                if !alpha.is_finite() || alpha <= 0.0 || closing <= alpha || within_rounding(closing - alpha, alpha) {
+                    continue;
+                }
+                if (0..n).any(|i| i != max_idx && !within_rounding(gaps[i] - alpha, alpha.min(gaps[i]))) {
+                    continue;
+                }
+                let first = (max_idx + 1) % n;
+                let mut seq = Vec::with_capacity(n);
+                let mut prev = f64::NEG_INFINITY;
+                let mut valid = true;
+                for k in 0..n {
+                    let idx = (first + k) % n;
+                    let mut angle = members[idx].0;
+                    if k > 0 && angle <= prev {
+                        angle += TAU;
+                    }
+                    if k > 0 && angle <= prev {
+                        valid = false;
+                        break;
+                    }
+                    seq.push((angle, members[idx].1));
+                    prev = angle;
+                }
+                if !valid {
+                    continue;
+                }
+                let span = seq[n - 1].0 - seq[0].0;
+                let expected = (n - 1) as f64 * alpha;
+                if !within_rounding(span - expected, expected.min(span)) {
+                    continue;
+                }
+                (seq, alpha, true)
+            };
+            let concentric =
+                contours.iter().filter(|&&(p, _)| same_point(p, center, face_scale.max(base_r))).max_by(|a, b| a.1.total_cmp(&b.1)).copied();
+            if n == 4 {
+                let square = (0..2).all(|axis| ordered.iter().filter(|(_, h)| h.point[axis] == ordered[0].1.point[axis]).count() == 2);
+                if square && concentric.is_none() {
+                    continue;
+                }
+            }
+            let min_radius = members.iter().map(|(_, h)| h.radius).fold(f64::INFINITY, f64::min);
+            let equal = members.iter().all(|(_, h)| within_rounding(h.radius - min_radius, min_radius));
+            let mut member_ids: Vec<TopoId> = members.iter().map(|(_, h)| h.id).collect();
+            member_ids.sort_unstable();
+            let holes: Vec<Hole> = ordered.iter().map(|(_, h)| *h).collect();
+            out.push(Candidate {
+                kind: HoleGroupKind::CircularRow,
+                radius: min_radius,
+                members: holes,
+                member_ids,
+                data: CandidateData::Circular { center, radius: base_r, ordered, step, partial, concentric, equal, min_radius },
+            });
+        }
+    }
+    out
+}
+
+fn grid_candidates(group: &[Hole], base_radius: f64) -> Vec<Candidate> {
+    use mcadr_ops::within_rounding;
+    if group.len() < 4 {
+        return Vec::new();
+    }
+    let mut dxs = Vec::new();
+    let mut dys = Vec::new();
+    for (i, h) in group.iter().enumerate() {
+        let mut dx: Option<f64> = None;
+        let mut dy: Option<f64> = None;
+        for (j, g) in group.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if coordinate_key(g.point[1]) == coordinate_key(h.point[1]) && g.point[0] > h.point[0] {
+                let d = g.point[0] - h.point[0];
+                dx = Some(dx.map_or(d, |b: f64| b.min(d)));
+            }
+            if coordinate_key(g.point[0]) == coordinate_key(h.point[0]) && g.point[1] > h.point[1] {
+                let d = g.point[1] - h.point[1];
+                dy = Some(dy.map_or(d, |b: f64| b.min(d)));
+            }
+        }
+        if let Some(d) = dx {
+            dxs.push(d);
+        }
+        if let Some(d) = dy {
+            dys.push(d);
+        }
+    }
+    dxs.sort_unstable_by(f64::total_cmp);
+    dxs.dedup_by(|a, b| *a == *b);
+    dys.sort_unstable_by(f64::total_cmp);
+    dys.dedup_by(|a, b| *a == *b);
+    let uniform = |values: &[f64]| -> bool {
+        if values.len() < 2 {
+            return false;
+        }
+        let step = values[1] - values[0];
+        step > 0.0
+            && values.windows(2).all(|w| {
+                let d = w[1] - w[0];
+                d > 0.0 && within_rounding(d - step, step.min(d))
+            })
+    };
+    let mut out = Vec::new();
+    for &dx in &dxs {
+        for &dy in &dys {
+            if !(dx > 0.0 && dy > 0.0 && dx.is_finite() && dy.is_finite()) {
+                continue;
+            }
+            let mut phases: Vec<[f64; 2]> = Vec::new();
+            for origin in group {
+                let same_phase = phases.iter().any(|&phase| {
+                    let ix = ((origin.point[0] - phase[0]) / dx).round();
+                    let iy = ((origin.point[1] - phase[1]) / dy).round();
+                    let nx = phase[0] + ix * dx;
+                    let ny = phase[1] + iy * dy;
+                    let sx = origin.point[0].abs().max(nx.abs()).max(dx);
+                    let sy = origin.point[1].abs().max(ny.abs()).max(dy);
+                    within_rounding(origin.point[0] - nx, sx) && within_rounding(origin.point[1] - ny, sy)
+                });
+                if same_phase {
+                    continue;
+                }
+                phases.push(origin.point);
+                let mut nodes: BTreeMap<(i64, i64), Hole> = BTreeMap::new();
+                let mut valid = true;
+                for &h in group {
+                    let ix = ((h.point[0] - origin.point[0]) / dx).round();
+                    let iy = ((h.point[1] - origin.point[1]) / dy).round();
+                    if !(ix.is_finite() && iy.is_finite()) || ix.abs() > 1e6 || iy.abs() > 1e6 {
+                        valid = false;
+                        break;
+                    }
+                    let nx = origin.point[0] + ix * dx;
+                    let ny = origin.point[1] + iy * dy;
+                    let sx = h.point[0].abs().max(nx.abs()).max(dx);
+                    let sy = h.point[1].abs().max(ny.abs()).max(dy);
+                    if !within_rounding(h.point[0] - nx, sx) || !within_rounding(h.point[1] - ny, sy) {
+                        continue;
+                    }
+                    if nodes.insert((ix as i64, iy as i64), h).is_some() {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || nodes.len() < 4 {
+                    continue;
+                }
+                let keys: Vec<(i64, i64)> = nodes.keys().copied().collect();
+                let mut visited: BTreeSet<(i64, i64)> = BTreeSet::new();
+                for &start in &keys {
+                    if visited.contains(&start) {
+                        continue;
+                    }
+                    let mut comp = Vec::new();
+                    let mut stack = vec![start];
+                    visited.insert(start);
+                    while let Some((i, j)) = stack.pop() {
+                        comp.push((i, j));
+                        for next in [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)] {
+                            if nodes.contains_key(&next) && visited.insert(next) {
+                                stack.push(next);
+                            }
+                        }
+                    }
+                    if comp.len() < 4 {
+                        continue;
+                    }
+                    comp.sort_unstable();
+                    let first = comp[0];
+                    let (mut imin, mut imax, mut jmin, mut jmax) = (first.0, first.0, first.1, first.1);
+                    for &(i, j) in &comp {
+                        imin = imin.min(i);
+                        imax = imax.max(i);
+                        jmin = jmin.min(j);
+                        jmax = jmax.max(j);
+                    }
+                    if imin == imax || jmin == jmax {
+                        continue;
+                    }
+                    let mut members: Vec<Hole> = comp.iter().map(|key| nodes[key]).collect();
+                    members.sort_unstable_by(|a, b| a.point[0].total_cmp(&b.point[0]).then(a.point[1].total_cmp(&b.point[1])).then(a.id.cmp(&b.id)));
+                    let mut xs: Vec<f64> = members.iter().map(|h| h.point[0]).collect();
+                    xs.sort_unstable_by(f64::total_cmp);
+                    xs.dedup_by(|a, b| coordinate_key(*a) == coordinate_key(*b));
+                    let mut ys: Vec<f64> = members.iter().map(|h| h.point[1]).collect();
+                    ys.sort_unstable_by(f64::total_cmp);
+                    ys.dedup_by(|a, b| coordinate_key(*a) == coordinate_key(*b));
+                    if xs.len() != (imax - imin + 1) as usize || ys.len() != (jmax - jmin + 1) as usize {
+                        continue;
+                    }
+                    if !uniform(&xs) || !uniform(&ys) {
+                        continue;
+                    }
+                    let min_x = xs[0];
+                    let max_x = xs[xs.len() - 1];
+                    let min_y = ys[0];
+                    let max_y = ys[ys.len() - 1];
+                    let mut member_ids: Vec<TopoId> = members.iter().map(|h| h.id).collect();
+                    member_ids.sort_unstable();
+                    out.push(Candidate {
+                        kind: HoleGroupKind::Grid,
+                        radius: base_radius,
+                        members,
+                        member_ids,
+                        data: CandidateData::Grid { axes: [xs, ys], bbox: [min_x, max_x, min_y, max_y] },
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn linear_candidates(group: &[Hole], base_radius: f64) -> Vec<Candidate> {
+    use mcadr_ops::within_rounding;
+    if group.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for axis in 0..2 {
+        let across = 1 - axis;
+        let mut lines: BTreeMap<u64, Vec<Hole>> = BTreeMap::new();
+        for &h in group {
+            lines.entry(coordinate_key(h.point[across])).or_default().push(h);
+        }
+        for (_, mut line) in lines {
+            if line.len() < 3 {
+                continue;
+            }
+            line.sort_unstable_by(|a, b| a.point[axis].total_cmp(&b.point[axis]).then(a.id.cmp(&b.id)));
+            if line.windows(2).any(|w| w[0].point == w[1].point) {
+                continue;
+            }
+            let m = line.len();
+            let mut i = 0;
+            while i + 2 < m {
+                let step = line[i + 1].point[axis] - line[i].point[axis];
+                if !(step > 0.0 && step.is_finite()) {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 2;
+                while j < m {
+                    let d = line[j].point[axis] - line[j - 1].point[axis];
+                    if d > 0.0 && within_rounding(d - step, step.min(d)) {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if j - i >= 3 {
+                    let members = line[i..j].to_vec();
+                    let values: Vec<f64> = members.iter().map(|h| h.point[axis]).collect();
+                    let axes = if axis == 0 { [values, vec![members[0].point[across]]] } else { [vec![members[0].point[across]], values] };
+                    let mut member_ids: Vec<TopoId> = members.iter().map(|h| h.id).collect();
+                    member_ids.sort_unstable();
+                    out.push(Candidate {
+                        kind: HoleGroupKind::LinearRow,
+                        radius: base_radius,
+                        members,
+                        member_ids,
+                        data: CandidateData::Linear { axes },
+                    });
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn point_in_bbox(point: [f64; 2], [min_x, max_x, min_y, max_y]: [f64; 4], scale: f64) -> bool {
+    use mcadr_ops::within_rounding;
+    let ge = |a: f64, b: f64| a >= b || within_rounding(a - b, a.abs().max(b.abs()).max(scale));
+    let le = |a: f64, b: f64| a <= b || within_rounding(a - b, a.abs().max(b.abs()).max(scale));
+    ge(point[0], min_x) && le(point[0], max_x) && ge(point[1], min_y) && le(point[1], max_y)
+}
+
+fn apply_candidate(result: &mut HolePatterns, face: Option<TopoId>, cand: &Candidate) {
+    match &cand.data {
+        CandidateData::Circular { center, radius, ordered, step, partial, concentric, equal, min_radius } => {
+            let n = ordered.len();
+            let ring_id = cand.member_ids.iter().fold(TopoId::derive("drawing.pitch_circle"), |key, &id| key.id(id)).finish();
+            let mut angles = Vec::with_capacity(n);
+            let mut axis_ids = Vec::with_capacity(n);
+            for (idx, (angle, h)) in ordered.iter().enumerate() {
+                if *equal && let Ok(count) = u32::try_from(n) {
+                    result.counts.insert(h.id, count);
+                }
+                result.radial.insert(h.point.map(coordinate_key), *angle);
                 let ray = TopoId::derive("drawing.pitch_radius").id(h.id).finish();
                 let visible = [-1., 1.].map(|sign| {
                     Vec2::new(
-                        h.point[0] + sign * h.radius * (h.point[0] - center[0]) / radius,
-                        h.point[1] + sign * h.radius * (h.point[1] - center[1]) / radius,
+                        h.point[0] + sign * h.radius * (h.point[0] - center.x) / *radius,
+                        h.point[1] + sign * h.radius * (h.point[1] - center.y) / *radius,
                     )
                 });
-                self.axes.insert(ray, ProjectedStraightEdge { endpoints: [center.into(), h.point.into()], visible: vec![visible] });
-                ids.push(h.id);
-                angles.push(angle);
+                result.axes.insert(ray, ProjectedStraightEdge { endpoints: [*center, h.point.into()], visible: vec![visible] });
+                result.axis_rings.insert(ray, (ring_id, idx));
+                axis_ids.push(ray);
+                angles.push(*angle);
             }
-            ids.sort_unstable();
-            if equal {
-                let group_id = hole_group_id(face, HoleGroupKind::CircularRow, ring_index);
-                for &member in &ids {
-                    self.member_groups.entry(member).or_default().push(group_id);
+            if *equal && let Ok(count) = u32::try_from(n) {
+                let group_id = hole_group_id(face, HoleGroupKind::CircularRow, &cand.member_ids);
+                for &member in &cand.member_ids {
+                    result.member_groups.entry(member).or_default().push(group_id);
                 }
-                self.groups.insert(
+                result.groups.insert(
                     group_id,
                     HoleGroup {
                         id: group_id,
-                        members: ids.clone(),
+                        members: cand.member_ids.clone(),
                         count,
-                        radius: min,
-                        pitch_radius: Some(radius),
+                        radius: *min_radius,
+                        pitch_radius: Some(*radius),
                         face,
                         kind: HoleGroupKind::CircularRow,
                     },
                 );
-                ring_index += 1;
             }
-            let id = ids.into_iter().fold(TopoId::derive("drawing.pitch_circle"), |key, id| key.id(id)).finish();
-            let circle = ProjectedCircle { center: center.into(), radius, visible: Vec::new() };
-            if let Some(&(origin, r)) = concentric {
-                for (axis, dir) in [(0, Vec2::new(r, 0.)), (1, Vec2::new(0., r))] {
-                    let key = TopoId::derive("drawing.pitch_axis").id(id).index(axis).finish();
+            if let Some((origin, r)) = concentric {
+                for (axis, dir) in [(0, Vec2::new(*r, 0.)), (1, Vec2::new(0., *r))] {
+                    let key = TopoId::derive("drawing.pitch_axis").id(ring_id).index(axis).finish();
                     let ends = [-1., 1.].map(|sign| Vec2::new(origin.x + sign * dir.x, origin.y + sign * dir.y));
-                    self.axes.insert(key, ProjectedStraightEdge { endpoints: ends, visible: vec![ends] });
+                    result.axes.insert(key, ProjectedStraightEdge { endpoints: ends, visible: vec![ends] });
                 }
             }
-            self.rings.insert(id, PitchCircle { circle, angles });
+            result.rings.insert(
+                ring_id,
+                PitchCircle {
+                    circle: ProjectedCircle { center: *center, radius: *radius, visible: Vec::new() },
+                    angles,
+                    step: *step,
+                    partial: *partial,
+                    axis_ids,
+                },
+            );
+        }
+        CandidateData::Grid { axes, .. } => {
+            let Ok(count) = u32::try_from(cand.members.len()) else { return };
+            let grid_idx = result.grids.len();
+            let group_id = hole_group_id(face, HoleGroupKind::Grid, &cand.member_ids);
+            for h in &cand.members {
+                result.counts.insert(h.id, count);
+                result.member_groups.entry(h.id).or_default().push(group_id);
+                result.centers.entry(h.point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(grid_idx));
+            }
+            result.groups.insert(
+                group_id,
+                HoleGroup {
+                    id: group_id,
+                    members: cand.member_ids.clone(),
+                    count,
+                    radius: cand.radius,
+                    pitch_radius: None,
+                    face,
+                    kind: HoleGroupKind::Grid,
+                },
+            );
+            result.grids.push(axes.clone());
+        }
+        CandidateData::Linear { axes } => {
+            let Ok(count) = u32::try_from(cand.members.len()) else { return };
+            let grid_idx = result.grids.len();
+            let group_id = hole_group_id(face, HoleGroupKind::LinearRow, &cand.member_ids);
+            for h in &cand.members {
+                result.counts.insert(h.id, count);
+                result.member_groups.entry(h.id).or_default().push(group_id);
+                result.centers.entry(h.point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(grid_idx));
+            }
+            result.groups.insert(
+                group_id,
+                HoleGroup {
+                    id: group_id,
+                    members: cand.member_ids.clone(),
+                    count,
+                    radius: cand.radius,
+                    pitch_radius: None,
+                    face,
+                    kind: HoleGroupKind::LinearRow,
+                },
+            );
+            result.grids.push(axes.clone());
         }
     }
+}
 
-    // A full Cartesian product is required. A missing or displaced cell must
-    // never be inferred from its neighbours or from the original feature.
-    fn detect(holes: impl Iterator<Item = (Option<TopoId>, TopoId, Vec2, f64)>, circles: &[(Vec2, f64)]) -> Self {
-        // Reconstructed arcs can differ in their last bits (D229). Compare
-        // against the smallest radius, never chain through intermediate sizes.
-        let mut candidates: Vec<_> = holes
+impl HolePatterns {
+    fn detect(holes: impl Iterator<Item = (Option<TopoId>, TopoId, Vec2, f64)>, circles: &[(Vec2, f64)], arcs: &[(Vec2, f64)]) -> Self {
+        let mut candidates: Vec<Hole> = holes
             .map(|(face, id, center, radius)| {
                 let point = [center.x, center.y].map(|v| if v == 0.0 { 0.0 } else { v });
                 Hole { id, point, face, radius }
             })
             .collect();
         candidates.sort_unstable_by(|a, b| a.face.cmp(&b.face).then(a.radius.total_cmp(&b.radius)).then(a.id.cmp(&b.id)));
+        let mut contours: Vec<(Vec2, f64)> = circles
+            .iter()
+            .chain(arcs)
+            .map(|&(center, radius)| (Vec2::new(if center.x == 0.0 { 0.0 } else { center.x }, if center.y == 0.0 { 0.0 } else { center.y }), radius))
+            .collect();
+        contours.sort_unstable_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)).then(a.1.total_cmp(&b.1)));
         let mut result = Self::default();
-        for face in candidates.chunk_by(|a, b| a.face == b.face) {
-            result.circular_row(face, circles);
-        }
-        candidates.retain(|h| !result.radial.contains_key(&h.point.map(coordinate_key)));
-        let mut remaining = candidates.as_mut_slice();
-        while let Some(&Hole { face, radius, .. }) = remaining.first() {
-            let n = 1 + remaining[1..].iter().take_while(|h| h.face == face && mcadr_ops::within_rounding(h.radius - radius, radius)).count();
-            let (holes, rest) = remaining.split_at_mut(n);
-            remaining = rest;
-            if holes.len() >= 4 {
-                holes.sort_unstable_by(|a, b| a.point[0].total_cmp(&b.point[0]).then(a.point[1].total_cmp(&b.point[1])));
-                if !holes.windows(2).any(|w| w[0].point == w[1].point) {
-                    let axes: [Vec<_>; 2] = std::array::from_fn(|i| {
-                        let mut values: Vec<_> = holes.iter().map(|h| h.point[i]).collect();
-                        if i == 1 {
-                            values.sort_unstable_by(f64::total_cmp);
+        for face_holes in candidates.chunk_by(|a, b| a.face == b.face) {
+            let face = face_holes[0].face;
+            let scale = face_holes.iter().map(|h| h.point[0].abs().max(h.point[1].abs()).max(h.radius)).fold(0., f64::max);
+            let mut all = Vec::new();
+            for (base_radius, group) in radius_groups(face_holes) {
+                all.extend(grid_candidates(&group, base_radius));
+                all.extend(linear_candidates(&group, base_radius));
+            }
+            let dominated: BTreeSet<TopoId> = all
+                .iter()
+                .filter(|cand| cand.kind == HoleGroupKind::Grid && cand.member_ids.len() > 8)
+                .flat_map(|cand| cand.member_ids.iter().copied())
+                .collect();
+            all.extend(circular_candidates(face_holes, &contours, scale, &dominated));
+            let mut unique: BTreeMap<(u8, Vec<TopoId>), Candidate> = BTreeMap::new();
+            for cand in all {
+                unique.entry((candidate_rank(cand.kind), cand.member_ids.clone())).or_insert(cand);
+            }
+            let mut sorted: Vec<Candidate> = unique.into_values().collect();
+            sorted.sort_by(|a, b| {
+                b.member_ids
+                    .len()
+                    .cmp(&a.member_ids.len())
+                    .then(candidate_rank(a.kind).cmp(&candidate_rank(b.kind)))
+                    .then(a.member_ids.cmp(&b.member_ids))
+            });
+            let mut assigned = BTreeSet::new();
+            let mut blocked = BTreeSet::new();
+            for cand in sorted {
+                if cand.member_ids.iter().any(|id| assigned.contains(id) || blocked.contains(id)) {
+                    continue;
+                }
+                if let CandidateData::Grid { bbox, .. } = &cand.data {
+                    let same_radius = |h: &Hole| mcadr_ops::within_rounding(h.radius - cand.radius, cand.radius.min(h.radius));
+                    let intruder =
+                        face_holes.iter().any(|h| same_radius(h) && point_in_bbox(h.point, *bbox, scale) && !cand.member_ids.contains(&h.id));
+                    if intruder {
+                        for h in face_holes.iter().filter(|h| same_radius(h) && point_in_bbox(h.point, *bbox, scale)) {
+                            blocked.insert(h.id);
                         }
-                        values.dedup();
-                        values
-                    });
-                    if axes[0].len().checked_mul(axes[1].len()) == Some(holes.len())
-                        && axes.iter().all(|axis| axis.len() >= 2 && axis.windows(2).all(|w| w[1] - w[0] == axis[1] - axis[0]))
-                        && let Ok(count) = u32::try_from(holes.len())
-                    {
-                        let mut member_ids: Vec<TopoId> = holes.iter().map(|h| h.id).collect();
-                        member_ids.sort_unstable();
-                        let grid_idx = result.grids.len();
-                        let group_id = hole_group_id(face, HoleGroupKind::Grid, grid_idx);
-                        for &Hole { id, point, .. } in holes.iter() {
-                            result.counts.insert(id, count);
-                            result.member_groups.entry(id).or_default().push(group_id);
-                            result.centers.entry(point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(grid_idx));
-                        }
-                        result.groups.insert(
-                            group_id,
-                            HoleGroup { id: group_id, members: member_ids, count, radius, pitch_radius: None, face, kind: HoleGroupKind::Grid },
-                        );
-                        result.grids.push(axes);
                         continue;
                     }
                 }
+                apply_candidate(&mut result, face, &cand);
+                assigned.extend(cand.member_ids.iter().copied());
             }
-            // Detect uniform 1D linear rows of >= 3 holes along X or Y (GOST 2.307 fig. 65),
-            // only when all equal-radius holes on the face are collinear (so a damaged 2D grid
-            // is never misclassified as a linear row).
-            if holes.len() >= 3 {
-                let single_axis = (0..2).find(|&axis| {
-                    let across = 1 - axis;
-                    holes.iter().all(|h| coordinate_key(h.point[across]) == coordinate_key(holes[0].point[across]))
-                });
-                if let Some(axis) = single_axis {
-                    let across = 1 - axis;
-                    holes.sort_unstable_by(|a, b| a.point[axis].total_cmp(&b.point[axis]));
-                    let values: Vec<f64> = holes.iter().map(|h| h.point[axis]).collect();
-                    let step = values[1] - values[0];
-                    if step > 0.0
-                        && !holes.windows(2).any(|w| w[0].point == w[1].point)
-                        && values.windows(2).all(|w| mcadr_ops::within_rounding((w[1] - w[0]) - step, step))
-                        && let Ok(count) = u32::try_from(holes.len())
-                    {
-                        let mut member_ids: Vec<TopoId> = holes.iter().map(|h| h.id).collect();
-                        member_ids.sort_unstable();
-                        let grid_idx = result.grids.len();
-                        let group_id = hole_group_id(face, HoleGroupKind::LinearRow, grid_idx);
-                        for &Hole { id, point, .. } in holes.iter() {
-                            result.counts.insert(id, count);
-                            result.member_groups.entry(id).or_default().push(group_id);
-                            result.centers.entry(point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(grid_idx));
-                        }
-                        let axes = if axis == 0 { [values, vec![holes[0].point[across]]] } else { [vec![holes[0].point[across]], values] };
-                        result.groups.insert(
-                            group_id,
-                            HoleGroup { id: group_id, members: member_ids, count, radius, pitch_radius: None, face, kind: HoleGroupKind::LinearRow },
-                        );
-                        result.grids.push(axes);
-                    }
-                }
-            }
+        }
+        for groups in result.member_groups.values_mut() {
+            groups.sort_unstable();
+            groups.dedup();
         }
         result
     }
@@ -535,14 +955,25 @@ impl HolePatterns {
             LinearDirection::Vertical => 1,
             LinearDirection::Aligned => return None,
         };
-        let grid = |p: [f64; 2]| self.centers.get(&p.map(coordinate_key)).copied().flatten();
+        let key = |p: [f64; 2]| p.map(coordinate_key);
+        let grid = |p: [f64; 2]| self.centers.get(&key(p)).copied().flatten();
         let index = grid(a)?;
         if index != grid(b)? || a[1 - axis] != b[1 - axis] {
             return None;
         }
         let values = &self.grids[index][axis];
-        let last = values.len() - 1;
-        (last > 1 && a[axis].min(b[axis]) == values[0] && a[axis].max(b[axis]) == values[last]).then(|| (last, values[1] - values[0]))
+        let last = values.len().checked_sub(1)?;
+        if last <= 1 || a[axis].min(b[axis]) != values[0] || a[axis].max(b[axis]) != values[last] {
+            return None;
+        }
+        for &value in &values[1..last] {
+            let mut point = a;
+            point[axis] = value;
+            if self.centers.get(&key(point)).copied().flatten() != Some(index) {
+                return None;
+            }
+        }
+        Some((last, values[1] - values[0]))
     }
 }
 
@@ -586,10 +1017,10 @@ mod hole_pattern_tests {
             let id = TopoId::derive("test.hole").index(f64::to_bits(p[0])).index(f64::to_bits(p[1])).finish();
             (None, id, Vec2::from(p), 0.1)
         });
-        let grid = HolePatterns::detect(holes.into_iter(), &[]);
+        let grid = HolePatterns::detect(holes.into_iter(), &[], &[]);
         assert_eq!(grid.grids.len(), 1);
         assert!(grid.rings.is_empty());
-        let circular = HolePatterns::detect(holes.into_iter(), &[(Vec2::default(), 3.)]);
+        let circular = HolePatterns::detect(holes.into_iter(), &[(Vec2::default(), 3.)], &[]);
         assert_eq!(circular.rings.len(), 1);
         assert!(circular.grids.is_empty());
     }
@@ -618,7 +1049,7 @@ mod hole_pattern_tests {
             let id = TopoId::derive("face_b").index(k).finish();
             holes.push((Some(face_b), id, Vec2::new(24.0 * c, 24.0 * s), 5.0));
         }
-        let patterns = HolePatterns::detect(holes.into_iter(), &[]);
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
         assert_eq!(patterns.groups.len(), 3);
         let inner_id = TopoId::derive("inner").index(0).finish();
         let outer_id = TopoId::derive("outer").index(0).finish();
@@ -628,6 +1059,117 @@ mod hole_pattern_tests {
         assert_eq!(patterns.counts.get(&face_b_id), Some(&4));
         assert_ne!(patterns.member_groups[&inner_id], patterns.member_groups[&outer_id]);
         assert_ne!(patterns.member_groups[&outer_id], patterns.member_groups[&face_b_id]);
+    }
+
+    fn test_hole(face: Option<TopoId>, name: &str, point: [f64; 2], radius: f64) -> (Option<TopoId>, TopoId, Vec2, f64) {
+        let id = TopoId::derive("test.hole").id(TopoId::derive(name).finish()).finish();
+        (face, id, Vec2::from(point), radius)
+    }
+
+    #[test]
+    fn partial_circular_row_accepts_equal_steps_and_rejects_unequal() {
+        use std::f64::consts::TAU;
+        let ring_holes = |angles: &[f64]| -> Vec<_> {
+            angles
+                .iter()
+                .enumerate()
+                .map(|(k, &deg)| {
+                    let (s, c) = libm::sincos(deg.to_radians());
+                    test_hole(None, &format!("p{k}"), [12.0 * c, 12.0 * s], 2.0)
+                })
+                .collect()
+        };
+        let angles: Vec<f64> = (0..6).map(|k| 15.0 * k as f64).collect();
+        let patterns = HolePatterns::detect(ring_holes(&angles).into_iter(), &[], &[]);
+        assert_eq!(patterns.rings.len(), 1);
+        let ring = patterns.rings.values().next().unwrap();
+        assert!(ring.partial);
+        assert_eq!(ring.angles.len(), 6);
+        assert!(mcadr_ops::within_rounding(ring.step - (15.0_f64).to_radians(), TAU));
+        assert_eq!(patterns.groups.len(), 1);
+        assert_eq!(patterns.counts.len(), 6);
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::CircularRow && g.count == 6));
+
+        let mut unequal = angles.clone();
+        unequal[3] = 47.0;
+        let broken = HolePatterns::detect(ring_holes(&unequal).into_iter(), &[], &[]);
+        assert!(broken.rings.is_empty());
+        assert!(broken.groups.is_empty());
+    }
+
+    #[test]
+    fn multiple_circular_rows_with_different_centres_stay_distinct() {
+        use std::f64::consts::TAU;
+        let mut holes = Vec::new();
+        for k in 0..6 {
+            let (s, c) = libm::sincos(k as f64 * TAU / 6.0);
+            holes.push(test_hole(None, &format!("a{k}"), [-30.0 + 10.0 * c, 10.0 * s], 2.0));
+        }
+        for k in 0..6 {
+            let (s, c) = libm::sincos((15.0 * k as f64).to_radians());
+            holes.push(test_hole(None, &format!("b{k}"), [30.0 + 12.0 * c, 12.0 * s], 2.0));
+        }
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(patterns.rings.len(), 2);
+        assert_eq!(patterns.groups.len(), 2);
+        assert_eq!(patterns.counts.len(), 12);
+        assert_eq!(patterns.counts.values().filter(|&&count| count == 6).count(), 12);
+        let rings: Vec<_> = patterns.rings.values().collect();
+        assert!(rings.iter().any(|r| !r.partial && r.angles.len() == 6 && (r.circle.center.x + 30.).abs() < 1e-9));
+        assert!(rings.iter().any(|r| r.partial && r.angles.len() == 6 && (r.circle.center.x - 30.).abs() < 1e-9));
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::CircularRow && g.count == 6));
+    }
+
+    #[test]
+    fn incomplete_grid_and_pitch_require_intermediate_nodes() {
+        let mut holes = Vec::new();
+        for x in [0., 10., 20.] {
+            for y in [0., 10., 20.] {
+                if x == 10. && y == 10. {
+                    continue;
+                }
+                holes.push(test_hole(None, &format!("h{}_{}", x as i32, y as i32), [x, y], 3.0));
+            }
+        }
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(patterns.groups.len(), 1);
+        let group = patterns.groups.values().next().unwrap();
+        assert_eq!(group.kind, HoleGroupKind::Grid);
+        assert_eq!(group.count, 8);
+        assert_eq!(patterns.counts.len(), 8);
+        assert_eq!(patterns.pitch([[0., 0.], [20., 0.]], LinearDirection::Horizontal), Some((2, 10.)));
+        assert_eq!(patterns.pitch([[0., 10.], [20., 10.]], LinearDirection::Horizontal), None);
+        assert_eq!(patterns.pitch([[0., 0.], [0., 20.]], LinearDirection::Vertical), Some((2, 10.)));
+        assert_eq!(patterns.pitch([[10., 0.], [10., 20.]], LinearDirection::Vertical), None);
+    }
+
+    #[test]
+    fn separate_groups_of_one_diameter_stay_distinct() {
+        let mut holes = Vec::new();
+        // Two separate 2x2 grids and one single hole, all the same diameter.
+        for x in [0., 10.] {
+            for y in [0., 10.] {
+                holes.push(test_hole(None, &format!("g1_{}_{}", x as i32, y as i32), [x, y], 3.0));
+                holes.push(test_hole(None, &format!("g2_{}_{}", x as i32, y as i32), [50. + x, y], 3.0));
+            }
+        }
+        holes.push(test_hole(None, "single", [100., 0.], 3.0));
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(patterns.groups.len(), 2);
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::Grid && g.count == 4));
+        assert_eq!(patterns.counts.len(), 8);
+        assert!(!patterns.counts.contains_key(&TopoId::derive("test.hole").id(TopoId::derive("single").finish()).finish()));
+
+        // Two linear rows with different steps and offsets do not merge into a grid.
+        let mut rows = Vec::new();
+        for k in 0..3 {
+            rows.push(test_hole(None, &format!("r1_{k}"), [10. * k as f64, 0.], 3.0));
+            rows.push(test_hole(None, &format!("r2_{k}"), [5. + 12. * k as f64, 30.], 3.0));
+        }
+        let patterns = HolePatterns::detect(rows.into_iter(), &[], &[]);
+        assert_eq!(patterns.groups.len(), 2);
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::LinearRow && g.count == 3));
+        assert_eq!(patterns.counts.len(), 6);
     }
 }
 
@@ -969,8 +1511,15 @@ impl ProjectionTargets {
         bytes += self.corners.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<[Vec2; 2]>() + 32);
         bytes += self.small_fillet_corners.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<Vec2>() + 32);
         bytes += self.hole_patterns.rings.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<PitchCircle>() + 32)
-            + self.hole_patterns.rings.values().map(|ring| ring.angles.len() * std::mem::size_of::<f64>()).sum::<usize>();
+            + self
+                .hole_patterns
+                .rings
+                .values()
+                .map(|ring| (ring.angles.len() * std::mem::size_of::<f64>()) + ring.axis_ids.len() * std::mem::size_of::<TopoId>())
+                .sum::<usize>();
         bytes += self.hole_patterns.axes.values().map(|edge| edge_bytes(edge) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes +=
+            self.hole_patterns.axis_rings.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<TopoId>() + std::mem::size_of::<usize>() + 32);
         bytes += self.hole_patterns.radial.len() * (std::mem::size_of::<[u64; 2]>() + std::mem::size_of::<f64>() + 32);
         bytes += self.hole_patterns.counts.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<u32>() + 32);
         bytes += self.hole_patterns.centers.len() * (std::mem::size_of::<[u64; 2]>() + std::mem::size_of::<Option<usize>>() + 32);
@@ -1090,6 +1639,7 @@ impl DimensionGeometry {
                 })
             })
             .collect();
+        let arc_list: Vec<(Vec2, f64)> = arcs.values().flatten().map(|arc| (arc.center, arc.radius)).collect();
         Self {
             chamfer_legs: BTreeMap::new(),
             data: std::sync::Arc::new(ProjectionTargets {
@@ -1102,6 +1652,7 @@ impl DimensionGeometry {
                         (!flat.outer.contains(&i)).then(|| (None, flat.ids[i], center, radius))
                     }),
                     &circles,
+                    &arc_list,
                 ),
                 circles,
                 projected_circles,
@@ -1175,12 +1726,14 @@ impl DimensionGeometry {
         for (&id, edge) in &straight_edges {
             add_line(id, edge.endpoints);
         }
+        let arc_list: Vec<(Vec2, f64)> = projection.arcs.values().map(|arc| (arc.center, arc.radius)).collect();
         let hole_patterns = HolePatterns::detect(
             projection.hole_faces.iter().map(|(&id, &face)| {
                 let circle = &projection.projected_circles[&id];
                 (Some(face), id, circle.center, circle.radius)
             }),
             &projection.circles,
+            &arc_list,
         );
         for (&id, axis) in &hole_patterns.axes {
             add_line(id, axis.endpoints);
@@ -1443,6 +1996,51 @@ impl DimensionGeometry {
         self.data.hole_patterns.pitch([self.anchor_point(&d.anchors[0])?, self.anchor_point(&d.anchors[1])?], d.direction)
     }
 
+    pub(super) fn angular_pitch(&self, d: &AngularDimension) -> Option<(usize, f64)> {
+        if d.from_zero {
+            return None;
+        }
+        let [a, b] = d.edges.each_ref().map(|edge| {
+            let id = TopoId::parse(edge)?;
+            self.data.hole_patterns.axis_rings.get(&id).copied()
+        });
+        let (ring_id, ia) = a?;
+        let (other_ring, ib) = b?;
+        if ring_id != other_ring {
+            return None;
+        }
+        let ring = self.data.hole_patterns.rings.get(&ring_id)?;
+        if !ring.partial || !(ring.step.is_finite() && ring.step > 0.0) {
+            return None;
+        }
+        let line = self.resolve_angle(d)?;
+        let sweep = line.sweep_rad.abs();
+        let k = (sweep / ring.step).round();
+        if !(k.is_finite() && k >= 2.0) {
+            return None;
+        }
+        let k = k as usize;
+        let expected = k as f64 * ring.step;
+        if !mcadr_ops::within_rounding(sweep - expected, expected.min(sweep)) {
+            return None;
+        }
+        let (i, j) = (ia.min(ib), ia.max(ib));
+        if j - i != k {
+            return None;
+        }
+        let span = ring.angles.get(j)? - ring.angles.get(i)?;
+        if !mcadr_ops::within_rounding(span - sweep, span.min(sweep)) {
+            return None;
+        }
+        for idx in (i + 1)..j {
+            let axis = ring.axis_ids.get(idx)?;
+            if !self.data.hole_patterns.axes.contains_key(axis) {
+                return None;
+            }
+        }
+        Some((k, ring.step))
+    }
+
     pub(super) fn layout_lines(
         &self,
         pitch: Option<(usize, f64)>,
@@ -1462,9 +2060,20 @@ impl DimensionGeometry {
         layout
     }
 
-    pub(super) fn layout_angle(&self, line: &AngularLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+    pub(super) fn layout_angle(
+        &self,
+        pitch: Option<(usize, f64)>,
+        line: &AngularLine,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = if let Some((count, step)) = pitch {
+            let prefix = format!("{count}×{}=", angle_text(step));
+            line.layout_with_prefix(&prefix, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+        } else {
+            line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+        };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
@@ -1828,7 +2437,12 @@ impl DimensionGeometry {
         let link = self.data.section_hole_links.get(&id)?;
         if let Some(group_str) = d.hole_group.as_deref() {
             let group_id = TopoId::parse(group_str)?;
-            return link.candidates.iter().find(|c| c.group_id == group_id).map(|c| c.count);
+            if let Some(candidate) = link.candidates.iter().find(|c| c.group_id == group_id) {
+                return Some(candidate.count);
+            }
+            // Member-derived group ids change when a row's hole count changes. A
+            // single remaining group on the link keeps the saved callout attached.
+            return (link.candidates.len() == 1).then(|| link.candidates[0].count);
         }
         (link.candidates.len() == 1).then(|| link.candidates[0].count)
     }
