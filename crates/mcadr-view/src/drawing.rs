@@ -3004,10 +3004,11 @@ mod tests {
         output.textures_delta.clear();
         for expected in [Color32::GREEN, Color32::BLUE] {
             assert!(
-                output
-                    .shapes
-                    .iter()
-                    .any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(expected))),
+                output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(expected),
+                    egui::Shape::LineSegment { stroke, .. } => stroke.color == expected,
+                    _ => false,
+                }),
                 "{expected:?}"
             );
         }
