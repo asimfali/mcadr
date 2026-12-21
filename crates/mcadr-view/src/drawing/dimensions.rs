@@ -2,20 +2,23 @@ use egui::Pos2;
 use mcadr_brep::TopoId;
 use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle, SlopeFormat, SpherePrefix};
 use mcadr_drawing::pdf::Geometry;
+use mcadr_drawing::sheet::SmartDimensionRules;
 use mcadr_model::drawing::DrawingPage;
 use mcadr_model::drawing::dimensions::{
     Anchor, AnchorKind, AngularDimension, ArcLengthDimension, ChamferDimension, DiameterDimension, DimensionView, DrawingAnnotation,
     DrawingDimension, HoleGroupCandidate, HoleGroupKind, RadiusAnchor, RadiusDimension, RectSectionDimension, SlopeDimension,
 };
 
+use super::smart_dimension::{DimensionCandidate, SmartTarget, discover_targets, fallback_cursor, resolve_candidates, rules_for_page};
 use super::{DrawingView, SELECTED, arc_points, path_distance_sq};
 
 const GROUP_HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(0x28, 0x99, 0x70);
 
 pub(super) const PICK_RADIUS_SQ: f32 = 100.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Smart,
     Linear(LinearDirection),
     Angular,
     ArcLength,
@@ -27,7 +30,8 @@ enum Mode {
     Slope(SlopeFormat),
 }
 
-const MODES: [Mode; 11] = [
+const MODES: [Mode; 12] = [
+    Mode::Smart,
     Mode::Linear(LinearDirection::Horizontal),
     Mode::Linear(LinearDirection::Vertical),
     Mode::Linear(LinearDirection::Aligned),
@@ -58,6 +62,7 @@ impl Mode {
 
     fn label(self, i18n: &crate::i18n::I18n) -> &str {
         match self {
+            Mode::Smart => i18n.t("drawing-dimension-smart", "Dimension"),
             Mode::Linear(LinearDirection::Horizontal) => i18n.t("drawing-dimension-horizontal", "Horizontal dimension"),
             Mode::Linear(LinearDirection::Vertical) => i18n.t("drawing-dimension-vertical", "Vertical dimension"),
             Mode::Linear(LinearDirection::Aligned) => i18n.t("drawing-dimension-aligned", "Aligned dimension"),
@@ -77,8 +82,8 @@ pub(super) fn annotation_label<'a>(lang: &'a crate::i18n::I18n, annotation: &Dra
     Mode::of(annotation).label(lang)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Target {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
     Anchor(TopoId, AnchorKind),
     Edge(TopoId),
     Arc(TopoId),
@@ -87,7 +92,7 @@ enum Target {
 }
 
 impl Target {
-    fn is_segment(self) -> bool {
+    pub(super) fn is_segment(self) -> bool {
         matches!(self, Self::Edge(_) | Self::Arc(_) | Self::Diameter(_) | Self::LeaderEdge(_) | Self::Anchor(_, AnchorKind::Bend))
     }
 }
@@ -174,6 +179,18 @@ pub(super) struct Placement {
     pub confirmed: bool,
 }
 
+#[derive(Default)]
+struct SmartState {
+    sheet: Option<String>,
+    picks: Vec<(DimensionView, Target)>,
+    candidates: Vec<DimensionCandidate>,
+    selected: usize,
+    anchor_cursor: [f64; 2],
+    last_cursor: Option<[f64; 2]>,
+    tab_pending: bool,
+    confirm_pending: bool,
+}
+
 pub(super) struct DimensionTool {
     mode: Mode,
     repair_view: Option<DimensionView>,
@@ -186,6 +203,7 @@ pub(super) struct DimensionTool {
     omitted: bool,
     direct: bool,
     sphere: SpherePrefix,
+    smart: SmartState,
 }
 
 impl DimensionTool {
@@ -202,6 +220,7 @@ impl DimensionTool {
             omitted: false,
             direct: false,
             sphere: SpherePrefix::None,
+            smart: SmartState::default(),
         }
     }
 
@@ -283,7 +302,35 @@ impl DrawingView {
         }
     }
 
+    /// Consumes smart-dimension keys before egui focus traversal and other drawing commands.
+    /// Returns true when a key belonged to an unfinished smart action.
+    pub(super) fn handle_smart_keys(&mut self, ui: &egui::Ui) -> bool {
+        let Some(tool) = &mut self.dimension else { return false };
+        if tool.mode != Mode::Smart || ui.ctx().text_edit_focused() {
+            return false;
+        }
+        let can_cancel = tool.smart_can_cancel();
+        let (tab, enter, space, escape) = ui.input_mut(|input| {
+            let tab = input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let space = input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            let escape = can_cancel && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            (tab, enter, space, escape)
+        });
+        if tab {
+            tool.smart_request_tab();
+        }
+        if enter || space {
+            tool.smart_request_confirm();
+        }
+        if escape {
+            tool.smart_cancel();
+        }
+        tab || enter || space || escape
+    }
+
     pub(crate) fn dimension_controls(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
+        self.handle_smart_keys(ui);
         if self.dimension.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.dimension = None;
             self.repair = None;
@@ -316,6 +363,20 @@ impl DrawingView {
         ui.label(lang.t("drawing-dimensions", "Dimensions"));
         let linear = Mode::Linear(self.linear.unwrap_or(LinearDirection::Horizontal));
         let mut chosen = None;
+        let smart = Mode::Smart;
+        let smart_label = smart.label(lang);
+        if icons::tile(
+            ui,
+            smart_label,
+            lang.t("drawing-dimension-smart-hint", "Smart dimension"),
+            self.dimension_active(smart),
+            ui.is_enabled(),
+            |p, c, color| icons::paint(p, c, Icon::Dimension, color),
+        )
+        .clicked()
+        {
+            chosen = Some(smart);
+        }
         for mode in [linear, Mode::Angular, Mode::Radius(RadiusStyle::Short), Mode::Diameter(DiameterStyle::Inside)] {
             let label = mode.label(lang);
             let active = self.dimension_active(mode);
@@ -355,7 +416,7 @@ impl DrawingView {
         }
         ui.menu_button("▾", |ui| {
             for mode in MODES {
-                if matches!(mode, Mode::Linear(_) | Mode::Angular | Mode::Radius(_) | Mode::Diameter(_)) {
+                if mode == Mode::Smart {
                     continue;
                 }
                 if ui.selectable_label(self.dimension_active(mode), mode.label(lang)).clicked() {
@@ -383,6 +444,41 @@ impl DrawingView {
 
     fn dimension_parameters(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
         if let Some(tool) = &mut self.dimension {
+            if tool.mode == Mode::Smart {
+                if let Some(candidate) = tool.smart.candidates.get(tool.smart.selected) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(i18n.t("drawing-dimension-smart-current", "Current dimension"));
+                        ui.strong(candidate.mode.label(i18n));
+                    });
+                    if tool.smart.candidates.len() > 1 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(i18n.t("drawing-dimension-smart-alternatives", "Tab:"));
+                            for (index, candidate) in tool.smart.candidates.iter().enumerate() {
+                                let text = if index == tool.smart.selected {
+                                    format!("[{}]", candidate.mode.label(i18n))
+                                } else {
+                                    candidate.mode.label(i18n).to_owned()
+                                };
+                                ui.weak(text);
+                            }
+                        });
+                    }
+                }
+                let hint = if tool.smart.picks.is_empty() {
+                    i18n.t("drawing-dimension-smart-first", "Click drawing geometry to dimension.")
+                } else if tool.smart.candidates.is_empty() {
+                    i18n.t("drawing-dimension-smart-second", "Click a second point or geometry.")
+                } else if tool.smart.candidates.len() > 1 {
+                    i18n.t(
+                        "drawing-dimension-smart-place-ambiguous",
+                        "Click empty paper to place, another geometry for a pair; Tab switches the type.",
+                    )
+                } else {
+                    i18n.t("drawing-dimension-smart-place", "Click empty paper to place; click another geometry for a pair.")
+                };
+                ui.label(hint);
+                return;
+            }
             if let Mode::Slope(format) = tool.mode {
                 ui.horizontal_wrapped(|ui| {
                     let direct_label = if format == SlopeFormat::Taper {
@@ -588,6 +684,10 @@ impl DrawingView {
 
 impl DimensionTool {
     pub(super) fn finish(&mut self, placement: [f64; 2]) {
+        if self.mode == Mode::Smart {
+            self.smart = SmartState::default();
+            return;
+        }
         let step = self.reset();
         if let Step::Place { sheet, view, first, second: Some(second) } = step {
             let first = match self.series {
@@ -600,6 +700,121 @@ impl DimensionTool {
                 Series::Chain => second,
             };
             self.step = Step::Second { sheet, view, first };
+        }
+    }
+
+    pub(super) fn smart_can_cancel(&self) -> bool {
+        self.mode == Mode::Smart && (!self.smart.picks.is_empty() || self.smart.tab_pending || self.smart.confirm_pending)
+    }
+
+    pub(super) fn smart_cancel(&mut self) {
+        self.smart = SmartState::default();
+    }
+
+    pub(super) fn smart_request_tab(&mut self) {
+        if self.mode == Mode::Smart {
+            self.smart.tab_pending = true;
+        }
+    }
+
+    pub(super) fn smart_request_confirm(&mut self) {
+        if self.mode == Mode::Smart {
+            self.smart.confirm_pending = true;
+        }
+    }
+
+    pub(super) fn keep_active_after_placement(&self, page: &DrawingPage, view: DimensionView) -> bool {
+        if self.mode != Mode::Smart {
+            return true;
+        }
+        page.dimension_views.get(&view).map(|geometry| geometry.smart_dimension_rules().keep_active_after_placement).unwrap_or(true)
+    }
+
+    fn for_candidate(candidate: &DimensionCandidate, rules: &SmartDimensionRules) -> Self {
+        let mut tool = Self::new(candidate.mode);
+        tool.omitted = rules.chamfer_omitted;
+        tool
+    }
+
+    fn radius_annotation(&self, view: DimensionView, arc: TopoId, fraction: f64, placement: [f64; 2], line_style: RadiusStyle) -> DrawingAnnotation {
+        DrawingAnnotation::Radius(RadiusDimension {
+            view,
+            arc: format!("{arc:?}"),
+            fraction,
+            placement,
+            line_style,
+            shared_arcs: Vec::new(),
+            sphere: self.sphere,
+        })
+    }
+
+    fn diameter_annotation(
+        &self,
+        view: DimensionView,
+        target: TopoId,
+        fraction: f64,
+        placement: [f64; 2],
+        diameter_style: DiameterStyle,
+        hole_group: Option<String>,
+    ) -> DrawingAnnotation {
+        DrawingAnnotation::Diameter(DiameterDimension {
+            view,
+            diameter_target: format!("{target:?}"),
+            fraction,
+            placement,
+            diameter_style,
+            sphere: self.sphere,
+            hole_group,
+        })
+    }
+
+    fn preview_dimension(
+        &self,
+        page: &DrawingPage,
+        candidate: &DimensionCandidate,
+        pick_cursor: [f64; 2],
+        placement: [f64; 2],
+    ) -> Option<DrawingAnnotation> {
+        let geometry = page.dimension_views.get(&candidate.view)?;
+        match candidate.mode {
+            Mode::Linear(_) => match candidate.targets.as_slice() {
+                [first] => {
+                    let edge = Self::edge_of_first(*first)?;
+                    let dimension = self.edge_span(candidate.view, edge, placement)?;
+                    let DrawingAnnotation::Linear(resolved) = &dimension else { return None };
+                    geometry.resolve(resolved).is_some().then_some(dimension)
+                }
+                [first, second] => {
+                    let dimension = self.dimension(candidate.view, *first, Some(*second), placement)?;
+                    let DrawingAnnotation::Linear(resolved) = &dimension else { return None };
+                    geometry.resolve(resolved).is_some().then_some(dimension)
+                }
+                _ => None,
+            },
+            Mode::Angular => {
+                let [Target::Edge(a), Target::Edge(b)] = candidate.targets.as_slice() else { return None };
+                let dimension = self.dimension(candidate.view, Target::Edge(*a), Some(Target::Edge(*b)), placement)?;
+                let pair = [format!("{a:?}"), format!("{b:?}")];
+                geometry.angular_pair(&pair).then_some(dimension)
+            }
+            Mode::Chamfer => {
+                let [Target::Edge(id)] = candidate.targets.as_slice() else { return None };
+                if !geometry.chamfer_targets(self.omitted).any(|(chamfer, _)| chamfer == *id) {
+                    return None;
+                }
+                self.dimension(candidate.view, Target::Edge(*id), None, placement)
+            }
+            Mode::Radius(style) => {
+                let [Target::Arc(id)] = candidate.targets.as_slice() else { return None };
+                let fraction = geometry.radius_fraction(*id, pick_cursor)?;
+                Some(self.radius_annotation(candidate.view, *id, fraction, placement, style))
+            }
+            Mode::Diameter(style) => {
+                let [Target::Diameter(id)] = candidate.targets.as_slice() else { return None };
+                let fraction = geometry.diameter_fraction(*id, style, pick_cursor)?;
+                Some(self.diameter_annotation(candidate.view, *id, fraction, placement, style, None))
+            }
+            _ => None,
         }
     }
 
@@ -624,7 +839,7 @@ impl DimensionTool {
         }
     }
 
-    fn same_support(first: Target, second: Target) -> bool {
+    pub(super) fn same_support(first: Target, second: Target) -> bool {
         match (first, second) {
             (Target::Edge(a), Target::Edge(b)) => a == b,
             (Target::Edge(a), Target::Anchor(b, _)) | (Target::Anchor(a, _), Target::Edge(b)) => a == b,
@@ -685,6 +900,129 @@ impl DimensionTool {
         }
     }
 
+    fn update_smart_candidates(&mut self, page: &DrawingPage, rules: &SmartDimensionRules, placement: [f64; 2]) {
+        if self.smart.picks.is_empty() {
+            return;
+        }
+        let updated = resolve_candidates(page, &self.smart.picks, placement, rules);
+        if !updated.is_empty() || self.smart.picks.len() == 1 {
+            self.smart.candidates = updated;
+            if self.smart.selected >= self.smart.candidates.len() {
+                self.smart.selected = 0;
+            }
+        }
+    }
+
+    fn smart_preview(
+        &self,
+        page: &DrawingPage,
+        candidate: &DimensionCandidate,
+        rules: &SmartDimensionRules,
+        placement: [f64; 2],
+        confirmed: bool,
+    ) -> Option<Placement> {
+        let executor = Self::for_candidate(candidate, rules);
+        let dimension = executor.preview_dimension(page, candidate, self.smart.anchor_cursor, placement)?;
+        Some(Placement { dimension, confirmed })
+    }
+
+    fn smart_confirm(&mut self, page: &DrawingPage, placement: [f64; 2], rules: &SmartDimensionRules) -> Option<Placement> {
+        let candidate = self.smart.candidates.get(self.smart.selected)?.clone();
+        self.smart_preview(page, &candidate, rules, placement, true)
+    }
+
+    fn smart_on_page(
+        &mut self,
+        page: &DrawingPage,
+        painter: &egui::Painter,
+        screen: impl Fn([f64; 2]) -> Pos2,
+        cursor: Option<(Pos2, [f64; 2])>,
+        clicked: bool,
+    ) -> Option<Placement> {
+        let active_view = self.smart.picks.first().map(|&(view, _)| view);
+        let rules = rules_for_page(page, active_view);
+        if self.smart.sheet.as_deref().is_some_and(|sheet| sheet != page.name) {
+            return None;
+        }
+        let discovered = discover_targets(page, &rules);
+        let pointer = cursor.map(|(position, _)| position);
+        let nearest = pointer.and_then(|pointer| nearest_smart_target(&discovered, pointer, active_view, &screen));
+        highlight_smart_picks(&discovered, &self.smart.picks, painter, &screen);
+        if let Some((_, target, path)) = &nearest {
+            highlight_smart_hover(painter, *target, path);
+        }
+        if self.smart.tab_pending {
+            self.smart.tab_pending = false;
+            if !self.smart.candidates.is_empty() && (self.smart.candidates.len() > 1 || !rules.tab_only_on_ambiguity) {
+                self.smart.selected = (self.smart.selected + 1) % self.smart.candidates.len();
+            }
+        }
+        let Some((_, placement)) = cursor else {
+            if self.smart.confirm_pending && !self.smart.picks.is_empty() {
+                self.smart.confirm_pending = false;
+                let placement = self.smart.last_cursor.or_else(|| fallback_cursor(page, &self.smart.picks))?;
+                self.update_smart_candidates(page, &rules, placement);
+                return self.smart_confirm(page, placement, &rules);
+            }
+            return None;
+        };
+        self.smart.last_cursor = Some(placement);
+        self.update_smart_candidates(page, &rules, placement);
+        let nearest_pick = nearest.as_ref().map(|(view, target, _)| (*view, *target));
+        let mut pair_switch = None;
+        if self.smart.picks.len() == 1
+            && rules.switch_to_pair_on_second_click
+            && let Some(second) = nearest_pick
+        {
+            let first = self.smart.picks[0];
+            if second != first && !Self::same_support(first.1, second.1) {
+                let picks = [first, second];
+                let pair = resolve_candidates(page, &picks, placement, &rules);
+                if !pair.is_empty() {
+                    pair_switch = Some((second, pair));
+                }
+            }
+        }
+        if self.smart.picks.is_empty() {
+            if clicked && let Some((view, target)) = nearest_pick {
+                self.smart.sheet = Some(page.name.clone());
+                self.smart.picks = vec![(view, target)];
+                self.smart.anchor_cursor = placement;
+                self.smart.selected = 0;
+                self.smart.candidates = resolve_candidates(page, &self.smart.picks, placement, &rules);
+            }
+        } else if clicked {
+            if let Some((second, pair)) = pair_switch.take() {
+                self.smart.picks.push(second);
+                self.smart.candidates = pair;
+                self.smart.selected = 0;
+                self.smart.anchor_cursor = placement;
+            } else if self.smart.picks.len() == 1
+                && nearest_pick.is_some_and(|second| second != self.smart.picks[0])
+                && rules.switch_to_pair_on_second_click
+                && nearest_pick.is_some_and(|second| !Self::same_support(self.smart.picks[0].1, second.1))
+            {
+                // A different geometry that makes no valid pair does not replace the current candidate.
+            } else {
+                self.smart.confirm_pending = false;
+                return self.smart_confirm(page, placement, &rules);
+            }
+        }
+        if self.smart.confirm_pending {
+            self.smart.confirm_pending = false;
+            if !self.smart.picks.is_empty() {
+                return self.smart_confirm(page, placement, &rules);
+            }
+        }
+        if let Some((_, pair)) = &pair_switch
+            && let Some(candidate) = pair.first()
+        {
+            return self.smart_preview(page, candidate, &rules, placement, false);
+        }
+        let candidate = self.smart.candidates.get(self.smart.selected)?.clone();
+        self.smart_preview(page, &candidate, &rules, placement, false)
+    }
+
     pub(super) fn on_page(
         &mut self,
         page: &DrawingPage,
@@ -693,6 +1031,9 @@ impl DimensionTool {
         cursor: Option<(Pos2, [f64; 2])>,
         clicked: bool,
     ) -> Option<Placement> {
+        if self.mode == Mode::Smart {
+            return self.smart_on_page(page, painter, screen, cursor, clicked);
+        }
         let (active_view, selected) = match &self.step {
             Step::First => (self.repair_view, [None, None]),
             Step::Second { sheet, view, first } if *sheet == page.name => (Some(*view), [Some(*first), None]),
@@ -756,6 +1097,7 @@ impl DimensionTool {
         };
         for (&view, geometry) in page.dimension_views.iter().filter(|&(&view, _)| active_view.is_none_or(|active| active == view)) {
             match self.mode {
+                Mode::Smart => {}
                 Mode::Linear(direction) => {
                     for (id, kind, positions) in geometry.targets(direction) {
                         target_at(view, Target::Anchor(id, kind), &positions.map(&screen));
@@ -999,15 +1341,7 @@ impl DimensionTool {
             }
             Step::PlaceRadius { view, arc, fraction, .. } => {
                 let Mode::Radius(line_style) = self.mode else { return None };
-                let dimension = DrawingAnnotation::Radius(RadiusDimension {
-                    view: *view,
-                    arc: format!("{arc:?}"),
-                    fraction: *fraction,
-                    placement,
-                    line_style,
-                    shared_arcs: Vec::new(),
-                    sphere: self.sphere,
-                });
+                let dimension = self.radius_annotation(*view, *arc, *fraction, placement, line_style);
                 return Some(Placement { dimension, confirmed: clicked });
             }
             Step::PlaceSharedRadius { view, first, second, .. } => {
@@ -1024,15 +1358,7 @@ impl DimensionTool {
             }
             Step::PlaceDiameter { view, target: id, fraction, hole_group, .. } => {
                 let Mode::Diameter(diameter_style) = self.mode else { return None };
-                let dimension = DrawingAnnotation::Diameter(DiameterDimension {
-                    view: *view,
-                    diameter_target: format!("{id:?}"),
-                    fraction: *fraction,
-                    placement,
-                    diameter_style,
-                    sphere: self.sphere,
-                    hole_group: hole_group.clone(),
-                });
+                let dimension = self.diameter_annotation(*view, *id, *fraction, placement, diameter_style, hole_group.clone());
                 return Some(Placement { dimension, confirmed: clicked });
             }
             Step::PlaceSlope { view, edge, opposite, fraction, .. } => {
@@ -1116,6 +1442,68 @@ fn highlight_path_colored(painter: &egui::Painter, path: &[Pos2], width: f32, co
 
 fn highlight_path(painter: &egui::Painter, path: &[Pos2], width: f32) {
     highlight_path_colored(painter, path, width, SELECTED);
+}
+
+fn smart_shape_path(shape: Geometry, screen: &impl Fn([f64; 2]) -> Pos2) -> Option<Vec<Pos2>> {
+    match shape {
+        Geometry::Line { from, to } => Some(vec![screen(from), screen(to)]),
+        Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => Some(arc_points(center, radius_mm, start_rad, sweep_rad, screen)),
+        Geometry::Triangle { .. } => None,
+    }
+}
+
+fn nearest_smart_target(
+    targets: &[SmartTarget],
+    pointer: Pos2,
+    active_view: Option<DimensionView>,
+    screen: &impl Fn([f64; 2]) -> Pos2,
+) -> Option<(DimensionView, Target, Vec<Pos2>)> {
+    let mut nearest = None;
+    let mut score = (f32::INFINITY, true);
+    for pick in targets {
+        if active_view.is_some_and(|view| view != pick.view) {
+            continue;
+        }
+        let is_segment = pick.target.is_segment();
+        for &shape in &pick.shapes {
+            let Some(path) = smart_shape_path(shape, screen) else { continue };
+            let from = path[0];
+            let distance_sq = if is_segment { path_distance_sq(pointer, &path) } else { pointer.distance_sq(from) };
+            if distance_sq < PICK_RADIUS_SQ {
+                let distance = distance_sq.sqrt();
+                if (distance, is_segment) < score {
+                    score = (distance, is_segment);
+                    nearest = Some((pick.view, pick.target, path));
+                }
+            }
+        }
+    }
+    nearest
+}
+
+fn highlight_smart_picks(targets: &[SmartTarget], picks: &[(DimensionView, Target)], painter: &egui::Painter, screen: &impl Fn([f64; 2]) -> Pos2) {
+    for &(view, target) in picks {
+        for pick in targets.iter().filter(|pick| pick.view == view && pick.target == target) {
+            for &shape in &pick.shapes {
+                let Some(path) = smart_shape_path(shape, screen) else { continue };
+                if target.is_segment() {
+                    let width = if matches!(target, Target::Anchor(..)) { 2.0 } else { 3.0 };
+                    highlight_path(painter, &path, width);
+                } else if painter.clip_rect().contains(path[0]) {
+                    painter.circle_filled(path[0], 5.0, SELECTED);
+                    painter.circle_stroke(path[0], 6.0, egui::Stroke::new(1.0, SELECTED));
+                }
+            }
+        }
+    }
+}
+
+fn highlight_smart_hover(painter: &egui::Painter, target: Target, path: &[Pos2]) {
+    if target.is_segment() {
+        highlight_path(painter, path, 3.5);
+    } else if painter.clip_rect().contains(path[0]) {
+        painter.circle_stroke(path[0], 6.0, egui::Stroke::new(2.0, SELECTED));
+    }
 }
 
 #[cfg(test)]
@@ -1783,6 +2171,50 @@ mod tests {
         (dir, path)
     }
 
+    fn standard_snapshot(update: impl FnOnce(&mut SmartDimensionRules)) -> serde_json::Value {
+        let mut template = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
+        update(&mut template.smart_dimensions);
+        serde_json::to_value(template).unwrap()
+    }
+
+    fn model_fixture(name: &str, model: &str, source: &str, input: &str, standard: Option<serde_json::Value>) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("datum-window-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(source), model).unwrap();
+        let path = dir.join("sheet.drawing.json");
+        let mut sheet = serde_json::json!({
+            "name": "sheet", "op": "drawing_sheet", "inputs": [input],
+            "standard": "ESKD", "format": "A4"
+        });
+        if let Some(standard) = standard {
+            sheet["metadata"] = serde_json::json!({"drawing_standard": standard});
+        }
+        let drawing = serde_json::json!({
+            "format": "datum-drawing/1",
+            "source": source,
+            "sheets": [sheet]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        (dir, path)
+    }
+
+    fn polygon_model(points: &[[f64; 2]]) -> String {
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let points: serde_json::Map<String, serde_json::Value> =
+            names.iter().zip(points).map(|(name, point)| ((*name).to_owned(), serde_json::json!(point))).collect();
+        let mut lines = serde_json::Map::new();
+        for index in 0..points.len() {
+            let next = (index + 1) % points.len();
+            lines.insert(format!("{}{}", names[index], names[next]), serde_json::json!({"from": names[index], "to": names[next]}));
+        }
+        serde_json::json!({"format": "datum/1", "features": [
+            {"name": "outline", "op": "sketch", "sketch": {"points": points, "lines": lines}},
+            {"name": "body", "op": "extrude", "inputs": ["outline"], "mode": "new", "z0": 0, "z1": 10}
+        ]})
+        .to_string()
+    }
+
     fn paper_rect(h: &egui_kittest::Harness<'_, Standalone>) -> Rect {
         h.output()
             .shapes
@@ -2357,5 +2789,351 @@ mod tests {
         tool.step = Step::PlaceDiameter { sheet: "sheet".into(), view: DimensionView::Instance(2), target, fraction: 0.5, hole_group: None };
         assert!(matches!(tool.mode, Mode::Diameter(DiameterStyle::Outside)));
         assert!(matches!(&tool.step, Step::PlaceDiameter { hole_group: None, .. }));
+    }
+
+    #[test]
+    fn window_smart_dimension_places_lines_stays_active_and_undoes_separately() {
+        let (dir, path) = bushing_fixture("smart-line");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Dimension").click();
+        h.run();
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().mode, Mode::Smart));
+
+        let edges = front_edges(&h);
+        let mut horizontal: Vec<_> = edges.iter().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 5.0).collect();
+        horizontal.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+        let bottom = *horizontal.first().unwrap();
+        let top = *horizontal.last().unwrap();
+        let body_point = |[a, b]: [[f64; 2]; 2]| [a[0] + (b[0] - a[0]) * 0.3, a[1] + (b[1] - a[1]) * 0.3];
+
+        for (edge, placement) in [(top, [105.0, 238.0]), (bottom, [105.0, 172.0])] {
+            let body = body_point(edge.1);
+            let body_pos = screen_on(&h, body);
+            h.hover_at(body_pos);
+            h.run();
+            click_at(&mut h, body_pos);
+            {
+                let tool = h.state().view.dimension.as_ref().unwrap();
+                assert!(matches!(tool.mode, Mode::Smart));
+                assert_eq!(tool.smart.picks.len(), 1);
+                assert_eq!(tool.smart.candidates.len(), 1, "a straight edge has no ambiguity");
+                assert!(matches!(tool.smart.candidates[0].mode, Mode::Linear(LinearDirection::Horizontal)));
+            }
+            h.key_press(egui::Key::Tab);
+            h.run();
+            assert_eq!(h.state().view.dimension.as_ref().unwrap().smart.selected, 0, "Tab does nothing for one candidate");
+
+            let placement_pos = screen_on(&h, placement);
+            h.hover_at(placement_pos);
+            h.run();
+            assert!(preview_texts(&h).iter().any(|(text, _)| text == "6"), "smart preview: {:?}", preview_texts(&h));
+            let placed_before = h
+                .state()
+                .doc()
+                .and_then(|doc| doc.sheets()[0].get("metadata"))
+                .and_then(|m| m.get(mcadr_model::drawing::dimensions::METADATA_KEY))
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            assert_eq!(placed_before, if edge.0 == top.0 { 0 } else { 1 }, "preview is not a history step");
+            click_at(&mut h, placement_pos);
+            settle_preview(&mut h);
+            let tool = h.state().view.dimension.as_ref().expect("the smart tool remains active after placement");
+            assert!(matches!(tool.mode, Mode::Smart));
+            assert!(tool.smart.picks.is_empty());
+            assert!(h.state().can_undo());
+        }
+        let count = |h: &egui_kittest::Harness<'_, Standalone>, value: &str| {
+            h.state().pages()[0].sheet.texts.iter().filter(|text| text.text == value).count()
+        };
+        assert_eq!(count(&h, "6"), 2);
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][mcadr_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 2);
+        let annotations: Vec<DrawingAnnotation> = h.state().doc().unwrap().sheets()[0]["metadata"][mcadr_model::drawing::dimensions::METADATA_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| serde_json::from_value(value.clone()).unwrap())
+            .collect();
+        assert!(
+            annotations.iter().all(|annotation| matches!(annotation, DrawingAnnotation::Linear(d) if d.direction == LinearDirection::Horizontal))
+        );
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(count(&h, "6"), 1, "undo removes only the last smart dimension");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][mcadr_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 1);
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(count(&h, "6"), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn smart_inclined_edge(h: &egui_kittest::Harness<'_, Standalone>) -> (DimensionView, TopoId, [[f64; 2]; 2]) {
+        let page = &h.state().pages()[0];
+        page.dimension_views
+            .iter()
+            .find_map(|(&view, geometry)| {
+                geometry.edge_targets().find(|(_, [a, b])| a[0] != b[0] && a[1] != b[1]).map(|(id, segment)| (view, id, segment))
+            })
+            .expect("an inclined edge")
+    }
+
+    fn smart_mode_after_hover(h: &mut egui_kittest::Harness<'_, Standalone>, cursor: [f64; 2]) -> Mode {
+        let pos = screen_on(h, cursor);
+        h.hover_at(pos);
+        h.run();
+        let tool = h.state().view.dimension.as_ref().unwrap();
+        tool.smart.candidates.first().expect("a candidate").mode
+    }
+
+    #[test]
+    fn window_smart_inclined_edge_follows_cursor_and_direction_zone_rule() {
+        let model = polygon_model(&[[0.0, 0.0], [30.0, 0.0], [50.0, 15.0], [20.0, 15.0]]);
+        let (dir, path) = model_fixture("smart-inclined", &model, "part.json", "body", None);
+        let mut h = bushing_window(path);
+        h.run();
+        assert!(!h.state().pages().is_empty(), "loading failed: {:?}", h.state().error_text());
+        h.get_by_label("Dimension").click();
+        h.run();
+        let (view, id, segment) = smart_inclined_edge(&h);
+        let body = [segment[0][0] + (segment[1][0] - segment[0][0]) * 0.3, segment[0][1] + (segment[1][1] - segment[0][1]) * 0.3];
+        let body_pos = screen_on(&h, body);
+        click_at(&mut h, body_pos);
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks, vec![(view, Target::Edge(id))]);
+        }
+        let mid = [(segment[0][0] + segment[1][0]) * 0.5, (segment[0][1] + segment[1][1]) * 0.5];
+        let d = [segment[1][0] - segment[0][0], segment[1][1] - segment[0][1]];
+        let len = libm::hypot(d[0], d[1]);
+        let perpendicular = [-d[1] / len, d[0] / len];
+        let top = segment[0][1].max(segment[1][1]) + 5.0;
+        let right = segment[0][0].max(segment[1][0]) + 5.0;
+        assert_eq!(smart_mode_after_hover(&mut h, [mid[0], top]), Mode::Linear(LinearDirection::Horizontal));
+        assert_eq!(smart_mode_after_hover(&mut h, [right, mid[1]]), Mode::Linear(LinearDirection::Vertical));
+        assert_eq!(
+            smart_mode_after_hover(&mut h, [mid[0] + perpendicular[0] * 1.5, mid[1] + perpendicular[1] * 1.5]),
+            Mode::Linear(LinearDirection::Aligned)
+        );
+
+        let cos20 = libm::cos(20.0f64.to_radians());
+        let sin20 = libm::sin(20.0f64.to_radians());
+        let unit = [d[0] / len, d[1] / len];
+        let offset = [perpendicular[0] * cos20 + unit[0] * sin20, perpendicular[1] * cos20 + unit[1] * sin20];
+        let zone_cursor = [mid[0] + offset[0] * 1.5, mid[1] + offset[1] * 1.5];
+        assert_eq!(smart_mode_after_hover(&mut h, zone_cursor), Mode::Linear(LinearDirection::Horizontal));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let standard = standard_snapshot(|rules| rules.direction_zone_deg = 30.0);
+        let (dir, path) = model_fixture("smart-inclined-zone", &model, "part.json", "body", Some(standard));
+        let mut h = bushing_window(path);
+        h.run();
+        assert!(!h.state().pages().is_empty(), "loading failed: {:?}", h.state().error_text());
+        h.get_by_label("Dimension").click();
+        h.run();
+        let (_, _, segment) = smart_inclined_edge(&h);
+        let body = [segment[0][0] + (segment[1][0] - segment[0][0]) * 0.3, segment[0][1] + (segment[1][1] - segment[0][1]) * 0.3];
+        let body_pos = screen_on(&h, body);
+        click_at(&mut h, body_pos);
+        assert_eq!(smart_mode_after_hover(&mut h, zone_cursor), Mode::Linear(LinearDirection::Aligned));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_smart_second_click_switches_to_angular_and_click_empty_places() {
+        let (dir, path) = bushing_fixture("smart-angular");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Dimension").click();
+        h.run();
+        let edges = front_edges(&h);
+        let flat = edges
+            .iter()
+            .filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9)
+            .max_by(|a, b| a.1[0][0].max(a.1[1][0]).total_cmp(&b.1[0][0].max(b.1[1][0])))
+            .copied()
+            .expect("upper step edge");
+        let slanted = edges
+            .iter()
+            .filter(|(_, [a, b])| (a[0] - b[0]).abs() > 1.0 && (a[1] - b[1]).abs() > 1.0)
+            .max_by(|a, b| a.1[0][1].max(a.1[1][1]).total_cmp(&b.1[0][1].max(b.1[1][1])))
+            .copied()
+            .expect("chamfer silhouette edge");
+        let body_point = |[a, b]: [[f64; 2]; 2], fraction: f64| [a[0] + (b[0] - a[0]) * fraction, a[1] + (b[1] - a[1]) * fraction];
+        let corner = [flat.1[0][0].max(flat.1[1][0]), flat.1[0][1]];
+        let flat_pos = screen_on(&h, body_point(flat.1, 0.35));
+        click_at(&mut h, flat_pos);
+        assert_eq!(h.state().view.dimension.as_ref().unwrap().smart.picks.len(), 1);
+        let slanted_pos = screen_on(&h, body_point(slanted.1, 0.35));
+        h.hover_at(slanted_pos);
+        h.run();
+        click_at(&mut h, slanted_pos);
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks.len(), 2, "second geometry switches to the pair");
+            assert!(matches!(tool.smart.candidates[0].mode, Mode::Angular));
+            assert!(tool.smart.candidates[0].targets.iter().all(|target| matches!(target, Target::Edge(_))));
+        }
+        assert!(!h.state().can_undo(), "the second geometry click must not place the first candidate");
+        let placement = [corner[0] + 7.0, corner[1] - 4.0];
+        let placement_pos = screen_on(&h, placement);
+        h.hover_at(placement_pos);
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "45°"), "angular preview: {:?}", preview_texts(&h));
+        click_at(&mut h, placement_pos);
+        settle_preview(&mut h);
+        assert!(h.state().can_undo());
+        let annotation: DrawingAnnotation =
+            serde_json::from_value(h.state().doc().unwrap().sheets()[0]["metadata"][mcadr_model::drawing::dimensions::METADATA_KEY][0].clone())
+                .unwrap();
+        assert!(matches!(annotation, DrawingAnnotation::Angular(_)));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "45°"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_smart_chamfer_tab_enter_space_and_escape() {
+        let (dir, path) = model_fixture("smart-chamfer", include_str!("../../../../tests/models/edge-finish.json"), "part.json", "chamfer", None);
+        let mut h = bushing_window(path);
+        h.run();
+        let placed_count = |h: &egui_kittest::Harness<'_, Standalone>| {
+            h.state()
+                .doc()
+                .and_then(|doc| doc.sheets()[0].get("metadata"))
+                .and_then(|metadata| metadata.get(mcadr_model::drawing::dimensions::METADATA_KEY))
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len)
+        };
+        h.get_by_label("Dimension").click();
+        h.run();
+        let (view, id, segment, center) = {
+            let page = &h.state().pages()[0];
+            let (view, geometry) =
+                page.dimension_views.iter().find(|(_, geometry)| geometry.chamfer_targets(false).next().is_some()).expect("chamfer view");
+            let (id, [a, b]) = geometry.chamfer_targets(false).next().unwrap();
+            (*view, id, [a, b], [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])
+        };
+        let body = [segment[0][0] + (segment[1][0] - segment[0][0]) * 0.3, segment[0][1] + (segment[1][1] - segment[0][1]) * 0.3];
+        let body_pos = screen_on(&h, body);
+        click_at(&mut h, body_pos);
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks, vec![(view, Target::Edge(id))]);
+            assert_eq!(tool.smart.candidates.len(), 2);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Chamfer);
+            assert!(matches!(tool.smart.candidates[1].mode, Mode::Linear(_)));
+            assert_eq!(tool.smart.selected, 0);
+        }
+        let placement = [center[0] + 30.0, center[1]];
+        let placement_pos = screen_on(&h, placement);
+        h.hover_at(placement_pos);
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text.contains("45°")), "chamfer preview: {:?}", preview_texts(&h));
+        h.key_press(egui::Key::Tab);
+        h.run();
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.selected, 1);
+            assert!(matches!(tool.smart.candidates[tool.smart.selected].mode, Mode::Linear(_)));
+        }
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert_eq!(h.state().view.dimension.as_ref().unwrap().smart.selected, 0);
+        h.hover_at(placement_pos);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        settle_preview(&mut h);
+        assert_eq!(placed_count(&h), 1);
+        let first: DrawingAnnotation =
+            serde_json::from_value(h.state().doc().unwrap().sheets()[0]["metadata"][mcadr_model::drawing::dimensions::METADATA_KEY][0].clone())
+                .unwrap();
+        assert!(matches!(first, DrawingAnnotation::Chamfer(_)));
+        assert!(h.state().view.dimension.as_ref().is_some_and(|tool| matches!(tool.mode, Mode::Smart) && tool.smart.picks.is_empty()));
+
+        click_at(&mut h, body_pos);
+        let placement2 = [center[0], center[1] + 30.0];
+        let placement2_pos = screen_on(&h, placement2);
+        h.hover_at(placement2_pos);
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run();
+        settle_preview(&mut h);
+        assert_eq!(placed_count(&h), 2);
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(placed_count(&h), 1);
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(placed_count(&h), 0);
+
+        if h.state().view.dimension.is_none() {
+            h.get_by_label("Dimension").click();
+            h.run();
+        }
+        click_at(&mut h, body_pos);
+        assert_eq!(h.state().view.dimension.as_ref().unwrap().smart.picks.len(), 1);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        {
+            let tool = h.state().view.dimension.as_ref().expect("Esc cancels the unfinished action, not the command");
+            assert!(matches!(tool.mode, Mode::Smart));
+            assert!(tool.smart.picks.is_empty());
+        }
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().view.dimension.is_none(), "Esc without an unfinished action leaves the command");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_smart_rules_override_candidate_order_and_keep_active() {
+        let standard = standard_snapshot(|rules| {
+            rules.chamfer_before_linear = false;
+            rules.keep_active_after_placement = false;
+        });
+        let (dir, path) =
+            model_fixture("smart-rules", include_str!("../../../../tests/models/edge-finish.json"), "part.json", "chamfer", Some(standard));
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Dimension").click();
+        h.run();
+        let (segment, center, rules) = {
+            let page = &h.state().pages()[0];
+            let (_, geometry) = page.dimension_views.iter().find(|(_, geometry)| geometry.chamfer_targets(false).next().is_some()).unwrap();
+            let (_, [a, b]) = geometry.chamfer_targets(false).next().unwrap();
+            ([a, b], [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], geometry.smart_dimension_rules())
+        };
+        assert!(!rules.chamfer_before_linear && !rules.keep_active_after_placement);
+        let body = [segment[0][0] + (segment[1][0] - segment[0][0]) * 0.3, segment[0][1] + (segment[1][1] - segment[0][1]) * 0.3];
+        let body_pos = screen_on(&h, body);
+        click_at(&mut h, body_pos);
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.candidates.len(), 2);
+            assert!(matches!(tool.smart.candidates[0].mode, Mode::Linear(_)));
+            assert_eq!(tool.smart.candidates[1].mode, Mode::Chamfer);
+        }
+        let placement = [center[0] + 30.0, center[1]];
+        let placement_pos = screen_on(&h, placement);
+        h.hover_at(placement_pos);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        settle_preview(&mut h);
+        let annotation: DrawingAnnotation =
+            serde_json::from_value(h.state().doc().unwrap().sheets()[0]["metadata"][mcadr_model::drawing::dimensions::METADATA_KEY][0].clone())
+                .unwrap();
+        assert!(matches!(annotation, DrawingAnnotation::Linear(_)));
+        assert!(h.state().view.dimension.is_none(), "keep_active_after_placement=false finishes the command");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

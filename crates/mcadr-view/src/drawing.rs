@@ -21,6 +21,7 @@ mod creation;
 mod dimensions;
 mod placement;
 mod sketch_view;
+mod smart_dimension;
 use dimensions::DimensionTool;
 pub(crate) use placement::{Control, DirectionPick};
 
@@ -1057,6 +1058,7 @@ impl Standalone {
     }
 
     pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        self.view.handle_smart_keys(ui);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cancel_command();
         }
@@ -1851,9 +1853,10 @@ impl Preview {
                         && let Some(resolved) = overlay.placement
                     {
                         placement.dimension.set_placement(resolved);
+                        let keep_active = tool.keep_active_after_placement(page, placement.dimension.view());
                         tool.finish(resolved);
                         pick = Some(DrawingAction::AddDimension(page, placement.dimension));
-                        if view.repair.is_some() {
+                        if view.repair.is_some() || !keep_active {
                             view.dimension = None;
                         }
                     }
