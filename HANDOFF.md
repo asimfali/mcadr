@@ -2,7 +2,7 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**[Умный размер](status/ESKD/smart-dimension.md), рабочее дерево.** Этап 1: `SmartDimensionRules` в СТП и `drawing/smart_dimension.rs` — цели, кандидаты, пороги из настроек; тесты. `scripts/check.sh` зелёный. Дальше — этап 2: `Mode::Smart`, жесты, редактор настроек.
+**[Умный размер](status/ESKD/smart-dimension.md), рабочее дерево.** Этапы 1–2: `SmartDimensionRules` в СТП, резолвер, `Mode::Smart`, одна кнопка, жесты `Tab`/`Enter`/`Пробел`/`Esc`, редактор «Умный размер»; тесты. `scripts/check.sh` зелёный. Дальше — этап 3: умное размещение по ЕСКД.
 
 **ЕСКД, точные дуги (влит, #411).** Приёмка: `render/eskd.xDHGrkzU/`.
 

@@ -340,6 +340,53 @@ fn linear_direction(a: [f64; 2], b: [f64; 2], cursor: [f64; 2], rules: &SmartDim
     }
 }
 
+/// Rules inherited from the standard of the active view (or the first view of the page).
+pub(super) fn rules_for_page(page: &DrawingPage, view: Option<DimensionView>) -> SmartDimensionRules {
+    view.and_then(|view| page.dimension_views.get(&view))
+        .or_else(|| page.dimension_views.values().next())
+        .map(DimensionGeometry::smart_dimension_rules)
+        .unwrap_or_default()
+}
+
+/// Deterministic placement fallback when Enter/Space is pressed without a pointer position.
+pub(super) fn fallback_cursor(page: &DrawingPage, picks: &[(DimensionView, Target)]) -> Option<[f64; 2]> {
+    let mut sum = [0.0; 2];
+    let mut count = 0.0;
+    for &(view, target) in picks {
+        let center = target_center(page, view, target)?;
+        sum[0] += center[0];
+        sum[1] += center[1];
+        count += 1.0;
+    }
+    (count > 0.0).then(|| [sum[0] / count, sum[1] / count])
+}
+
+fn target_center(page: &DrawingPage, view: DimensionView, target: Target) -> Option<[f64; 2]> {
+    let geometry = page.dimension_views.get(&view)?;
+    match target {
+        Target::Edge(id) | Target::LeaderEdge(id) => {
+            let [a, b] = first_edge_segment(geometry, id)?;
+            Some([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])
+        }
+        Target::Anchor(id, kind) => anchor_point(geometry, id, kind).or_else(|| {
+            geometry.targets(LinearDirection::Aligned).find(|&(target, target_kind, _)| target == id && target_kind == kind).map(|(_, _, [p, _])| p)
+        }),
+        Target::Arc(id) | Target::Diameter(id) => geometry
+            .curve_targets()
+            .chain(geometry.diameter_targets(DiameterStyle::Outside))
+            .chain(geometry.diameter_targets(DiameterStyle::Inside))
+            .find_map(|(candidate, shape)| (candidate == id).then(|| shape_center(shape)).flatten()),
+    }
+}
+
+fn shape_center(shape: Geometry) -> Option<[f64; 2]> {
+    match shape {
+        Geometry::Line { from, to } => Some([(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5]),
+        Geometry::Arc { center, .. } => Some(center),
+        Geometry::Triangle { .. } => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle};
 use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, GOST_HEIGHTS_MM, Slant};
 use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
@@ -26,6 +27,7 @@ enum DrawingSettingsSection {
     Layers,
     Fonts,
     Dimensions,
+    SmartDimensions,
     Leaders,
     Hatch,
     SectionMark,
@@ -41,6 +43,7 @@ const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Layers,
     DrawingSettingsSection::Fonts,
     DrawingSettingsSection::Dimensions,
+    DrawingSettingsSection::SmartDimensions,
     DrawingSettingsSection::Leaders,
 ];
 
@@ -60,6 +63,7 @@ impl DrawingSettingsSection {
             Self::Layers => i18n.t("drawing-settings-sec-layers", "Layers & assignments").to_owned(),
             Self::Fonts => i18n.t("drawing-settings-sec-fonts", "Fonts").to_owned(),
             Self::Dimensions => i18n.t("drawing-settings-sec-dimensions", "Dimensions").to_owned(),
+            Self::SmartDimensions => i18n.t("drawing-settings-sec-smart-dimensions", "Smart dimension").to_owned(),
             Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
@@ -203,6 +207,7 @@ impl DrawingSettings {
         let valid_strokes = valid_strokes(state.draft.strokes_mm);
         let valid_dimensions = state.draft.dimensions.valid_arrow_size();
         let valid_rules = state.draft.dimensions.valid_rules();
+        let valid_smart = state.draft.smart_dimensions.valid();
         let valid_leaders = state.draft.leaders.valid();
         let valid_hatch = state.draft.hatch.valid();
         let valid_section_mark = state.draft.section_mark.valid();
@@ -220,6 +225,7 @@ impl DrawingSettings {
         let all_valid = valid_strokes
             && valid_dimensions
             && valid_rules
+            && valid_smart
             && valid_leaders
             && valid_hatch
             && valid_section_mark
@@ -269,6 +275,15 @@ impl DrawingSettings {
                 i18n.t(
                     "drawing-settings-rules-error",
                     "Use positive offsets, spacing, text gap and rounding step, non-negative clearances, shelf angle between 0° and 90°, leader angle strictly between 30° and 90°.",
+                ),
+            );
+        }
+        if !valid_smart {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-smart-error",
+                    "Direction zone must be 0–45°, and cylinder diameter style must be outside, stepped or broken.",
                 ),
             );
         }
@@ -395,6 +410,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n),
                 DrawingSettingsSection::Fonts => state.show_fonts_section(ui, i18n),
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n),
+                DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
@@ -566,6 +582,7 @@ impl DrawingSettings {
             .filter(|v| *v)
             .count(),
             DrawingSettingsSection::Dimensions => changed_fields("dimensions", json!(d.dimensions)),
+            DrawingSettingsSection::SmartDimensions => changed_fields("smart_dimensions", json!(d.smart_dimensions)),
             DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
@@ -1407,6 +1424,217 @@ impl DrawingSettings {
         {
             draw_dimension_preview(ui, &self.draft, i18n);
         }
+    }
+
+    fn show_smart_dimensions_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "smart_dimensions",
+            draft: &mut self.draft.smart_dimensions,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.smart_dimensions),
+            shown: false,
+        };
+        show_param_grid("drawing-smart-dimensions-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "direction_zone_deg",
+                i18n.t("drawing-settings-smart-direction-zone", "Direction zone, °"),
+                |rules| &mut rules.direction_zone_deg,
+                |ui, value| {
+                    ui.add(crate::number::drag(value).speed(0.5).range(0.0..=45.0).min_decimals(0).max_decimals(2));
+                },
+            );
+            grid.row(
+                ui,
+                "zero_offset_direction",
+                i18n.t("drawing-settings-smart-zero-offset", "Zero-offset direction"),
+                |rules| &mut rules.zero_offset_direction,
+                |ui, value| {
+                    let selected = match value {
+                        LinearDirection::Horizontal => i18n.t("drawing-dimension-horizontal", "Horizontal dimension"),
+                        LinearDirection::Vertical => i18n.t("drawing-dimension-vertical", "Vertical dimension"),
+                        LinearDirection::Aligned => i18n.t("drawing-dimension-aligned", "Aligned dimension"),
+                    };
+                    egui::ComboBox::from_id_salt("smart-zero-offset-direction").selected_text(selected).show_ui(ui, |ui| {
+                        for (variant, label) in [
+                            (LinearDirection::Horizontal, i18n.t("drawing-dimension-horizontal", "Horizontal dimension")),
+                            (LinearDirection::Vertical, i18n.t("drawing-dimension-vertical", "Vertical dimension")),
+                            (LinearDirection::Aligned, i18n.t("drawing-dimension-aligned", "Aligned dimension")),
+                        ] {
+                            ui.selectable_value(value, variant, label);
+                        }
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "canonical_axis_edges",
+                i18n.t("drawing-settings-smart-canonical-axis", "Exact horizontal/vertical edges stay on axis"),
+                |rules| &mut rules.canonical_axis_edges,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "chamfer_candidate",
+                i18n.t("drawing-settings-smart-chamfer-candidate", "Offer chamfer dimension"),
+                |rules| &mut rules.chamfer_candidate,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "chamfer_linear_alternative",
+                i18n.t("drawing-settings-smart-chamfer-linear", "Offer linear alternative for chamfer"),
+                |rules| &mut rules.chamfer_linear_alternative,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "chamfer_before_linear",
+                i18n.t("drawing-settings-smart-chamfer-first", "Chamfer before linear"),
+                |rules| &mut rules.chamfer_before_linear,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "cylinder_silhouette_diameter",
+                i18n.t("drawing-settings-smart-cylinder-diameter", "Cylinder silhouette as diameter"),
+                |rules| &mut rules.cylinder_silhouette_diameter,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "arc_radius",
+                i18n.t("drawing-settings-smart-arc-radius", "Arc as radius"),
+                |rules| &mut rules.arc_radius,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "circle_diameter",
+                i18n.t("drawing-settings-smart-circle-diameter", "Circle as diameter"),
+                |rules| &mut rules.circle_diameter,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "parallel_edges_distance",
+                i18n.t("drawing-settings-smart-parallel-distance", "Parallel edges as distance"),
+                |rules| &mut rules.parallel_edges_distance,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "nonparallel_edges_angle",
+                i18n.t("drawing-settings-smart-nonparallel-angle", "Non-parallel edges as angle"),
+                |rules| &mut rules.nonparallel_edges_angle,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "circle_diameter_style",
+                i18n.t("drawing-settings-smart-circle-style", "Default circle diameter style"),
+                |rules| &mut rules.circle_diameter_style,
+                |ui, value| {
+                    let selected = diameter_style_label(*value, i18n);
+                    egui::ComboBox::from_id_salt("smart-circle-diameter-style").selected_text(selected).show_ui(ui, |ui| {
+                        for variant in
+                            [DiameterStyle::Inside, DiameterStyle::Outside, DiameterStyle::Broken, DiameterStyle::Stepped, DiameterStyle::Holes]
+                        {
+                            ui.selectable_value(value, variant, diameter_style_label(variant, i18n));
+                        }
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "cylinder_diameter_style",
+                i18n.t("drawing-settings-smart-cylinder-style", "Default cylinder diameter style"),
+                |rules| &mut rules.cylinder_diameter_style,
+                |ui, value| {
+                    let selected = diameter_style_label(*value, i18n);
+                    egui::ComboBox::from_id_salt("smart-cylinder-diameter-style").selected_text(selected).show_ui(ui, |ui| {
+                        for variant in [DiameterStyle::Outside, DiameterStyle::Stepped, DiameterStyle::Broken] {
+                            ui.selectable_value(value, variant, diameter_style_label(variant, i18n));
+                        }
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "radius_style",
+                i18n.t("drawing-settings-smart-radius-style", "Default radius style"),
+                |rules| &mut rules.radius_style,
+                |ui, value| {
+                    let selected = radius_style_label(*value, i18n);
+                    egui::ComboBox::from_id_salt("smart-radius-style").selected_text(selected).show_ui(ui, |ui| {
+                        for variant in [RadiusStyle::Short, RadiusStyle::Center, RadiusStyle::Jogged] {
+                            ui.selectable_value(value, variant, radius_style_label(variant, i18n));
+                        }
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "chamfer_omitted",
+                i18n.t("drawing-settings-smart-chamfer-omitted", "Omit chamfer (leg ≤ 1 mm on paper)"),
+                |rules| &mut rules.chamfer_omitted,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "keep_active_after_placement",
+                i18n.t("drawing-settings-smart-keep-active", "Keep active after placement"),
+                |rules| &mut rules.keep_active_after_placement,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "switch_to_pair_on_second_click",
+                i18n.t("drawing-settings-smart-switch-pair", "Second geometry click switches to pair"),
+                |rules| &mut rules.switch_to_pair_on_second_click,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+            grid.row(
+                ui,
+                "tab_only_on_ambiguity",
+                i18n.t("drawing-settings-smart-tab-ambiguity", "Tab cycles only on ambiguity"),
+                |rules| &mut rules.tab_only_on_ambiguity,
+                |ui, value| {
+                    ui.checkbox(value, "");
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        ui.separator();
+        draw_smart_dimension_preview(ui, &self.draft.smart_dimensions, i18n);
     }
 
     fn show_leaders_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -2356,6 +2584,72 @@ fn draw_font_preview(ui: &mut egui::Ui, text: &DefaultText, i18n: &I18n) {
     ui.weak(format!("{} · h = {:.1} мм · k = {:.2} (min {:.2})", text.font, text.height_mm, text.width_factor, text.min_width_factor));
 }
 
+fn diameter_style_label(style: DiameterStyle, i18n: &I18n) -> &str {
+    match style {
+        DiameterStyle::Inside => i18n.t("drawing-diameter-inside", "Inside"),
+        DiameterStyle::Outside => i18n.t("drawing-diameter-outside", "Outside"),
+        DiameterStyle::Broken => i18n.t("drawing-diameter-broken", "Broken"),
+        DiameterStyle::Holes => i18n.t("drawing-diameter-holes", "Hole group"),
+        DiameterStyle::Stepped => i18n.t("drawing-diameter-stepped", "Stepped"),
+    }
+}
+
+fn radius_style_label(style: RadiusStyle, i18n: &I18n) -> &str {
+    match style {
+        RadiusStyle::Short => i18n.t("drawing-radius-short", "Short"),
+        RadiusStyle::Center => i18n.t("drawing-radius-center", "To centre"),
+        RadiusStyle::Jogged => i18n.t("drawing-radius-jog", "Jogged"),
+    }
+}
+
+fn draw_smart_dimension_preview(ui: &mut egui::Ui, rules: &SmartDimensionRules, i18n: &I18n) {
+    ui.label(i18n.t("drawing-settings-preview", "Preview"));
+    ui.group(|ui| {
+        let linear = i18n.t("drawing-settings-smart-preview-linear", "linear");
+        let chamfer = i18n.t("drawing-settings-smart-preview-chamfer-option", "chamfer");
+        let none = i18n.t("drawing-settings-smart-preview-none", "not offered");
+        let chamfer_order = if !rules.chamfer_candidate {
+            none.to_owned()
+        } else if !rules.chamfer_linear_alternative {
+            chamfer.to_owned()
+        } else if rules.chamfer_before_linear {
+            format!("{chamfer} -> {linear}")
+        } else {
+            format!("{linear} -> {chamfer}")
+        };
+        ui.label(format!("{}: {chamfer_order}", i18n.t("drawing-settings-smart-preview-chamfer", "Chamfer edge")));
+        let cylinder = if rules.cylinder_silhouette_diameter {
+            format!("⌀ {}", diameter_style_label(rules.cylinder_diameter_style, i18n))
+        } else {
+            linear.to_owned()
+        };
+        ui.label(format!("{}: {cylinder}", i18n.t("drawing-settings-smart-preview-cylinder", "Cylinder silhouette")));
+        let circle = if rules.circle_diameter { format!("⌀ {}", diameter_style_label(rules.circle_diameter_style, i18n)) } else { none.to_owned() };
+        ui.label(format!("{}: {circle}", i18n.t("drawing-settings-smart-preview-circle", "Circle")));
+        let arc = if rules.arc_radius { format!("R {}", radius_style_label(rules.radius_style, i18n)) } else { none.to_owned() };
+        ui.label(format!("{}: {arc}", i18n.t("drawing-settings-smart-preview-arc", "Arc")));
+        let zero = match rules.zero_offset_direction {
+            LinearDirection::Horizontal => i18n.t("drawing-dimension-horizontal", "Horizontal dimension"),
+            LinearDirection::Vertical => i18n.t("drawing-dimension-vertical", "Vertical dimension"),
+            LinearDirection::Aligned => i18n.t("drawing-dimension-aligned", "Aligned dimension"),
+        };
+        let zone = i18n.f("drawing-settings-smart-preview-zone", "zone { $angle }°", &[("angle", &format!("{:.0}", rules.direction_zone_deg))]);
+        ui.label(format!("{}: {zone}, {zero}", i18n.t("drawing-settings-smart-preview-orientation", "Cursor orientation")));
+        let mut behavior = vec![if rules.keep_active_after_placement {
+            i18n.t("drawing-settings-smart-preview-active", "stays active")
+        } else {
+            i18n.t("drawing-settings-smart-preview-finish", "finishes")
+        }];
+        if rules.switch_to_pair_on_second_click {
+            behavior.push(i18n.t("drawing-settings-smart-preview-pair", "pair on second click"));
+        }
+        if rules.tab_only_on_ambiguity {
+            behavior.push(i18n.t("drawing-settings-smart-preview-tab", "Tab only on ambiguity"));
+        }
+        ui.label(format!("{}: {}", i18n.t("drawing-settings-smart-preview-behavior", "Behavior"), behavior.join(" · ")));
+    });
+}
+
 fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I18n) {
     use mcadr_drawing::dimension::{DimensionEnd, LinearDimension, LinearDirection, LinearMark};
     use mcadr_drawing::pdf::Geometry;
@@ -2549,6 +2843,7 @@ mod tests {
             "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "excluded_letters": "IOQXZ"
         });
         standard["part_break"] = json!({ "gap_mm": 4.5, "zigzag_overrun_mm": 2.5, "default_style": "zigzag" });
+        standard["smart_dimensions"] = json!({ "direction_zone_deg": 25.0, "chamfer_before_linear": false, "keep_active_after_placement": false });
         let path = library::save_drawing_settings(&standard, None, Some(&root)).unwrap();
         assert_eq!(path, root.join("library/drawing/СТП/standard.json"));
         assert!(library::save_drawing_settings(&standard, None, Some(&root)).is_err());
@@ -2587,6 +2882,23 @@ mod tests {
             }
         );
         assert_eq!(template.part_break, PartBreakSettings { gap_mm: 4.5, zigzag_overrun_mm: 2.5, default_style: PartBreakStyle::Zigzag });
+        assert_eq!(
+            template.smart_dimensions,
+            SmartDimensionRules {
+                direction_zone_deg: 25.0,
+                chamfer_before_linear: false,
+                keep_active_after_placement: false,
+                ..SmartDimensionRules::default()
+            }
+        );
+        let mut invalid_smart_zone = standard.clone();
+        invalid_smart_zone["name"] = json!("bad-smart-zone");
+        invalid_smart_zone["smart_dimensions"]["direction_zone_deg"] = json!(90.0);
+        assert!(library::save_drawing_settings(&invalid_smart_zone, None, Some(&root)).is_err());
+        let mut invalid_smart_cylinder = standard.clone();
+        invalid_smart_cylinder["name"] = json!("bad-smart-cylinder");
+        invalid_smart_cylinder["smart_dimensions"]["cylinder_diameter_style"] = json!("inside");
+        assert!(library::save_drawing_settings(&invalid_smart_cylinder, None, Some(&root)).is_err());
         let mut invalid_hatch = standard.clone();
         invalid_hatch["name"] = json!("bad-hatch");
         invalid_hatch["hatch"]["angle_deg"] = json!(0.0);
@@ -2622,13 +2934,16 @@ mod tests {
         let dimensions = standard.as_object_mut().unwrap().remove("dimensions").unwrap();
         let section_mark = standard.as_object_mut().unwrap().remove("section_mark").unwrap();
         let part_break = standard.as_object_mut().unwrap().remove("part_break").unwrap();
+        let smart_dimensions = standard.as_object_mut().unwrap().remove("smart_dimensions").unwrap();
         library::write(&legacy_path, &standard).unwrap();
         let legacy_defaults = mcadr_model::drawing::load_standard("legacy", Some(&root)).unwrap();
         assert_eq!(legacy_defaults.section_mark, SectionMarkStyle::default());
         assert_eq!(legacy_defaults.part_break, PartBreakSettings::default());
+        assert_eq!(legacy_defaults.smart_dimensions, SmartDimensionRules::default());
         standard["dimensions"] = dimensions;
         standard["section_mark"] = section_mark;
         standard["part_break"] = part_break;
+        standard["smart_dimensions"] = smart_dimensions;
         let library = library::load("drawing", Some(&root));
         standard["dimensions"]["bold"] = json!(true);
         library::save_drawing_settings(&standard, library.one("legacy").ok(), Some(&root)).unwrap();
@@ -2637,6 +2952,7 @@ mod tests {
         assert_eq!(legacy.dimensions, DimensionStyle { bold: true, ..template.dimensions });
         assert_eq!(legacy.section_mark, template.section_mark);
         assert_eq!(legacy.part_break, template.part_break);
+        assert_eq!(legacy.smart_dimensions, template.smart_dimensions);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2667,6 +2983,52 @@ mod tests {
     }
 
     #[test]
+    fn smart_dimension_section_appears_with_eskd_defaults_and_validation() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let i18n = I18n::of("en");
+        let mut state = Some(DrawingSettings::new_state(None));
+        assert_eq!(state.as_ref().unwrap().draft.smart_dimensions, SmartDimensionRules::default());
+        let render = |state: &mut Option<DrawingSettings>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DrawingSettings::show(state, ui, None, &i18n, &mut BTreeMap::new(), None);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text == "Smart dimension"), "settings tree: {texts:?}");
+        state.as_mut().unwrap().section = DrawingSettingsSection::SmartDimensions;
+        let texts = render(&mut state);
+        for label in [
+            "Direction zone, °",
+            "Zero-offset direction",
+            "Offer chamfer dimension",
+            "Cylinder silhouette as diameter",
+            "Default circle diameter style",
+            "Keep active after placement",
+            "Tab cycles only on ambiguity",
+        ] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+        state.as_mut().unwrap().draft.smart_dimensions.direction_zone_deg = 90.0;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text.contains("Direction zone must be 0")), "validation error not shown: {texts:?}");
+    }
+
+    #[test]
     fn counts_section_overrides_and_renders_all_sections_headless() {
         let root = std::env::temp_dir().join(format!("mcadr-drawing-editor-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2689,6 +3051,8 @@ mod tests {
         stp.section_mark.excluded_letters = "IOQXZ".into();
         stp.part_break.gap_mm = 5.0;
         stp.part_break.default_style = PartBreakStyle::Zigzag;
+        stp.smart_dimensions.direction_zone_deg = 25.0;
+        stp.smart_dimensions.chamfer_before_linear = false;
         stp.table_pagination.max_body_rows = Some(16);
         stp.table_pagination.repeat_header = false;
         stp.pdf.thin_factor = 0.4;
@@ -2702,6 +3066,7 @@ mod tests {
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Layers), 3);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SheetFrame), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Dimensions), 2);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SmartDimensions), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 1);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Hatch), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SectionMark), 4);
@@ -2724,9 +3089,19 @@ mod tests {
             }
         );
         assert_eq!(settings.draft.part_break, PartBreakSettings { gap_mm: 5.0, default_style: PartBreakStyle::Zigzag, ..eskd.part_break });
+        assert_eq!(
+            settings.draft.smart_dimensions,
+            SmartDimensionRules { direction_zone_deg: 25.0, chamfer_before_linear: false, ..eskd.smart_dimensions }
+        );
+        assert_eq!(settings.field_origin(&["smart_dimensions", "direction_zone_deg"], &json!(25.0)), Some(ValueOrigin::Overridden));
+        assert!(matches!(
+            settings.field_origin(&["smart_dimensions", "arc_radius"], &json!(true)),
+            Some(ValueOrigin::Root(_) | ValueOrigin::Inherited(_))
+        ));
         assert_eq!(placeholder_template().hatch, HatchStyle::default());
         assert_eq!(placeholder_template().section_mark, SectionMarkStyle::default());
         assert_eq!(placeholder_template().part_break, PartBreakSettings::default());
+        assert_eq!(placeholder_template().smart_dimensions, SmartDimensionRules::default());
         assert_eq!(settings.draft.table_pagination.max_body_rows, Some(16));
         assert_eq!(settings.draft.view_gap_mm, 12.0);
 
@@ -2752,6 +3127,7 @@ mod tests {
             DrawingSettingsSection::Layers,
             DrawingSettingsSection::Fonts,
             DrawingSettingsSection::Dimensions,
+            DrawingSettingsSection::SmartDimensions,
             DrawingSettingsSection::Leaders,
             DrawingSettingsSection::Hatch,
             DrawingSettingsSection::SectionMark,
@@ -2763,6 +3139,7 @@ mod tests {
             render(sec, false);
         }
         render(DrawingSettingsSection::Dimensions, true);
+        render(DrawingSettingsSection::SmartDimensions, true);
         render(DrawingSettingsSection::Leaders, true);
         render(DrawingSettingsSection::Hatch, true);
         render(DrawingSettingsSection::SectionMark, true);
