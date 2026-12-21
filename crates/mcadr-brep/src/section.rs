@@ -2,9 +2,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::orthographic::clipped_projection;
+use crate::orthographic::{clipped_projection, normalize_angle};
 use crate::tess::{segments_touch, triangulate_loops};
-use crate::{Body, BrepError, Ix, OrthographicProjection, Surface, TopoId};
+use crate::{Body, BrepError, Ix, OrthographicProjection, ProjectedContourArc, Surface, TopoId};
 use mcadr_math::{Rigid, Sign, Vec2, Vec3, orient2d};
 
 fn degenerate(message: &str) -> BrepError {
@@ -603,7 +603,7 @@ fn dot2(a: Vec2, b: Vec2) -> f64 {
     a.x * b.x + a.y * b.y
 }
 
-fn lines_only_projection(lines: Vec<[Vec2; 2]>, line_sources: Vec<Option<TopoId>>) -> OrthographicProjection {
+fn lines_only_projection(lines: Vec<[Vec2; 2]>, line_sources: Vec<Option<TopoId>>, contour_arcs: Vec<ProjectedContourArc>) -> OrthographicProjection {
     OrthographicProjection {
         lines,
         line_sources,
@@ -616,6 +616,7 @@ fn lines_only_projection(lines: Vec<[Vec2; 2]>, line_sources: Vec<Option<TopoId>
         rounded_sides: BTreeMap::new(),
         circles: Vec::new(),
         projected_circles: BTreeMap::new(),
+        contour_arcs,
         hole_faces: BTreeMap::new(),
         cylinders: BTreeMap::new(),
         spheres: std::collections::BTreeSet::new(),
@@ -928,6 +929,78 @@ fn push_unique_line(
     }
 }
 
+type ArcKey = (TopoId, [u64; 5]);
+
+fn arc_key(arc: &ProjectedContourArc) -> ArcKey {
+    let q = |value: f64| (value + 0.0).to_bits();
+    (arc.source, [q(arc.center.x), q(arc.center.y), q(arc.radius), q(arc.start), q(arc.sweep)])
+}
+
+fn push_unique_arc(seen: &mut BTreeMap<ArcKey, ()>, arcs: &mut Vec<ProjectedContourArc>, arc: ProjectedContourArc) {
+    if seen.insert(arc_key(&arc), ()).is_none() {
+        arcs.push(arc);
+    }
+}
+
+fn clip_arc_to_u_range(arc: &ProjectedContourArc, u_min: f64, u_max: f64) -> Vec<ProjectedContourArc> {
+    use std::f64::consts::TAU;
+    if !arc.center.x.is_finite()
+        || !arc.center.y.is_finite()
+        || !arc.radius.is_finite()
+        || arc.radius <= 0.0
+        || !arc.start.is_finite()
+        || !arc.sweep.is_finite()
+        || arc.sweep <= 0.0
+    {
+        return Vec::new();
+    }
+    if !u_min.is_finite() && !u_max.is_finite() {
+        return vec![*arc];
+    }
+    let mut cuts = vec![0.0, arc.sweep];
+    for bound in [u_min, u_max] {
+        if !bound.is_finite() {
+            continue;
+        }
+        let k = (bound - arc.center.x) / arc.radius;
+        if !(-1.0..=1.0).contains(&k) {
+            continue;
+        }
+        let base = libm::acos(k);
+        for angle in [base, TAU - base] {
+            let t = normalize_angle(angle - arc.start);
+            if arc.sweep == TAU || t <= arc.sweep {
+                cuts.push(t);
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| a.total_cmp(b) == Ordering::Equal);
+    let mut out = Vec::new();
+    for pair in cuts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 <= t0 {
+            continue;
+        }
+        let mid = f64::midpoint(t0, t1);
+        let (_, cos) = libm::sincos(arc.start + mid);
+        let x = arc.center.x + arc.radius * cos;
+        if (u_min.is_finite() && x < u_min) || (u_max.is_finite() && x > u_max) {
+            continue;
+        }
+        let start = normalize_angle(arc.start + t0);
+        let sweep = t1 - t0;
+        if sweep.is_finite() && sweep > 0.0 {
+            out.push(ProjectedContourArc { source: arc.source, center: arc.center, radius: arc.radius, start, sweep });
+        }
+    }
+    out
+}
+
+fn sort_contour_arcs(arcs: &mut [ProjectedContourArc]) {
+    arcs.sort_unstable_by(|a, b| a.source.cmp(&b.source).then(a.start.total_cmp(&b.start)).then(a.sweep.total_cmp(&b.sweep)));
+}
+
 /// Stepped complex section composed of parallel cutting planes covering contiguous `u` strips
 /// (GOST 2.305-2008 cl. 6.3, figs. 15–16). Opposite directed edges on shared transition planes
 /// cancel out so no false seam appears between adjacent material regions.
@@ -953,6 +1026,8 @@ pub fn stepped_section(body: &Body, frame: [Vec3; 3], strips: &[SteppedStrip]) -
     let mut seen_lines = BTreeMap::new();
     let mut proj_lines = Vec::new();
     let mut proj_sources = Vec::new();
+    let mut seen_arcs = BTreeMap::new();
+    let mut proj_arcs = Vec::new();
     let mut silhouette = Vec::new();
 
     for (i, strip) in strips.iter().enumerate() {
@@ -970,10 +1045,16 @@ pub fn stepped_section(body: &Body, frame: [Vec3; 3], strips: &[SteppedStrip]) -
                 push_unique_line(&mut seen_lines, &mut proj_lines, &mut proj_sources, clipped, src);
             }
         }
+        for arc in &ps.projection.contour_arcs {
+            for clipped in clip_arc_to_u_range(arc, strip.u_min, strip.u_max) {
+                push_unique_arc(&mut seen_arcs, &mut proj_arcs, clipped);
+            }
+        }
     }
+    sort_contour_arcs(&mut proj_arcs);
 
     let regions = merge_directed_edges_to_regions(all_edges, &split_u_lines)?;
-    Ok(PlaneSection { regions, projection: lines_only_projection(proj_lines, proj_sources), silhouette })
+    Ok(PlaneSection { regions, projection: lines_only_projection(proj_lines, proj_sources, proj_arcs), silhouette })
 }
 
 /// Broken (aligned) complex section unfolding an inclined cutting plane into the base view frame
@@ -1010,6 +1091,8 @@ pub fn broken_section(
     let mut seen_lines = BTreeMap::new();
     let mut proj_lines = Vec::new();
     let mut proj_sources = Vec::new();
+    let mut seen_arcs = BTreeMap::new();
+    let mut proj_arcs = Vec::new();
     for (&[a, b], &src) in base_ps.projection.lines.iter().zip(&base_ps.projection.line_sources) {
         if let Some(clipped) = clip_segment_to_u_range(a, b, base_min, base_max) {
             push_unique_line(&mut seen_lines, &mut proj_lines, &mut proj_sources, clipped, src);
@@ -1021,9 +1104,22 @@ pub fn broken_section(
             push_unique_line(&mut seen_lines, &mut proj_lines, &mut proj_sources, shifted, src);
         }
     }
+    for arc in &base_ps.projection.contour_arcs {
+        for clipped in clip_arc_to_u_range(arc, base_min, base_max) {
+            push_unique_arc(&mut seen_arcs, &mut proj_arcs, clipped);
+        }
+    }
+    for arc in &inc_ps.projection.contour_arcs {
+        for clipped in clip_arc_to_u_range(arc, inc_min, inc_max) {
+            let mut shifted = clipped;
+            shifted.center.x += du;
+            push_unique_arc(&mut seen_arcs, &mut proj_arcs, shifted);
+        }
+    }
+    sort_contour_arcs(&mut proj_arcs);
 
     let regions = merge_directed_edges_to_regions(all_edges, &[pivot_u])?;
-    Ok(PlaneSection { regions, projection: lines_only_projection(proj_lines, proj_sources), silhouette: base_ps.silhouette })
+    Ok(PlaneSection { regions, projection: lines_only_projection(proj_lines, proj_sources, proj_arcs), silhouette: base_ps.silhouette })
 }
 
 fn ensure_ccw(mut poly: Vec<Vec2>) -> Vec<Vec2> {
@@ -2116,6 +2212,29 @@ mod tests {
         let body = build_with_curves(vertices, faces, curves).unwrap();
         body.validate().unwrap();
         body
+    }
+
+    #[test]
+    fn plane_and_stepped_sections_preserve_exact_contour_arcs() {
+        let body = test_plate_with_through_holes(100.0, 60.0, 10.0, &[(30.0, 15.0, 3.0), (85.0, 45.0, 4.0)]);
+        let frame = crate::STANDARD_FRAMES[1]; // Top: right=+X, up=+Y, eye=+Z
+        let full = plane_section(&body, frame, 5.0).unwrap();
+        assert!(!full.projection.contour_arcs.is_empty(), "section projection keeps circular rims as arcs");
+        let full_sweep: f64 = full.projection.contour_arcs.iter().map(|arc| arc.sweep).sum();
+        for circle in full.projection.projected_circles.values() {
+            for segment in &circle.visible {
+                assert!(!full.projection.lines.contains(segment), "circle chord stayed in section lines");
+            }
+        }
+        let strips =
+            [SteppedStrip { u_min: f64::NEG_INFINITY, u_max: 30.0, depth: 5.0 }, SteppedStrip { u_min: 30.0, u_max: f64::INFINITY, depth: 5.0 }];
+        let stepped = stepped_section(&body, frame, &strips).unwrap();
+        assert!(!stepped.projection.contour_arcs.is_empty(), "stepped section carries clipped arcs");
+        let stepped_sweep: f64 = stepped.projection.contour_arcs.iter().map(|arc| arc.sweep).sum();
+        assert!((stepped_sweep - full_sweep).abs() < 1e-9, "strip clipping preserves total arc sweep");
+        assert!(stepped.projection.contour_arcs.iter().all(|arc| arc.center.x.is_finite() && arc.sweep > 0.0 && arc.sweep <= std::f64::consts::TAU));
+        let broken = broken_section(&body, frame, 5.0, 1000.0, true, frame, 5.0, 1000.0).unwrap();
+        assert_eq!(broken.projection.contour_arcs, full.projection.contour_arcs);
     }
 
     #[test]

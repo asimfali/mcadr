@@ -8,8 +8,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
 use mcadr_brep::{
-    Body, BrepError, STANDARD_FRAMES, SectionCylinder, SectionRegion, SteppedStrip, TopoId, ViewBody, broken_section, classify_section_regions,
-    detect_longitudinal_ribs, plane_section, projections_of_bodies_in_frames, section_projection_regions, stepped_section,
+    Body, BrepError, ProjectedContourArc, STANDARD_FRAMES, SectionCylinder, SectionRegion, SteppedStrip, TopoId, ViewBody, broken_section,
+    classify_section_regions, detect_longitudinal_ribs, plane_section, projections_of_bodies_in_frames, section_projection_regions, stepped_section,
     subtract_exclusions_from_regions,
 };
 use mcadr_drawing::dimension::{
@@ -2538,6 +2538,7 @@ struct ProjectionGeometry {
     size: [f64; 2],
     lines: Arc<Vec<[Vec2; 2]>>,
     line_sources: Vec<Option<TopoId>>,
+    arcs: Arc<Vec<ProjectedContourArc>>,
     targets: Arc<dimensions::ProjectionTargets>,
     holes: BTreeMap<TopoId, TopoId>,
     symmetric: bool,
@@ -2562,6 +2563,13 @@ impl ProjectionGeometry {
                     max[i] = max[i].max(value);
                 }
             }
+            for arc in &projection.contour_arcs {
+                let bounds = arc_bounds([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep);
+                min[0] = min[0].min(bounds[0]);
+                min[1] = min[1].min(bounds[1]);
+                max[0] = max[0].max(bounds[2]);
+                max[1] = max[1].max(bounds[3]);
+            }
             (min, [max[0] - min[0], max[1] - min[1]])
         } else {
             ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
@@ -2576,6 +2584,7 @@ impl ProjectionGeometry {
             size,
             lines: Arc::new(projection.lines),
             line_sources: projection.line_sources,
+            arcs: Arc::new(projection.contour_arcs),
             targets,
             holes: projection.hole_faces,
             symmetric,
@@ -2585,6 +2594,7 @@ impl ProjectionGeometry {
     fn estimated_bytes(&self) -> usize {
         self.lines.len() * std::mem::size_of::<[Vec2; 2]>()
             + self.line_sources.len() * std::mem::size_of::<Option<TopoId>>()
+            + self.arcs.len() * std::mem::size_of::<ProjectedContourArc>()
             + self.holes.len() * 2 * std::mem::size_of::<TopoId>()
             + self.targets.estimated_bytes()
             + 512
@@ -2613,6 +2623,7 @@ struct SectionGeometry {
     minimum: [f64; 2],
     size: [f64; 2],
     lines: Arc<Vec<[Vec2; 2]>>,
+    arcs: Arc<Vec<ProjectedContourArc>>,
     regions: Arc<Vec<SectionRegion>>,
     cylinders: Arc<Vec<SectionCylinderView>>,
     kind: SectionKind,
@@ -2904,59 +2915,246 @@ fn clip_segment_outside_polygon(a: Vec2, b: Vec2, poly: &[Vec2]) -> Vec<[Vec2; 2
     out
 }
 
-fn clip_arc_to_polygon(center: [f64; 2], radius_mm: f64, start_rad: f64, sweep_rad: f64, poly: &[Vec2], keep_inside: bool) -> Vec<(f64, f64)> {
-    if poly.len() < 3 || sweep_rad == 0.0 || !radius_mm.is_finite() || radius_mm <= 0.0 {
-        return if sweep_rad == 0.0 { Vec::new() } else { vec![(start_rad, sweep_rad)] };
+fn normalize_angle(mut angle: f64) -> f64 {
+    use std::f64::consts::TAU;
+    if !angle.is_finite() {
+        return angle;
     }
-    let steps = ((sweep_rad.abs() / std::f64::consts::TAU * 128.0).ceil() as usize).clamp(16, 256);
-    let dt = sweep_rad / steps as f64;
-    let keep_angle = |angle: f64| {
+    let turns = (angle / TAU).floor();
+    angle -= turns * TAU;
+    if angle < 0.0 {
+        angle += TAU;
+    }
+    if angle >= TAU {
+        angle -= TAU;
+    }
+    if angle == 0.0 { 0.0 } else { angle }
+}
+
+/// Bounds `[min_x, min_y, max_x, max_y]` of a circular arc: its endpoints and every cardinal
+/// extremum inside the sweep; a full circle is the exact disc bounds.
+fn arc_bounds(center: [f64; 2], radius: f64, start: f64, sweep: f64) -> [f64; 4] {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    if !center[0].is_finite() || !center[1].is_finite() || !radius.is_finite() || radius < 0.0 {
+        return [center[0], center[1], center[0], center[1]];
+    }
+    if radius == 0.0 {
+        return [center[0], center[1], center[0], center[1]];
+    }
+    if sweep.abs() >= TAU {
+        return [center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius];
+    }
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut include = |x: f64, y: f64| {
+        bounds[0] = bounds[0].min(x);
+        bounds[1] = bounds[1].min(y);
+        bounds[2] = bounds[2].max(x);
+        bounds[3] = bounds[3].max(y);
+    };
+    for angle in [start, start + sweep] {
         let (sin, cos) = libm::sincos(angle);
-        point_in_polygon(Vec2::new(center[0] + radius_mm * cos, center[1] + radius_mm * sin), poly) == keep_inside
-    };
-    let bisect = |mut a_in: f64, mut a_out: f64| {
-        for _ in 0..12 {
-            let mid = f64::midpoint(a_in, a_out);
-            if keep_angle(mid) {
-                a_in = mid;
-            } else {
-                a_out = mid;
-            }
+        include(center[0] + radius * cos, center[1] + radius * sin);
+    }
+    let direction = sweep.signum();
+    let magnitude = sweep.abs();
+    let cardinals = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+    for (index, (cos, sin)) in cardinals.into_iter().enumerate() {
+        let angle = index as f64 * FRAC_PI_2;
+        let offset = normalize_angle((angle - start) * direction);
+        if offset <= magnitude {
+            include(center[0] + radius * cos, center[1] + radius * sin);
         }
-        a_in
-    };
-    let states: Vec<bool> = (0..steps).map(|i| keep_angle(start_rad + (i as f64 + 0.5) * dt)).collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < steps {
-        if !states[i] {
-            i += 1;
+    }
+    bounds
+}
+
+fn clip_arc_by_cuts(
+    center: [f64; 2],
+    radius: f64,
+    start_rad: f64,
+    sweep_rad: f64,
+    mut cuts: Vec<f64>,
+    keep: impl Fn(Vec2) -> bool,
+) -> Vec<(f64, f64)> {
+    let direction = sweep_rad.signum();
+    let sweep = sweep_rad.abs();
+    cuts.push(0.0);
+    cuts.push(sweep);
+    cuts.sort_unstable_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() <= f64::EPSILON * 32.0 * sweep.max(1.0));
+    let mut pieces: Vec<(f64, f64)> = Vec::new();
+    for pair in cuts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 <= t0 {
             continue;
         }
-        let run_start = i;
-        while i < steps && states[i] {
-            i += 1;
-        }
-        let run_end = i;
-        let a0 = if run_start == 0 {
-            start_rad
-        } else {
-            let inside = start_rad + (run_start as f64 + 0.5) * dt;
-            let outside = start_rad + (run_start as f64 - 0.5) * dt;
-            bisect(inside, outside)
-        };
-        let a1 = if run_end == steps {
-            start_rad + sweep_rad
-        } else {
-            let inside = start_rad + (run_end as f64 - 0.5) * dt;
-            let outside = start_rad + (run_end as f64 + 0.5) * dt;
-            bisect(inside, outside)
-        };
-        if (a1 - a0).abs() > 1e-6 {
-            out.push((a0, a1 - a0));
+        let mid = f64::midpoint(t0, t1);
+        let (sin, cos) = libm::sincos(start_rad + direction * mid);
+        let point = Vec2::new(center[0] + radius * cos, center[1] + radius * sin);
+        if keep(point) {
+            if let Some(last) = pieces.last_mut()
+                && last.1 == t0
+            {
+                last.1 = t1;
+            } else {
+                pieces.push((t0, t1));
+            }
         }
     }
-    out
+    pieces.into_iter().map(|(t0, t1)| (normalize_angle(start_rad + direction * t0), direction * (t1 - t0))).collect()
+}
+
+fn arc_cut_offset(center: [f64; 2], start_rad: f64, direction: f64, sweep: f64, point: Vec2) -> Option<f64> {
+    use std::f64::consts::TAU;
+    let angle = libm::atan2(point.y - center[1], point.x - center[0]);
+    let offset = normalize_angle((angle - start_rad) * direction);
+    (sweep == TAU || offset <= sweep).then_some(offset)
+}
+
+fn point_in_circle(point: Vec2, center: Vec2, radius: f64) -> bool {
+    let dx = point.x - center.x;
+    let dy = point.y - center.y;
+    dx * dx + dy * dy <= radius * radius
+}
+
+fn clip_arc_to_polygon(center: [f64; 2], radius_mm: f64, start_rad: f64, sweep_rad: f64, poly: &[Vec2], keep_inside: bool) -> Vec<(f64, f64)> {
+    if !sweep_rad.is_finite() || sweep_rad == 0.0 {
+        return Vec::new();
+    }
+    if poly.len() < 3 {
+        return vec![(start_rad, sweep_rad)];
+    }
+    if !radius_mm.is_finite() || radius_mm < 0.0 {
+        return Vec::new();
+    }
+    if radius_mm == 0.0 {
+        let point = Vec2::new(center[0], center[1]);
+        return (point_in_polygon(point, poly) == keep_inside).then_some((start_rad, sweep_rad)).into_iter().collect();
+    }
+    let direction = sweep_rad.signum();
+    let sweep = sweep_rad.abs();
+    let mut cuts = Vec::new();
+    for index in 0..poly.len() {
+        let a = poly[index];
+        let b = poly[(index + 1) % poly.len()];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let aa = dx * dx + dy * dy;
+        if aa == 0.0 {
+            continue;
+        }
+        let fx = a.x - center[0];
+        let fy = a.y - center[1];
+        let bb = 2.0 * (fx * dx + fy * dy);
+        let cc = fx * fx + fy * fy - radius_mm * radius_mm;
+        let disc = bb * bb - 4.0 * aa * cc;
+        if disc < 0.0 {
+            continue;
+        }
+        let sq = libm::sqrt(disc);
+        let denom = 2.0 * aa;
+        let root_tol = f64::EPSILON * 16.0 * ((bb.abs() + sq) / denom).max(1.0);
+        let roots = if sq == 0.0 { 1 } else { 2 };
+        for root in 0..roots {
+            let u = (-bb + if root == 0 { -sq } else { sq }) / denom;
+            let point = if u.abs() <= root_tol {
+                a
+            } else if (u - 1.0).abs() <= root_tol {
+                b
+            } else if u > 0.0 && u < 1.0 {
+                Vec2::new(a.x + dx * u, a.y + dy * u)
+            } else {
+                continue;
+            };
+            if let Some(offset) = arc_cut_offset(center, start_rad, direction, sweep, point) {
+                cuts.push(offset);
+            }
+        }
+    }
+    clip_arc_by_cuts(center, radius_mm, start_rad, sweep_rad, cuts, |point| point_in_polygon(point, poly) == keep_inside)
+}
+
+fn clip_arc_to_circle(
+    center: [f64; 2],
+    radius_mm: f64,
+    start_rad: f64,
+    sweep_rad: f64,
+    circle_center: Vec2,
+    circle_radius: f64,
+    keep_inside: bool,
+) -> Vec<(f64, f64)> {
+    if !sweep_rad.is_finite() || sweep_rad == 0.0 {
+        return Vec::new();
+    }
+    if !radius_mm.is_finite() || radius_mm < 0.0 {
+        return Vec::new();
+    }
+    if radius_mm == 0.0 {
+        let inside = point_in_circle(Vec2::new(center[0], center[1]), circle_center, circle_radius);
+        return (inside == keep_inside).then_some((start_rad, sweep_rad)).into_iter().collect();
+    }
+    if !circle_radius.is_finite() || circle_radius < 0.0 {
+        return Vec::new();
+    }
+    let dx = center[0] - circle_center.x;
+    let dy = center[1] - circle_center.y;
+    let distance = libm::hypot(dx, dy);
+    if distance == 0.0 && radius_mm == circle_radius {
+        return keep_inside.then_some((start_rad, sweep_rad)).into_iter().collect();
+    }
+    let direction = sweep_rad.signum();
+    let sweep = sweep_rad.abs();
+    let mut cuts = Vec::new();
+    if distance > 0.0 && circle_radius > 0.0 {
+        let sum = radius_mm + circle_radius;
+        let diff = (radius_mm - circle_radius).abs();
+        if distance <= sum && distance >= diff {
+            let along = (radius_mm * radius_mm - circle_radius * circle_radius + distance * distance) / (2.0 * distance);
+            let height_sq = radius_mm * radius_mm - along * along;
+            if height_sq > 0.0 {
+                let height = libm::sqrt(height_sq);
+                let base_x = center[0] - dx / distance * along;
+                let base_y = center[1] - dy / distance * along;
+                let offset_x = -dy / distance * height;
+                let offset_y = dx / distance * height;
+                for sign in [-1.0, 1.0] {
+                    let point = Vec2::new(base_x + sign * offset_x, base_y + sign * offset_y);
+                    if let Some(offset) = arc_cut_offset(center, start_rad, direction, sweep, point) {
+                        cuts.push(offset);
+                    }
+                }
+            }
+        }
+    }
+    clip_arc_by_cuts(center, radius_mm, start_rad, sweep_rad, cuts, |point| point_in_circle(point, circle_center, circle_radius) == keep_inside)
+}
+
+fn clip_arc_x(center: [f64; 2], radius_mm: f64, start_rad: f64, sweep_rad: f64, boundary_x: f64, keep_right: bool) -> Vec<(f64, f64)> {
+    use std::f64::consts::{PI, TAU};
+    if !sweep_rad.is_finite() || sweep_rad == 0.0 {
+        return Vec::new();
+    }
+    if !radius_mm.is_finite() || radius_mm <= 0.0 {
+        return Vec::new();
+    }
+    let direction = sweep_rad.signum();
+    let sweep = sweep_rad.abs();
+    let mut cuts = Vec::new();
+    if boundary_x.is_finite() {
+        let k = (boundary_x - center[0]) / radius_mm;
+        if (-1.0..=1.0).contains(&k) {
+            let base = libm::acos(k);
+            let angles = if base == 0.0 || base == PI { vec![base] } else { vec![base, TAU - base] };
+            for angle in angles {
+                let (sin, cos) = libm::sincos(angle);
+                let point = Vec2::new(center[0] + radius_mm * cos, center[1] + radius_mm * sin);
+                if let Some(offset) = arc_cut_offset(center, start_rad, direction, sweep, point) {
+                    cuts.push(offset);
+                }
+            }
+        }
+    }
+    clip_arc_by_cuts(center, radius_mm, start_rad, sweep_rad, cuts, |point| if keep_right { point.x >= boundary_x } else { point.x <= boundary_x })
 }
 
 fn wavy_polyline(start: Vec2, end: Vec2, scale: f64) -> Vec<Vec2> {
@@ -3140,9 +3338,20 @@ fn effective_view_breaks(placement: &DrawingView, parent: Option<&DrawingView>) 
     result
 }
 
-/// Finds the `[min, max]` span along the perpendicular axis where any contour crosses the
+/// Finds the `[min, max]` span along the perpendicular axis where any contour or arc crosses the
 /// (optionally tilted) cut line passing through `cut_pos` at `ref_mid` on `axis`.
-fn contour_crossing_span(contours: &[[Vec2; 2]], axis: usize, cut_pos: f64, tan_t: f64, ref_mid: f64, lo: Vec2, hi: Vec2) -> (f64, f64) {
+#[allow(clippy::too_many_arguments)]
+fn contour_crossing_span(
+    contours: &[[Vec2; 2]],
+    arcs: &[ProjectedContourArc],
+    axis: usize,
+    cut_pos: f64,
+    tan_t: f64,
+    ref_mid: f64,
+    lo: Vec2,
+    hi: Vec2,
+) -> (f64, f64) {
+    use std::f64::consts::TAU;
     let across = 1 - axis;
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
@@ -3165,6 +3374,43 @@ fn contour_crossing_span(contours: &[[Vec2; 2]], axis: usize, cut_pos: f64, tan_
             let u = u0 + (u1 - u0) * t;
             min_v = min_v.min(u);
             max_v = max_v.max(u);
+        }
+    }
+    let (nx, ny, c) = if axis == 0 { (1.0, -tan_t, ref_mid * tan_t - cut_pos) } else { (-tan_t, 1.0, ref_mid * tan_t - cut_pos) };
+    let norm_sq = nx * nx + ny * ny;
+    let norm = libm::sqrt(norm_sq);
+    for arc in arcs {
+        if !arc.center.x.is_finite()
+            || !arc.center.y.is_finite()
+            || !arc.radius.is_finite()
+            || arc.radius <= 0.0
+            || !arc.sweep.is_finite()
+            || arc.sweep == 0.0
+        {
+            continue;
+        }
+        let signed = nx * arc.center.x + ny * arc.center.y + c;
+        let distance_sq = signed * signed / norm_sq;
+        let radius_sq = arc.radius * arc.radius;
+        if distance_sq > radius_sq {
+            continue;
+        }
+        let foot = Vec2::new(arc.center.x - nx * signed / norm_sq, arc.center.y - ny * signed / norm_sq);
+        let height = libm::sqrt(radius_sq - distance_sq);
+        let direction = Vec2::new(-ny / norm, nx / norm);
+        let direction_sign = arc.sweep.signum();
+        let magnitude = arc.sweep.abs();
+        let roots = if height == 0.0 { 1 } else { 2 };
+        for root in 0..roots {
+            let sign = if root == 0 { -1.0 } else { 1.0 };
+            let point = Vec2::new(foot.x + sign * direction.x * height, foot.y + sign * direction.y * height);
+            let angle = libm::atan2(point.y - arc.center.y, point.x - arc.center.x);
+            let offset = normalize_angle((angle - arc.start) * direction_sign);
+            if magnitude >= TAU || offset <= magnitude {
+                let u = if across == 0 { point.x } else { point.y };
+                min_v = min_v.min(u);
+                max_v = max_v.max(u);
+            }
         }
     }
     if min_v.is_finite() && max_v.is_finite() && max_v > min_v {
@@ -3265,9 +3511,11 @@ struct BreakEntry {
     tilt_deg: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_part_breaks(
     breaks: &[PartBreak],
     contours: &[[Vec2; 2]],
+    arcs: &[ProjectedContourArc],
     lo: Vec2,
     hi: Vec2,
     origin: [f64; 2],
@@ -3330,8 +3578,8 @@ fn resolve_part_breaks(
         for b in &axis_lists[axis] {
             let (s, e, style, tilt_deg) = (b.start, b.end, b.style, b.tilt_deg);
             let tan_t = if style == PartBreakStyle::Zigzag { libm::tan(tilt_deg.clamp(-45.0, 45.0).to_radians()) } else { 0.0 };
-            let span_s = contour_crossing_span(contours, axis, s, tan_t, ref_mid, lo, hi);
-            let span_e = contour_crossing_span(contours, axis, e, tan_t, ref_mid, lo, hi);
+            let span_s = contour_crossing_span(contours, arcs, axis, s, tan_t, ref_mid, lo, hi);
+            let span_e = contour_crossing_span(contours, arcs, axis, e, tan_t, ref_mid, lo, hi);
             let ov_lo = span_s.0.max(span_e.0);
             let ov_hi = span_s.1.min(span_e.1);
             let zigzag_centers = if style == PartBreakStyle::Zigzag {
@@ -3669,6 +3917,10 @@ fn rotate_vec2(point: Vec2, center: Vec2, sin: f64, cos: f64) -> Vec2 {
     Vec2::new(center.x + dx * cos - dy * sin, center.y + dx * sin + dy * cos)
 }
 
+fn clipped_contour_arc(arc: &ProjectedContourArc, start: f64, sweep: f64) -> ProjectedContourArc {
+    ProjectedContourArc { source: arc.source, center: arc.center, radius: arc.radius, start, sweep }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_section_geometry(
     body: &Body,
@@ -3749,6 +4001,7 @@ fn compute_section_geometry(
     let mut splits_into_parts = false;
     let mut wavy_boundary = Vec::new();
     let mut hatch_clip_x: Option<(f64, bool)> = None;
+    let mut arcs: Vec<ProjectedContourArc> = Vec::new();
 
     let mut lines = match kind {
         SectionKind::Full => {
@@ -3765,6 +4018,7 @@ fn compute_section_geometry(
                 let pieces = subtract_contours(segment, &out, scale);
                 out.extend(pieces);
             }
+            arcs = projection.contour_arcs;
             regions_vec = Arc::try_unwrap(regions_arc).unwrap_or_else(|arc| (*arc).clone());
             out
         }
@@ -3801,6 +4055,7 @@ fn compute_section_geometry(
                     let pieces = subtract_contours(segment, &out, scale);
                     out.extend(pieces);
                 }
+                arcs = projection.contour_arcs;
                 regions_vec = Arc::try_unwrap(regions_arc).unwrap_or_else(|arc| (*arc).clone());
             }
             out
@@ -3822,14 +4077,14 @@ fn compute_section_geometry(
                 let pieces = subtract_contours(segment, &full_cut, scale);
                 full_cut.extend(pieces);
             }
+            let cut_arcs = cut_projection.contour_arcs;
             regions_vec = Arc::try_unwrap(regions_arc).unwrap_or_else(|arc| (*arc).clone());
 
-            let full_view_lines = projections_of_bodies_in_frames(&[ViewBody::single(body)], &[frame])
-                .map_err(section_error)?
-                .into_iter()
-                .next()
-                .map(|p| p.lines)
-                .unwrap_or_default();
+            let full_projection = projections_of_bodies_in_frames(&[ViewBody::single(body)], &[frame]).map_err(section_error)?;
+            let (full_view_lines, full_view_arcs) = match full_projection.into_iter().next() {
+                Some(projection) => (projection.lines, projection.contour_arcs),
+                None => (Vec::new(), Vec::new()),
+            };
 
             let (mut x_min, mut x_max, mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
             for [a, b] in full_cut.iter().chain(full_view_lines.iter()) {
@@ -3839,6 +4094,13 @@ fn compute_section_geometry(
                     y_min = y_min.min(p.y);
                     y_max = y_max.max(p.y);
                 }
+            }
+            for arc in cut_arcs.iter().chain(&full_view_arcs) {
+                let bounds = arc_bounds([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep);
+                x_min = x_min.min(bounds[0]);
+                x_max = x_max.max(bounds[2]);
+                y_min = y_min.min(bounds[1]);
+                y_max = y_max.max(bounds[3]);
             }
             let axis_x = (x_min + x_max) * 0.5;
             let section_right = half_side == HalfSectionSide::Right;
@@ -3867,6 +4129,16 @@ fn compute_section_geometry(
                     out.push(seg);
                 }
             }
+            for arc in &full_view_arcs {
+                for (start, sweep) in clip_arc_x([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, boundary_x, !section_right) {
+                    arcs.push(clipped_contour_arc(arc, start, sweep));
+                }
+            }
+            for arc in &cut_arcs {
+                for (start, sweep) in clip_arc_x([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, boundary_x, section_right) {
+                    arcs.push(clipped_contour_arc(arc, start, sweep));
+                }
+            }
             out
         }
     };
@@ -3881,12 +4153,24 @@ fn compute_section_geometry(
                 y_max = y_max.max(p.y);
             }
         }
+        for arc in &arcs {
+            let bounds = arc_bounds([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep);
+            x_min = x_min.min(bounds[0]);
+            x_max = x_max.max(bounds[2]);
+            y_min = y_min.min(bounds[1]);
+            y_max = y_max.max(bounds[3]);
+        }
         let center = Vec2::new((x_min + x_max) * 0.5, (y_min + y_max) * 0.5);
-        let (sin, cos) = libm::sincos(rotation_deg.to_radians());
+        let angle = rotation_deg.to_radians();
+        let (sin, cos) = libm::sincos(angle);
         let rot = |p: Vec2| rotate_vec2(p, center, sin, cos);
         for seg in &mut lines {
             seg[0] = rot(seg[0]);
             seg[1] = rot(seg[1]);
+        }
+        for arc in &mut arcs {
+            arc.center = rot(arc.center);
+            arc.start = normalize_angle(arc.start + angle);
         }
         for region in &mut regions_vec {
             for p in &mut region.outer {
@@ -3926,14 +4210,22 @@ fn compute_section_geometry(
             }
         }
     }
+    for arc in &arcs {
+        let bounds = arc_bounds([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep);
+        minimum[0] = minimum[0].min(bounds[0]);
+        minimum[1] = minimum[1].min(bounds[1]);
+        maximum[0] = maximum[0].max(bounds[2]);
+        maximum[1] = maximum[1].max(bounds[3]);
+    }
     let size = [maximum[0] - minimum[0], maximum[1] - minimum[1]];
-    if lines.is_empty() || !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
+    if (lines.is_empty() && arcs.is_empty()) || !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
         return Err(SupportError::EmptySection);
     }
     Ok(SectionGeometry {
         minimum,
         size,
         lines: Arc::new(lines),
+        arcs: Arc::new(arcs),
         regions: Arc::new(regions_vec),
         cylinders: Arc::new(cylinders),
         kind,
@@ -4384,6 +4676,15 @@ impl SectionPreview {
         self.geometry.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
 
+    /// Paper-space arcs `(center, radius_mm, start_rad, sweep_rad)` of the section contours.
+    pub fn view_arcs(&self, view: &DrawingView) -> impl Iterator<Item = ([f64; 2], f64, f64, f64)> {
+        let transform = self.transform(view);
+        self.geometry.arcs.iter().map(move |arc| {
+            let center = transform.paper([arc.center.x, arc.center.y]);
+            (center, arc.radius / transform.scale, arc.start, arc.sweep)
+        })
+    }
+
     /// Material regions of the cut in the view frame's model coordinates.
     /// Whether a cut-only section split into separate parts and fell back to a full cut
     /// (GOST 2.305-2008, cl. 7.10).
@@ -4621,7 +4922,12 @@ fn section_geometry_bytes(geometry: &SectionGeometry) -> usize {
     let cylinders = geometry.cylinders.len() * std::mem::size_of::<SectionCylinderView>()
         + geometry.cylinders.iter().map(|c| c.rim_circle_ids.len() * std::mem::size_of::<TopoId>()).sum::<usize>();
     let wavy = geometry.wavy_boundary.len() * std::mem::size_of::<[Vec2; 2]>();
-    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>() + regions + cylinders + wavy
+    std::mem::size_of::<SectionGeometry>()
+        + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>()
+        + geometry.arcs.len() * std::mem::size_of::<ProjectedContourArc>()
+        + regions
+        + cylinders
+        + wavy
 }
 
 pub(crate) struct ProjectionCache {
@@ -4994,6 +5300,21 @@ impl DrawingPage {
         }
     }
 
+    pub fn for_each_view_arc(&self, view: impl std::borrow::Borrow<DrawingView>, mut visit: impl FnMut(([f64; 2], f64, f64, f64))) {
+        let view = view.borrow();
+        if view.is_section() {
+            if let Some(preview) = self.sections.get(&view.key()) {
+                for arc in preview.view_arcs(view) {
+                    visit(arc);
+                }
+            }
+        } else if let Some(projection) = self.view_projection(view) {
+            for arc in projection.view_arcs(view) {
+                visit(arc);
+            }
+        }
+    }
+
     pub fn view_fits(&self, view: impl std::borrow::Borrow<DrawingView>) -> bool {
         let view = view.borrow();
         if view.is_section() {
@@ -5231,6 +5552,15 @@ impl ProjectionPreview {
         let transform = self.transform(view.borrow());
         self.geometry.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
+
+    /// Paper-space arcs `(center, radius_mm, start_rad, sweep_rad)` of the projection contours.
+    pub fn view_arcs(&self, view: impl std::borrow::Borrow<DrawingView>) -> impl Iterator<Item = ([f64; 2], f64, f64, f64)> {
+        let transform = self.transform(view.borrow());
+        self.geometry.arcs.iter().map(move |arc| {
+            let center = transform.paper([arc.center.x, arc.center.y]);
+            (center, arc.radius / transform.scale, arc.start, arc.sweep)
+        })
+    }
 }
 
 fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
@@ -5381,7 +5711,7 @@ fn layout_body(
         let projection = &views[index];
         let base_transform = page.projections[index].transform(&placement);
         let base_geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), base_transform.clone(), template, style.clone());
-        let (transform, mut geometry, mut draw_lines, mut wavy_boundary) = if let Some(local) = &placement.local {
+        let (transform, mut geometry, mut draw_lines, mut draw_arcs, mut wavy_boundary) = if let Some(local) = &placement.local {
             let center = Vec2::from(local.center);
             let r = local.radius;
             let wavy_poly = if local.boundary == LocalBoundary::Wavy { circular_wavy_polygon(center, r) } else { Vec::new() };
@@ -5400,6 +5730,27 @@ fn layout_body(
                     .filter_map(|(&[a, b], &source)| clip_segment_to_circle(a, b, center, r).map(|seg| (seg, source)))
                     .collect()
             };
+            let clipped_arcs: Vec<ProjectedContourArc> = if !wavy_poly.is_empty() {
+                projection
+                    .arcs
+                    .iter()
+                    .flat_map(|arc| {
+                        clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                            .into_iter()
+                            .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                    })
+                    .collect()
+            } else {
+                projection
+                    .arcs
+                    .iter()
+                    .flat_map(|arc| {
+                        clip_arc_to_circle([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, center, r, true)
+                            .into_iter()
+                            .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                    })
+                    .collect()
+            };
             let mut min = [f64::INFINITY; 2];
             for ([a, b], _) in &clipped_lines {
                 for p in [a, b] {
@@ -5407,24 +5758,32 @@ fn layout_body(
                     min[1] = min[1].min(p.y);
                 }
             }
+            for arc in &clipped_arcs {
+                let bounds = arc_bounds([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep);
+                min[0] = min[0].min(bounds[0]);
+                min[1] = min[1].min(bounds[1]);
+            }
             let local_origin = if min[0].is_finite() { min } else { [center.x - r, center.y - r] };
             let local_transform = ViewTransform::affine(placement.origin, local_origin, scale);
             let wavy = polygon_edges(&wavy_poly);
             let clipped_geom = base_geometry.clipped_to_circle(center, r, local_transform.clone());
-            (local_transform, clipped_geom, clipped_lines, wavy)
+            (local_transform, clipped_geom, clipped_lines, clipped_arcs, wavy)
         } else if let Some(aux) = &placement.auxiliary
             && aux.rotation_deg != 0.0
         {
             let center = Vec2::new(f64::midpoint(lo.x, hi.x), f64::midpoint(lo.y, hi.y));
-            let (sin, cos) = libm::sincos(aux.rotation_deg.to_radians());
+            let angle = aux.rotation_deg.to_radians();
+            let (sin, cos) = libm::sincos(angle);
             let rot = |p: Vec2| rotate_vec2(p, center, sin, cos);
             let rotated: Vec<([Vec2; 2], Option<TopoId>)> =
                 projection.lines.iter().zip(&projection.line_sources).map(|(&[a, b], &source)| ([rot(a), rot(b)], source)).collect();
-            (base_transform, base_geometry, rotated, Vec::new())
+            let rotated_arcs: Vec<ProjectedContourArc> =
+                projection.arcs.iter().map(|arc| ProjectedContourArc { center: rot(arc.center), start: arc.start + angle, ..*arc }).collect();
+            (base_transform, base_geometry, rotated, rotated_arcs, Vec::new())
         } else {
             let all: Vec<([Vec2; 2], Option<TopoId>)> =
                 projection.lines.iter().zip(&projection.line_sources).map(|(&seg, &src)| (seg, src)).collect();
-            (base_transform, base_geometry, all, Vec::new())
+            (base_transform, base_geometry, all, projection.arcs.to_vec(), Vec::new())
         };
         let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
@@ -5447,6 +5806,14 @@ fn layout_body(
             draw_lines = draw_lines
                 .into_iter()
                 .flat_map(|([a, b], source)| clip_segment_to_polygon(a, b, &crop_poly).into_iter().map(move |seg| (seg, source)))
+                .collect();
+            draw_arcs = draw_arcs
+                .into_iter()
+                .flat_map(|arc| {
+                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &crop_poly, true)
+                        .into_iter()
+                        .map(move |(start, sweep)| clipped_contour_arc(&arc, start, sweep))
+                })
                 .collect();
             let crop_poly_paper: Vec<Vec2> = crop_poly.iter().map(|&p| Vec2::from(point(p))).collect();
             view_centerlines = view_centerlines
@@ -5505,6 +5872,14 @@ fn layout_body(
                     .into_iter()
                     .flat_map(|([a, b], source)| clip_segment_outside_polygon(a, b, &ls_poly).into_iter().map(move |seg| (seg, source)))
                     .collect();
+                draw_arcs = draw_arcs
+                    .into_iter()
+                    .flat_map(|arc| {
+                        clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &ls_poly, false)
+                            .into_iter()
+                            .map(move |(start, sweep)| clipped_contour_arc(&arc, start, sweep))
+                    })
+                    .collect();
                 // Add visible geometry behind the cut plane and cut-plane region contours inside the boundary.
                 let mut section_lines: Vec<([Vec2; 2], Option<TopoId>)> =
                     ps.projection.lines.iter().zip(&ps.projection.line_sources).map(|(&seg, &src)| (seg, src)).collect();
@@ -5527,6 +5902,22 @@ fn layout_body(
                     };
                     for seg in clipped {
                         draw_lines.push((seg, source));
+                    }
+                }
+                for arc in &ps.projection.contour_arcs {
+                    let inside: Vec<ProjectedContourArc> =
+                        clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &ls_poly, true)
+                            .into_iter()
+                            .map(|(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                            .collect();
+                    if let Some(cpoly) = &crop_poly_local {
+                        for arc in inside {
+                            for (start, sweep) in clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, cpoly, true) {
+                                draw_arcs.push(clipped_contour_arc(&arc, start, sweep));
+                            }
+                        }
+                    } else {
+                        draw_arcs.extend(inside);
                     }
                 }
                 // Clip existing centerlines outside the local section boundary.
@@ -5602,7 +5993,7 @@ fn layout_body(
         let p_hi = Vec2::new(p_lo.x + projection.size[0], p_lo.y + projection.size[1]);
         let resolved_breaks = if !eff_breaks.is_empty() && placement.local.is_none() {
             let contour_segs: Vec<[Vec2; 2]> = draw_lines.iter().map(|&(seg, _)| seg).collect();
-            match resolve_part_breaks(&eff_breaks, &contour_segs, p_lo, p_hi, transform.origin, scale, &template.part_break) {
+            match resolve_part_breaks(&eff_breaks, &contour_segs, &draw_arcs, p_lo, p_hi, transform.origin, scale, &template.part_break) {
                 Ok(resolved) => Some(resolved),
                 Err(err) => {
                     page.lost_supports.insert(view, err);
@@ -5681,6 +6072,27 @@ fn layout_body(
                         ));
                     }
                 }
+                for arc in &draw_arcs {
+                    let center = [arc.center.x, arc.center.y];
+                    for (start, sweep) in clip_arc_to_polys(center, arc.radius, arc.start, arc.sweep, &cell.clip_polys) {
+                        page.dimensions.contours.push((
+                            Stroke {
+                                element: DrawingElement::Contour,
+                                geometry: Geometry::Arc {
+                                    center: cell.transform.paper(center),
+                                    radius_mm: arc.radius / cell.transform.scale,
+                                    start_rad: start,
+                                    sweep_rad: sweep,
+                                },
+                                width_mm: contour.width_mm,
+                                dash_mm: contour.dash_mm,
+                                dash_phase_mm: 0.0,
+                                round_caps: contour.dash_mm.is_empty(),
+                            },
+                            Some(arc.source),
+                        ));
+                    }
+                }
                 for stroke in &view_centerlines {
                     match stroke.geometry {
                         Geometry::Line { from, to } => {
@@ -5733,6 +6145,24 @@ fn layout_body(
                         round_caps: contour.dash_mm.is_empty(),
                     },
                     source,
+                )
+            }));
+            page.dimensions.contours.extend(draw_arcs.into_iter().map(|arc| {
+                (
+                    Stroke {
+                        element: DrawingElement::Contour,
+                        geometry: Geometry::Arc {
+                            center: transform.paper([arc.center.x, arc.center.y]),
+                            radius_mm: arc.radius / transform.scale,
+                            start_rad: arc.start,
+                            sweep_rad: arc.sweep,
+                        },
+                        width_mm: contour.width_mm,
+                        dash_mm: contour.dash_mm,
+                        dash_phase_mm: 0.0,
+                        round_caps: contour.dash_mm.is_empty(),
+                    },
+                    Some(arc.source),
                 )
             }));
             transform.clone()
@@ -5889,7 +6319,16 @@ fn layout_body(
         let lo = Vec2::from(preview.geometry.minimum);
         let hi = Vec2::new(lo.x + preview.geometry.size[0], lo.y + preview.geometry.size[1]);
         let resolved_breaks = if !eff_breaks.is_empty() {
-            match resolve_part_breaks(&eff_breaks, &preview.geometry.lines, lo, hi, transform.origin, placement.scale, &template.part_break) {
+            match resolve_part_breaks(
+                &eff_breaks,
+                &preview.geometry.lines,
+                &preview.geometry.arcs,
+                lo,
+                hi,
+                transform.origin,
+                placement.scale,
+                &template.part_break,
+            ) {
                 Ok(resolved) => Some(resolved),
                 Err(err) => {
                     page.lost_supports.insert(view, err);
@@ -5903,6 +6342,20 @@ fn layout_body(
             preview.geometry.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, crop_local)).collect()
         } else {
             preview.geometry.lines.to_vec()
+        };
+        let sec_arcs_local: Vec<ProjectedContourArc> = if let Some(crop_local) = &section_crop_local {
+            preview
+                .geometry
+                .arcs
+                .iter()
+                .flat_map(|arc| {
+                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, crop_local, true)
+                        .into_iter()
+                        .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                })
+                .collect()
+        } else {
+            preview.geometry.arcs.to_vec()
         };
         let _ = &mut sec_lines_local;
         if let Some(resolved) = &resolved_breaks {
@@ -5936,6 +6389,27 @@ fn layout_body(
                         ));
                     }
                 }
+                for arc in &sec_arcs_local {
+                    let center = [arc.center.x, arc.center.y];
+                    for (start, sweep) in clip_arc_to_polys(center, arc.radius, arc.start, arc.sweep, &cell.clip_polys) {
+                        page.dimensions.contours.push((
+                            Stroke {
+                                element: line_element,
+                                geometry: Geometry::Arc {
+                                    center: cell.transform.paper(center),
+                                    radius_mm: arc.radius / cell.transform.scale,
+                                    start_rad: start,
+                                    sweep_rad: sweep,
+                                },
+                                width_mm: line_layer.width_mm,
+                                dash_mm: line_layer.dash_mm,
+                                dash_phase_mm: 0.0,
+                                round_caps: line_layer.dash_mm.is_empty(),
+                            },
+                            Some(arc.source),
+                        ));
+                    }
+                }
             }
             page.section_break_cells.insert(view, resolved.cells.iter().map(|c| (c.clip_polys.clone(), c.transform.clone())).collect());
         } else {
@@ -5956,6 +6430,28 @@ fn layout_body(
                             round_caps: line_layer.dash_mm.is_empty(),
                         },
                         None,
+                    ));
+                }
+            }
+            for arc in preview.geometry.arcs.iter() {
+                let center = transform.paper([arc.center.x, arc.center.y]);
+                let radius_mm = arc.radius / transform.scale;
+                let pieces = if let Some(cpoly) = &section_crop_paper {
+                    clip_arc_to_polygon(center, radius_mm, arc.start, arc.sweep, cpoly, true)
+                } else {
+                    vec![(arc.start, arc.sweep)]
+                };
+                for (start, sweep) in pieces {
+                    page.dimensions.contours.push((
+                        Stroke {
+                            element: line_element,
+                            geometry: Geometry::Arc { center, radius_mm, start_rad: start, sweep_rad: sweep },
+                            width_mm: line_layer.width_mm,
+                            dash_mm: line_layer.dash_mm,
+                            dash_phase_mm: 0.0,
+                            round_caps: line_layer.dash_mm.is_empty(),
+                        },
+                        Some(arc.source),
                     ));
                 }
             }
@@ -6076,7 +6572,7 @@ fn layout_body(
         let detail_transform = ViewTransform::affine(placement.origin, detail_origin_min, placement.scale);
         let point = |p: Vec2| detail_transform.paper(p.into());
         let wavy_poly = circular_wavy_polygon(center, radius);
-        let clipped_lines: Vec<[Vec2; 2]> = if let Some(sec) = &detail.as_section {
+        let (clipped_lines, clipped_arcs): (Vec<[Vec2; 2]>, Vec<ProjectedContourArc>) = if let Some(sec) = &detail.as_section {
             let Ok(plane) = page.section_plane(&parent_view, sec, body) else {
                 page.lost_supports.insert(view, SupportError::EmptySection);
                 continue;
@@ -6094,16 +6590,47 @@ fn layout_body(
                 page.label_face.clone(),
             ));
             page.sections.insert(view, sec_preview);
-            geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+            let lines = geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
+            let arcs = geom
+                .arcs
+                .iter()
+                .flat_map(|arc| {
+                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                        .into_iter()
+                        .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                })
+                .collect();
+            (lines, arcs)
         } else if let Some(parent_sec) = page.sections.get(&parent_key).cloned() {
+            let lines = parent_sec.geometry.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
+            let arcs = parent_sec
+                .geometry
+                .arcs
+                .iter()
+                .flat_map(|arc| {
+                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                        .into_iter()
+                        .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                })
+                .collect();
             page.sections.insert(view, Arc::clone(&parent_sec));
-            parent_sec.geometry.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+            (lines, arcs)
         } else {
             let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) else {
                 page.lost_supports.insert(view, SupportError::MissingParent);
                 continue;
             };
-            views[parent_idx].lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+            let lines = views[parent_idx].lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
+            let arcs = views[parent_idx]
+                .arcs
+                .iter()
+                .flat_map(|arc| {
+                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                        .into_iter()
+                        .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                })
+                .collect();
+            (lines, arcs)
         };
         if let Some(parent_geom) = unbroken_dim_views.get(&parent_key).or_else(|| page.dimension_views.get(&parent_key)).cloned() {
             page.dimension_views.insert(view, parent_geom.clipped_to_circle(center, radius, detail_transform.clone()));
@@ -6114,6 +6641,24 @@ fn layout_body(
                 Stroke {
                     element: DrawingElement::Contour,
                     geometry: Geometry::Line { from: point(a), to: point(b) },
+                    width_mm: contour.width_mm,
+                    dash_mm: contour.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: contour.dash_mm.is_empty(),
+                },
+                None,
+            ));
+        }
+        for arc in clipped_arcs {
+            page.dimensions.contours.push((
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Arc {
+                        center: detail_transform.paper([arc.center.x, arc.center.y]),
+                        radius_mm: arc.radius / placement.scale,
+                        start_rad: arc.start,
+                        sweep_rad: arc.sweep,
+                    },
                     width_mm: contour.width_mm,
                     dash_mm: contour.dash_mm,
                     dash_phase_mm: 0.0,
@@ -6194,7 +6739,7 @@ fn layout_body(
             page.lost_supports.insert(view, SupportError::InvalidComplexSection);
             continue;
         };
-        if ps.regions.is_empty() && ps.projection.lines.is_empty() {
+        if ps.regions.is_empty() && ps.projection.lines.is_empty() && ps.projection.contour_arcs.is_empty() {
             page.lost_supports.insert(view, SupportError::EmptySection);
             continue;
         }
@@ -6223,6 +6768,11 @@ fn layout_body(
             extend(a);
             extend(b);
         }
+        for arc in &ps.projection.contour_arcs {
+            let bounds = arc_bounds([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep);
+            extend(Vec2::new(bounds[0], bounds[1]));
+            extend(Vec2::new(bounds[2], bounds[3]));
+        }
         if !min_x.is_finite() || !max_x.is_finite() {
             page.lost_supports.insert(view, SupportError::EmptySection);
             continue;
@@ -6234,6 +6784,7 @@ fn layout_body(
         // Collect all contour lines: projection lines behind cut + cut region boundaries.
         let mut draw_lines: Vec<([Vec2; 2], Option<TopoId>)> =
             ps.projection.lines.iter().zip(&ps.projection.line_sources).map(|(&seg, &src)| (seg, src)).collect();
+        let mut draw_arcs: Vec<ProjectedContourArc> = ps.projection.contour_arcs.clone();
         for r in &ps.regions {
             for edge in polygon_edges(&r.outer) {
                 draw_lines.push((edge, None));
@@ -6305,9 +6856,22 @@ fn layout_body(
                 .into_iter()
                 .flat_map(|([a, b], src)| clip_segment_outside_polygon(a, b, &ls_poly).into_iter().map(move |seg| (seg, src)))
                 .collect();
+            draw_arcs = draw_arcs
+                .into_iter()
+                .flat_map(|arc| {
+                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &ls_poly, false)
+                        .into_iter()
+                        .map(move |(start, sweep)| clipped_contour_arc(&arc, start, sweep))
+                })
+                .collect();
             for (&[a, b], &src) in ls_ps.projection.lines.iter().zip(&ls_ps.projection.line_sources) {
                 for seg in clip_segment_to_polygon(a, b, &ls_poly) {
                     draw_lines.push((seg, src));
+                }
+            }
+            for arc in &ls_ps.projection.contour_arcs {
+                for (start, sweep) in clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &ls_poly, true) {
+                    draw_arcs.push(clipped_contour_arc(arc, start, sweep));
                 }
             }
             for r in &ls_ps.regions {
@@ -6385,6 +6949,24 @@ fn layout_body(
                     round_caps: contour.dash_mm.is_empty(),
                 },
                 src,
+            ));
+        }
+        for arc in draw_arcs {
+            page.dimensions.contours.push((
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Arc {
+                        center: transform.paper([arc.center.x, arc.center.y]),
+                        radius_mm: arc.radius / placement.scale,
+                        start_rad: arc.start,
+                        sweep_rad: arc.sweep,
+                    },
+                    width_mm: contour.width_mm,
+                    dash_mm: contour.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: contour.dash_mm.is_empty(),
+                },
+                Some(arc.source),
             ));
         }
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
@@ -7364,6 +7946,100 @@ mod tests {
 
     fn line_bits(lines: &[[Vec2; 2]]) -> Vec<[u64; 4]> {
         lines.iter().map(|[a, b]| [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]).collect()
+    }
+
+    fn pdf_curve_count(pdf: &[u8]) -> usize {
+        String::from_utf8_lossy(pdf).lines().filter(|line| line.ends_with(" c")).count()
+    }
+
+    fn assert_circle_contours_are_arcs(page: &DrawingPage, view: &DrawingView) {
+        if let Some(projection) = page.view_projection(view) {
+            assert!(projection.view_arcs(view).next().is_some(), "projection preview exposes paper arcs for {:?}", view.key());
+        }
+        let mut visited = 0usize;
+        page.for_each_view_arc(view, |_| visited += 1);
+        if visited > 0 && page.view_projection(view).is_none() {
+            assert!(page.section_preview(view).is_some(), "preview exposes arcs for {:?}", view.key());
+        }
+        let Some((_, range)) = page.dimensions.contour_views.iter().find(|(key, _)| *key == view.key()) else { return };
+        let arcs: Vec<_> = page.dimensions.contours[range.clone()]
+            .iter()
+            .filter_map(|(stroke, _)| match stroke.geometry {
+                Geometry::Arc { center, radius_mm, .. } if radius_mm > 0.0 && radius_mm.is_finite() => Some((center, radius_mm)),
+                _ => None,
+            })
+            .collect();
+        assert!(!arcs.is_empty(), "expected exact arc contours for {:?}", view.key());
+        for (stroke, source) in &page.dimensions.contours[range.clone()] {
+            let Geometry::Line { from, to } = stroke.geometry else { continue };
+            for &(center, radius) in &arcs {
+                let df = libm::hypot(from[0] - center[0], from[1] - center[1]);
+                let dt = libm::hypot(to[0] - center[0], to[1] - center[1]);
+                assert!(
+                    !(mcadr_ops::within_rounding(df - radius, radius.max(df)) && mcadr_ops::within_rounding(dt - radius, radius.max(dt))),
+                    "circle chord {from:?}-{to:?} ({source:?}) stayed as a line in {:?} (center {center:?}, radius {radius})",
+                    view.key()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arc_clipping_is_analytic_and_bounds_include_cardinals() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let full = arc_bounds([1., 2.], 3., 0.5, TAU);
+        assert_eq!(full, [-2., -1., 4., 5.]);
+        let quarter = arc_bounds([1., 2.], 3., 0., FRAC_PI_2);
+        assert!(quarter.iter().zip([1., 2., 4., 5.]).all(|(a, b)| (a - b).abs() < 1e-12));
+        let wrapped = arc_bounds([0., 0.], 2., 3.0 * FRAC_PI_2, FRAC_PI_2);
+        assert!((wrapped[2] - 2.0).abs() < 1e-12, "{wrapped:?}");
+
+        let left_half = vec![Vec2::new(-20., -20.), Vec2::new(0., -20.), Vec2::new(0., 20.), Vec2::new(-20., 20.)];
+        let pieces = clip_arc_to_polygon([0., 0.], 10., 0., TAU, &left_half, true);
+        assert_eq!(pieces.len(), 1, "{pieces:?}");
+        assert!((pieces[0].0 - FRAC_PI_2).abs() < 1e-12);
+        assert!((pieces[0].1 - PI).abs() < 1e-12);
+
+        let pieces = clip_arc_x([0., 0.], 10., 0., PI, 5., true);
+        assert_eq!(pieces.len(), 1, "{pieces:?}");
+        assert!(pieces[0].0.abs() < 1e-12);
+        assert!((pieces[0].1 - PI / 3.0).abs() < 1e-12);
+
+        let pieces = clip_arc_to_circle([0., 0.], 10., 0., TAU, Vec2::new(10., 0.), 10., true);
+        let covered: f64 = pieces.iter().map(|(_, sweep)| *sweep).sum();
+        assert!((covered - 2.0 * PI / 3.0).abs() < 1e-12, "{pieces:?}");
+        assert_eq!(clip_arc_to_circle([0., 0.], 10., 0.3, 1.2, Vec2::new(0., 0.), 10., true), vec![(0.3, 1.2)]);
+        assert!(clip_arc_to_circle([0., 0.], 10., 0.3, 1.2, Vec2::new(0., 0.), 10., false).is_empty());
+
+        let square = vec![Vec2::new(-1., -1.), Vec2::new(1., -1.), Vec2::new(1., 1.), Vec2::new(-1., 1.)];
+        assert_eq!(clip_arc_to_polygon([0., 0.], 0., 0., TAU, &square, true), vec![(0., TAU)]);
+        assert!(clip_arc_to_polygon([5., 0.], 0., 0., TAU, &square, true).is_empty());
+    }
+
+    #[test]
+    fn local_section_view_keeps_exact_arc_contours() {
+        use serde_json::json;
+        let fonts = repo_fonts();
+        let mut model: Value = serde_json::from_str(&plate_with_holes(&[[10., 10.], [20., 10.]], [30., 20.])).unwrap();
+        model["features"][2]["metadata"] = json!({
+            (VIEWS_KEY): [
+                {"id": 1, "direction": "front", "origin": [55.0, 170.0], "scale": 1.0},
+                {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "detached": true, "origin": [135.0, 95.0], "scale": 2.0,
+                 "local_sections": [{"style": "wavy", "depth": {"kind": "offset", "value": 2.0},
+                    "boundary": [[-35.0, -25.0], [45.0, -25.0], [45.0, 25.0], [-35.0, 25.0]]}]}
+            ]
+        });
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+        let page = &pages[0];
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        let local = page.views.iter().find(|v| v.key() == DimensionView::Instance(2)).unwrap();
+        let range = page.dimensions.contour_views.iter().find(|(key, _)| *key == local.key()).map(|(_, range)| range.clone()).unwrap();
+        assert!(
+            page.dimensions.contours[range].iter().any(|(stroke, _)| matches!(stroke.geometry, Geometry::Arc { .. })),
+            "local section view keeps exact arc contours"
+        );
     }
 
     fn layout_narrow_a4_views(fonts: &FontStore, views: Value) -> Result<Vec<DrawingPage>, String> {
@@ -10440,7 +11116,11 @@ mod tests {
         assert!(mcadr_ops::within_rounding(ring.circle.radius - 24., 24.));
         assert_eq!(front.diameter_targets(DiameterStyle::Holes).len(), 8);
         let sheets = [mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }];
-        std::fs::write(std::env::temp_dir().join("datum-eskd-flange.pdf"), mcadr_drawing::pdf::export(&sheets, &fonts).unwrap()).unwrap();
+        let pdf = mcadr_drawing::pdf::export(&sheets, &fonts).unwrap();
+        assert!(pdf_curve_count(&pdf) > 0, "flange exports cubic Bezier arcs");
+        let front_view = page.views.iter().find(|v| v.key() == DimensionView::Front).unwrap();
+        assert_circle_contours_are_arcs(&page, front_view);
+        std::fs::write(std::env::temp_dir().join("datum-eskd-flange.pdf"), pdf).unwrap();
     }
 
     #[test]
@@ -11076,16 +11756,20 @@ mod tests {
         for stroke in drawn.strokes.iter().filter(|stroke| stroke.element == DrawingElement::Contour) {
             assert!(!mcadr_drawing::dimension::stroke_intersects_rect(*stroke, text_rect), "15° label crosses the part contour");
         }
-        let outline: Vec<_> = drawn
+        let hole_arcs: Vec<_> = drawn
             .strokes
             .iter()
             .filter(|stroke| stroke.element == DrawingElement::Contour)
             .filter_map(|stroke| match stroke.geometry {
-                Geometry::Line { from, to } => Some([from, to]),
+                Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                    ((center[0] - hole_center[0]).abs() < 1e-6 && (center[1] - hole_center[1]).abs() < 1e-6 && (radius_mm - hole_radius).abs() < 1e-6)
+                        .then_some((start_rad, sweep_rad))
+                }
                 _ => None,
             })
             .collect();
-        let covered = angular_coverage(&outline, hole_center, hole_radius);
+        assert!(!hole_arcs.is_empty(), "hole outline is an exact arc");
+        let covered = stroke_angular_coverage(&drawn.strokes, hole_center, hole_radius);
         assert!(
             mcadr_ops::within_rounding(covered - std::f64::consts::TAU, std::f64::consts::TAU),
             "callout broke the hole outline: covers {covered} of 2π"
@@ -11096,6 +11780,8 @@ mod tests {
             mcadr_drawing::pdf::export(&sheets, &fonts).unwrap()
         };
         let pdf = export(&model);
+        assert!(pdf_curve_count(&pdf) > 0, "partial ring exports cubic Bezier arcs");
+        assert_circle_contours_are_arcs(&drawn, initial.views.iter().find(|v| v.key() == view).unwrap());
         std::fs::write(std::env::temp_dir().join("datum-eskd-partial-ring.pdf"), &pdf).unwrap();
         for threads in [1, 4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
@@ -11373,7 +12059,18 @@ mod tests {
         assert!(!labels.iter().any(|l| l == "20"), "{labels:?}");
         assert!(drawn.unresolved_dimensions.is_empty(), "{:?}", drawn.unresolved_dimensions);
         let sheets = [mcadr_drawing::pdf::Page { sheet: &drawn.sheet, strokes: &drawn.strokes }];
-        std::fs::write(std::env::temp_dir().join("datum-eskd-incomplete-grid.pdf"), mcadr_drawing::pdf::export(&sheets, &fonts).unwrap()).unwrap();
+        let pdf = mcadr_drawing::pdf::export(&sheets, &fonts).unwrap();
+        assert!(pdf_curve_count(&pdf) > 0, "incomplete grid exports cubic Bezier arcs");
+        assert_circle_contours_are_arcs(&drawn, initial.views.iter().find(|v| v.key() == view).unwrap());
+        for threads in [1, 4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let other = pool.install(|| {
+                let p = page(&model);
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(other, pdf, "incomplete grid PDF differs at {threads} threads");
+        }
+        std::fs::write(std::env::temp_dir().join("datum-eskd-incomplete-grid.pdf"), pdf).unwrap();
     }
 
     #[test]
@@ -12005,14 +12702,73 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn stroke_angular_coverage(strokes: &[Stroke<'_>], center: [f64; 2], radius: f64) -> f64 {
+        use std::f64::consts::TAU;
+        let mut intervals = Vec::new();
+        let mut push = |start: f64, length: f64| {
+            let start = start.rem_euclid(TAU);
+            let end = start + length;
+            if end <= TAU {
+                intervals.push((start, end));
+            } else {
+                intervals.push((start, TAU));
+                intervals.push((0.0, end - TAU));
+            }
+        };
+        for stroke in strokes.iter().filter(|stroke| stroke.element == DrawingElement::Contour) {
+            match stroke.geometry {
+                Geometry::Line { from, to } => {
+                    let da = libm::hypot(from[0] - center[0], from[1] - center[1]);
+                    let db = libm::hypot(to[0] - center[0], to[1] - center[1]);
+                    if !mcadr_ops::within_rounding(da - radius, radius.max(da)) || !mcadr_ops::within_rounding(db - radius, radius.max(db)) {
+                        continue;
+                    }
+                    let a0 = libm::atan2(from[1] - center[1], from[0] - center[0]).rem_euclid(TAU);
+                    let a1 = libm::atan2(to[1] - center[1], to[0] - center[0]).rem_euclid(TAU);
+                    let mut delta = (a1 - a0).rem_euclid(TAU);
+                    if delta > std::f64::consts::PI {
+                        delta -= TAU;
+                    }
+                    if delta != 0.0 {
+                        let start = if delta >= 0.0 { a0 } else { (a0 + delta).rem_euclid(TAU) };
+                        push(start, delta.abs());
+                    }
+                }
+                Geometry::Arc { center: c, radius_mm, start_rad, sweep_rad } => {
+                    if (c[0] - center[0]).abs() <= 1e-6 && (c[1] - center[1]).abs() <= 1e-6 && (radius_mm - radius).abs() <= 1e-6 {
+                        let start = if sweep_rad >= 0.0 { start_rad } else { start_rad + sweep_rad };
+                        push(start, sweep_rad.abs());
+                    }
+                }
+                Geometry::Triangle { .. } => {}
+            }
+        }
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (lo, hi) in intervals {
+            if let Some(last) = merged.last_mut()
+                && (lo <= last.1 || mcadr_ops::within_rounding(lo - last.1, TAU))
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        merged.iter().map(|(a, b)| b - a).sum()
+    }
+
     #[test]
     fn projects_a_smooth_ball_without_brep_edges() {
         let graph = crate::parse(include_str!("../../../tests/models/revolve_ball.json")).unwrap();
         let evaluation = Evaluator::default().evaluate(&graph);
         let ball = evaluation.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
-        let [front, top, left] = orthographic_views(ball).unwrap();
+        let [front, top, left] = mcadr_brep::orthographic_projections(ball).unwrap();
         for view in [front, top, left] {
-            assert!(view.len() > 30, "expected a curved silhouette");
+            assert!(!view.spheres.is_empty(), "expected a sphere silhouette");
+            assert!(
+                view.contour_arcs.iter().any(|arc| view.spheres.contains(&arc.source) && arc.sweep == std::f64::consts::TAU),
+                "expected a curved silhouette"
+            );
         }
     }
 
@@ -13535,6 +14291,7 @@ mod tests {
         let arcs: Vec<_> = annotated[0]
             .strokes
             .iter()
+            .filter(|stroke| stroke.element == DrawingElement::DimensionLine)
             .filter_map(|stroke| match stroke.geometry {
                 Geometry::Arc { center: c, radius_mm: r, .. } => Some((c, r)),
                 _ => None,
@@ -14530,10 +15287,11 @@ mod tests {
 
     #[test]
     fn section_geometry_bytes_counts_material_regions_outer_and_holes() {
-        let geometry = |regions: Vec<SectionRegion>| SectionGeometry {
+        let geometry = |regions: Vec<SectionRegion>, arcs: Vec<ProjectedContourArc>| SectionGeometry {
             minimum: [0.0, 0.0],
             size: [10.0, 10.0],
             lines: Arc::new(vec![[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)]]),
+            arcs: Arc::new(arcs),
             regions: Arc::new(regions),
             cylinders: Arc::new(Vec::new()),
             kind: SectionKind::Full,
@@ -14543,9 +15301,20 @@ mod tests {
         };
         let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
         let hole = vec![Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 2.0)];
-        let empty = section_geometry_bytes(&geometry(Vec::new()));
-        let with_outer = section_geometry_bytes(&geometry(vec![SectionRegion { outer: outer.clone(), holes: Vec::new() }]));
-        let with_hole = section_geometry_bytes(&geometry(vec![SectionRegion { outer, holes: vec![hole.clone()] }]));
+        let empty = section_geometry_bytes(&geometry(Vec::new(), Vec::new()));
+        let with_arc = section_geometry_bytes(&geometry(
+            Vec::new(),
+            vec![ProjectedContourArc {
+                source: TopoId::derive("arc.test").finish(),
+                center: Vec2::new(1.0, 2.0),
+                radius: 3.0,
+                start: 0.0,
+                sweep: 1.0,
+            }],
+        ));
+        let with_outer = section_geometry_bytes(&geometry(vec![SectionRegion { outer: outer.clone(), holes: Vec::new() }], Vec::new()));
+        let with_hole = section_geometry_bytes(&geometry(vec![SectionRegion { outer, holes: vec![hole.clone()] }], Vec::new()));
+        assert_eq!(with_arc - empty, std::mem::size_of::<ProjectedContourArc>());
         assert_eq!(with_outer - empty, std::mem::size_of::<SectionRegion>() + 4 * std::mem::size_of::<Vec2>());
         assert_eq!(with_hole - with_outer, std::mem::size_of::<Vec<Vec2>>() + hole.len() * std::mem::size_of::<Vec2>());
         assert!(with_hole > with_outer && with_outer > empty);
@@ -14560,6 +15329,13 @@ mod tests {
             minimum: [-1.0, -2.0],
             size: [12.0, 14.0],
             lines: Arc::new(Vec::new()),
+            arcs: Arc::new(vec![ProjectedContourArc {
+                source: TopoId::derive("section.arc").finish(),
+                center: Vec2::new(3.0, 4.0),
+                radius: 5.0,
+                start: 0.5,
+                sweep: 1.5,
+            }]),
             regions: Arc::new(vec![region.clone()]),
             cylinders: Arc::new(Vec::new()),
             kind: SectionKind::Full,
@@ -14594,6 +15370,11 @@ mod tests {
             holes: vec![vec![Vec2::new(101.5, 52.0), Vec2::new(101.5, 53.0), Vec2::new(102.5, 53.0), Vec2::new(102.5, 52.0)]],
         };
         assert_eq!(preview.view_regions(&view), vec![expected]);
+        let arcs: Vec<_> = preview.view_arcs(&view).collect();
+        assert_eq!(arcs.len(), 1);
+        assert_eq!(arcs[0].0, [102.0, 53.0]);
+        assert!((arcs[0].1 - 2.5).abs() < 1e-12);
+        assert_eq!((arcs[0].2, arcs[0].3), (0.5, 1.5));
     }
 
     #[test]
@@ -15162,6 +15943,13 @@ mod tests {
         assert!(texts.iter().any(|t| t.starts_with("А \u{21BA}")), "expected rotated auxiliary label А ↺: {texts:?}");
         assert!(texts.contains(&"Б"), "expected local view letter Б: {texts:?}");
         assert!(rotated_page.strokes.iter().any(|s| s.element == DrawingElement::Thin), "expected wavy boundary for local view");
+        for key in [DimensionView::Instance(3), DimensionView::Instance(4)] {
+            let range = rotated_page.dimensions.contour_views.iter().find(|(k, _)| *k == key).map(|(_, range)| range.clone()).unwrap();
+            assert!(
+                rotated_page.dimensions.contours[range].iter().any(|(stroke, _)| matches!(stroke.geometry, Geometry::Arc { .. })),
+                "auxiliary/local view {key:?} keeps exact arc contours"
+            );
+        }
 
         let pdf =
             mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &rotated_page.sheet, strokes: &rotated_page.strokes }], &fonts).unwrap();
@@ -15205,6 +15993,13 @@ mod tests {
             page.strokes.iter().any(|s| s.element == DrawingElement::Thin && matches!(s.geometry, Geometry::Arc { .. })),
             "expected thin detail callout circle on parent view"
         );
+        for key in [DimensionView::Instance(2), DimensionView::Instance(3)] {
+            let range = page.dimensions.contour_views.iter().find(|(k, _)| *k == key).map(|(_, range)| range.clone()).unwrap();
+            assert!(
+                page.dimensions.contours[range].iter().any(|(stroke, _)| matches!(stroke.geometry, Geometry::Arc { .. })),
+                "detail view {key:?} clips parent arcs"
+            );
+        }
         // Enlarged detail view has a `DimensionGeometry` whose targets do NOT include the wavy boundary.
         let detail_key = DimensionView::Instance(2);
         let detail_geom = &page.dimension_views[&detail_key];
@@ -15343,6 +16138,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(stroke_lines(&full_page, left_key), stroke_lines(&cropped_page, left_key));
+        assert_circle_contours_are_arcs(&cropped_page, cropped_page.views.iter().find(|v| v.key() == front_key).unwrap());
 
         // Break line does not appear as a pickable edge target.
         let front_geom = &cropped_page.dimension_views[&front_key];
