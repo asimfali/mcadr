@@ -877,6 +877,9 @@ impl Command {
             for line in draft.preview.view_lines(&view) {
                 painter.line_segment(line.map(&point), stroke);
             }
+            for (center, radius, start, sweep) in draft.preview.view_arcs(&view) {
+                painter.add(egui::Shape::line(arc_points(center, radius, start, sweep, &point), stroke));
+            }
             let regions = draft.preview.hatch_regions(&view);
             let masks = nominal_text_masks(page.sheet.texts.iter());
             for geometry in hatch_regions(&regions, &page.hatch, &masks) {
@@ -907,6 +910,9 @@ impl Command {
         let stroke = placement::preview_stroke(valid);
         for line in draft.projection.view_lines(&view) {
             painter.line_segment(line.map(&point), stroke);
+        }
+        for (center, radius, start, sweep) in draft.projection.view_arcs(&view) {
+            painter.add(egui::Shape::line(arc_points(center, radius, start, sweep, &point), stroke));
         }
         valid.then_some(view)
     }

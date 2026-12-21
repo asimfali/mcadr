@@ -2,7 +2,9 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**[ЕСКД, 3.2, D501], рабочее дерево.** Неполный круговой ряд и несколько групп одного диаметра на грани: `HolePatterns::detect` (контуры/дуги или описанная окружность по тройкам, `within_rounding`), дуга центров с выступом `extension_mm`, `angular_pitch` → `(n-1)×α°=β°`, неполные сетки, `grid_pitch` только по полным промежуточным узлам. D443: подавление копии — неполная сетка (5 отв.), смещение в габарите — сетка разрушается. `scripts/check.sh` зелёный, PDF на 1/4/16 потоках; `render/eskd.THfF5jsf/partial-ring-1.png`, `render/eskd.KnTqb484/incomplete-grid-1.png`. Дальше — приёмка и PR.
+**[ЕСКД, точные дуги](status/ESKD/exact-arcs.md), рабочее дерево.** `contour_arcs` и удаление хорд кругов из `lines` в `mcadr-brep`; аналитические обрезки, `Geometry::Arc` в видах/разрезах/деталях/разрывах/превью; адаптивная тесселяция. `scripts/check.sh` зелёный, PDF 1/4/16. Приёмка: `render/eskd.xDHGrkzU/`.
+
+**ЕСКД 3.2, D501 (влит, #409).** Неполные круговые ряды и группы одного диаметра: `HolePatterns::detect`, `extension_mm`, `angular_pitch`, сетки; D443. PDF 1/4/16; `render/eskd.THfF5jsf/partial-ring-1.png`, `render/eskd.KnTqb484/incomplete-grid-1.png`. Ждёт приёмки в Windows.
 
 **Вкладки чертежей, Ctrl+P и цвета (влит, #404).** В Windows проверить 2–3 `.mdw`, Ctrl+P и цвета вкладок.
 

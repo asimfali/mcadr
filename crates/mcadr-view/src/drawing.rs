@@ -1888,6 +1888,9 @@ impl Preview {
                     page.for_each_view_segment(&moved, |line| {
                         painter.line_segment(line.map(&point), stroke);
                     });
+                    page.for_each_view_arc(&moved, |(center, radius, start, sweep)| {
+                        painter.add(egui::Shape::line(arc_points(center, radius, start, sweep, point), stroke));
+                    });
                 }
             }
             if let Some(cmd) = &mut view.creation
@@ -2305,15 +2308,33 @@ fn dash(painter: &egui::Painter, points: &[Pos2], pen: Stroke, pattern: &[f64], 
     }
 }
 
-/// Samples an arc for display and hit testing.
+/// Samples an arc for display and hit testing, with a screen-pixel chord sagitta of about 0.25 px.
 pub(crate) fn arc_points(center: [f64; 2], radius: f64, start: f64, sweep: f64, point: impl Fn([f64; 2]) -> Pos2) -> Vec<Pos2> {
-    let count = libm::ceil(sweep.abs() / std::f64::consts::TAU * 64.0).max(2.0) as u32;
-    (0..=count)
-        .map(|i| {
-            let (sin, cos) = libm::sincos(start + sweep * f64::from(i) / f64::from(count));
-            point([center[0] + radius * cos, center[1] + radius * sin])
-        })
-        .collect()
+    use std::f64::consts::TAU;
+    let center_px = point(center);
+    let edge_px = point([center[0] + radius, center[1]]);
+    let radius_px = (edge_px - center_px).length() as f64;
+    let sagitta = 0.25;
+    let per_turn = if radius_px.is_finite() && radius_px > sagitta {
+        let step = 2.0 * libm::acos((1.0 - sagitta / radius_px).clamp(-1.0, 1.0));
+        if step.is_finite() && step > 0.0 { (TAU / step).ceil() } else { 2.0 }
+    } else {
+        2.0
+    };
+    let sweep_mag = sweep.abs();
+    let requested = (sweep_mag / TAU * per_turn).ceil();
+    let count = if requested.is_finite() { requested.clamp(2.0, 2048.0) as u32 } else { 2 };
+    let closed = sweep_mag == TAU;
+    let mut points = Vec::with_capacity(count as usize + 1);
+    for i in 0..=count {
+        if closed && i == count {
+            points.push(points[0]);
+            continue;
+        }
+        let (sin, cos) = libm::sincos(start + sweep * f64::from(i) / f64::from(count));
+        points.push(point([center[0] + radius * cos, center[1] + radius * sin]));
+    }
+    points
 }
 
 pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
@@ -2330,6 +2351,27 @@ pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arc_points_adapts_to_screen_radius_and_stays_bounded() {
+        let sample = |scale: f32| {
+            let point = |p: [f64; 2]| egui::pos2(p[0] as f32 * scale, p[1] as f32 * scale);
+            arc_points([0., 0.], 10., 0., std::f64::consts::PI, point)
+        };
+        let tiny = sample(1e-9);
+        let near = sample(0.1);
+        let mid = sample(10.0);
+        let far = sample(1e7);
+        assert!(near.len() < mid.len(), "near={} mid={}", near.len(), mid.len());
+        assert!(mid.len() < far.len(), "mid={} far={}", mid.len(), far.len());
+        assert!((3..=2049).contains(&tiny.len()), "tiny={}", tiny.len());
+        assert!(far.len() <= 2049, "far={}", far.len());
+        let point = |p: [f64; 2]| egui::pos2(p[0] as f32 * 100., p[1] as f32 * 100.);
+        let circle = arc_points([0., 0.], 10., 0., std::f64::consts::TAU, point);
+        assert!(circle.len() >= 3);
+        assert_eq!(circle.first(), circle.last());
+        assert!(circle.windows(2).all(|pair| pair[0].distance(pair[1]) > 0.0));
+    }
 
     #[test]
     fn standalone_relink_previews_all_sheets_before_saving() {

@@ -2113,16 +2113,20 @@ impl DimensionNumber {
                         && (!avoid_crossing
                             || shelf.iter().all(|stroke| {
                                 let Geometry::Line { from: a, to: b } = stroke.geometry else { return true };
-                                !solid.iter().any(|other| {
-                                    let Geometry::Line { from: c, to: d } = other.geometry else { return false };
-                                    segments_cross_interior(a, b, c, d)
-                                }) && !annotations.iter().enumerate().any(|(idx, other)| {
-                                    if own_strokes.contains(&idx) && other.element != DrawingElement::ExtensionLine {
-                                        return false;
+                                let crosses = |other: &Stroke<'_>| match other.geometry {
+                                    Geometry::Line { from: c, to: d } => segments_cross_interior(a, b, c, d),
+                                    Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                                        segment_crosses_arc_interior(a, b, center, radius_mm, start_rad, sweep_rad)
                                     }
-                                    let Geometry::Line { from: c, to: d } = other.geometry else { return false };
-                                    segments_cross_interior(a, b, c, d)
-                                })
+                                    Geometry::Triangle { .. } => false,
+                                };
+                                !solid.iter().any(&crosses)
+                                    && !annotations.iter().enumerate().any(|(idx, other)| {
+                                        if own_strokes.contains(&idx) && other.element != DrawingElement::ExtensionLine {
+                                            return false;
+                                        }
+                                        crosses(other)
+                                    })
                             }))
                     {
                         annotations.extend(shelf);
@@ -2163,6 +2167,45 @@ pub fn text_clearances(texts: &[PlacedText], face: &FontFace) -> Vec<SheetCleara
 fn segments_cross_interior(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let cross = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]);
     cross(a, b, c) * cross(a, b, d) < 0.0 && cross(c, d, a) * cross(c, d, b) < 0.0
+}
+
+fn segment_crosses_arc_interior(a: [f64; 2], b: [f64; 2], center: [f64; 2], radius: f64, start: f64, sweep: f64) -> bool {
+    use std::f64::consts::TAU;
+    if !radius.is_finite() || radius <= 0.0 || !sweep.is_finite() || sweep == 0.0 {
+        return false;
+    }
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let f = [a[0] - center[0], a[1] - center[1]];
+    let aa = d[0] * d[0] + d[1] * d[1];
+    if aa == 0.0 {
+        return false;
+    }
+    let bb = 2.0 * (f[0] * d[0] + f[1] * d[1]);
+    let cc = f[0] * f[0] + f[1] * f[1] - radius * radius;
+    let disc = bb * bb - 4.0 * aa * cc;
+    if disc < 0.0 {
+        return false;
+    }
+    let sq = libm::sqrt(disc);
+    let roots = if sq == 0.0 { 1 } else { 2 };
+    let direction = sweep.signum();
+    let magnitude = sweep.abs();
+    for root in 0..roots {
+        let t = (-bb + if root == 0 { -sq } else { sq }) / (2.0 * aa);
+        if t <= 0.0 || t >= 1.0 {
+            continue;
+        }
+        let point = [a[0] + d[0] * t, a[1] + d[1] * t];
+        let angle = libm::atan2(point[1] - center[1], point[0] - center[0]);
+        let mut offset = ((angle - start) * direction).rem_euclid(TAU);
+        if offset >= TAU {
+            offset = 0.0;
+        }
+        if magnitude >= TAU || (offset > 0.0 && offset < magnitude) {
+            return true;
+        }
+    }
+    false
 }
 
 fn segment_intersects_rect(from: [f64; 2], to: [f64; 2], rect: SheetRect) -> bool {
@@ -3538,5 +3581,52 @@ mod tests {
             })
             .fold(0.0_f64, f64::max);
         assert!((shelf - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arc_contours_cross_shelves_and_break_at_arrows() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        assert!(segment_crosses_arc_interior([-2.0, 0.0], [2.0, 0.0], [0.0, 0.0], 1.0, 0.0, TAU));
+        assert!(!segment_crosses_arc_interior([2.0, 0.0], [4.0, 0.0], [0.0, 0.0], 1.0, 0.0, TAU));
+        assert!(!segment_crosses_arc_interior([-2.0, 0.0], [2.0, 0.0], [0.0, 0.0], 1.0, 0.0, FRAC_PI_2));
+        assert!(segment_crosses_arc_interior([0.5, -2.0], [0.5, 2.0], [0.0, 0.0], 1.0, 0.0, FRAC_PI_2));
+
+        let stroke = Stroke {
+            element: DrawingElement::Contour,
+            geometry: Geometry::Arc { center: [0.0, 0.0], radius_mm: 10.0, start_rad: 0.0, sweep_rad: TAU },
+            width_mm: 0.5,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        };
+        let arrow = ArrowClearance { tip: [8.0, 0.0], points: [[8.0, 0.0], [11.0, 1.0], [11.0, -1.0]] };
+        let mut hidden = Vec::new();
+        let mut fragments = Vec::new();
+        break_around_arrows(stroke, &[arrow], &mut hidden, |fragment| fragments.push(fragment));
+        assert!(!fragments.is_empty());
+        let remaining: f64 = fragments
+            .iter()
+            .map(|fragment| match fragment.geometry {
+                Geometry::Arc { sweep_rad, .. } => sweep_rad,
+                _ => 0.0,
+            })
+            .sum();
+        assert!(remaining > 0.0 && remaining < TAU, "arrow breaks the arc contour");
+        let partial =
+            Stroke { geometry: Geometry::Arc { center: [0.0, 0.0], radius_mm: 10.0, start_rad: -FRAC_PI_2 / 2.0, sweep_rad: FRAC_PI_2 }, ..stroke };
+        let mut partial_fragments = Vec::new();
+        break_around_arrows(partial, &[arrow], &mut hidden, |fragment| partial_fragments.push(fragment));
+        let partial_remaining: f64 = partial_fragments
+            .iter()
+            .map(|fragment| match fragment.geometry {
+                Geometry::Arc { sweep_rad, .. } => sweep_rad,
+                _ => 0.0,
+            })
+            .sum();
+        assert!(partial_remaining > 0.0 && partial_remaining < FRAC_PI_2, "arrow breaks a partial arc contour");
+        let on_arc = SheetClearance { anchor: [10.0, 0.0], sin: 0.0, cos: 1.0, bounds: [[-0.2, -0.2], [0.2, 0.2]] };
+        assert!(on_arc.crosses(&stroke, &mut Vec::new()));
+        let inside = SheetClearance { anchor: [0.0, 0.0], sin: 0.0, cos: 1.0, bounds: [[-0.2, -0.2], [0.2, 0.2]] };
+        assert!(!inside.crosses(&stroke, &mut Vec::new()));
     }
 }

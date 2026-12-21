@@ -1,4 +1,4 @@
-use super::{DrawingView, SELECTED, dimensions::view_label};
+use super::{DrawingView, SELECTED, arc_points, dimensions::view_label};
 use mcadr_math::Vec3;
 use mcadr_model::drawing::{ProjectionPreview, SupportError, ViewReference, deletion::ViewDeletion};
 use serde_json::json;
@@ -446,10 +446,16 @@ impl Tool {
                 page.for_each_view_segment(v, |line| {
                     painter.line_segment(line.map(&point), stroke);
                 });
+                page.for_each_view_arc(v, |(center, radius, start, sweep)| {
+                    painter.add(egui::Shape::line(arc_points(center, radius, start, sweep, &point), stroke));
+                });
                 continue;
             }
             for line in projection(v)?.view_lines(v) {
                 painter.line_segment(line.map(&point), stroke);
+            }
+            for (center, radius, start, sweep) in projection(v)?.view_arcs(v) {
+                painter.add(egui::Shape::line(arc_points(center, radius, start, sweep, &point), stroke));
             }
         }
         (valid && click.is_some()).then_some(views)

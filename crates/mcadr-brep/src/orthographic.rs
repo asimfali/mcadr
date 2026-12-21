@@ -126,6 +126,19 @@ pub struct ProjectedCylinder {
     pub visible_sides: [Vec<[Vec2; 2]>; 2],
 }
 
+/// A visible angular interval of a circular contour in the view plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectedContourArc {
+    /// Identity of the projected circular edge or circle (a key of `arcs` or `projected_circles`).
+    pub source: TopoId,
+    pub center: Vec2,
+    pub radius: f64,
+    /// Start angle in [0, TAU), counterclockwise positive.
+    pub start: f64,
+    /// Positive sweep in (0, TAU]; a full circle is one interval with start 0 and sweep TAU.
+    pub sweep: f64,
+}
+
 /// Visible linework and its dimensionable model references, in model millimetres.
 pub struct OrthographicProjection {
     pub lines: Vec<[Vec2; 2]>,
@@ -144,6 +157,8 @@ pub struct OrthographicProjection {
     /// Circular contours seen along their axis, in model millimetres.
     pub circles: Vec<(Vec2, f64)>,
     pub projected_circles: BTreeMap<TopoId, ProjectedCircle>,
+    /// Visible angular intervals of in-plane circular contours.
+    pub contour_arcs: Vec<ProjectedContourArc>,
     /// Fully visible circular hole rims and the front-facing planar faces they pierce.
     pub hole_faces: BTreeMap<TopoId, TopoId>,
     pub cylinders: BTreeMap<TopoId, ProjectedCylinder>,
@@ -643,11 +658,16 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         let radius = t.minor;
         let half = libm::acos((1.0 - prepared_body.chord / radius).clamp(-1.0, 1.0));
         let steps = if half > 0.0 { (std::f64::consts::PI / half).ceil() as usize } else { 64 }.clamp(32, 512);
-        let mut prev = Vec3::new(center3.x + radius, center3.y, center3.z);
+        let start = Vec3::new(center3.x + radius, center3.y, center3.z);
+        let mut prev = start;
         for i in 1..=steps {
-            let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
-            let (sin, cos) = libm::sincos(angle);
-            let next = Vec3::new(center3.x + radius * cos, center3.y + radius * sin, center3.z);
+            let next = if i == steps {
+                start
+            } else {
+                let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
+                let (sin, cos) = libm::sincos(angle);
+                Vec3::new(center3.x + radius * cos, center3.y + radius * sin, center3.z)
+            };
             candidates.push(Candidate {
                 points: [prev, next],
                 incident_faces: [Some(first_face), None],
@@ -661,20 +681,32 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         }
     }
     // A shared mesh side between front and back triangles is a silhouette, including within
-    // curved faces where the body has no B-rep edge.
+    // curved faces where the body has no B-rep edge. A coaxial cylinder's projected wall is
+    // degenerate and already traced by its circular B-rep rims.
+    let coaxial_cylinder = |face_ix: Ix| {
+        let (body_index, local_face) = prepared.face(face_ix);
+        let view = prepared.bodies[body_index].view;
+        let face = &view.body.faces()[local_face as usize];
+        let Surface::Cylinder(cylinder) = view.surface(face.surface) else { return false };
+        let axis = project(view.vector(cylinder.axis));
+        axis.x == 0.0 && axis.y == 0.0 && axis.z != 0.0
+    };
     candidates.extend(prepared.sides.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1).filter_map(|group| {
         let (_, ends, first) = group[0];
         let first_face = prepared.triangles[first].face;
         let opposite =
             group[1..].iter().find(|&&(_, _, index)| facing[first] != facing[index] && !sector_faces[prepared.triangles[index].face as usize]);
-        (!sector_faces[first_face as usize]).then_some(opposite).flatten().map(|&(_, _, other)| Candidate {
-            points: ends.map(|key| project(key.map(f64::from_bits).into())),
-            incident_faces: [None; 2],
-            silhouette_faces: [Some(first_face), Some(prepared.triangles[other].face)],
-            meridian: false,
-            edge: None,
-            chord: prepared.chord_of_face(first_face),
-            scope: prepared.scope_of_face(first_face),
+        (!sector_faces[first_face as usize]).then_some(opposite).flatten().and_then(|&(_, _, other)| {
+            let other_face = prepared.triangles[other].face;
+            (!coaxial_cylinder(first_face) && !coaxial_cylinder(other_face)).then_some(Candidate {
+                points: ends.map(|key| project(key.map(f64::from_bits).into())),
+                incident_faces: [None; 2],
+                silhouette_faces: [Some(first_face), Some(other_face)],
+                meridian: false,
+                edge: None,
+                chord: prepared.chord_of_face(first_face),
+                scope: prepared.scope_of_face(first_face),
+            })
         })
     }));
     if let Some(clip) = clip {
@@ -799,6 +831,10 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
     let mut edge_on_circles = BTreeSet::new();
     let mut circles = Vec::new();
     let mut projected_circles = BTreeMap::new();
+    let mut circle_edge_sources = BTreeSet::new();
+    type CircleKey = (usize, [u64; 2], u64);
+    let mut circular_loop_sources: BTreeMap<TopoId, CircleKey> = BTreeMap::new();
+    let mut inserted_circle_keys: BTreeSet<CircleKey> = BTreeSet::new();
     let mut hole_faces = BTreeMap::new();
     let mut circular_edges = BTreeSet::new();
     for &index in &visible_edges {
@@ -934,6 +970,10 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
             });
             if let Some(radius) = radius {
                 let edges = body.loop_half_edges(loop_ix).map(|i| body.half_edges()[i as usize].edge);
+                let circle_key = (body_index, [(center.x + 0.0).to_bits(), (center.y + 0.0).to_bits()], (radius + 0.0).to_bits());
+                for index in edges.clone() {
+                    circular_loop_sources.insert(view.id(body.edges()[index as usize].id), circle_key);
+                }
                 if edges.clone().all(|index| visible_edges.contains(&prepared.global_edge(body_index, index))) {
                     circles.push((center, radius));
                     let mut loop_ids: Vec<_> = edges.clone().map(|index| view.id(body.edges()[index as usize].id)).collect();
@@ -959,6 +999,8 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
                         hole_faces.insert(id, view.id(face.id));
                     }
                     projected_circles.insert(id, ProjectedCircle { center, radius, visible });
+                    circle_edge_sources.extend(loop_ids);
+                    inserted_circle_keys.insert(circle_key);
                 }
                 circular_edges.extend(edges.map(|index| view.id(body.edges()[index as usize].id)));
             }
@@ -1216,8 +1258,9 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         }
     }
 
-    type SphereGroup = (Vec2, f64, Vec<TopoId>, Vec<[Vec2; 2]>);
+    type SphereGroup = (Vec2, f64, Vec<TopoId>, Vec<[Vec2; 2]>, Vec<Ix>);
     let mut spheres = BTreeSet::new();
+    let mut sphere_contour_faces = BTreeSet::new();
     let mut sphere_groups: BTreeMap<(usize, [u64; 2], u64), SphereGroup> = BTreeMap::new();
     for face_ix in 0..prepared.faces.len() as Ix {
         let (body_index, local_face) = prepared.face(face_ix);
@@ -1229,15 +1272,16 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         }
         let center = xy(project(t.center));
         let key = (body_index, [(center.x + 0.0).to_bits(), (center.y + 0.0).to_bits()], (t.minor + 0.0).to_bits());
-        let entry = sphere_groups.entry(key).or_insert_with(|| (center, t.minor, Vec::new(), Vec::new()));
+        let entry = sphere_groups.entry(key).or_insert_with(|| (center, t.minor, Vec::new(), Vec::new(), Vec::new()));
         entry.2.push(view.id(face.id));
+        entry.4.push(face_ix);
         for (&segment, &(_, faces)) in lines.iter().zip(&line_meta) {
             if faces.contains(&Some(face_ix)) {
                 entry.3.push(segment);
             }
         }
     }
-    for (_, (center, radius, mut face_ids, visible)) in sphere_groups {
+    for (_, (center, radius, mut face_ids, visible, face_ixs)) in sphere_groups {
         if visible.is_empty() {
             continue;
         }
@@ -1251,7 +1295,49 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
             circles.push((center, radius));
         }
         projected_circles.insert(sphere_id, ProjectedCircle { center, radius, visible });
+        sphere_contour_faces.extend(face_ixs);
         spheres.insert(sphere_id);
+    }
+
+    let mut contour_arcs = Vec::new();
+    for (&id, arc) in &arcs {
+        if !small_fillets.contains(&id) {
+            contour_arcs.extend(contour_intervals(id, arc.center, arc.radius, &arc.visible));
+        }
+    }
+    for (&id, circle) in &projected_circles {
+        contour_arcs.extend(contour_intervals(id, circle.center, circle.radius, &circle.visible));
+    }
+    contour_arcs.sort_unstable_by(|a, b| a.source.cmp(&b.source).then(a.start.total_cmp(&b.start)).then(a.sweep.total_cmp(&b.sweep)));
+    let exact_arc_sources: BTreeSet<TopoId> = contour_arcs.iter().map(|arc| arc.source).filter(|id| arcs.contains_key(id)).collect();
+    let segment_key = |[a, b]: Segment| {
+        let mut key = [a, b].map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]);
+        key.sort_unstable();
+        key
+    };
+    let circle_visible_keys: BTreeSet<[[u64; 2]; 2]> =
+        projected_circles.values().flat_map(|circle| circle.visible.iter()).map(|&segment| segment_key(segment)).collect();
+    if !exact_arc_sources.is_empty() || !circle_edge_sources.is_empty() || !sphere_contour_faces.is_empty() || !circle_visible_keys.is_empty() {
+        let mut kept_lines = Vec::with_capacity(lines.len());
+        let mut kept_meta: Vec<(Option<TopoId>, [Option<Ix>; 2])> = Vec::with_capacity(line_meta.len());
+        for (segment, meta) in lines.into_iter().zip(line_meta) {
+            let remove = match meta.0 {
+                Some(source) => {
+                    exact_arc_sources.contains(&source)
+                        || circle_edge_sources.contains(&source)
+                        || circular_loop_sources.get(&source).is_some_and(|key| inserted_circle_keys.contains(key))
+                }
+                None => {
+                    meta.1.iter().flatten().any(|face| sphere_contour_faces.contains(face)) || circle_visible_keys.contains(&segment_key(segment))
+                }
+            };
+            if !remove {
+                kept_lines.push(segment);
+                kept_meta.push(meta);
+            }
+        }
+        lines = kept_lines;
+        line_meta = kept_meta;
     }
 
     OrthographicProjection {
@@ -1266,10 +1352,86 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         rounded_sides,
         circles,
         projected_circles,
+        contour_arcs,
         hole_faces,
         cylinders,
         spheres,
     }
+}
+
+pub(crate) fn normalize_angle(mut angle: f64) -> f64 {
+    if angle < 0.0 {
+        angle += std::f64::consts::TAU;
+    }
+    if angle >= std::f64::consts::TAU {
+        angle -= std::f64::consts::TAU;
+    }
+    if angle == 0.0 { 0.0 } else { angle }
+}
+
+/// Visible angular intervals of one circular contour from its HLR-clipped chords.
+/// Endpoints come from the clipped chords, so an occlusion boundary has the body chord
+/// resolution; no tolerance is added when merging intervals.
+fn contour_intervals(source: TopoId, center: Vec2, radius: f64, visible: &[Segment]) -> Vec<ProjectedContourArc> {
+    use std::f64::consts::{PI, TAU};
+    if !center.x.is_finite() || !center.y.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Vec::new();
+    }
+    let angle = |p: Vec2| normalize_angle(libm::atan2(p.y - center.y, p.x - center.x));
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for &[a, b] in visible {
+        let from = angle(a);
+        let to = angle(b);
+        let delta = to - from;
+        if delta == 0.0 {
+            continue;
+        }
+        if delta > PI {
+            // Minor arc runs from `from` through 0 to `to`; split at the seam.
+            intervals.push((to, TAU));
+            if from > 0.0 {
+                intervals.push((0.0, from));
+            }
+        } else if delta <= -PI {
+            // Minor arc runs from `to` through 0 to `from`; split at the seam.
+            intervals.push((from, TAU));
+            if to > 0.0 {
+                intervals.push((0.0, to));
+            }
+        } else if delta > 0.0 {
+            intervals.push((from, to));
+        } else {
+            intervals.push((to, from));
+        }
+    }
+    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    if merged.len() >= 2 {
+        let first = merged[0];
+        let last = merged[merged.len() - 1];
+        if first.0 == 0.0 && last.1 == TAU {
+            let mut joined = Vec::with_capacity(merged.len() - 1);
+            joined.push((last.0, TAU + first.1));
+            joined.extend(&merged[1..merged.len() - 1]);
+            merged = joined;
+        }
+    }
+    merged
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let (start, sweep) = if start == 0.0 && end == TAU { (0.0, TAU) } else { (start, end - start) };
+            (sweep.is_finite() && sweep > 0.0 && sweep <= TAU).then_some(ProjectedContourArc { source, center, radius, start, sweep })
+        })
+        .collect()
 }
 
 fn visible_tangencies(center: Vec2, radius: f64, [mut from, mut to]: Segment, extrema: &mut [Option<Vec2>; 4]) {
@@ -1369,6 +1531,8 @@ fn hidden_interval(edge: &Candidate, triangle: &Triangle, sphere_group: &[Option
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::{PI, TAU};
+
     use super::*;
 
     #[test]
@@ -1378,26 +1542,130 @@ mod tests {
         let [front, top, left] = orthographic_projections(&body).unwrap();
         assert!(front.hole_faces.is_empty() && left.hole_faces.is_empty());
         assert_eq!(top.lines.len(), top.line_sources.len());
-        // Dimension circles merge quarters, but picking keeps the eight original edges.
-        let sources: BTreeSet<_> = top
-            .projected_circles
-            .values()
-            .flat_map(|circle| &circle.visible)
-            .map(|segment| {
-                let index = top.lines.iter().position(|line| line == segment).unwrap();
-                top.line_sources[index].unwrap()
-            })
-            .collect();
+        // Exact circle chords stay in projected_circles for dimension targets but are not lines.
         let upper: BTreeSet<_> =
             body.edges().iter().filter(|edge| body.edge_arc(edge).is_some_and(|arc| arc.center.z == 1.)).map(|edge| edge.id).collect();
-        assert_eq!(sources, upper);
-        assert_eq!(sources.len(), 8);
+        assert_eq!(upper.len(), 8);
+        for circle in top.projected_circles.values() {
+            for segment in &circle.visible {
+                assert!(!top.lines.contains(segment), "exact circle chord stayed in lines");
+            }
+        }
+        assert!(top.line_sources.iter().flatten().all(|id| !upper.contains(id)));
+        let arc_sources: BTreeSet<_> = top.contour_arcs.iter().map(|arc| arc.source).collect();
+        assert_eq!(arc_sources, top.projected_circles.keys().copied().collect());
+        assert!(top.contour_arcs.iter().all(|arc| arc.start == 0.0 && arc.sweep == std::f64::consts::TAU));
         assert_eq!(top.hole_faces.len(), 1);
         let (rim, face) = top.hole_faces.first_key_value().unwrap();
         assert_eq!(*face, caps[1]);
         assert_eq!(top.projected_circles[rim].radius, 2.);
         let reverse = projections_in_frames(&body, &[STANDARD_FRAMES[4]]).unwrap();
         assert_eq!(reverse[0].hole_faces.values().copied().collect::<Vec<_>>(), [caps[0]]);
+    }
+
+    #[test]
+    fn washer_top_view_circles_are_single_unbroken_intervals() {
+        let body = washer();
+        let [_, top, _] = orthographic_projections(&body).unwrap();
+        assert_eq!(top.projected_circles.len(), 2);
+        assert_eq!(top.contour_arcs.len(), 2);
+        assert_eq!(top.hole_faces.len(), 1);
+        assert!(top.projected_circles.values().any(|circle| circle.radius == 8.0));
+        assert!(top.projected_circles.values().any(|circle| circle.radius == 2.0));
+        for circle in top.projected_circles.values() {
+            for segment in &circle.visible {
+                assert!(!top.lines.contains(segment), "exact circle chord stayed in lines");
+            }
+        }
+        for (source, circle) in &top.projected_circles {
+            let arcs: Vec<_> = top.contour_arcs.iter().filter(|arc| arc.source == *source).collect();
+            assert_eq!(arcs.len(), 1, "{source:?}");
+            assert_eq!(arcs[0].center, circle.center);
+            assert_eq!(arcs[0].radius, circle.radius);
+            assert_eq!(arcs[0].start, 0.0);
+            assert_eq!(arcs[0].sweep, TAU);
+        }
+    }
+
+    #[test]
+    fn partial_circle_visibility_wraps_the_seam() {
+        let ring = washer();
+        let occluder = box_body("occluder", Vec3::new(-10., -10., 2.), Vec3::new(6., 20., 2.));
+        let view = projections_of_bodies_in_frames(
+            &[ViewBody::placed(&ring, Rigid::IDENTITY, occurrence("ring")), ViewBody::placed(&occluder, Rigid::IDENTITY, occurrence("occluder"))],
+            &[STANDARD_FRAMES[1]],
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let outer = view.projected_circles.iter().find(|(_, circle)| circle.radius == 8.0).unwrap().0;
+        let outer_arcs: Vec<_> = view.contour_arcs.iter().filter(|arc| arc.source == *outer).collect();
+        assert_eq!(outer_arcs.len(), 1);
+        let arc = outer_arcs[0];
+        let tol = 5e-3;
+        assert!((arc.start - 4.0 * PI / 3.0).abs() < tol, "{arc:?}");
+        assert!((arc.sweep - 4.0 * PI / 3.0).abs() < tol, "{arc:?}");
+        assert!(arc.start + arc.sweep > TAU);
+        let inner = view.projected_circles.iter().find(|(_, circle)| circle.radius == 2.0).unwrap().0;
+        let inner_arcs: Vec<_> = view.contour_arcs.iter().filter(|arc| arc.source == *inner).collect();
+        assert_eq!(inner_arcs.len(), 1);
+        assert_eq!(inner_arcs[0].start, 0.0);
+        assert_eq!(inner_arcs[0].sweep, TAU);
+    }
+
+    #[test]
+    fn two_occluders_split_a_circle_into_two_intervals() {
+        let ring = washer();
+        let left = box_body("left_occluder", Vec3::new(-10., -10., 2.), Vec3::new(6., 20., 2.));
+        let right = box_body("right_occluder", Vec3::new(4., -10., 2.), Vec3::new(6., 20., 2.));
+        let view = projections_of_bodies_in_frames(
+            &[
+                ViewBody::placed(&ring, Rigid::IDENTITY, occurrence("ring")),
+                ViewBody::placed(&left, Rigid::IDENTITY, occurrence("left")),
+                ViewBody::placed(&right, Rigid::IDENTITY, occurrence("right")),
+            ],
+            &[STANDARD_FRAMES[1]],
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let outer = view.projected_circles.iter().find(|(_, circle)| circle.radius == 8.0).unwrap().0;
+        let arcs: Vec<_> = view.contour_arcs.iter().filter(|arc| arc.source == *outer).collect();
+        assert_eq!(arcs.len(), 2);
+        let tol = 5e-3;
+        assert!((arcs[0].start - PI / 3.0).abs() < tol, "{arcs:?}");
+        assert!((arcs[0].sweep - PI / 3.0).abs() < tol, "{arcs:?}");
+        assert!((arcs[1].start - 4.0 * PI / 3.0).abs() < tol, "{arcs:?}");
+        assert!((arcs[1].sweep - PI / 3.0).abs() < tol, "{arcs:?}");
+    }
+
+    #[test]
+    fn a_full_sphere_contour_is_one_unbroken_interval() {
+        use crate::{Axis, ProfileArc, ProfileLoop, Region, revolve};
+        let r = 3.0;
+        let id = |layer: u64, k: u64| TopoId::derive("ball").index(layer).index(k).finish();
+        let half = ProfileLoop {
+            points: vec![Vec2::new(1.0 + r, 0.0), Vec2::new(1.0 - r, 0.0)],
+            vertices: vec![[id(0, 0), id(1, 0)], [id(0, 1), id(1, 1)]],
+            sides: vec![id(2, 0), id(2, 1)],
+            arcs: vec![Some(ProfileArc { center: Vec2::new(1.0, 0.0), ccw: true }), None],
+        };
+        let caps = ["cap0", "cap1"].map(|tag| TopoId::derive(tag).finish());
+        let region = Region { outer: half, holes: Vec::new(), caps };
+        let axis = Axis { origin: Vec3::ZERO, axis: Vec3::new(0., 0., 1.), start: Vec3::new(1., 0., 0.) };
+        let ball = revolve(&region, &axis, TAU).unwrap();
+        let view = projections_in_frames(&ball, &[STANDARD_FRAMES[0]]).unwrap().pop().unwrap();
+        assert!(!view.spheres.is_empty());
+        let source = *view.spheres.iter().next().unwrap();
+        for circle in view.projected_circles.values() {
+            for segment in &circle.visible {
+                assert!(!view.lines.contains(segment), "exact sphere contour chord stayed in lines");
+            }
+        }
+        let arcs: Vec<_> = view.contour_arcs.iter().filter(|arc| arc.source == source).collect();
+        assert_eq!(arcs.len(), 1, "{arcs:?}");
+        assert_eq!(arcs[0].start, 0.0);
+        assert_eq!(arcs[0].sweep, TAU);
     }
 
     #[test]
@@ -1437,6 +1705,12 @@ mod tests {
 
     fn line_bits(lines: &[[Vec2; 2]]) -> Vec<[u64; 4]> {
         lines.iter().map(|[a, b]| [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]).collect()
+    }
+
+    fn contour_arc_bits(arcs: &[ProjectedContourArc]) -> Vec<(TopoId, [u64; 5])> {
+        arcs.iter()
+            .map(|arc| (arc.source, [arc.center.x.to_bits(), arc.center.y.to_bits(), arc.radius.to_bits(), arc.start.to_bits(), arc.sweep.to_bits()]))
+            .collect()
     }
 
     fn washer() -> Body {
@@ -1597,12 +1871,12 @@ mod tests {
                 projections_of_bodies_in_frames(&[a, b], &frames)
                     .unwrap()
                     .into_iter()
-                    .map(|projection| (line_bits(&projection.lines), projection.line_sources))
+                    .map(|projection| (line_bits(&projection.lines), projection.line_sources, contour_arc_bits(&projection.contour_arcs)))
                     .collect::<Vec<_>>()
             })
         };
         let expected = run(1);
-        assert!(expected.iter().all(|(lines, _)| !lines.is_empty()));
+        assert!(expected.iter().all(|(lines, _, _)| !lines.is_empty()));
         for threads in [4, 16] {
             let actual = run(threads);
             assert_eq!(actual, expected, "{threads} threads");
@@ -1652,16 +1926,15 @@ mod tests {
             body.edges().iter().filter(|edge| body.edge_arc(edge).is_some_and(|arc| arc.center.z == 1.0)).map(|edge| placed.id(edge.id)).collect();
         assert_eq!(expected.len(), 8);
         assert!(expected.is_disjoint(&raw));
-        let sources: BTreeSet<_> = view
-            .projected_circles
-            .values()
-            .flat_map(|circle| &circle.visible)
-            .map(|segment| {
-                let index = view.lines.iter().position(|line| line == segment).unwrap();
-                view.line_sources[index].unwrap()
-            })
-            .collect();
-        assert_eq!(sources, expected);
+        for circle in view.projected_circles.values() {
+            for segment in &circle.visible {
+                assert!(!view.lines.contains(segment), "exact circle chord stayed in lines");
+            }
+        }
+        assert!(view.line_sources.iter().flatten().all(|id| !expected.contains(id)));
+        let arc_sources: BTreeSet<_> = view.contour_arcs.iter().map(|arc| arc.source).collect();
+        assert_eq!(arc_sources, view.projected_circles.keys().copied().collect());
+        assert!(view.contour_arcs.iter().all(|arc| arc.start == 0.0 && arc.sweep == std::f64::consts::TAU));
     }
 
     #[test]
