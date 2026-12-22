@@ -100,6 +100,30 @@ impl ViewMove {
     }
 }
 
+struct DimensionDrag {
+    page: usize,
+    annotation: usize,
+    original: DrawingAnnotation,
+    start: [f64; 2],
+    delta: [f64; 2],
+    along: Option<[f64; 2]>,
+    initial_offset: Option<f64>,
+}
+
+impl DimensionDrag {
+    fn candidate(&self) -> DrawingAnnotation {
+        let mut candidate = self.original.clone();
+        let [x, y] = candidate.placement();
+        candidate.set_placement([x + self.delta[0], y + self.delta[1]]);
+        if let Some(along) = self.along {
+            let initial = self.initial_offset.unwrap_or(0.0);
+            let shift = self.delta[0] * along[0] + self.delta[1] * along[1];
+            candidate.set_label_offset(Some(initial + shift));
+        }
+        candidate
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
@@ -112,6 +136,7 @@ pub(crate) struct DrawingView {
     linear: Option<mcadr_drawing::dimension::LinearDirection>,
     placement: Option<placement::Tool>,
     move_drag: Option<ViewMove>,
+    dimension_drag: Option<DimensionDrag>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
     /// The scale chosen for new views; `None` lets the sheet's blank pick one.
     pub(crate) scale: Option<f64>,
@@ -131,6 +156,7 @@ pub(crate) enum DrawingAction<'a> {
     Move(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
     Select(&'a DrawingPage, TopoId),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
+    MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     PlaceFragment(&'a DrawingPage, [f64; 2]),
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
 }
@@ -1044,6 +1070,7 @@ impl Standalone {
         self.view.creation = None;
         self.view.dimension = None;
         self.view.move_drag = None;
+        self.view.dimension_drag = None;
         self.cancel_flat_placement();
     }
 
@@ -1095,6 +1122,43 @@ impl Standalone {
                     .as_array_mut()
                     .ok_or("invalid drawing dimensions")?
                     .push(serde_json::to_value(dimension).map_err(|e| e.to_string())?);
+                Ok(index)
+            })
+        })?;
+        self.selected_sheet = sheet;
+        self.view.selected_view = Some((page, key));
+        Ok(())
+    }
+
+    pub(crate) fn update_dimension(&mut self, name: &str, previous: &DrawingAnnotation, dimension: DrawingAnnotation) -> Result<(), String> {
+        let key = dimension.view();
+        let page = self.pages().iter().position(|p| p.name == name && p.dimension_views.contains_key(&key)).ok_or("missing drawing view")?;
+        let previous = serde_json::to_value(previous).map_err(|e| e.to_string())?;
+        let sheet = self.session_edit(|session| {
+            session.edit(|doc| {
+                let (index, sheet) = doc
+                    .sheets_mut()
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, s)| s.get("name").and_then(Value::as_str) == Some(name))
+                    .ok_or("missing drawing sheet")?;
+                let metadata = sheet
+                    .entry("metadata")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                    .as_object_mut()
+                    .ok_or("invalid sheet metadata")?;
+                let dimensions =
+                    metadata.entry(METADATA_KEY).or_insert_with(|| Value::Array(Vec::new())).as_array_mut().ok_or("invalid drawing dimensions")?;
+                let position = dimensions
+                    .iter()
+                    .position(|entry| {
+                        serde_json::from_value::<DrawingAnnotation>(entry.clone())
+                            .ok()
+                            .and_then(|annotation| serde_json::to_value(annotation).ok())
+                            .is_some_and(|value| value == previous)
+                    })
+                    .ok_or("the previous dimension was not found on the sheet")?;
+                dimensions[position] = serde_json::to_value(&dimension).map_err(|e| e.to_string())?;
                 Ok(index)
             })
         })?;
@@ -1536,6 +1600,7 @@ impl Standalone {
             self.view.creation = None;
             self.view.dimension = None;
             self.view.move_drag = None;
+            self.view.dimension_drag = None;
             self.view.fragment_place = None;
         }
         self.creation_panel(ui, lang, |dir| pick.take()?(dir), &mut sources);
@@ -1622,6 +1687,12 @@ impl Standalone {
                         self.cancel_command();
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::MoveDimension(page, previous, dimension)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.update_dimension(&name, &previous, dimension) {
+                        self.cancel_command();
+                        self.error = Some(error);
+                    }
                 } else if let Some(DrawingAction::Move(page, views)) = action {
                     let name = page.name.clone();
                     let old = page.views.clone();
@@ -1691,6 +1762,10 @@ impl Preview {
             view.sketch_place = None;
             ui.ctx().request_repaint();
         }
+        if view.dimension_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.dimension_drag = None;
+            ui.ctx().request_repaint();
+        }
         if !view.canvas.adjusted || view.dimension.is_none() && view.creation.is_none() && response.double_clicked() {
             view.canvas.fit(size, rect);
         }
@@ -1729,6 +1804,28 @@ impl Preview {
                 if !page_area(rect, paper).contains(origin) {
                     continue;
                 }
+                let local = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
+                if let Some(hit) = dimension_hit(page, local, &point, view.canvas.scale as f32) {
+                    let original = page.annotations()[hit.annotation].clone();
+                    let frame = page.dimension_line_frame(&original);
+                    let initial_offset = frame.and_then(|(mid, along)| {
+                        let text = page.sheet.texts.get(hit.text)?;
+                        let (sin, cos) = libm::sincos(text.style.angle_deg.to_radians());
+                        let centre = [text.anchor[0] + cos * text.width_mm / 2.0, text.anchor[1] + sin * text.width_mm / 2.0];
+                        Some((centre[0] - mid[0]) * along[0] + (centre[1] - mid[1]) * along[1])
+                    });
+                    view.dimension_drag = Some(DimensionDrag {
+                        page: index,
+                        annotation: hit.annotation,
+                        original,
+                        start: local,
+                        delta: [0.0, 0.0],
+                        along: frame.map(|(_, along)| along),
+                        initial_offset,
+                    });
+                    view.move_drag = None;
+                    break;
+                }
                 let under = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point).is_some_and(|rect| rect.expand(3.).contains(origin));
                 let selected = initial_selection
                     .filter(|(sheet, _)| *sheet == index)
@@ -1760,6 +1857,32 @@ impl Preview {
                     });
                 }
                 break;
+            }
+        }
+        if view.dimension_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.dimension_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.dimension_drag) {
+                    drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                }
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.dimension_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+            }
+            if drag.delta != [0.0, 0.0] {
+                let candidate = drag.candidate();
+                if let Some(page) = self.pages.get(drag.page)
+                    && let Some(overlay) = page.preview_replacement(drag.annotation, &candidate, &self.fonts)
+                    && overlay.can_place(page)
+                {
+                    pick = Some(DrawingAction::MoveDimension(page, drag.original, candidate));
+                }
             }
         }
         if view.move_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -1846,6 +1969,11 @@ impl Preview {
                 let cursor =
                     pointer.or(hover).filter(|&at| paper.contains(at)).map(|at| (at, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0])));
                 if let Some(mut placement) = tool.on_page(page, &painter, point, cursor, pointer.is_some()) {
+                    if placement.standard_placement
+                        && let Some(standard) = page.smart_placement(&placement.dimension, cursor.map(|(_, point)| point), &self.fonts)
+                    {
+                        placement.dimension.set_placement(standard);
+                    }
                     overlay = page.preview_annotation(&placement.dimension, &self.fonts);
                     if placement.confirmed
                         && let Some(overlay) = &overlay
@@ -1861,6 +1989,13 @@ impl Preview {
                         }
                     }
                 }
+            }
+            if overlay.is_none()
+                && view.dimension.is_none()
+                && let Some(drag) = view.dimension_drag.as_ref().filter(|drag| drag.page == index)
+            {
+                let candidate = drag.candidate();
+                overlay = page.preview_replacement(drag.annotation, &candidate, &self.fonts);
             }
             let contour =
                 view.selected_view.filter(|(sheet, _)| *sheet == index).and_then(|(_, key)| page.targets.get(&key)).map(|target| &target.contour);
@@ -2338,6 +2473,63 @@ pub(crate) fn arc_points(center: [f64; 2], radius: f64, start: f64, sweep: f64, 
         points.push(point([center[0] + radius * cos, center[1] + radius * sin]));
     }
     points
+}
+
+fn dimension_hit(page: &DrawingPage, local: [f64; 2], point: &impl Fn([f64; 2]) -> Pos2, scale: f32) -> Option<mcadr_model::drawing::DimensionHit> {
+    const TOLERANCE_PX: f32 = 6.0;
+    let tolerance_mm = f64::from(TOLERANCE_PX) / f64::from(scale.max(f32::EPSILON));
+    let pointer = point(local);
+    let mut best: Option<(u8, f32, usize)> = None;
+    let consider = |priority: u8, distance: f32, index: usize, best: &mut Option<(u8, f32, usize)>| {
+        let better = match *best {
+            None => true,
+            Some((best_priority, best_distance, _)) => priority < best_priority || (priority == best_priority && distance < best_distance),
+        };
+        if better {
+            *best = Some((priority, distance, index));
+        }
+    };
+    for (index, hit) in page.dimension_hits().iter().enumerate() {
+        if let Some(text) = page.sheet.texts.get(hit.text) {
+            let (sin, cos) = libm::sincos(text.style.angle_deg.to_radians());
+            let dx = local[0] - text.anchor[0];
+            let dy = local[1] - text.anchor[1];
+            let along = dx * cos + dy * sin;
+            let across = -dx * sin + dy * cos;
+            if along >= -tolerance_mm
+                && along <= text.width_mm + tolerance_mm
+                && across >= -tolerance_mm
+                && across <= text.style.height_mm + tolerance_mm
+            {
+                let centre = [text.anchor[0] + cos * text.width_mm / 2.0, text.anchor[1] + sin * text.width_mm / 2.0];
+                let distance = libm::hypot(local[0] - centre[0], local[1] - centre[1]) as f32;
+                consider(0, distance * distance, index, &mut best);
+                continue;
+            }
+        }
+        let mut stroke_distance: Option<f32> = None;
+        for stroke_index in hit.strokes.clone() {
+            let Some(stroke) = page.strokes.get(stroke_index) else { continue };
+            let points: Vec<Pos2> = match stroke.geometry {
+                Geometry::Line { from, to } => vec![point(from), point(to)],
+                Geometry::Triangle { points } => {
+                    let screen = points.map(point);
+                    vec![screen[0], screen[1], screen[2], screen[0]]
+                }
+                Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => arc_points(center, radius_mm, start_rad, sweep_rad, point),
+            };
+            let distance = path_distance_sq(pointer, &points);
+            if distance < stroke_distance.unwrap_or(f32::INFINITY) {
+                stroke_distance = Some(distance);
+            }
+        }
+        if let Some(distance) = stroke_distance
+            && distance <= TOLERANCE_PX.powi(2)
+        {
+            consider(1, distance, index, &mut best);
+        }
+    }
+    best.and_then(|(_, _, index)| page.dimension_hits().get(index).cloned())
 }
 
 pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
@@ -3263,5 +3455,122 @@ mod tests {
         assert!(drawing.rename.is_none());
         assert!(!drawing.is_modified());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dragging_a_placed_horizontal_dimension_moves_its_placement_and_number() {
+        use mcadr_drawing::dimension::LinearDirection;
+        use mcadr_model::drawing::dimensions::DimensionView;
+        let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/drawing-flange.json");
+        let mut session = mcadr_model::Session::default();
+        session.execute("open", &serde_json::json!({"path": model.display().to_string()})).unwrap();
+        let page = session.drawing_pages().unwrap().0.remove(0);
+        let targets: Vec<_> = page.dimension_views[&DimensionView::Front].targets(LinearDirection::Horizontal).collect();
+        let (min_id, min_kind, min_points) = targets.iter().min_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        let (max_id, max_kind, max_points) = targets.iter().max_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        assert!(min_points != max_points && (min_id != max_id || min_kind != max_kind));
+        let placement = [f64::midpoint(min_points[0][0], max_points[0][0]), min_points[0][1].min(max_points[0][1]) - 12.0];
+        session
+            .execute(
+                "add_drawing_dimension",
+                &serde_json::json!({"sheet": "drawing", "dimension": {
+                    "view": "front", "direction": "horizontal", "placement": placement,
+                    "anchors": [
+                        {"id": format!("{min_id:?}"), "kind": min_kind},
+                        {"id": format!("{max_id:?}"), "kind": max_kind},
+                    ]
+                }}),
+            )
+            .unwrap();
+        let (pages, fonts) = session.drawing_pages().unwrap();
+        let preview = Preview { pages, fonts };
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut view = DrawingView::default();
+        let frame = |view: &mut DrawingView, events: Vec<egui::Event>| -> Option<(DrawingAnnotation, DrawingAnnotation)> {
+            let mut action = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                if let Some(DrawingAction::MoveDimension(_, previous, changed)) = preview.show(ui, view, &Default::default(), |_, _| false) {
+                    action = Some((previous.clone(), changed));
+                }
+            });
+            output.textures_delta.clear();
+            action
+        };
+        assert!(frame(&mut view, Vec::new()).is_none());
+        let page = &preview.pages[0];
+        let hit = page.dimension_hits().first().expect("placed dimension hit");
+        let text = &page.sheet.texts[hit.text];
+        let (sin, cos) = libm::sincos(text.style.angle_deg.to_radians());
+        let centre = [text.anchor[0] + cos * text.width_mm / 2.0, text.anchor[1] + sin * text.width_mm / 2.0];
+        let original = page.annotations()[hit.annotation].clone();
+        let (midpoint, along) = page.dimension_line_frame(&original).expect("horizontal dimension frame");
+        let initial_offset = (centre[0] - midpoint[0]) * along[0] + (centre[1] - midpoint[1]) * along[1];
+        let start = view.canvas.screen(rect, [centre[0] + page.sheet.origin_x_mm, centre[1]]);
+        let shift_mm = 12.0;
+        let end = Pos2::new(start.x + (shift_mm * view.canvas.scale) as f32, start.y);
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(start), button(start, true)]).is_none());
+        assert!(view.dimension_drag.is_none(), "press alone does not start a drag");
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(end)]).is_none());
+        assert!(view.dimension_drag.is_some(), "drag starts on the dimension number");
+        let candidate = view.dimension_drag.as_ref().expect("dimension drag active").candidate();
+        let overlay = page.preview_replacement(hit.annotation, &candidate, &preview.fonts).expect("replacement preview");
+        assert!(overlay.can_place(page), "replacement preview blocked: {:?}", overlay.blocked);
+        let (previous, changed) = frame(&mut view, vec![egui::Event::PointerMoved(end), button(end, false)]).expect("release emits MoveDimension");
+        assert_eq!(previous.placement(), original.placement());
+        let moved = changed.placement();
+        assert!((moved[0] - original.placement()[0] - shift_mm).abs() < 1e-2, "moved {moved:?}");
+        assert!((moved[1] - original.placement()[1]).abs() < 1e-3, "moved {moved:?}");
+        let offset = changed.label_offset().expect("drag sets the label offset");
+        assert!((offset - initial_offset - shift_mm).abs() < 1e-2, "label offset {offset}, initial {initial_offset}");
+        assert_eq!(changed.view(), original.view());
+
+        let mut invalid_view = DrawingView::default();
+        assert!(frame(&mut invalid_view, Vec::new()).is_none());
+        invalid_view.canvas.adjusted = true;
+        invalid_view.canvas.scale = 0.5;
+        let start = invalid_view.canvas.screen(rect, [centre[0] + page.sheet.origin_x_mm, centre[1]]);
+        let far = invalid_view.canvas.screen(
+            rect,
+            [page.sheet.frame.x + page.sheet.frame.w + 100.0 + page.sheet.origin_x_mm, page.sheet.frame.y + page.sheet.frame.h + 100.0],
+        );
+        assert!(rect.contains(start) && rect.contains(far), "drag targets on screen: {start:?}, {far:?}");
+        assert!(frame(&mut invalid_view, vec![egui::Event::PointerMoved(start), button(start, true)]).is_none());
+        assert!(invalid_view.dimension_drag.is_none());
+        assert!(frame(&mut invalid_view, vec![egui::Event::PointerMoved(far)]).is_none());
+        assert!(invalid_view.dimension_drag.is_some());
+        assert!(frame(&mut invalid_view, vec![egui::Event::PointerMoved(far), button(far, false)]).is_none());
+        assert!(invalid_view.dimension_drag.is_none(), "an invalid drop must be discarded");
+    }
+
+    #[test]
+    fn standalone_update_dimension_persists_one_undo_step() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let before = drawing.doc().unwrap().sheets()[1].clone();
+        let original: DrawingAnnotation = serde_json::from_value(before["metadata"][METADATA_KEY][0].clone()).unwrap();
+        let mut changed = original.clone();
+        let [x, y] = original.placement();
+        changed.set_placement([x + 3.0, y - 2.0]);
+        changed.set_label_offset(Some(4.0));
+        drawing.update_dimension("compare", &original, changed.clone()).unwrap();
+        assert!(drawing.is_modified() && drawing.can_undo());
+        let after = drawing.doc().unwrap().sheets()[1].clone();
+        let stored: DrawingAnnotation = serde_json::from_value(after["metadata"][METADATA_KEY][0].clone()).unwrap();
+        assert_eq!(stored.placement(), [x + 3.0, y - 2.0]);
+        assert_eq!(stored.label_offset(), Some(4.0));
+        assert!(drawing.update_dimension("compare", &original, changed.clone()).is_err());
+        assert_eq!(drawing.doc().unwrap().sheets()[1], after);
+        drawing.undo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[1], before);
+        drawing.redo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[1], after);
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].unresolved_dimensions.is_empty());
     }
 }

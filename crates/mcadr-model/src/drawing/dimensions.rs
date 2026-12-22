@@ -77,6 +77,9 @@ pub struct DrawingDimension {
     /// Reference size of a closed chain (GOST 2.307-2011, 4.13); marked automatically.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference: bool,
+    /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_offset: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -140,6 +143,9 @@ pub struct DiameterDimension {
     pub sphere: SpherePrefix,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hole_group: Option<String>,
+    /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_offset: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -236,6 +242,22 @@ impl DrawingAnnotation {
         match self {
             Self::Linear(dimension) => dimension.reference = reference,
             Self::Angular(dimension) => dimension.reference = reference,
+            _ => {}
+        }
+    }
+
+    pub fn label_offset(&self) -> Option<f64> {
+        match self {
+            Self::Linear(dimension) => dimension.label_offset,
+            Self::Diameter(dimension) => dimension.label_offset,
+            _ => None,
+        }
+    }
+
+    pub fn set_label_offset(&mut self, offset: Option<f64>) {
+        match self {
+            Self::Linear(dimension) => dimension.label_offset = offset,
+            Self::Diameter(dimension) => dimension.label_offset = offset,
             _ => {}
         }
     }
@@ -1171,6 +1193,20 @@ mod hole_pattern_tests {
         assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::LinearRow && g.count == 3));
         assert_eq!(patterns.counts.len(), 6);
     }
+
+    #[test]
+    fn section_edge_ids_are_undirected_and_normalize_negative_zero() {
+        let a = Vec2::new(0.0, -0.0);
+        let b = Vec2::new(10.0, 5.0);
+        let (id, endpoints) = section_edge_line([a, b]).unwrap();
+        let (reversed_id, reversed_endpoints) = section_edge_line([b, a]).unwrap();
+        let (zero_id, _) = section_edge_line([Vec2::new(0.0, 0.0), b]).unwrap();
+        assert_eq!(id, reversed_id);
+        assert_eq!(id, zero_id);
+        assert_eq!(endpoints, reversed_endpoints);
+        assert_ne!(id, section_edge_line([a, Vec2::new(11.0, 5.0)]).unwrap().0);
+        assert!(section_edge_line([a, Vec2::new(0.0, 0.0)]).is_none());
+    }
 }
 
 // Instances of one projection share model-space references and visible fragments.
@@ -1534,6 +1570,40 @@ impl ProjectionTargets {
     }
 }
 
+/// Registers selectable anchors of a straight edge and its endpoints as shared vertices.
+fn insert_straight_edge(
+    targets: &mut BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
+    vertex_points: &mut BTreeSet<[u64; 2]>,
+    id: TopoId,
+    [start, end]: [Vec2; 2],
+) {
+    let middle = Vec2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+    targets.entry((id, AnchorKind::Start)).or_insert([start.into(); 2]);
+    targets.entry((id, AnchorKind::End)).or_insert([end.into(); 2]);
+    targets.entry((id, AnchorKind::Edge)).or_insert([start.into(), end.into()]);
+    targets.entry((id, AnchorKind::Middle)).or_insert([middle.into(); 2]);
+    for (index, point) in [start, end].into_iter().enumerate() {
+        let key = [coordinate_key(point.x), coordinate_key(point.y)];
+        if vertex_points.insert(key) {
+            let vertex = TopoId::derive("drawing.vertex").id(id).index(index as u64).finish();
+            targets.insert((vertex, AnchorKind::Vertex), [point.into(); 2]);
+        }
+    }
+}
+
+/// Origin-derived ID and canonical orientation of an undirected section contour line.
+/// Reversed duplicates share the ID and are deduplicated by the caller.
+fn section_edge_line([a, b]: [Vec2; 2]) -> Option<(TopoId, [Vec2; 2])> {
+    if a == b {
+        return None;
+    }
+    let key = |point: Vec2| [coordinate_key(point.x), coordinate_key(point.y)];
+    let (ka, kb) = (key(a), key(b));
+    let ([start, end], [lo, hi]) = if ka <= kb { ([a, b], [ka, kb]) } else { ([b, a], [kb, ka]) };
+    let id = TopoId::derive("drawing.section.edge").index(lo[0]).index(lo[1]).index(hi[0]).index(hi[1]).finish();
+    Some((id, [start, end]))
+}
+
 /// Selectable points and straight bend axes. Positions are in model or blank millimetres.
 #[derive(Clone)]
 pub struct DimensionGeometry {
@@ -1711,19 +1781,8 @@ impl DimensionGeometry {
             .filter(|((_, kind), _)| *kind == AnchorKind::Vertex)
             .map(|(_, [point, _])| [coordinate_key(point[0]), coordinate_key(point[1])])
             .collect();
-        let mut add_line = |id: TopoId, [start, end]: [Vec2; 2]| {
-            let middle = Vec2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
-            targets.entry((id, AnchorKind::Start)).or_insert([start.into(); 2]);
-            targets.entry((id, AnchorKind::End)).or_insert([end.into(); 2]);
-            targets.entry((id, AnchorKind::Edge)).or_insert([start.into(), end.into()]);
-            targets.entry((id, AnchorKind::Middle)).or_insert([middle.into(); 2]);
-            for (index, point) in [start, end].into_iter().enumerate() {
-                let key = [coordinate_key(point.x), coordinate_key(point.y)];
-                if vertex_points.insert(key) {
-                    let vertex = TopoId::derive("drawing.vertex").id(id).index(index as u64).finish();
-                    targets.insert((vertex, AnchorKind::Vertex), [point.into(); 2]);
-                }
-            }
+        let mut add_line = |id: TopoId, endpoints: [Vec2; 2]| {
+            insert_straight_edge(&mut targets, &mut vertex_points, id, endpoints);
         };
         for (&id, edge) in &straight_edges {
             add_line(id, edge.endpoints);
@@ -1768,6 +1827,7 @@ impl DimensionGeometry {
     }
 
     pub(super) fn section(
+        lines_in: &[[Vec2; 2]],
         cylinders_in: &[SectionCylinderView],
         parent_view: Option<(DimensionView, &DimensionGeometry)>,
         transform: super::ViewTransform,
@@ -1776,6 +1836,17 @@ impl DimensionGeometry {
     ) -> Self {
         let mut cylinders = BTreeMap::new();
         let mut section_hole_links = BTreeMap::new();
+        let mut straight_edges = BTreeMap::new();
+        let mut targets = BTreeMap::new();
+        let mut vertex_points = BTreeSet::new();
+        for &segment in lines_in {
+            let Some((id, endpoints)) = section_edge_line(segment) else { continue };
+            if straight_edges.contains_key(&id) {
+                continue;
+            }
+            straight_edges.insert(id, ProjectedStraightEdge { endpoints, visible: vec![endpoints] });
+            insert_straight_edge(&mut targets, &mut vertex_points, id, endpoints);
+        }
         for cyl in cylinders_in {
             if !cyl.through_axis || !cyl.radius.is_finite() || cyl.radius <= 0.0 {
                 continue;
@@ -1817,7 +1888,7 @@ impl DimensionGeometry {
         }
         Self {
             chamfer_legs: BTreeMap::new(),
-            data: std::sync::Arc::new(ProjectionTargets { cylinders, section_hole_links, ..Default::default() }),
+            data: std::sync::Arc::new(ProjectionTargets { targets, straight_edges, cylinders, section_hole_links, ..Default::default() }),
             transform,
             style: template.dimensions,
             smart: template.smart_dimensions,
@@ -2506,6 +2577,7 @@ impl DimensionGeometry {
                         nominal_mm: cyl.radius * 2.0,
                         mark: LinearMark::Plain,
                         reference: false,
+                        label_offset: dimension.label_offset,
                     }));
                 }
                 None
@@ -2540,6 +2612,7 @@ impl DimensionGeometry {
                         nominal_mm: r * 2.0,
                         mark: LinearMark::Plain,
                         reference: false,
+                        label_offset: dimension.label_offset,
                     }));
                 }
                 let cyl = self.data.cylinders.get(&id)?;
@@ -2563,6 +2636,7 @@ impl DimensionGeometry {
                     nominal_mm: cyl.radius * 2.0,
                     mark: LinearMark::Plain,
                     reference: false,
+                    label_offset: dimension.label_offset,
                 }))
             }
             DiameterStyle::Broken => {
@@ -2728,15 +2802,20 @@ impl DimensionGeometry {
         self.angular_lines(edges).is_some()
     }
 
-    pub(super) fn resolve_angle(&self, dimension: &AngularDimension) -> Option<AngularLine> {
-        use std::f64::consts::{PI, TAU};
-
-        let edges = self.angular_lines(&dimension.edges)?;
-        let [[a, b], [c, d]] = edges.map(|edge| edge.endpoints);
+    fn angular_vertex(&self, edges: &[String; 2]) -> Option<(Vec2, [&ProjectedStraightEdge; 2])> {
+        let lines = self.angular_lines(edges)?;
+        let [[a, b], [c, d]] = lines.map(|edge| edge.endpoints);
         let side_a = orient2d_det(c, d, a);
         let side_b = orient2d_det(c, d, b);
         let at = side_a / (side_a - side_b);
         let center = Vec2::new(a.x + at * (b.x - a.x), a.y + at * (b.y - a.y));
+        Some((center, lines))
+    }
+
+    pub(super) fn resolve_angle(&self, dimension: &AngularDimension) -> Option<AngularLine> {
+        use std::f64::consts::{PI, TAU};
+
+        let (center, edges) = self.angular_vertex(&dimension.edges)?;
         let origin = self.transform.paper(center.into());
         let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - origin[i]);
         let radius_mm = libm::hypot(dx, dy);
@@ -2767,16 +2846,7 @@ impl DimensionGeometry {
                 reference: dimension.reference,
             });
         }
-        let mut rays: [(f64, usize); 4] = std::array::from_fn(|index| {
-            let edge = index / 2;
-            // Compute both directions directly. Adding PI to a rounded angle can
-            // move the bisector of a symmetric pair by one representable value.
-            let [a, b] = edges[edge].endpoints;
-            let (from, to) = if index % 2 == 0 { (a, b) } else { (b, a) };
-            let angle = libm::atan2(to.y - from.y, to.x - from.x);
-            (angle.rem_euclid(TAU), edge)
-        });
-        rays.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let rays = angular_rays(&edges);
         let cursor = libm::atan2(dy, dx).rem_euclid(TAU);
         let end = rays.partition_point(|&(angle, _)| angle <= cursor) % 4;
         let start = (end + 3) % 4;
@@ -2786,6 +2856,351 @@ impl DimensionGeometry {
         }
         let extensions_from = [start, end].map(|ray| self.extension_source(edges[rays[ray].1], rays[ray].0, center, radius_mm));
         Some(AngularLine { center: origin, radius_mm, start_rad, sweep_rad, extensions_from, from_zero: false, reference: dimension.reference })
+    }
+
+    /// Deterministic standard placements for a smart dimension confirmed by Enter/Space.
+    /// The cursor only selects a side, sector or outward ray; offsets come from the style.
+    pub(super) fn smart_placements(
+        &self,
+        dimension: &DrawingAnnotation,
+        cursor: Option<[f64; 2]>,
+        max_level: usize,
+        omitted_tip: Option<[f64; 2]>,
+    ) -> Vec<[f64; 2]> {
+        let mut out = Vec::new();
+        let first = self.style.first_offset();
+        let spacing = self.style.spacing_mm;
+        if !(first.is_finite() && spacing.is_finite() && spacing > 0.0) {
+            return out;
+        }
+        match dimension {
+            DrawingAnnotation::Linear(dimension) => self.smart_linear_placements(dimension, cursor, first, spacing, max_level, &mut out),
+            DrawingAnnotation::Angular(dimension) => self.smart_angular_placements(dimension, cursor, first, spacing, max_level, &mut out),
+            DrawingAnnotation::Radius(dimension) => self.smart_radius_placements(dimension, first, spacing, max_level, &mut out),
+            DrawingAnnotation::Diameter(dimension) => self.smart_diameter_placements(dimension, cursor, first, spacing, max_level, &mut out),
+            DrawingAnnotation::Chamfer(dimension) => {
+                if dimension.omitted {
+                    self.smart_omitted_chamfer_placements(dimension, omitted_tip, first, spacing, max_level, &mut out);
+                } else {
+                    self.smart_chamfer_placements(dimension, cursor, first, spacing, max_level, &mut out);
+                }
+            }
+            DrawingAnnotation::ArcLength(_) | DrawingAnnotation::RectSection(_) | DrawingAnnotation::Slope(_) => {}
+        }
+        out
+    }
+
+    fn smart_linear_placements(
+        &self,
+        dimension: &DrawingDimension,
+        cursor: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        let Some(resolved) = self.resolve(dimension) else { return };
+        let Some(line) = resolved.line() else { return };
+        let normal = match dimension.direction {
+            LinearDirection::Horizontal => [0.0, 1.0],
+            LinearDirection::Vertical => [1.0, 0.0],
+            LinearDirection::Aligned => [-line.along[1], line.along[0]],
+        };
+        let mut points = Vec::new();
+        for anchor in &dimension.anchors {
+            let Some(id) = TopoId::parse(&anchor.id) else { return };
+            let Some(&positions) = self.data.targets.get(&(id, anchor.kind)) else { return };
+            for point in positions {
+                points.push(self.transform.paper(point));
+            }
+        }
+        let Some((mid, min_normal, max_normal)) = point_cloud_bounds(&points, normal) else { return };
+        let cursor_side = cursor.map(|c| (c[0] - mid[0]) * normal[0] + (c[1] - mid[1]) * normal[1]);
+        let base = mid[0] * normal[0] + mid[1] * normal[1];
+        for sign in smart_side_signs(cursor_side) {
+            for level in 0..=max_level {
+                let distance = first + spacing * level as f64;
+                let coordinate = if sign > 0.0 { max_normal + distance } else { min_normal - distance };
+                let shift = coordinate - base;
+                push_smart_candidate(out, [mid[0] + normal[0] * shift, mid[1] + normal[1] * shift]);
+            }
+        }
+    }
+
+    fn smart_angular_placements(
+        &self,
+        dimension: &AngularDimension,
+        cursor: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        let Some((center, edges)) = self.angular_vertex(&dimension.edges) else { return };
+        let origin = self.transform.paper(center.into());
+        let rays = angular_rays(&edges);
+        let direction = cursor
+            .and_then(|c| {
+                let dx = c[0] - origin[0];
+                let dy = c[1] - origin[1];
+                (dx != 0.0 || dy != 0.0).then(|| libm::atan2(dy, dx).rem_euclid(std::f64::consts::TAU))
+            })
+            .unwrap_or_else(|| fallback_angular_direction(&rays));
+        let (sin, cos) = libm::sincos(direction);
+        let mut extent = 0.0_f64;
+        for edge in edges {
+            for segment in &edge.visible {
+                for point in segment {
+                    let paper = self.transform.paper((*point).into());
+                    extent = extent.max(libm::hypot(paper[0] - origin[0], paper[1] - origin[1]));
+                }
+            }
+            for point in edge.endpoints {
+                let paper = self.transform.paper(point.into());
+                extent = extent.max(libm::hypot(paper[0] - origin[0], paper[1] - origin[1]));
+            }
+        }
+        let base = extent + first;
+        for level in 0..=max_level {
+            let radius = base + spacing * level as f64;
+            push_smart_candidate(out, [origin[0] + cos * radius, origin[1] + sin * radius]);
+        }
+    }
+
+    fn smart_radius_placements(&self, dimension: &RadiusDimension, first: f64, spacing: f64, max_level: usize, out: &mut Vec<[f64; 2]>) {
+        let Some(line) = self.resolve_radius(dimension) else { return };
+        let base = match line.corner {
+            Some(corner) => corner,
+            None => [line.center[0] + line.direction[0] * line.radius_mm, line.center[1] + line.direction[1] * line.radius_mm],
+        };
+        for level in 0..=max_level {
+            let distance = first + spacing * level as f64;
+            push_smart_candidate(out, [base[0] + line.direction[0] * distance, base[1] + line.direction[1] * distance]);
+        }
+    }
+
+    fn smart_diameter_placements(
+        &self,
+        dimension: &DiameterDimension,
+        cursor: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        let Some(id) = TopoId::parse(&dimension.diameter_target) else { return };
+        if let Some(circle) = self.diameter_circle(id, dimension.diameter_style) {
+            let center = self.transform.paper(circle.center.into());
+            let radius_mm = circle.radius / self.transform.scale;
+            if !(radius_mm.is_finite() && radius_mm > 0.0) {
+                return;
+            }
+            match dimension.diameter_style {
+                DiameterStyle::Outside => {
+                    smart_circle_outside(center, radius_mm, cursor, first, spacing, max_level, out);
+                }
+                DiameterStyle::Inside | DiameterStyle::Broken | DiameterStyle::Holes => {
+                    let (sin, cos) = libm::sincos(dimension.fraction * std::f64::consts::TAU);
+                    let direction = [cos, sin];
+                    push_smart_candidate(out, center);
+                    push_radial_levels(center, direction, radius_mm, first, spacing, max_level, out);
+                }
+                DiameterStyle::Stepped => {}
+            }
+            return;
+        }
+        if let Some(_arc) = self.data.arcs.get(&id) {
+            if dimension.diameter_style == DiameterStyle::Broken
+                && let Some(DiameterLine::Broken { center, radius_mm, direction, .. }) = self.resolve_diameter(dimension)
+            {
+                push_smart_candidate(out, center);
+                push_radial_levels(center, direction, radius_mm, first, spacing, max_level, out);
+            }
+            return;
+        }
+        let Some(cyl) = self.data.cylinders.get(&id) else { return };
+        match dimension.diameter_style {
+            DiameterStyle::Outside => self.smart_cylinder_outside(id, dimension, cursor, first, spacing, max_level, out),
+            DiameterStyle::Broken => self.smart_cylinder_broken(cyl, dimension, cursor, first, spacing, max_level, out),
+            DiameterStyle::Stepped => self.smart_cylinder_stepped(cyl, dimension, cursor, first, spacing, max_level, out),
+            DiameterStyle::Inside | DiameterStyle::Holes => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn smart_cylinder_outside(
+        &self,
+        id: TopoId,
+        dimension: &DiameterDimension,
+        cursor: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        let Some(DiameterLine::Outside(linear)) = self.resolve_diameter(dimension) else { return };
+        let Some(line) = linear.line() else { return };
+        let normal = [-line.along[1], line.along[0]];
+        let Some(cyl) = self.data.cylinders.get(&id) else { return };
+        let mut points = Vec::new();
+        for side in &cyl.visible_sides {
+            for segment in side {
+                for point in segment {
+                    points.push(self.transform.paper((*point).into()));
+                }
+            }
+        }
+        let Some((_, min_normal, max_normal)) = point_cloud_bounds(&points, normal) else { return };
+        let mid = [(linear.anchors[0][0] + linear.anchors[1][0]) * 0.5, (linear.anchors[0][1] + linear.anchors[1][1]) * 0.5];
+        let base = mid[0] * normal[0] + mid[1] * normal[1];
+        let cursor_side = cursor.map(|c| (c[0] - mid[0]) * normal[0] + (c[1] - mid[1]) * normal[1]);
+        for sign in smart_side_signs(cursor_side) {
+            for level in 0..=max_level {
+                let distance = first + spacing * level as f64;
+                let coordinate = if sign > 0.0 { max_normal + distance } else { min_normal - distance };
+                let shift = coordinate - base;
+                push_smart_candidate(out, [mid[0] + normal[0] * shift, mid[1] + normal[1] * shift]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn smart_cylinder_broken(
+        &self,
+        cyl: &ProjectedCylinder,
+        dimension: &DiameterDimension,
+        cursor: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        for sign in self.cylinder_side_signs(cyl, cursor) {
+            let Some(probe) = self.cylinder_side_probe(cyl, sign) else { continue };
+            let mut probe_dimension = dimension.clone();
+            probe_dimension.placement = probe;
+            let Some(DiameterLine::Broken { center, radius_mm, direction, .. }) = self.resolve_diameter(&probe_dimension) else { continue };
+            if sign > 0.0 {
+                push_smart_candidate(out, center);
+            }
+            push_radial_levels(center, direction, radius_mm, first, spacing, max_level, out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn smart_cylinder_stepped(
+        &self,
+        cyl: &ProjectedCylinder,
+        dimension: &DiameterDimension,
+        cursor: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        for sign in self.cylinder_side_signs(cyl, cursor) {
+            let Some(probe) = self.cylinder_side_probe(cyl, sign) else { continue };
+            let mut probe_dimension = dimension.clone();
+            probe_dimension.placement = probe;
+            let Some(DiameterLine::Stepped { tip, normal, .. }) = self.resolve_diameter(&probe_dimension) else { continue };
+            for level in 0..=max_level {
+                let distance = first + spacing * level as f64;
+                push_smart_candidate(out, [tip[0] + normal[0] * distance, tip[1] + normal[1] * distance]);
+            }
+        }
+    }
+
+    fn cylinder_side_signs(&self, cyl: &ProjectedCylinder, cursor: Option<[f64; 2]>) -> [f64; 2] {
+        let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+        let component = cursor.map(|point| {
+            let local = self.transform.local(point);
+            (local[0] - cyl.axis_origin.x) * normal.x + (local[1] - cyl.axis_origin.y) * normal.y
+        });
+        smart_side_signs(component)
+    }
+
+    fn cylinder_side_probe(&self, cyl: &ProjectedCylinder, sign: f64) -> Option<[f64; 2]> {
+        if !(cyl.radius.is_finite() && cyl.radius > 0.0) {
+            return None;
+        }
+        let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+        Some(self.transform.paper([cyl.axis_origin.x + normal.x * sign * cyl.radius, cyl.axis_origin.y + normal.y * sign * cyl.radius]))
+    }
+
+    fn smart_chamfer_placements(
+        &self,
+        dimension: &ChamferDimension,
+        cursor: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        let Some(id) = TopoId::parse(&dimension.chamfer_edge) else { return };
+        let Some(edge) = self.data.straight_edges.get(&id) else { return };
+        let [a, b] = edge.endpoints.map(|point| self.transform.paper(point.into()));
+        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let min_x = a[0].min(b[0]);
+        let max_x = a[0].max(b[0]);
+        let min_y = a[1].min(b[1]);
+        let max_y = a[1].max(b[1]);
+        let cursor_delta = cursor.map(|c| [c[0] - mid[0], c[1] - mid[1]]);
+        let order: [(OffsetAxis, f64); 4] = match cursor_delta {
+            Some([dx, dy]) if dx != 0.0 || dy != 0.0 => {
+                if dy.abs() >= dx.abs() {
+                    let sign = dy.signum();
+                    [(OffsetAxis::Y, sign), (OffsetAxis::Y, -sign), (OffsetAxis::X, 1.0), (OffsetAxis::X, -1.0)]
+                } else {
+                    let sign = dx.signum();
+                    [(OffsetAxis::X, sign), (OffsetAxis::X, -sign), (OffsetAxis::Y, 1.0), (OffsetAxis::Y, -1.0)]
+                }
+            }
+            _ => [(OffsetAxis::Y, 1.0), (OffsetAxis::Y, -1.0), (OffsetAxis::X, 1.0), (OffsetAxis::X, -1.0)],
+        };
+        for (axis, sign) in order {
+            for level in 0..=max_level {
+                let distance = first + spacing * level as f64;
+                let point = match axis {
+                    OffsetAxis::X => [if sign > 0.0 { max_x + distance } else { min_x - distance }, mid[1]],
+                    OffsetAxis::Y => [mid[0], if sign > 0.0 { max_y + distance } else { min_y - distance }],
+                };
+                push_smart_candidate(out, point);
+            }
+        }
+    }
+
+    fn smart_omitted_chamfer_placements(
+        &self,
+        dimension: &ChamferDimension,
+        tip: Option<[f64; 2]>,
+        first: f64,
+        spacing: f64,
+        max_level: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        let Some(tip) = tip else { return };
+        let Some(id) = TopoId::parse(&dimension.chamfer_edge) else { return };
+        let Some(edge) = self.data.straight_edges.get(&id) else { return };
+        let [a, b] = edge.endpoints.map(|point| self.transform.paper(point.into()));
+        let edge_mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let delta = [tip[0] - edge_mid[0], tip[1] - edge_mid[1]];
+        let length = libm::hypot(delta[0], delta[1]);
+        let mut directions = Vec::new();
+        if length > 0.0 {
+            directions.push([delta[0] / length, delta[1] / length]);
+        }
+        if delta[0] != 0.0 {
+            directions.push([if delta[0] > 0.0 { 1.0 } else { -1.0 }, 0.0]);
+        }
+        if delta[1] != 0.0 {
+            directions.push([0.0, if delta[1] > 0.0 { 1.0 } else { -1.0 }]);
+        }
+        for direction in directions {
+            for level in 0..=max_level {
+                let distance = first + spacing * level as f64;
+                push_smart_candidate(out, [tip[0] + direction[0] * distance, tip[1] + direction[1] * distance]);
+            }
+        }
     }
 
     /// Radial distance on paper at which an edge starts along its ray from the vertex.
@@ -2884,6 +3299,7 @@ impl DimensionGeometry {
                 LinearMark::Plain
             },
             reference: dimension.reference,
+            label_offset: dimension.label_offset,
         })
     }
 
@@ -2930,7 +3346,7 @@ impl DimensionGeometry {
         }
         let distance = |i: usize| (placement[i] - (anchors[0][i] + anchors[1][i]) * 0.5).abs();
         let direction = if distance(1) >= distance(0) { LinearDirection::Horizontal } else { LinearDirection::Vertical };
-        Some(LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Chamfer45, reference: false })
+        Some(LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Chamfer45, reference: false, label_offset: None })
     }
 
     fn incline(&self, id: TopoId) -> Option<([Vec2; 2], f64)> {
@@ -3258,6 +3674,112 @@ fn cylinder_axial_bounds(cyl: &ProjectedCylinder) -> Option<(f64, f64)> {
         }
     }
     (min_t.is_finite() && max_t.is_finite()).then_some((min_t, max_t))
+}
+
+fn angular_rays(edges: &[&ProjectedStraightEdge; 2]) -> [(f64, usize); 4] {
+    use std::f64::consts::TAU;
+    let mut rays: [(f64, usize); 4] = std::array::from_fn(|index| {
+        let edge = index / 2;
+        // Compute both directions directly. Adding PI to a rounded angle can
+        // move the bisector of a symmetric pair by one representable value.
+        let [a, b] = edges[edge].endpoints;
+        let (from, to) = if index % 2 == 0 { (a, b) } else { (b, a) };
+        let angle = libm::atan2(to.y - from.y, to.x - from.x);
+        (angle.rem_euclid(TAU), edge)
+    });
+    rays.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    rays
+}
+
+fn fallback_angular_direction(rays: &[(f64, usize); 4]) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    let mut best: Option<(f64, f64)> = None;
+    for index in 0..4 {
+        let next = (index + 1) % 4;
+        let sweep = (rays[next].0 - rays[index].0).rem_euclid(TAU);
+        if sweep > 0.0 && sweep < PI && best.is_none_or(|(smallest, _)| sweep < smallest) {
+            best = Some((sweep, rays[index].0 + sweep / 2.0));
+        }
+    }
+    best.map_or(0.0, |(_, direction)| direction)
+}
+
+fn point_cloud_bounds(points: &[[f64; 2]], normal: [f64; 2]) -> Option<([f64; 2], f64, f64)> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut sum = [0.0_f64; 2];
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for point in points {
+        sum[0] += point[0];
+        sum[1] += point[1];
+        let value = point[0] * normal[0] + point[1] * normal[1];
+        min = min.min(value);
+        max = max.max(value);
+    }
+    let count = points.len() as f64;
+    Some(([sum[0] / count, sum[1] / count], min, max))
+}
+
+fn smart_side_signs(component: Option<f64>) -> [f64; 2] {
+    match component {
+        Some(value) if value > 0.0 => [1.0, -1.0],
+        Some(value) if value < 0.0 => [-1.0, 1.0],
+        _ => [1.0, -1.0],
+    }
+}
+
+fn push_smart_candidate(out: &mut Vec<[f64; 2]>, point: [f64; 2]) {
+    if point.iter().all(|value| value.is_finite()) && !out.contains(&point) {
+        out.push(point);
+    }
+}
+
+fn push_radial_levels(center: [f64; 2], direction: [f64; 2], radius: f64, first: f64, spacing: f64, max_level: usize, out: &mut Vec<[f64; 2]>) {
+    for level in 0..=max_level {
+        let distance = radius + first + spacing * level as f64;
+        push_smart_candidate(out, [center[0] + direction[0] * distance, center[1] + direction[1] * distance]);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OffsetAxis {
+    X,
+    Y,
+}
+
+fn smart_circle_outside(
+    center: [f64; 2],
+    radius: f64,
+    cursor: Option<[f64; 2]>,
+    first: f64,
+    spacing: f64,
+    max_level: usize,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let order: [(OffsetAxis, f64); 4] = match cursor.map(|c| [c[0] - center[0], c[1] - center[1]]) {
+        Some([dx, dy]) if dx != 0.0 || dy != 0.0 => {
+            if dx.abs() >= dy.abs() {
+                let sign = dx.signum();
+                [(OffsetAxis::X, sign), (OffsetAxis::X, -sign), (OffsetAxis::Y, 1.0), (OffsetAxis::Y, -1.0)]
+            } else {
+                let sign = dy.signum();
+                [(OffsetAxis::Y, sign), (OffsetAxis::Y, -sign), (OffsetAxis::X, 1.0), (OffsetAxis::X, -1.0)]
+            }
+        }
+        _ => [(OffsetAxis::X, 1.0), (OffsetAxis::X, -1.0), (OffsetAxis::Y, 1.0), (OffsetAxis::Y, -1.0)],
+    };
+    for (axis, sign) in order {
+        for level in 0..=max_level {
+            let distance = radius + first + spacing * level as f64;
+            let point = match axis {
+                OffsetAxis::X => [center[0] + sign * distance, center[1]],
+                OffsetAxis::Y => [center[0], center[1] + sign * distance],
+            };
+            push_smart_candidate(out, point);
+        }
+    }
 }
 
 /// Reports holes hidden by or intersected by `breaks`, and dimensions on `view` that lose a support.

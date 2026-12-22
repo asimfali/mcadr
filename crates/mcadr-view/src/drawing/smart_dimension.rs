@@ -211,9 +211,20 @@ fn resolve_pair(
 ) -> Vec<DimensionCandidate> {
     match (first, second) {
         (Target::Edge(a), Target::Edge(b)) => {
-            let (Some(first_segment), Some(_second_segment)) = (first_edge_segment(geometry, a), first_edge_segment(geometry, b)) else {
+            let (Some(first_segment), Some(second_segment)) = (first_edge_segment(geometry, a), first_edge_segment(geometry, b)) else {
                 return Vec::new();
             };
+            if rules.cylinder_silhouette_diameter
+                && let (Some(first_cylinder), Some(second_cylinder)) =
+                    (cylinder_side_match(geometry, rules, first_segment), cylinder_side_match(geometry, rules, second_segment))
+                && first_cylinder == second_cylinder
+            {
+                return vec![DimensionCandidate {
+                    view,
+                    mode: Mode::Diameter(rules.cylinder_diameter_style),
+                    targets: vec![Target::Diameter(first_cylinder)],
+                }];
+            }
             let pair = [format!("{a:?}"), format!("{b:?}")];
             if geometry.angular_pair(&pair) {
                 if rules.nonparallel_edges_angle {
@@ -392,7 +403,34 @@ mod tests {
     use super::*;
     use mcadr_drawing::dimension::RadiusStyle;
     use mcadr_drawing::font::FontStore;
+    use mcadr_drawing::sheet::DimensionStyle;
+    use mcadr_model::drawing::dimensions::{
+        Anchor, AngularDimension, ChamferDimension, DiameterDimension, DrawingAnnotation, DrawingDimension, RadiusDimension,
+    };
     use std::path::Path;
+
+    fn fonts() -> FontStore {
+        FontStore::load_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap()
+    }
+
+    fn layout_with_dimensions(model: &str, dimensions: &[DrawingAnnotation]) -> Vec<DrawingPage> {
+        let mut graph = mcadr_model::parse(model).unwrap();
+        let metadata = std::collections::BTreeMap::from([(
+            mcadr_model::drawing::dimensions::METADATA_KEY.to_owned(),
+            serde_json::to_value(dimensions).unwrap(),
+        )]);
+        graph.set_metadata(graph.find("drawing").unwrap(), metadata);
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = fonts();
+        mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap()
+    }
+
+    fn assert_smart_valid(page: &DrawingPage, annotation: &DrawingAnnotation, placement: [f64; 2], fonts: &FontStore) {
+        let mut placed = annotation.clone();
+        placed.set_placement(placement);
+        let overlay = page.preview_annotation(&placed, fonts).expect("preview annotation");
+        assert!(overlay.can_place(page), "placement {placement:?} blocked for {annotation:?}");
+    }
 
     fn layout(model: &str) -> Vec<DrawingPage> {
         let graph = mcadr_model::parse(model).unwrap();
@@ -772,5 +810,648 @@ mod tests {
         let len = libm::hypot(d[0], d[1]);
         let perpendicular = [-d[1] / len, d[0] / len];
         assert_eq!(mode([mid[0] + perpendicular[0], mid[1] + perpendicular[1]]), Mode::Linear(LinearDirection::Aligned));
+    }
+
+    #[test]
+    fn smart_linear_placements_use_style_offsets_sides_levels_and_match_saved_pdf() {
+        let model = quad_model();
+        let pages = layout(&model);
+        let page = &pages[0];
+        let fonts = fonts();
+        let view = DimensionView::Top;
+        let geometry = &page.dimension_views[&view];
+        let style = DimensionStyle::default();
+        let first = style.first_offset_mm;
+        let spacing = style.spacing_mm;
+        let horizontal =
+            geometry.edge_targets().filter(|(_, [a, b])| a[1] == b[1] && a[0] != b[0]).max_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1])).unwrap();
+        let vertical =
+            geometry.edge_targets().filter(|(_, [a, b])| a[0] == b[0] && a[1] != b[1]).max_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0])).unwrap();
+        let (h_id, h_seg) = horizontal;
+        let (v_id, v_seg) = vertical;
+        let h_mid = midpoint(h_seg);
+        let v_mid = midpoint(v_seg);
+        let h_min_y = h_seg[0][1].min(h_seg[1][1]);
+        let h_max_y = h_seg[0][1].max(h_seg[1][1]);
+        let v_min_x = v_seg[0][0].min(v_seg[1][0]);
+        let v_max_x = v_seg[0][0].max(v_seg[1][0]);
+        let horizontal_dimension = DrawingAnnotation::Linear(DrawingDimension {
+            view,
+            anchors: [Anchor { id: format!("{h_id:?}"), kind: AnchorKind::Start }, Anchor { id: format!("{h_id:?}"), kind: AnchorKind::End }],
+            direction: LinearDirection::Horizontal,
+            placement: h_mid,
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        });
+        let vertical_dimension = DrawingAnnotation::Linear(DrawingDimension {
+            view,
+            anchors: [Anchor { id: format!("{v_id:?}"), kind: AnchorKind::Start }, Anchor { id: format!("{v_id:?}"), kind: AnchorKind::End }],
+            direction: LinearDirection::Vertical,
+            placement: v_mid,
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        });
+
+        let above = page.smart_placement(&horizontal_dimension, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
+        assert!((above[1] - (h_max_y + first)).abs() < 1e-9, "above: {above:?}");
+        assert_smart_valid(page, &horizontal_dimension, above, &fonts);
+        let below = page.smart_placement(&horizontal_dimension, Some([h_mid[0], h_min_y - 50.0]), &fonts).unwrap();
+        assert!((below[1] - (h_min_y - first)).abs() < 1e-9, "below: {below:?}");
+        assert_smart_valid(page, &horizontal_dimension, below, &fonts);
+        let free = page.smart_placement(&horizontal_dimension, None, &fonts).unwrap();
+        assert_eq!(free, above, "the canonical free side is above");
+
+        let right = page.smart_placement(&vertical_dimension, Some([v_max_x + 50.0, v_mid[1]]), &fonts).unwrap();
+        assert!((right[0] - (v_max_x + first)).abs() < 1e-9, "right: {right:?}");
+        assert_smart_valid(page, &vertical_dimension, right, &fonts);
+        let left = page.smart_placement(&vertical_dimension, Some([v_min_x - 50.0, v_mid[1]]), &fonts).unwrap();
+        assert!((left[0] - (v_min_x - first)).abs() < 1e-9, "left: {left:?}");
+        assert_smart_valid(page, &vertical_dimension, left, &fonts);
+        let free_vertical = page.smart_placement(&vertical_dimension, None, &fonts).unwrap();
+        assert_eq!(free_vertical, right, "the canonical free side is right");
+
+        let mut verticals: Vec<_> = geometry.edge_targets().filter(|(_, [a, b])| a[0] == b[0] && a[1] != b[1]).collect();
+        verticals.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+        let pair = DrawingAnnotation::Linear(DrawingDimension {
+            view,
+            anchors: [
+                Anchor { id: format!("{:?}", verticals[0].0), kind: AnchorKind::Edge },
+                Anchor { id: format!("{:?}", verticals[1].0), kind: AnchorKind::Edge },
+            ],
+            direction: LinearDirection::Horizontal,
+            placement: h_mid,
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        });
+        let pair_placement = page.smart_placement(&pair, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
+        assert!((pair_placement[1] - (h_max_y + first)).abs() < 1e-9, "parallel pair: {pair_placement:?}");
+        assert_smart_valid(page, &pair, pair_placement, &fonts);
+
+        let mut vertices: Vec<_> = geometry
+            .targets(LinearDirection::Horizontal)
+            .filter(|(_, kind, _)| *kind == AnchorKind::Vertex)
+            .map(|(id, _, [point, _])| (id, point))
+            .collect();
+        vertices.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then_with(|| a.1[1].total_cmp(&b.1[1])));
+        let first_vertex = vertices.first().unwrap();
+        let last_vertex = vertices.last().unwrap();
+        let points_dimension = DrawingAnnotation::Linear(DrawingDimension {
+            view,
+            anchors: [
+                Anchor { id: format!("{:?}", first_vertex.0), kind: AnchorKind::Vertex },
+                Anchor { id: format!("{:?}", last_vertex.0), kind: AnchorKind::Vertex },
+            ],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, 0.0],
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        });
+        let max_vertex_y = first_vertex.1[1].max(last_vertex.1[1]);
+        let points_placement = page.smart_placement(&points_dimension, Some([h_mid[0], max_vertex_y + 50.0]), &fonts).unwrap();
+        assert!((points_placement[1] - (max_vertex_y + first)).abs() < 1e-9, "two points: {points_placement:?}");
+        assert_smart_valid(page, &points_dimension, points_placement, &fonts);
+
+        let mut template = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
+        template.dimensions.first_offset_mm = 12.0;
+        template.dimensions.spacing_mm = 5.0;
+        let mut custom_graph = mcadr_model::parse(&model).unwrap();
+        custom_graph.set_metadata(
+            custom_graph.find("drawing").unwrap(),
+            std::collections::BTreeMap::from([(mcadr_model::drawing::STANDARD_KEY.to_owned(), serde_json::to_value(&template).unwrap())]),
+        );
+        let custom_evaluation = mcadr_graph::Evaluator::default().evaluate(&custom_graph);
+        let custom_pages = mcadr_model::drawing::layout_graph_sheets(&custom_graph, &custom_evaluation, None, &Default::default(), &fonts).unwrap();
+        let custom = custom_pages[0].smart_placement(&horizontal_dimension, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
+        assert!((custom[1] - (h_max_y + 12.0)).abs() < 1e-9, "style first offset: {custom:?}");
+        let mut custom_first = horizontal_dimension.clone();
+        custom_first.set_placement(custom);
+        let custom_occupied = {
+            let mut custom_graph = mcadr_model::parse(&model).unwrap();
+            custom_graph.set_metadata(
+                custom_graph.find("drawing").unwrap(),
+                std::collections::BTreeMap::from([
+                    (mcadr_model::drawing::STANDARD_KEY.to_owned(), serde_json::to_value(&template).unwrap()),
+                    (mcadr_model::drawing::dimensions::METADATA_KEY.to_owned(), serde_json::to_value([&custom_first]).unwrap()),
+                ]),
+            );
+            let evaluation = mcadr_graph::Evaluator::default().evaluate(&custom_graph);
+            let pages = mcadr_model::drawing::layout_graph_sheets(&custom_graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+            pages[0].smart_placement(&horizontal_dimension, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap()
+        };
+        assert!((custom_occupied[1] - (h_max_y + 12.0 + 5.0)).abs() < 1e-9, "style spacing: {custom_occupied:?}");
+
+        let mut first_placed = horizontal_dimension.clone();
+        first_placed.set_placement(above);
+        let saved = layout_with_dimensions(&model, &[first_placed.clone()]);
+        let occupied = saved[0].smart_placement(&horizontal_dimension, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
+        assert!((occupied[1] - (h_max_y + first + spacing)).abs() < 1e-9, "next level: {occupied:?}");
+        assert_smart_valid(&saved[0], &horizontal_dimension, occupied, &fonts);
+
+        let preview = page.preview_annotation(&first_placed, &fonts).unwrap();
+        assert!(preview.can_place(page));
+        let label = page.preview_texts(&preview).find(|(_, active)| *active).map(|(text, _)| text.clone()).unwrap();
+        assert!(saved[0].sheet.texts.iter().any(|text| text.text == label.text));
+        let strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+        let export = |strokes| mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &saved[0].sheet, strokes }], &fonts).unwrap();
+        assert_eq!(export(&strokes), export(&saved[0].strokes));
+    }
+
+    #[test]
+    fn smart_placement_avoids_existing_dimension_text_and_strokes() {
+        let fonts = fonts();
+        let model = polygon_model(&[[0.0, 0.0], [40.0, 0.0], [60.0, 10.0], [0.0, 10.0]]);
+        let pages = layout(&model);
+        let page = &pages[0];
+        let view = DimensionView::Top;
+        let geometry = &page.dimension_views[&view];
+        let style = DimensionStyle::default();
+        let first = style.first_offset_mm;
+        let spacing = style.spacing_mm;
+        let mut horizontals: Vec<_> = geometry.edge_targets().filter(|(_, [a, b])| a[1] == b[1] && a[0] != b[0]).collect();
+        horizontals.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+        let bottom = horizontals[0];
+        let top = *horizontals.last().unwrap();
+        let top_y = top.1[0][1].max(top.1[1][1]);
+        let linear = |edge: (TopoId, [[f64; 2]; 2]), placement: [f64; 2]| {
+            DrawingAnnotation::Linear(DrawingDimension {
+                view,
+                anchors: [
+                    Anchor { id: format!("{:?}", edge.0), kind: AnchorKind::Start },
+                    Anchor { id: format!("{:?}", edge.0), kind: AnchorKind::End },
+                ],
+                direction: LinearDirection::Horizontal,
+                placement,
+                square: false,
+                from_zero: false,
+                reference: false,
+                label_offset: None,
+            })
+        };
+        let bottom_mid = midpoint(bottom.1);
+        let existing_line_y = top_y + 7.0;
+        let existing = linear(bottom, [bottom_mid[0], existing_line_y]);
+        let saved = layout_with_dimensions(&model, &[existing]);
+        assert!(saved[0].sheet.texts.iter().any(|text| text.text == "40"));
+        let annotation = linear(top, midpoint(top.1));
+        let mut probe = annotation.clone();
+        probe.set_placement([midpoint(top.1)[0], top_y + first]);
+        let probe_overlay = saved[0].preview_annotation(&probe, &fonts).unwrap();
+        assert!(probe_overlay.can_place(&saved[0]), "the first level itself must not block existing dimensions");
+        let placement = saved[0].smart_placement(&annotation, Some([midpoint(top.1)[0], top_y + 50.0]), &fonts).unwrap();
+        assert!(
+            (placement[1] - (top_y + first + spacing)).abs() < 1e-9,
+            "existing dimension text at {existing_line_y} must move the candidate to the next level: {placement:?}"
+        );
+        assert_smart_valid(&saved[0], &annotation, placement, &fonts);
+
+        let skewed = parallelogram_model();
+        let pages = layout(&skewed);
+        let page = &pages[0];
+        let geometry = &page.dimension_views[&DimensionView::Top];
+        let mut horizontals: Vec<_> = geometry.edge_targets().filter(|(_, [a, b])| a[1] == b[1] && a[0] != b[0]).collect();
+        horizontals.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+        let bottom = horizontals[0];
+        let top = *horizontals.last().unwrap();
+        let bottom_y = bottom.1[0][1].min(bottom.1[1][1]);
+        let existing = DrawingAnnotation::Linear(DrawingDimension {
+            view: DimensionView::Top,
+            anchors: [Anchor { id: format!("{:?}", top.0), kind: AnchorKind::Start }, Anchor { id: format!("{:?}", top.0), kind: AnchorKind::End }],
+            direction: LinearDirection::Horizontal,
+            placement: [midpoint(top.1)[0], bottom_y - first - spacing],
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        });
+        let saved = layout_with_dimensions(&skewed, &[existing]);
+        let annotation = DrawingAnnotation::Linear(DrawingDimension {
+            view: DimensionView::Top,
+            anchors: [
+                Anchor { id: format!("{:?}", bottom.0), kind: AnchorKind::Start },
+                Anchor { id: format!("{:?}", bottom.0), kind: AnchorKind::End },
+            ],
+            direction: LinearDirection::Horizontal,
+            placement: midpoint(bottom.1),
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        });
+        let placement = saved[0].smart_placement(&annotation, Some([bottom.1[0][0], bottom_y - 50.0]), &fonts).unwrap();
+        assert!((placement[1] - (bottom_y - first - 2.0 * spacing)).abs() < 1e-9, "an existing extension line blocks the first level: {placement:?}");
+        assert_smart_valid(&saved[0], &annotation, placement, &fonts);
+    }
+
+    #[test]
+    fn smart_angular_placements_follow_cursor_sector_radius_and_next_level() {
+        let model = quad_model();
+        let pages = layout(&model);
+        let page = &pages[0];
+        let fonts = fonts();
+        let view = DimensionView::Top;
+        let geometry = &page.dimension_views[&view];
+        let style = DimensionStyle::default();
+        let first = style.first_offset_mm;
+        let spacing = style.spacing_mm;
+        let horizontal =
+            geometry.edge_targets().filter(|(_, [a, b])| a[1] == b[1] && a[0] != b[0]).min_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1])).unwrap();
+        let vertical =
+            geometry.edge_targets().filter(|(_, [a, b])| a[0] == b[0] && a[1] != b[1]).min_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0])).unwrap();
+        let origin = [vertical.1[0][0], horizontal.1[0][1]];
+        let extent = [horizontal.1, vertical.1]
+            .into_iter()
+            .flatten()
+            .map(|point| libm::hypot(point[0] - origin[0], point[1] - origin[1]))
+            .fold(0.0_f64, f64::max);
+        let annotation = DrawingAnnotation::Angular(AngularDimension {
+            view,
+            edges: [format!("{:?}", horizontal.0), format!("{:?}", vertical.0)],
+            placement: origin,
+            from_zero: false,
+            reference: false,
+        });
+        let fourth_quadrant = [origin[0] + 100.0, origin[1] - 100.0];
+        let placement = page.smart_placement(&annotation, Some(fourth_quadrant), &fonts).unwrap();
+        let distance = libm::hypot(placement[0] - origin[0], placement[1] - origin[1]);
+        assert!((distance - (extent + first)).abs() < 1e-9, "angular radius: {placement:?}");
+        assert!(placement[0] > origin[0] && placement[1] < origin[1], "cursor sector: {placement:?}");
+        assert_smart_valid(page, &annotation, placement, &fonts);
+
+        let mut first_placed = annotation.clone();
+        first_placed.set_placement(placement);
+        let saved = layout_with_dimensions(&model, &[first_placed]);
+        let occupied = saved[0].smart_placement(&annotation, Some(fourth_quadrant), &fonts).unwrap();
+        let occupied_distance = libm::hypot(occupied[0] - origin[0], occupied[1] - origin[1]);
+        assert!((occupied_distance - (extent + first + spacing)).abs() < 1e-9, "occupied angular: {occupied:?}");
+        assert_smart_valid(&saved[0], &annotation, occupied, &fonts);
+
+        let free = page.smart_placement(&annotation, None, &fonts).unwrap();
+        assert_eq!(free, page.smart_placement(&annotation, None, &fonts).unwrap(), "deterministic fallback");
+        assert_smart_valid(page, &annotation, free, &fonts);
+    }
+
+    #[test]
+    fn smart_radius_diameter_cylinder_and_chamfer_placements_are_valid_and_deterministic() {
+        let fonts = fonts();
+        let radius_pages = layout(&with_sheet(include_str!("../../../../tests/models/edge-finish.json"), "fillet"));
+        let (page, view, id) = radius_pages
+            .iter()
+            .find_map(|page| {
+                page.dimension_views
+                    .iter()
+                    .find_map(|(&view, geometry)| geometry.curve_targets().find(|(_, shape)| !is_full_arc(*shape)).map(|(id, _)| (page, view, id)))
+            })
+            .expect("fillet arc");
+        let radius = DrawingAnnotation::Radius(RadiusDimension {
+            view,
+            arc: format!("{id:?}"),
+            fraction: 0.5,
+            placement: [0.0, 0.0],
+            line_style: RadiusStyle::Short,
+            shared_arcs: Vec::new(),
+            sphere: mcadr_drawing::dimension::SpherePrefix::None,
+        });
+        let radius_placement = page.smart_placement(&radius, None, &fonts).unwrap();
+        assert_eq!(radius_placement, page.smart_placement(&radius, None, &fonts).unwrap());
+        assert_smart_valid(page, &radius, radius_placement, &fonts);
+
+        let flange = layout(include_str!("../../../../tests/models/drawing-flange.json"));
+        let (page, view, id, center, radius_mm) = flange
+            .iter()
+            .find_map(|page| {
+                page.dimension_views.iter().find_map(|(&view, geometry)| {
+                    geometry.diameter_targets(DiameterStyle::Outside).into_iter().find_map(|(id, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == TAU => Some((page, view, id, center, radius_mm)),
+                        _ => None,
+                    })
+                })
+            })
+            .expect("flange circle");
+        let first = DimensionStyle::default().first_offset_mm;
+        let inside = DrawingAnnotation::Diameter(DiameterDimension {
+            view,
+            diameter_target: format!("{id:?}"),
+            fraction: 0.25,
+            placement: [0.0, 0.0],
+            diameter_style: DiameterStyle::Inside,
+            sphere: mcadr_drawing::dimension::SpherePrefix::None,
+            hole_group: None,
+            label_offset: None,
+        });
+        let inside_placement = page.smart_placement(&inside, None, &fonts).unwrap();
+        assert_eq!(inside_placement, page.smart_placement(&inside, None, &fonts).unwrap());
+        assert_smart_valid(page, &inside, inside_placement, &fonts);
+        let outside = DrawingAnnotation::Diameter(DiameterDimension {
+            view,
+            diameter_target: format!("{id:?}"),
+            fraction: 0.25,
+            placement: [0.0, 0.0],
+            diameter_style: DiameterStyle::Outside,
+            sphere: mcadr_drawing::dimension::SpherePrefix::None,
+            hole_group: None,
+            label_offset: None,
+        });
+        let right_cursor = [center[0] + 100.0, center[1]];
+        let outside_placement = page.smart_placement(&outside, Some(right_cursor), &fonts).unwrap();
+        assert!((outside_placement[0] - (center[0] + radius_mm + first)).abs() < 1e-9, "{outside_placement:?}");
+        assert!((outside_placement[1] - center[1]).abs() < 1e-9);
+        assert_eq!(outside_placement, page.smart_placement(&outside, Some(right_cursor), &fonts).unwrap());
+        assert_smart_valid(page, &outside, outside_placement, &fonts);
+
+        let bushing = layout(&with_sheet(include_str!("../../../../tests/models/revolve.json"), "bushing"));
+        let (page, view, id) = bushing
+            .iter()
+            .find_map(|page| {
+                page.dimension_views.iter().find_map(|(&view, geometry)| {
+                    geometry
+                        .diameter_targets(DiameterStyle::Outside)
+                        .into_iter()
+                        .find_map(|(id, shape)| matches!(shape, Geometry::Line { .. }).then_some((page, view, id)))
+                })
+            })
+            .expect("cylinder side");
+        for style in [DiameterStyle::Outside, DiameterStyle::Broken, DiameterStyle::Stepped] {
+            let annotation = DrawingAnnotation::Diameter(DiameterDimension {
+                view,
+                diameter_target: format!("{id:?}"),
+                fraction: 0.5,
+                placement: [0.0, 0.0],
+                diameter_style: style,
+                sphere: mcadr_drawing::dimension::SpherePrefix::None,
+                hole_group: None,
+                label_offset: None,
+            });
+            let placement = page.smart_placement(&annotation, None, &fonts).unwrap_or_else(|| panic!("cylinder {style:?}"));
+            assert_eq!(placement, page.smart_placement(&annotation, None, &fonts).unwrap());
+            assert_smart_valid(page, &annotation, placement, &fonts);
+        }
+
+        let mut value: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/edge-finish.json")).unwrap();
+        value["features"].as_array_mut().unwrap().iter_mut().find(|feature| feature["name"] == "chamfer").unwrap()["size"] = serde_json::json!(0.6);
+        let chamfer_pages = layout(&with_sheet(&value.to_string(), "chamfer"));
+        let (page, view, id, segment) = chamfer_pages
+            .iter()
+            .find_map(|page| {
+                page.dimension_views
+                    .iter()
+                    .find_map(|(&view, geometry)| geometry.chamfer_targets(false).next().map(|(id, segment)| (page, view, id, segment)))
+            })
+            .expect("chamfer view");
+        let geometry = &page.dimension_views[&view];
+        let first = DimensionStyle::default().first_offset_mm;
+        let center = midpoint(segment);
+        let max_x = segment[0][0].max(segment[1][0]);
+        let max_y = segment[0][1].max(segment[1][1]);
+        let chamfer = DrawingAnnotation::Chamfer(ChamferDimension { view, chamfer_edge: format!("{id:?}"), omitted: false, placement: [0.0, 0.0] });
+        let horizontal_line = page.smart_placement(&chamfer, Some([center[0] + 30.0, center[1]]), &fonts).unwrap();
+        assert!((horizontal_line[0] - (max_x + first)).abs() < 1e-9, "{horizontal_line:?}");
+        assert_smart_valid(page, &chamfer, horizontal_line, &fonts);
+        assert_eq!(horizontal_line, page.smart_placement(&chamfer, Some([center[0] + 30.0, center[1]]), &fonts).unwrap());
+        let vertical_line = page.smart_placement(&chamfer, Some([center[0], center[1] + 30.0]), &fonts).unwrap();
+        assert!((vertical_line[1] - (max_y + first)).abs() < 1e-9, "{vertical_line:?}");
+        assert_smart_valid(page, &chamfer, vertical_line, &fonts);
+        let free_chamfer = page.smart_placement(&chamfer, None, &fonts).unwrap();
+        assert!((free_chamfer[1] - (max_y + first)).abs() < 1e-9, "free chamfer: {free_chamfer:?}");
+        assert!((free_chamfer[0] - center[0]).abs() < 1e-9);
+        let omitted = DrawingAnnotation::Chamfer(ChamferDimension { view, chamfer_edge: format!("{id:?}"), omitted: true, placement: [0.0, 0.0] });
+        assert!(geometry.chamfer_targets(true).any(|(chamfer, _)| chamfer == id), "chamfer leg fits the omitted threshold");
+        let omitted_placement = page.smart_placement(&omitted, None, &fonts).unwrap();
+        assert_eq!(omitted_placement, page.smart_placement(&omitted, None, &fonts).unwrap());
+        assert_smart_valid(page, &omitted, omitted_placement, &fonts);
+    }
+
+    #[test]
+    fn smart_section_hole_walls_resolve_to_diameter_and_pair_without_mesh_outlines() {
+        use mcadr_model::drawing::{DrawingDocument, DrawingPreview};
+        use std::collections::BTreeMap;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange-section.drawing.json");
+        let doc = DrawingDocument::open(&path).unwrap();
+        let page = DrawingPreview::default().render(&doc).unwrap().pages.remove(0);
+        let view = DimensionView::Instance(2);
+        let geometry = &page.dimension_views[&view];
+        let rules = SmartDimensionRules::default();
+        let discovered = discover_targets(&page, &rules);
+
+        let mut walls: BTreeMap<TopoId, Vec<_>> = BTreeMap::new();
+        for (id, segment) in geometry.edge_targets() {
+            if segment[0][0] == segment[1][0]
+                && let Some(cylinder) = cylinder_side_match(geometry, &rules, segment)
+            {
+                walls.entry(cylinder).or_default().push((id, segment));
+            }
+        }
+        let center_x = {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (_, [a, b]) in geometry.edge_targets() {
+                lo = lo.min(a[0]).min(b[0]);
+                hi = hi.max(a[0]).max(b[0]);
+            }
+            (lo + hi) * 0.5
+        };
+        let mut noncentral: Vec<_> = walls
+            .into_iter()
+            .filter(|(_, group)| group.len() == 2 && (((group[0].1[0][0] + group[1].1[0][0]) * 0.5) - center_x).abs() > 1.0)
+            .collect();
+        assert_eq!(noncentral.len(), 2, "two non-central flange section holes");
+        noncentral.sort_by(|a, b| a.1[0].1[0][0].total_cmp(&b.1[0].1[0][0]));
+
+        for (cylinder, group) in noncentral {
+            assert_ne!(group[0].0, group[1].0, "the two hole walls are distinct targets");
+            for &(id, segment) in &group {
+                let pick = discovered
+                    .iter()
+                    .find(|pick| pick.view == view && pick.target == Target::Edge(id))
+                    .expect("hole wall is discovered as an edge target");
+                assert!(pick.roles.straight && pick.roles.cylinder == Some(cylinder));
+                let wall_x = segment[0][0];
+                let (y0, y1) = (segment[0][1].min(segment[1][1]), segment[0][1].max(segment[1][1]));
+                let near = discovered
+                    .iter()
+                    .filter(|pick| {
+                        pick.view == view
+                            && matches!(pick.target, Target::Edge(_))
+                            && pick.shapes.iter().any(|shape| match *shape {
+                                Geometry::Line { from, to } => {
+                                    from[0] == to[0] && (from[0] - wall_x).abs() < 0.25 && from[1].min(to[1]) < y1 && from[1].max(to[1]) > y0
+                                }
+                                _ => false,
+                            })
+                    })
+                    .count();
+                assert_eq!(near, 1, "no tessellation outline may overlap the wall target");
+                let cursor = midpoint(segment);
+                let single = resolve_candidates(&page, &[(view, Target::Edge(id))], cursor, &rules);
+                assert_eq!(single.len(), 1);
+                assert_eq!(single[0].mode, Mode::Diameter(DiameterStyle::Outside));
+                assert_eq!(single[0].targets, vec![Target::Diameter(cylinder)]);
+            }
+            let cursor = midpoint(group[0].1);
+            let pair = resolve_candidates(&page, &[(view, Target::Edge(group[0].0)), (view, Target::Edge(group[1].0))], cursor, &rules);
+            assert_eq!(pair.len(), 1);
+            assert_eq!(pair[0].mode, Mode::Diameter(DiameterStyle::Outside));
+            assert_eq!(pair[0].targets, vec![Target::Diameter(cylinder)]);
+            let dimension = DiameterDimension {
+                view,
+                diameter_target: format!("{cylinder:?}"),
+                fraction: 0.5,
+                placement: cursor,
+                diameter_style: DiameterStyle::Outside,
+                sphere: mcadr_drawing::dimension::SpherePrefix::None,
+                hole_group: None,
+                label_offset: None,
+            };
+            let annotation = DrawingAnnotation::Diameter(dimension);
+            let overlay = page.preview_annotation(&annotation, &fonts()).expect("hole diameter preview");
+            assert!(
+                page.preview_texts(&overlay).any(|(text, active)| active && text.text == "⌀10"),
+                "hole diameter preview text: {:?}",
+                page.preview_texts(&overlay).map(|(text, _)| text.text.clone()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn smart_section_outer_walls_resolve_to_the_outer_diameter() {
+        use mcadr_model::drawing::{DrawingDocument, DrawingPreview};
+        use std::collections::BTreeMap;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange-section.drawing.json");
+        let doc = DrawingDocument::open(&path).unwrap();
+        let page = DrawingPreview::default().render(&doc).unwrap().pages.remove(0);
+        let view = DimensionView::Instance(2);
+        let geometry = &page.dimension_views[&view];
+        let rules = SmartDimensionRules::default();
+        type WallGroup = Vec<(TopoId, [[f64; 2]; 2])>;
+        let mut walls: BTreeMap<TopoId, WallGroup> = BTreeMap::new();
+        for (id, segment) in geometry.edge_targets() {
+            if segment[0][0] == segment[1][0]
+                && let Some(cylinder) = cylinder_side_match(geometry, &rules, segment)
+            {
+                walls.entry(cylinder).or_default().push((id, segment));
+            }
+        }
+        let (outer, group) = walls
+            .into_iter()
+            .filter(|(_, group)| group.len() == 2 && group[0].1[0][0] != group[1].1[0][0])
+            .max_by(|a, b| {
+                let span = |group: &[(TopoId, [[f64; 2]; 2])]| (group[0].1[0][0] - group[1].1[0][0]).abs();
+                span(&a.1).total_cmp(&span(&b.1))
+            })
+            .expect("outer cylinder walls");
+        let mut group = group;
+        group.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+        let cursor = midpoint(group[0].1);
+        let pair = resolve_candidates(&page, &[(view, Target::Edge(group[0].0)), (view, Target::Edge(group[1].0))], cursor, &rules);
+        assert_eq!(pair.len(), 1);
+        assert_eq!(pair[0].mode, Mode::Diameter(DiameterStyle::Outside));
+        assert_eq!(pair[0].targets, vec![Target::Diameter(outer)]);
+        let dimension = DiameterDimension {
+            view,
+            diameter_target: format!("{outer:?}"),
+            fraction: 0.5,
+            placement: cursor,
+            diameter_style: DiameterStyle::Outside,
+            sphere: mcadr_drawing::dimension::SpherePrefix::None,
+            hole_group: None,
+            label_offset: None,
+        };
+        let annotation = DrawingAnnotation::Diameter(dimension);
+        let placement = page.smart_placement(&annotation, Some(cursor), &fonts()).expect("outer diameter placement");
+        let mut placed = annotation;
+        placed.set_placement(placement);
+        let overlay = page.preview_annotation(&placed, &fonts()).expect("outer diameter preview");
+        assert!(overlay.can_place(&page), "outer diameter preview blocked: {:?}", overlay.blocked);
+        assert!(
+            page.preview_texts(&overlay).any(|(text, active)| active && text.text == "⌀70"),
+            "outer diameter preview text: {:?}",
+            page.preview_texts(&overlay).map(|(text, _)| text.text.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn smart_diameter_on_flange_uses_a_radial_shelf_without_a_lateral_leader() {
+        let fonts = fonts();
+        let flange = layout(include_str!("../../../../tests/models/drawing-flange.json"));
+        let (page, view, id, center, radius_mm) = flange
+            .iter()
+            .find_map(|page| {
+                page.dimension_views.iter().find_map(|(&view, geometry)| {
+                    geometry.diameter_targets(DiameterStyle::Inside).into_iter().find_map(|(id, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == TAU && radius_mm > 30.0 => {
+                            Some((page, view, id, center, radius_mm))
+                        }
+                        _ => None,
+                    })
+                })
+            })
+            .expect("outer flange circle");
+        let inside = DrawingAnnotation::Diameter(DiameterDimension {
+            view,
+            diameter_target: format!("{id:?}"),
+            fraction: 0.25,
+            placement: [0.0, 0.0],
+            diameter_style: DiameterStyle::Inside,
+            sphere: mcadr_drawing::dimension::SpherePrefix::None,
+            hole_group: None,
+            label_offset: None,
+        });
+        let placement = page.smart_placement(&inside, None, &fonts).expect("smart placement for the outer flange circle");
+        let mut placed = inside.clone();
+        placed.set_placement(placement);
+        let overlay = page.preview_annotation(&placed, &fonts).expect("flange diameter preview");
+        assert!(overlay.can_place(page), "smart placement must be valid");
+        let active = page.preview_texts(&overlay).find(|(_, active)| *active).map(|(text, _)| text.clone()).expect("active diameter text");
+        assert_eq!(active.text, "⌀70");
+        assert_eq!(active.style.angle_deg, 0.0, "the number must sit on a horizontal shelf when the central hole blocks the inside placement");
+
+        let direction = [0.0, 1.0];
+        let mut lines = Vec::new();
+        for (stroke, _, preview) in page.preview_strokes(&overlay) {
+            if !preview || stroke.element != mcadr_drawing::sheet::DrawingElement::DimensionLine {
+                continue;
+            }
+            if let Geometry::Line { from, to } = stroke.geometry {
+                lines.push((from, to));
+            }
+        }
+        let horizontal = |(from, to): ([f64; 2], [f64; 2])| (to[1] - from[1]).abs() < 1e-9 && (to[0] - from[0]).abs() > 1e-9;
+        let collinear = |(from, to): ([f64; 2], [f64; 2])| {
+            let delta = [to[0] - from[0], to[1] - from[1]];
+            (direction[0] * delta[1] - direction[1] * delta[0]).abs() < 1e-9
+        };
+        for line in &lines {
+            assert!(horizontal(*line) || collinear(*line), "forbidden oblique shelf leader: {line:?}");
+        }
+        let shelf = lines.iter().copied().find(|line| horizontal(*line)).expect("horizontal shelf");
+        let (knee, leader_end) = lines
+            .iter()
+            .filter(|line| !horizontal(**line))
+            .find_map(|&(from, to)| {
+                let touches = |p: [f64; 2]| [shelf.0, shelf.1].iter().any(|end| (end[0] - p[0]).abs() < 1e-9 && (end[1] - p[1]).abs() < 1e-9);
+                if touches(from) {
+                    Some((from, to))
+                } else if touches(to) {
+                    Some((to, from))
+                } else {
+                    None
+                }
+            })
+            .expect("shelf attached to its radial leader");
+        let distance = libm::hypot(leader_end[0] - center[0], leader_end[1] - center[1]);
+        assert!((distance - radius_mm).abs() < 1e-6, "leader must start on the arrow at the circle: {leader_end:?}, r={radius_mm}");
+        let knee_projection = knee[0] * direction[0] + knee[1] * direction[1];
+        for &(from, to) in &lines {
+            for point in [from, to] {
+                let projection = point[0] * direction[0] + point[1] * direction[1];
+                assert!(projection <= knee_projection + 1e-6, "diameter line must not continue past the shelf knee: {point:?} > {knee:?}");
+            }
+        }
     }
 }

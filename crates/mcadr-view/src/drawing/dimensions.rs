@@ -177,6 +177,7 @@ enum Step {
 pub(super) struct Placement {
     pub dimension: DrawingAnnotation,
     pub confirmed: bool,
+    pub standard_placement: bool,
 }
 
 #[derive(Default)]
@@ -765,6 +766,7 @@ impl DimensionTool {
             diameter_style,
             sphere: self.sphere,
             hole_group,
+            label_offset: None,
         })
     }
 
@@ -860,6 +862,7 @@ impl DimensionTool {
             square: self.square && !from_zero,
             from_zero,
             reference: self.reference,
+            label_offset: None,
         }))
     }
 
@@ -877,6 +880,7 @@ impl DimensionTool {
                     square: self.square && !from_zero,
                     from_zero,
                     reference: self.reference,
+                    label_offset: None,
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
@@ -923,12 +927,14 @@ impl DimensionTool {
     ) -> Option<Placement> {
         let executor = Self::for_candidate(candidate, rules);
         let dimension = executor.preview_dimension(page, candidate, self.smart.anchor_cursor, placement)?;
-        Some(Placement { dimension, confirmed })
+        Some(Placement { dimension, confirmed, standard_placement: false })
     }
 
-    fn smart_confirm(&mut self, page: &DrawingPage, placement: [f64; 2], rules: &SmartDimensionRules) -> Option<Placement> {
+    fn smart_confirm(&mut self, page: &DrawingPage, placement: [f64; 2], rules: &SmartDimensionRules, standard: bool) -> Option<Placement> {
         let candidate = self.smart.candidates.get(self.smart.selected)?.clone();
-        self.smart_preview(page, &candidate, rules, placement, true)
+        let mut placed = self.smart_preview(page, &candidate, rules, placement, true)?;
+        placed.standard_placement = standard;
+        Some(placed)
     }
 
     fn smart_on_page(
@@ -962,7 +968,7 @@ impl DimensionTool {
                 self.smart.confirm_pending = false;
                 let placement = self.smart.last_cursor.or_else(|| fallback_cursor(page, &self.smart.picks))?;
                 self.update_smart_candidates(page, &rules, placement);
-                return self.smart_confirm(page, placement, &rules);
+                return self.smart_confirm(page, placement, &rules, true);
             }
             return None;
         };
@@ -1005,13 +1011,13 @@ impl DimensionTool {
                 // A different geometry that makes no valid pair does not replace the current candidate.
             } else {
                 self.smart.confirm_pending = false;
-                return self.smart_confirm(page, placement, &rules);
+                return self.smart_confirm(page, placement, &rules, false);
             }
         }
         if self.smart.confirm_pending {
             self.smart.confirm_pending = false;
             if !self.smart.picks.is_empty() {
-                return self.smart_confirm(page, placement, &rules);
+                return self.smart_confirm(page, placement, &rules, true);
             }
         }
         if let Some((_, pair)) = &pair_switch
@@ -1310,14 +1316,14 @@ impl DimensionTool {
                         };
                         if !self.invalid_pair {
                             self.step = Step::Place { sheet: page.name.clone(), view: picked_view, first, second };
-                            return Some(Placement { dimension, confirmed: false });
+                            return Some(Placement { dimension, confirmed: false, standard_placement: false });
                         }
                         return None;
                     }
                     if let (Mode::Linear(_), Some(edge)) = (self.mode, Self::edge_of_first(first)) {
                         let dimension = self.edge_span(view, edge, placement)?;
                         if matches!(&dimension, DrawingAnnotation::Linear(d) if page.dimension_views.get(&view)?.resolve(d).is_some()) {
-                            return Some(Placement { dimension, confirmed: true });
+                            return Some(Placement { dimension, confirmed: true, standard_placement: false });
                         }
                     }
                     return None;
@@ -1327,14 +1333,14 @@ impl DimensionTool {
                 {
                     let dimension = self.dimension(picked_view, first, Some(second), placement)?;
                     if matches!(&dimension, DrawingAnnotation::Linear(d) if page.dimension_views.get(&picked_view)?.resolve(d).is_some()) {
-                        return Some(Placement { dimension, confirmed: false });
+                        return Some(Placement { dimension, confirmed: false, standard_placement: false });
                     }
                     return None;
                 }
                 if let (Mode::Linear(_), Some(edge)) = (self.mode, Self::edge_of_first(first)) {
                     let dimension = self.edge_span(view, edge, placement)?;
                     if matches!(&dimension, DrawingAnnotation::Linear(d) if page.dimension_views.get(&view)?.resolve(d).is_some()) {
-                        return Some(Placement { dimension, confirmed: false });
+                        return Some(Placement { dimension, confirmed: false, standard_placement: false });
                     }
                 }
                 return None;
@@ -1342,7 +1348,7 @@ impl DimensionTool {
             Step::PlaceRadius { view, arc, fraction, .. } => {
                 let Mode::Radius(line_style) = self.mode else { return None };
                 let dimension = self.radius_annotation(*view, *arc, *fraction, placement, line_style);
-                return Some(Placement { dimension, confirmed: clicked });
+                return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
             Step::PlaceSharedRadius { view, first, second, .. } => {
                 let dimension = DrawingAnnotation::Radius(RadiusDimension {
@@ -1354,12 +1360,12 @@ impl DimensionTool {
                     shared_arcs: vec![RadiusAnchor { arc: format!("{:?}", second.0), fraction: second.1 }],
                     sphere: SpherePrefix::None,
                 });
-                return Some(Placement { dimension, confirmed: clicked });
+                return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
             Step::PlaceDiameter { view, target: id, fraction, hole_group, .. } => {
                 let Mode::Diameter(diameter_style) = self.mode else { return None };
                 let dimension = self.diameter_annotation(*view, *id, *fraction, placement, diameter_style, hole_group.clone());
-                return Some(Placement { dimension, confirmed: clicked });
+                return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
             Step::PlaceSlope { view, edge, opposite, fraction, .. } => {
                 let Mode::Slope(format) = self.mode else { return None };
@@ -1372,7 +1378,7 @@ impl DimensionTool {
                     placement,
                     format,
                 });
-                return Some(Placement { dimension, confirmed: clicked });
+                return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
             Step::PlaceRect { view, edges, fraction, .. } => {
                 let dimension = DrawingAnnotation::RectSection(RectSectionDimension {
@@ -1381,11 +1387,11 @@ impl DimensionTool {
                     fraction: *fraction,
                     placement,
                 });
-                return Some(Placement { dimension, confirmed: clicked });
+                return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
             Step::Place { view, first, second, .. } => {
                 let dimension = self.dimension(*view, *first, *second, placement)?;
-                return Some(Placement { dimension, confirmed: clicked });
+                return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
             _ => {}
         }
@@ -1568,7 +1574,7 @@ mod tests {
                 tool.on_page(page, ui.painter(), screen, Some((screen(second), second)), true),
                 Some(Placement { confirmed: false, .. })
             ));
-            let Some(Placement { dimension: DrawingAnnotation::Linear(dimension), confirmed: true }) =
+            let Some(Placement { dimension: DrawingAnnotation::Linear(dimension), confirmed: true, .. }) =
                 tool.on_page(page, ui.painter(), screen, Some((screen(placement), placement)), true)
             else {
                 panic!("expected a confirmed dimension");
@@ -1855,7 +1861,7 @@ mod tests {
                 let mut tool = DimensionTool::new(Mode::Diameter(DiameterStyle::Inside));
                 let mut pick = |point| tool.on_page(page, ui.painter(), flange_screen, Some((flange_screen(point), point)), true);
                 pick(point);
-                let Some(Placement { dimension: DrawingAnnotation::Diameter(d), confirmed: true }) = pick([point[0] + 10., point[1] + 5.]) else {
+                let Some(Placement { dimension: DrawingAnnotation::Diameter(d), confirmed: true, .. }) = pick([point[0] + 10., point[1] + 5.]) else {
                     panic!("expected a diameter on {view:?}");
                 };
                 assert_eq!(d.view, view);
@@ -1894,7 +1900,7 @@ mod tests {
             assert!(pick(other_view).is_none());
             assert!(pick(first).is_none());
             assert!(matches!(pick(second), Some(Placement { confirmed: false, .. })));
-            let Some(Placement { dimension: DrawingAnnotation::Angular(dimension), confirmed: true }) = pick(placement) else {
+            let Some(Placement { dimension: DrawingAnnotation::Angular(dimension), confirmed: true, .. }) = pick(placement) else {
                 panic!("expected a confirmed angular dimension");
             };
             assert_eq!(dimension.view, DimensionView::Top);
@@ -1944,7 +1950,7 @@ mod tests {
                 let mut pick = |at, clicked| tool.on_page(page, ui.painter(), screen, Some((screen(at), at)), clicked);
                 assert!(pick(point, false).is_none());
                 assert!(pick(point, true).is_none());
-                let Some(Placement { dimension, confirmed: false }) = pick(placement, false) else {
+                let Some(Placement { dimension, confirmed: false, standard_placement: false }) = pick(placement, false) else {
                     panic!("expected a preview after selecting one arc");
                 };
                 let overlay = page.preview_annotation(&dimension, &fonts).unwrap();
@@ -1960,7 +1966,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
-                let Some(Placement { dimension, confirmed: true }) = pick(placement, true) else {
+                let Some(Placement { dimension, confirmed: true, standard_placement: false }) = pick(placement, true) else {
                     panic!("expected a confirmed dimension");
                 };
                 assert_eq!(dimension.view(), view);
@@ -2103,7 +2109,7 @@ mod tests {
             let repeated = if previous == 0 { points[0] } else { *points.last().unwrap() };
             assert!(pick(tool, repeated).is_none());
             assert!(tool.invalid_pair);
-            let Some(Placement { dimension: DrawingAnnotation::Linear(next), confirmed: false }) = pick(tool, middle) else {
+            let Some(Placement { dimension: DrawingAnnotation::Linear(next), confirmed: false, .. }) = pick(tool, middle) else {
                 panic!("expected a second dimension preview");
             };
             assert_eq!(next.anchors[0].id, dimension.anchors[previous].id);
@@ -2132,7 +2138,7 @@ mod tests {
             let mut tool = DimensionTool::new(Mode::Diameter(DiameterStyle::Inside));
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 assert!(tool.on_page(page, ui.painter(), screen, Some((screen(pick_pt), pick_pt)), true).is_none());
-                let Some(Placement { dimension: DrawingAnnotation::Diameter(dim), confirmed: true }) =
+                let Some(Placement { dimension: DrawingAnnotation::Diameter(dim), confirmed: true, .. }) =
                     tool.on_page(page, ui.painter(), screen, Some((screen(place_pt), place_pt)), true)
                 else {
                     panic!("expected confirmed diameter");
@@ -2701,6 +2707,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            label_offset: None,
         };
         let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
 
@@ -3135,5 +3142,662 @@ mod tests {
         assert!(matches!(annotation, DrawingAnnotation::Linear(_)));
         assert!(h.state().view.dimension.is_none(), "keep_active_after_placement=false finishes the command");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_smart_enter_and_space_use_standard_placement_and_click_keeps_cursor() {
+        let model = polygon_model(&[[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]);
+        let (dir, path) = model_fixture("smart-standard", &model, "part.json", "body", None);
+        let mut h = bushing_window(path);
+        h.run();
+        assert!(!h.state().pages().is_empty(), "loading failed: {:?}", h.state().error_text());
+        h.get_by_label("Dimension").click();
+        h.run();
+        let first = 10.0;
+        let spacing = 7.0;
+        let horizontal_edges = |h: &egui_kittest::Harness<'_, Standalone>| {
+            let page = &h.state().pages()[0];
+            let geometry = &page.dimension_views[&DimensionView::Top];
+            let mut edges: Vec<_> = geometry.edge_targets().filter(|(_, [a, b])| a[1] == b[1] && a[0] != b[0]).collect();
+            edges.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+            (edges[0], *edges.last().unwrap())
+        };
+        let body_point = |[a, b]: [[f64; 2]; 2]| [a[0] + (b[0] - a[0]) * 0.3, a[1]];
+        let placed = |h: &egui_kittest::Harness<'_, Standalone>| -> Vec<DrawingAnnotation> {
+            h.state()
+                .doc()
+                .and_then(|doc| doc.sheets()[0].get("metadata"))
+                .and_then(|metadata| metadata.get(mcadr_model::drawing::dimensions::METADATA_KEY))
+                .and_then(serde_json::Value::as_array)
+                .map(|values| values.iter().map(|value| serde_json::from_value(value.clone()).unwrap()).collect())
+                .unwrap_or_default()
+        };
+        let placement_of = |annotation: &DrawingAnnotation| annotation.placement();
+
+        // Enter chooses the standard offset above the edge, not the cursor position.
+        let (_, top_edge) = horizontal_edges(&h);
+        let top = top_edge.1;
+        let top_y = top[0][1].max(top[1][1]);
+        let top_mid = body_point(top);
+        let top_pos = screen_on(&h, top_mid);
+        click_at(&mut h, top_pos);
+        let above_cursor = [top_mid[0], top_y + 25.0];
+        let above_pos = screen_on(&h, above_cursor);
+        h.hover_at(above_pos);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        settle_preview(&mut h);
+        let first_placement = placement_of(&placed(&h)[0]);
+        assert!((first_placement[1] - (top_y + first)).abs() < 1e-6, "standard above: {first_placement:?}");
+        assert!((first_placement[1] - above_cursor[1]).abs() > 1.0, "not at the cursor");
+
+        // Space on the same edge and side steps to the next level by spacing_mm.
+        click_at(&mut h, top_pos);
+        h.hover_at(above_pos);
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run();
+        settle_preview(&mut h);
+        let annotations = placed(&h);
+        assert_eq!(annotations.len(), 2);
+        let second_placement = placement_of(&annotations[1]);
+        assert!((second_placement[1] - (top_y + first + spacing)).abs() < 1e-6, "next level: {second_placement:?}");
+
+        // The cursor selects the side: below the bottom edge.
+        let (bottom_edge, _) = horizontal_edges(&h);
+        let bottom = bottom_edge.1;
+        let bottom_y = bottom[0][1].min(bottom[1][1]);
+        let bottom_mid = body_point(bottom);
+        let bottom_pos = screen_on(&h, bottom_mid);
+        click_at(&mut h, bottom_pos);
+        let below_cursor = [bottom_mid[0], bottom_y - 25.0];
+        let below_pos = screen_on(&h, below_cursor);
+        h.hover_at(below_pos);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        settle_preview(&mut h);
+        let annotations = placed(&h);
+        assert_eq!(annotations.len(), 3);
+        let side_placement = placement_of(&annotations[2]);
+        assert!((side_placement[1] - (bottom_y - first)).abs() < 1e-6, "cursor side below: {side_placement:?}");
+
+        // Clicking empty paper still places the dimension at the cursor point.
+        click_at(&mut h, bottom_pos);
+        let click_cursor = [bottom_mid[0], bottom_y - 30.0];
+        let click_pos = screen_on(&h, click_cursor);
+        h.hover_at(click_pos);
+        h.run();
+        click_at(&mut h, click_pos);
+        settle_preview(&mut h);
+        let annotations = placed(&h);
+        assert_eq!(annotations.len(), 4);
+        let click_placement = placement_of(&annotations[3]);
+        assert!((click_placement[1] - click_cursor[1]).abs() < 0.2, "click stays at cursor: {click_placement:?}");
+        assert!((click_placement[1] - (bottom_y - first)).abs() > 1.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn smart_annotations(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<DrawingAnnotation> {
+        h.state()
+            .doc()
+            .and_then(|doc| doc.sheets().first())
+            .and_then(|sheet| sheet.get("metadata"))
+            .and_then(|metadata| metadata.get(mcadr_model::drawing::dimensions::METADATA_KEY))
+            .and_then(serde_json::Value::as_array)
+            .map(|values| values.iter().map(|value| serde_json::from_value(value.clone()).unwrap()).collect())
+            .unwrap_or_default()
+    }
+
+    fn with_acceptance_sheet(model: &str, input: &str, name: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(model).unwrap();
+        value["features"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": name, "op": "drawing_sheet", "inputs": [input], "standard": "ESKD", "format": "A4"
+        }));
+        value.to_string()
+    }
+
+    fn layout_acceptance(model: &str, dimensions: &[DrawingAnnotation], sheet: &str) -> Vec<DrawingPage> {
+        let mut graph = mcadr_model::parse(model).unwrap();
+        graph.set_metadata(
+            graph.find(sheet).unwrap(),
+            BTreeMap::from([(mcadr_model::drawing::dimensions::METADATA_KEY.to_owned(), serde_json::to_value(dimensions).unwrap())]),
+        );
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap()
+    }
+
+    fn acceptance_pdf(page: &DrawingPage, strokes: Vec<mcadr_drawing::pdf::Stroke<'static>>, fonts: &FontStore) -> Vec<u8> {
+        mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &strokes }], fonts).unwrap()
+    }
+
+    fn smart_pick(h: &mut egui_kittest::Harness<'_, Standalone>, paper: [f64; 2]) {
+        click_at(h, screen_on(h, paper));
+    }
+
+    fn smart_place(h: &mut egui_kittest::Harness<'_, Standalone>, paper: [f64; 2]) {
+        let pos = screen_on(h, paper);
+        h.hover_at(pos);
+        h.run();
+        click_at(h, pos);
+        settle_preview(h);
+    }
+
+    fn acceptance_assert_preview_matches_saved(page: &DrawingPage, annotation: &DrawingAnnotation, saved: &[DrawingPage], fonts: &FontStore) {
+        let overlay = page.preview_annotation(annotation, fonts).expect("preview annotation");
+        let label = page.preview_texts(&overlay).find(|(_, active)| *active).map(|(text, _)| text.text.clone()).expect("preview label");
+        assert!(
+            saved[0].sheet.texts.iter().any(|text| text.text == label),
+            "placed sheet is missing preview label {label:?}: {:?}",
+            saved[0].sheet.texts.iter().map(|text| &text.text).collect::<Vec<_>>()
+        );
+        let preview_strokes: Vec<_> = page.preview_strokes(&overlay).map(|(stroke, _, _)| stroke).collect();
+        assert_eq!(
+            acceptance_pdf(&saved[0], preview_strokes, fonts),
+            acceptance_pdf(&saved[0], saved[0].strokes.clone(), fonts),
+            "preview and saved PDF differ for {annotation:?}"
+        );
+    }
+
+    #[test]
+    fn window_smart_acceptance_covers_all_dimension_types_and_esc_undo_preview_pdf() {
+        let style = mcadr_drawing::sheet::DimensionStyle::default();
+        let first = style.first_offset_mm;
+        let spacing = style.spacing_mm;
+        let fonts = FontStore::load_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+
+        let (dir, path) = bushing_fixture("smart-acceptance");
+        let mut h = bushing_window(path);
+        h.run();
+        assert!(!h.state().pages().is_empty(), "loading failed: {:?}", h.state().error_text());
+        h.get_by_label("Dimension").click();
+        h.run();
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().mode, Mode::Smart));
+
+        let body_point = |[a, b]: [[f64; 2]; 2], fraction: f64| [a[0] + (b[0] - a[0]) * fraction, a[1] + (b[1] - a[1]) * fraction];
+        let edges = front_edges(&h);
+        let mut verticals: Vec<_> = edges.iter().filter(|(_, [a, b])| a[0] == b[0] && (a[1] - b[1]).abs() > 20.0).copied().collect();
+        verticals.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+        let (length_id, length_seg) = *verticals.get(1).expect("vertical length edge");
+        let revolve_model = with_acceptance_sheet(include_str!("../../../../tests/models/revolve.json"), "bushing", "sheet");
+        let clean_revolve = layout_acceptance(&revolve_model, &[], "sheet");
+        let length_x = length_seg[0][0];
+        let length_pick = body_point(length_seg, 0.3);
+        let right_cursor = [length_x + 44.0, 200.0];
+
+        // 1. Edge length with Enter: standard offset on the cursor side, not the cursor point.
+        smart_pick(&mut h, length_pick);
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks, vec![(DimensionView::Front, Target::Edge(length_id))]);
+            assert_eq!(tool.smart.candidates.len(), 1);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Linear(LinearDirection::Vertical));
+        }
+        h.hover_at(screen_on(&h, right_cursor));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        settle_preview(&mut h);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 1);
+        let DrawingAnnotation::Linear(length) = &annotations[0] else { panic!("expected linear: {:?}", annotations[0]) };
+        assert_eq!(length.direction, LinearDirection::Vertical);
+        assert_eq!(length.anchors[0].kind, AnchorKind::Start);
+        assert_eq!(length.anchors[0].id, format!("{length_id:?}"));
+        assert_eq!(length.anchors[1].kind, AnchorKind::End);
+        let expected_standard = clean_revolve[0].smart_placement(&annotations[0], Some(right_cursor), &fonts).expect("standard placement");
+        assert_eq!(length.placement, expected_standard, "Enter uses the standard placement");
+        assert!((length.placement[0] - right_cursor[0]).abs() > 1.0, "Enter does not place at the cursor");
+        assert!((length.placement[0] - (length_x + first)).abs() > 1.0, "standard placement avoids crossing the contour");
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "30"));
+
+        // Space on the same edge and side steps to the next standard level, then undo removes only it.
+        smart_pick(&mut h, length_pick);
+        h.hover_at(screen_on(&h, right_cursor));
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run();
+        settle_preview(&mut h);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 2);
+        let DrawingAnnotation::Linear(second_level) = &annotations[1] else { panic!("expected linear") };
+        assert!(
+            (second_level.placement[0] - (expected_standard[0] + spacing)).abs() < 1e-6,
+            "Space steps to the next standard level: {:?}",
+            second_level.placement
+        );
+        assert_eq!(second_level.placement[1], expected_standard[1]);
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(smart_annotations(&h).len(), 1, "undo removes only the Space-placed dimension");
+        if h.state().view.dimension.is_none() {
+            h.get_by_label("Dimension").click();
+            h.run();
+        }
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().mode, Mode::Smart));
+
+        // 2. Distance between two parallel edges by a second click on the second edge.
+        let mut parallels: Vec<_> = edges.iter().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 20.0).copied().collect();
+        parallels.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+        let (bottom_id, bottom_seg) = parallels[0];
+        let (top_id, top_seg) = parallels[1];
+        smart_pick(&mut h, body_point(bottom_seg, 0.3));
+        assert_eq!(h.state().view.dimension.as_ref().unwrap().smart.picks, vec![(DimensionView::Front, Target::Edge(bottom_id))]);
+        smart_pick(&mut h, body_point(top_seg, 0.3));
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks, vec![(DimensionView::Front, Target::Edge(bottom_id)), (DimensionView::Front, Target::Edge(top_id))]);
+            assert_eq!(tool.smart.candidates.len(), 1);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Linear(LinearDirection::Vertical));
+        }
+        let parallel_placement = [110.0, 200.0];
+        h.hover_at(screen_on(&h, parallel_placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "18"), "parallel preview: {:?}", preview_texts(&h));
+        smart_place(&mut h, parallel_placement);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 2);
+        let DrawingAnnotation::Linear(parallel) = &annotations[1] else { panic!("expected parallel linear") };
+        assert_eq!(parallel.direction, LinearDirection::Vertical);
+        assert_eq!([parallel.anchors[0].id.clone(), parallel.anchors[1].id.clone()], [format!("{bottom_id:?}"), format!("{top_id:?}")]);
+        assert_eq!([parallel.anchors[0].kind, parallel.anchors[1].kind], [AnchorKind::Edge; 2]);
+        let nominal = h.state().pages()[0].dimension_views[&DimensionView::Front].resolve(parallel).unwrap().nominal_mm;
+        assert!((nominal - 18.0).abs() < 1e-9, "parallel distance nominal {nominal}");
+
+        // 3. Angle between non-parallel edges by a second click on the second edge.
+        let corner_x = top_seg[0][0].max(top_seg[1][0]);
+        let (corner_vertical_id, corner_vertical_seg) = edges
+            .iter()
+            .find(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9 && (a[0] - corner_x).abs() < 1e-9 && (a[1] - b[1]).abs() > 10.0)
+            .copied()
+            .expect("vertical corner edge");
+        smart_pick(&mut h, body_point(top_seg, 0.3));
+        smart_pick(&mut h, body_point(corner_vertical_seg, 0.3));
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks.len(), 2);
+            assert_eq!(tool.smart.candidates.len(), 1);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Angular);
+        }
+        let angular_placement = [corner_x - 4.5, top_seg[0][1] - 6.0];
+        h.hover_at(screen_on(&h, angular_placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "90°"), "angular preview: {:?}", preview_texts(&h));
+        smart_place(&mut h, angular_placement);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 3);
+        let DrawingAnnotation::Angular(angle) = &annotations[2] else { panic!("expected angular") };
+        assert_eq!(angle.edges, [format!("{top_id:?}"), format!("{corner_vertical_id:?}")]);
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "90°"));
+
+        // 4. Chamfer with Tab toggling, cursor direction on the inclined edge, and placement.
+        let (chamfer_id, chamfer_seg) = {
+            let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
+            geometry.chamfer_targets(false).next().expect("chamfer target")
+        };
+        smart_pick(&mut h, body_point(chamfer_seg, 0.3));
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks, vec![(DimensionView::Front, Target::Edge(chamfer_id))]);
+            assert_eq!(tool.smart.candidates.len(), 2);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Chamfer);
+            assert!(matches!(tool.smart.candidates[1].mode, Mode::Linear(_)));
+            assert_eq!(tool.smart.selected, 0);
+        }
+        let chamfer_mid = body_point(chamfer_seg, 0.5);
+        let chamfer_placement = [chamfer_seg[0][0].max(chamfer_seg[1][0]) + 12.0, chamfer_seg[0][1].min(chamfer_seg[1][1]) - 30.0];
+        h.hover_at(screen_on(&h, chamfer_placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text.contains("45°")), "chamfer preview: {:?}", preview_texts(&h));
+        h.key_press(egui::Key::Tab);
+        h.run();
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.candidates.len(), 2);
+            assert_eq!(tool.smart.selected, 1);
+            assert!(matches!(tool.smart.candidates[1].mode, Mode::Linear(_)));
+        }
+        h.key_press(egui::Key::Tab);
+        h.run();
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.candidates.len(), 2);
+            assert_eq!(tool.smart.selected, 0);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Chamfer);
+        }
+        h.key_press(egui::Key::Tab);
+        h.run();
+        let d = [chamfer_seg[1][0] - chamfer_seg[0][0], chamfer_seg[1][1] - chamfer_seg[0][1]];
+        let len = libm::hypot(d[0], d[1]);
+        let perpendicular = [-d[1] / len, d[0] / len];
+        let max_x = chamfer_seg[0][0].max(chamfer_seg[1][0]);
+        let max_y = chamfer_seg[0][1].max(chamfer_seg[1][1]);
+        let direction_after_hover = |h: &mut egui_kittest::Harness<'_, Standalone>, cursor: [f64; 2]| {
+            h.hover_at(screen_on(h, cursor));
+            h.run();
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.selected, 1);
+            assert_eq!(tool.smart.candidates.len(), 2);
+            tool.smart.candidates[1].mode
+        };
+        assert_eq!(direction_after_hover(&mut h, [chamfer_mid[0], max_y + 5.0]), Mode::Linear(LinearDirection::Horizontal));
+        assert_eq!(direction_after_hover(&mut h, [max_x + 5.0, chamfer_mid[1]]), Mode::Linear(LinearDirection::Vertical));
+        assert_eq!(
+            direction_after_hover(&mut h, [chamfer_mid[0] + perpendicular[0] * 1.5, chamfer_mid[1] + perpendicular[1] * 1.5]),
+            Mode::Linear(LinearDirection::Aligned)
+        );
+        h.key_press(egui::Key::Tab);
+        h.run();
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.selected, 0);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Chamfer);
+        }
+        h.hover_at(screen_on(&h, chamfer_placement));
+        h.run();
+        smart_place(&mut h, chamfer_placement);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 4);
+        let DrawingAnnotation::Chamfer(chamfer) = &annotations[3] else { panic!("expected chamfer") };
+        assert_eq!(chamfer.chamfer_edge, format!("{chamfer_id:?}"));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text.contains("45°")));
+
+        // 5. Diameter of a cylinder side silhouette (front view diameter target).
+        let (cylinder_id, cylinder_pick) = {
+            let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
+            geometry
+                .diameter_targets(DiameterStyle::Outside)
+                .into_iter()
+                .find_map(|(id, shape)| match shape {
+                    Geometry::Line { from, to } if (to[0] - from[0]).abs() > 10.0 => Some((id, [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5])),
+                    _ => None,
+                })
+                .expect("cylinder silhouette diameter")
+        };
+        smart_pick(&mut h, cylinder_pick);
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks, vec![(DimensionView::Front, Target::Diameter(cylinder_id))]);
+            assert_eq!(tool.smart.candidates.len(), 1);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Diameter(DiameterStyle::Outside));
+        }
+        let cylinder_placement = [length_x - 15.0, 200.0];
+        h.hover_at(screen_on(&h, cylinder_placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "⌀18"), "cylinder preview: {:?}", preview_texts(&h));
+        smart_place(&mut h, cylinder_placement);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 5);
+        let DrawingAnnotation::Diameter(cylinder) = &annotations[4] else { panic!("expected cylinder diameter") };
+        assert_eq!(cylinder.diameter_target, format!("{cylinder_id:?}"));
+        assert_eq!(cylinder.diameter_style, DiameterStyle::Outside);
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "⌀18"));
+
+        // 6. Diameter of a circle (left view).
+        let (circle_id, circle_center, circle_radius) = {
+            let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Left];
+            geometry
+                .curve_targets()
+                .filter_map(|(id, shape)| match shape {
+                    Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU => Some((id, center, radius_mm)),
+                    _ => None,
+                })
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .expect("circle target")
+        };
+        let circle_pick = [circle_center[0] + circle_radius * libm::cos(0.7), circle_center[1] + circle_radius * libm::sin(0.7)];
+        smart_pick(&mut h, circle_pick);
+        {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks, vec![(DimensionView::Left, Target::Diameter(circle_id))]);
+            assert_eq!(tool.smart.candidates.len(), 1);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Diameter(DiameterStyle::Inside));
+        }
+        let circle_placement = [circle_center[0] + 25.0, circle_center[1] + 20.0];
+        h.hover_at(screen_on(&h, circle_placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "⌀30"), "circle preview: {:?}", preview_texts(&h));
+        smart_place(&mut h, circle_placement);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 6);
+        let DrawingAnnotation::Diameter(circle) = &annotations[5] else { panic!("expected circle diameter") };
+        assert_eq!(circle.diameter_target, format!("{circle_id:?}"));
+        assert_eq!(circle.diameter_style, DiameterStyle::Inside);
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "⌀30"));
+
+        // Esc cancels the unfinished pick without leaving the Smart command or changing history.
+        smart_pick(&mut h, length_pick);
+        assert_eq!(h.state().view.dimension.as_ref().unwrap().smart.picks.len(), 1);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        {
+            let tool = h.state().view.dimension.as_ref().expect("Esc keeps the Smart command active");
+            assert!(matches!(tool.mode, Mode::Smart));
+            assert!(tool.smart.picks.is_empty());
+            assert!(tool.smart.candidates.is_empty());
+        }
+        assert_eq!(smart_annotations(&h).len(), 6);
+
+        // Preview annotation and the saved sheet export the same PDF for every final type.
+        for index in 0..annotations.len() {
+            let before = layout_acceptance(&revolve_model, &annotations[..index], "sheet");
+            let after = layout_acceptance(&revolve_model, &annotations[..index + 1], "sheet");
+            acceptance_assert_preview_matches_saved(&before[0], &annotations[index], &after, &fonts);
+        }
+        let saved = layout_acceptance(&revolve_model, &annotations, "sheet");
+        assert!(saved[0].sheet.texts.iter().any(|text| text.text == "30"));
+        assert!(saved[0].sheet.texts.iter().any(|text| text.text == "18"));
+        assert!(saved[0].sheet.texts.iter().any(|text| text.text == "90°"));
+        assert!(saved[0].sheet.texts.iter().any(|text| text.text == "⌀18"));
+        assert!(saved[0].sheet.texts.iter().any(|text| text.text == "⌀30"));
+
+        // Every placed dimension is a separate undo step; the tool stays active.
+        for remaining in (0..annotations.len()).rev() {
+            assert_eq!(smart_annotations(&h).len(), remaining + 1);
+            h.state_mut().undo().unwrap();
+            h.run();
+            h.state_mut().wait_preview();
+            h.run();
+            assert_eq!(smart_annotations(&h).len(), remaining);
+        }
+        assert!(!h.state().can_undo());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 7. Radius of an arc (fillet in the top view of edge-finish).
+        let (radius_dir, radius_path) =
+            model_fixture("smart-acceptance-radius", include_str!("../../../../tests/models/edge-finish.json"), "part.json", "fillet", None);
+        let mut h = bushing_window(radius_path);
+        h.run();
+        assert!(!h.state().pages().is_empty(), "loading failed: {:?}", h.state().error_text());
+        h.get_by_label("Dimension").click();
+        h.run();
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().mode, Mode::Smart));
+        let (arc_view, arc_pick) = {
+            let page = &h.state().pages()[0];
+            page.dimension_views
+                .iter()
+                .find_map(|(&view, geometry)| {
+                    let mut segments = Vec::new();
+                    let mut arc_id = None;
+                    for (id, shape) in geometry.curve_targets() {
+                        let Geometry::Line { from, to } = shape else { continue };
+                        if geometry.arc_radius(id).is_none() {
+                            continue;
+                        }
+                        if arc_id.is_some_and(|current| current != id) {
+                            continue;
+                        }
+                        arc_id = Some(id);
+                        segments.push([from, to]);
+                    }
+                    let segment = *segments.get(segments.len() / 2)?;
+                    Some((view, [(segment[0][0] + segment[1][0]) * 0.5, (segment[0][1] + segment[1][1]) * 0.5]))
+                })
+                .expect("fillet arc")
+        };
+        smart_pick(&mut h, arc_pick);
+        let arc_id = {
+            let tool = h.state().view.dimension.as_ref().unwrap();
+            assert_eq!(tool.smart.picks.len(), 1);
+            let (picked_view, target) = tool.smart.picks[0];
+            assert_eq!(picked_view, arc_view);
+            let Target::Arc(id) = target else { panic!("expected arc pick, got {target:?}") };
+            let geometry = &h.state().pages()[0].dimension_views[&arc_view];
+            assert!(geometry.arc_radius(id).is_some(), "picked target must resolve to an arc");
+            assert_eq!(tool.smart.candidates.len(), 1);
+            assert_eq!(tool.smart.candidates[0].mode, Mode::Radius(RadiusStyle::Short));
+            id
+        };
+        let radius_placement = [95.0, 142.0];
+        h.hover_at(screen_on(&h, radius_placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "R2"), "radius preview: {:?}", preview_texts(&h));
+        smart_place(&mut h, radius_placement);
+        let annotations = smart_annotations(&h);
+        assert_eq!(annotations.len(), 1);
+        let DrawingAnnotation::Radius(radius) = &annotations[0] else { panic!("expected radius") };
+        assert_eq!(radius.arc, format!("{arc_id:?}"));
+        assert_eq!(radius.line_style, RadiusStyle::Short);
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "R2"));
+
+        let radius_model = with_acceptance_sheet(include_str!("../../../../tests/models/edge-finish.json"), "fillet", "sheet");
+        let empty = layout_acceptance(&radius_model, &[], "sheet");
+        let saved = layout_acceptance(&radius_model, &annotations, "sheet");
+        acceptance_assert_preview_matches_saved(&empty[0], &annotations[0], &saved, &fonts);
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(smart_annotations(&h).len(), 0);
+        std::fs::remove_dir_all(radius_dir).unwrap();
+    }
+
+    #[test]
+    fn section_noncentral_hole_walls_select_and_pair_in_smart_mode() {
+        use mcadr_model::drawing::{DrawingDocument, DrawingPreview};
+        use std::collections::BTreeMap;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange-section.drawing.json");
+        let doc = DrawingDocument::open(&path).unwrap();
+        let page = DrawingPreview::default().render(&doc).unwrap().pages.remove(0);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let view = DimensionView::Instance(2);
+        let geometry = &page.dimension_views[&view];
+        let rules = rules_for_page(&page, Some(view));
+        let discovered = discover_targets(&page, &rules);
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+
+        let mut groups: BTreeMap<TopoId, Vec<[[f64; 2]; 2]>> = BTreeMap::new();
+        for (id, shape) in geometry.diameter_targets(DiameterStyle::Outside) {
+            if let Geometry::Line { from, to } = shape {
+                groups.entry(id).or_default().push([from, to]);
+            }
+        }
+        let center_x = {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (_, [a, b]) in geometry.edge_targets() {
+                lo = lo.min(a[0]).min(b[0]);
+                hi = hi.max(a[0]).max(b[0]);
+            }
+            (lo + hi) * 0.5
+        };
+        let mut holes: Vec<_> = groups
+            .into_iter()
+            .filter(|(_, walls)| {
+                walls.len() == 2
+                    && walls[0][0][0] == walls[0][1][0]
+                    && walls[1][0][0] == walls[1][1][0]
+                    && ((walls[0][0][0] + walls[1][0][0]) * 0.5 - center_x).abs() > 1.0
+            })
+            .map(|(cylinder, mut walls)| {
+                walls.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+                (cylinder, walls)
+            })
+            .collect();
+        holes.sort_by(|a, b| a.1[0][0][0].total_cmp(&b.1[0][0][0]));
+        assert_eq!(holes.len(), 2, "two non-central holes are cut by the flange section");
+
+        for (cylinder, walls) in holes {
+            let (left, right) = (walls[0], walls[1]);
+            let edge_id = |segment: [[f64; 2]; 2]| {
+                geometry
+                    .edge_targets()
+                    .find_map(|(id, other)| ((other == segment) || (other[0] == segment[1] && other[1] == segment[0])).then_some(id))
+                    .expect("hole wall is a selectable edge")
+            };
+            let (left_id, right_id) = (edge_id(left), edge_id(right));
+            let (y0, y1) = (left[0][1].min(left[1][1]), left[0][1].max(left[1][1]));
+            let probe_y = y0 + (y1 - y0) * 0.25;
+            let first_probe = [left[0][0] + 0.2, probe_y];
+            let second_probe = [right[0][0] - 0.2, probe_y];
+            let nearest = nearest_smart_target(&discovered, screen(first_probe), Some(view), &screen).map(|(_, target, _)| target);
+            assert_eq!(nearest, Some(Target::Edge(left_id)), "probe inside the hole hits the contour wall, not a mesh outline");
+            let nearest = nearest_smart_target(&discovered, screen(second_probe), Some(view), &screen).map(|(_, target, _)| target);
+            assert_eq!(nearest, Some(Target::Edge(right_id)), "second wall is selectable next to the first");
+
+            let mut tool = DimensionTool::new(Mode::Smart);
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(tool.on_page(&page, ui.painter(), screen, Some((screen(first_probe), first_probe)), false).is_none());
+                let single = tool
+                    .on_page(&page, ui.painter(), screen, Some((screen(first_probe), first_probe)), true)
+                    .expect("first wall gives a diameter preview");
+                assert!(!single.confirmed);
+                let DrawingAnnotation::Diameter(diameter) = &single.dimension else {
+                    panic!("expected a hole diameter, got {:?}", single.dimension);
+                };
+                assert_eq!(diameter.diameter_target, format!("{cylinder:?}"));
+                assert_eq!(diameter.diameter_style, DiameterStyle::Outside);
+                let overlay = page.preview_annotation(&single.dimension, &fonts).expect("diameter preview");
+                assert!(overlay.can_place(&page), "diameter preview blocked: {:?}", overlay.blocked);
+                assert!(
+                    page.preview_texts(&overlay).any(|(text, active)| active && text.text == "⌀10"),
+                    "hole diameter preview text: {:?}",
+                    page.preview_texts(&overlay).map(|(text, _)| text.text.clone()).collect::<Vec<_>>()
+                );
+
+                let pair = tool
+                    .on_page(&page, ui.painter(), screen, Some((screen(second_probe), second_probe)), false)
+                    .expect("second wall previews the hole diameter");
+                assert!(!pair.confirmed);
+                let DrawingAnnotation::Diameter(diameter) = &pair.dimension else {
+                    panic!("expected a hole diameter pair, got {:?}", pair.dimension);
+                };
+                assert_eq!(diameter.diameter_target, format!("{cylinder:?}"));
+                assert_eq!(diameter.diameter_style, DiameterStyle::Outside);
+                let overlay = page.preview_annotation(&pair.dimension, &fonts).expect("pair preview");
+                assert!(overlay.can_place(&page), "pair preview blocked: {:?}", overlay.blocked);
+                assert!(
+                    page.preview_texts(&overlay).any(|(text, active)| active && text.text == "⌀10"),
+                    "hole diameter preview text: {:?}",
+                    page.preview_texts(&overlay).map(|(text, _)| text.text.clone()).collect::<Vec<_>>()
+                );
+
+                let selected = tool
+                    .on_page(&page, ui.painter(), screen, Some((screen(second_probe), second_probe)), true)
+                    .expect("second wall selection keeps the pair");
+                assert!(!selected.confirmed);
+                assert_eq!(tool.smart.picks, vec![(view, Target::Edge(left_id)), (view, Target::Edge(right_id))]);
+                assert!(matches!(
+                    tool.smart.candidates.as_slice(),
+                    [DimensionCandidate { mode: Mode::Diameter(DiameterStyle::Outside), targets, .. }]
+                        if *targets == vec![Target::Diameter(cylinder)]
+                ));
+
+                let placement = page.smart_placement(&selected.dimension, None, &fonts).expect("standard placement for the hole diameter");
+                let placed = tool.on_page(&page, ui.painter(), screen, Some((screen(placement), placement)), true).expect("diameter placement");
+                assert!(placed.confirmed);
+                let DrawingAnnotation::Diameter(diameter) = &placed.dimension else {
+                    panic!("expected a placed hole diameter, got {:?}", placed.dimension);
+                };
+                assert_eq!(diameter.placement, placement);
+                let overlay = page.preview_annotation(&placed.dimension, &fonts).expect("placed diameter preview");
+                assert!(overlay.can_place(&page), "placed diameter blocked: {:?}", overlay.blocked);
+            });
+            output.textures_delta.clear();
+        }
     }
 }
