@@ -1148,3 +1148,37 @@ fn drawing_dimension_repair_requires_an_exact_lost_annotation_and_valid_target()
     run(&mut s, "undo", Value::Null);
     assert_eq!(s.graph().nodes()[sheet].metadata[METADATA_KEY], json!([previous]));
 }
+
+#[test]
+fn drawing_dimension_update_moves_an_existing_annotation_in_one_undo_step() {
+    use mcadr_model::drawing::dimensions::METADATA_KEY;
+    let (mut s, _, dimension) = drawing_flange();
+    run(&mut s, "add_drawing_dimension", json!({"sheet": "drawing", "dimension": dimension}));
+    let sheet = s.graph().find("drawing").unwrap() as usize;
+    let mut changed = dimension.clone();
+    changed["placement"] = json!([160., 250.]);
+    changed["fraction"] = json!(0.25);
+    changed["label_offset"] = json!(7.0);
+    let params = json!({"sheet": "drawing", "previous": dimension, "dimension": changed});
+    let mut invalid = params.clone();
+    invalid["previous"]["placement"] = json!([1., 2.]);
+    assert!(s.execute("update_drawing_dimension", &invalid).is_err());
+    invalid = params.clone();
+    invalid["dimension"]["view"] = json!("top");
+    assert!(s.execute("update_drawing_dimension", &invalid).is_err());
+    invalid = params.clone();
+    invalid["dimension"]["diameter_target"] = json!("00000000000000000000000000000000");
+    assert!(s.execute("update_drawing_dimension", &invalid).is_err());
+    assert_eq!(s.graph().nodes()[sheet].metadata[METADATA_KEY], json!([dimension]));
+
+    run(&mut s, "update_drawing_dimension", params.clone());
+    assert_eq!(s.graph().nodes()[sheet].metadata[METADATA_KEY], json!([changed]));
+    let page = s.drawing_pages().unwrap().0.remove(0);
+    assert_eq!(page.annotations()[0].placement(), [160., 250.]);
+    assert_eq!(page.annotations()[0].label_offset(), Some(7.0));
+    assert!(s.execute("update_drawing_dimension", &params).is_err());
+    run(&mut s, "undo", Value::Null);
+    assert_eq!(s.graph().nodes()[sheet].metadata[METADATA_KEY], json!([dimension]));
+    run(&mut s, "redo", Value::Null);
+    assert_eq!(s.graph().nodes()[sheet].metadata[METADATA_KEY], json!([changed]));
+}

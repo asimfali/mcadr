@@ -797,6 +797,16 @@ const COMMANDS: &[Command] = &[
         run: |s, p| s.place_drawing_dimension(text(p, "sheet")?, drawing_annotation(p, "dimension")?, Some(drawing_annotation(p, "previous")?)),
     },
     Command {
+        name: "update_drawing_dimension",
+        description: "Move or reposition an existing resolved dimension on a drawing sheet. Supply the exact previous annotation and the changed annotation of the same kind and view; placement, fraction and label offset may change.",
+        params: || {
+            let annotation = schemars::schema_for!(DrawingAnnotation);
+            json!({"type":"object","required":["sheet","previous","dimension"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"previous":annotation,"dimension":annotation}})
+        },
+        run: |s, p| s.update_drawing_dimension(text(p, "sheet")?, drawing_annotation(p, "previous")?, drawing_annotation(p, "dimension")?),
+    },
+    Command {
         name: "update_sheet_standard",
         description: "Accept the latest revision or switch to a named standard for one drawing sheet. Other sheets keep their accepted revisions.",
         params: || json!({"type":"object","required":["sheet"],"additionalProperties":false,"properties":{"sheet":{"type":"string"},"standard":{"type":"string"}}}),
@@ -2287,6 +2297,36 @@ impl Session {
         } else {
             dimensions.push(value);
         }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn update_drawing_dimension(&mut self, sheet: &str, previous: DrawingAnnotation, dimension: DrawingAnnotation) -> Result<Value, String> {
+        use crate::drawing::dimensions::METADATA_KEY;
+        let ix = self.find(sheet)?;
+        if previous.view() != dimension.view() || std::mem::discriminant(&previous) != std::mem::discriminant(&dimension) {
+            return Err("an update must keep the same view and dimension kind".into());
+        }
+        let page = self.drawing_page(sheet)?;
+        if !page.dimension_resolves(&dimension) {
+            return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        if metadata.contains_key(crate::drawing::TABLE_KEY) {
+            return Err("Cannot change dimensions on a linked table sheet".into());
+        }
+        let previous = serde_json::to_value(previous).map_err(|e| e.to_string())?;
+        let dimensions = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing dimensions are missing")?;
+        let index = dimensions
+            .iter()
+            .position(|entry| {
+                serde_json::from_value::<DrawingAnnotation>(entry.clone())
+                    .ok()
+                    .and_then(|annotation| serde_json::to_value(annotation).ok())
+                    .is_some_and(|value| value == previous)
+            })
+            .ok_or("the previous dimension was not found on the sheet")?;
+        dimensions[index] = serde_json::to_value(dimension).map_err(|e| e.to_string())?;
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())
     }

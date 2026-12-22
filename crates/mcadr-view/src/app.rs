@@ -14650,6 +14650,10 @@ impl Viewer {
                 };
                 self.send(Request::Command(command, params));
             }
+            Some(crate::drawing::DrawingAction::MoveDimension(page, previous, dimension)) => {
+                let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
+                self.send(Request::Command("update_drawing_dimension", params));
+            }
             None => {}
         }
     }
