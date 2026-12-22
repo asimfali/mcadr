@@ -30,7 +30,7 @@ pub(super) enum Mode {
     Slope(SlopeFormat),
 }
 
-const MODES: [Mode; 12] = [
+const MODES: [Mode; 13] = [
     Mode::Smart,
     Mode::Linear(LinearDirection::Horizontal),
     Mode::Linear(LinearDirection::Vertical),
@@ -38,6 +38,7 @@ const MODES: [Mode; 12] = [
     Mode::Angular,
     Mode::ArcLength,
     Mode::Radius(RadiusStyle::Short),
+    Mode::SharedRadius,
     Mode::Diameter(DiameterStyle::Inside),
     Mode::Slope(SlopeFormat::Ratio),
     Mode::Slope(SlopeFormat::Taper),
@@ -68,7 +69,8 @@ impl Mode {
             Mode::Linear(LinearDirection::Aligned) => i18n.t("drawing-dimension-aligned", "Aligned dimension"),
             Mode::Angular => i18n.t("drawing-dimension-angular", "Angular dimension"),
             Mode::ArcLength => i18n.t("drawing-dimension-arc-length", "Arc length"),
-            Mode::Radius(_) | Mode::SharedRadius => i18n.t("drawing-dimension-radius", "Radius"),
+            Mode::Radius(_) => i18n.t("drawing-dimension-radius", "Radius"),
+            Mode::SharedRadius => i18n.t("drawing-dimension-shared-radius", "Shared radius"),
             Mode::Diameter(_) => i18n.t("drawing-dimension-diameter", "Diameter"),
             Mode::Slope(SlopeFormat::Ratio | SlopeFormat::Percent | SlopeFormat::PerMille) => i18n.t("drawing-slope", "Slope"),
             Mode::Slope(SlopeFormat::Taper) => i18n.t("drawing-taper", "Taper"),
@@ -262,6 +264,248 @@ pub(super) fn view_label(i18n: &crate::i18n::I18n, key: DimensionView) -> String
     }
 }
 
+fn paint_dimension_mode(painter: &egui::Painter, c: Pos2, mode: Mode, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    let arc = |cx: f32, cy: f32, r: f32, from: f32, to: f32| -> Vec<Pos2> {
+        (0..=16)
+            .map(|k| {
+                let a = (from + (to - from) * k as f32 / 16.0).to_radians();
+                at(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect()
+    };
+    match mode {
+        Mode::Smart => crate::icons::paint(painter, c, crate::icons::Icon::Dimension, colour),
+        Mode::Linear(LinearDirection::Horizontal) => {
+            painter.line_segment([at(-6.0, 0.0), at(6.0, 0.0)], stroke);
+            painter.line_segment([at(-6.0, -3.5), at(-6.0, 3.5)], stroke);
+            painter.line_segment([at(6.0, -3.5), at(6.0, 3.5)], stroke);
+        }
+        Mode::Linear(LinearDirection::Vertical) => {
+            painter.line_segment([at(0.0, -6.0), at(0.0, 6.0)], stroke);
+            painter.line_segment([at(-3.5, -6.0), at(3.5, -6.0)], stroke);
+            painter.line_segment([at(-3.5, 6.0), at(3.5, 6.0)], stroke);
+        }
+        Mode::Linear(LinearDirection::Aligned) => {
+            painter.line_segment([at(-5.0, 5.0), at(5.0, -5.0)], stroke);
+            painter.line_segment([at(-6.0, 3.5), at(-3.5, 6.0)], stroke);
+            painter.line_segment([at(3.5, -6.0), at(6.0, -3.5)], stroke);
+        }
+        Mode::Angular => {
+            painter.line_segment([at(-6.0, 5.0), at(6.0, 5.0)], stroke);
+            painter.line_segment([at(-6.0, 5.0), at(3.0, -6.0)], stroke);
+            painter.add(egui::Shape::line(arc(-6.0, 5.0, 8.0, -55.0, 0.0), stroke));
+        }
+        Mode::ArcLength => {
+            painter.add(egui::Shape::line(arc(0.0, 6.0, 9.0, 210.0, 330.0), stroke));
+            painter.line_segment([at(-5.0, -2.0), at(5.0, -2.0)], stroke);
+            painter.line_segment([at(-5.0, -4.0), at(-5.0, 0.0)], stroke);
+            painter.line_segment([at(5.0, -4.0), at(5.0, 0.0)], stroke);
+        }
+        Mode::Radius(_) => {
+            painter.circle_stroke(c, 5.5 * s, stroke);
+            painter.line_segment([c, at(5.0, -5.0)], stroke);
+        }
+        Mode::SharedRadius => {
+            painter.circle_stroke(at(-4.0, 3.0), 2.5 * s, stroke);
+            painter.circle_stroke(at(4.0, -3.0), 2.5 * s, stroke);
+            painter.line_segment([at(-4.0, 0.0), at(2.0, -7.0)], stroke);
+            painter.line_segment([at(4.0, -6.0), at(6.0, -6.0)], stroke);
+        }
+        Mode::Diameter(_) => {
+            painter.circle_stroke(c, 5.5 * s, stroke);
+            painter.line_segment([at(-5.0, 5.0), at(5.0, -5.0)], stroke);
+        }
+        Mode::Slope(SlopeFormat::Ratio | SlopeFormat::Percent | SlopeFormat::PerMille) => {
+            painter.line_segment([at(-5.0, 5.0), at(5.0, 5.0)], stroke);
+            painter.line_segment([at(-5.0, 5.0), at(5.0, -5.0)], stroke);
+            painter.line_segment([at(-5.0, 5.0), at(-5.0, -5.0)], stroke);
+        }
+        Mode::Slope(SlopeFormat::Taper) => {
+            painter.line_segment([at(-5.0, -5.0), at(-5.0, 5.0)], stroke);
+            painter.line_segment([at(-5.0, 5.0), at(5.0, 2.0)], stroke);
+            painter.line_segment([at(-5.0, -5.0), at(5.0, -2.0)], stroke);
+            painter.add(egui::Shape::dashed_line(&[at(-5.0, 0.0), at(5.0, 0.0)], stroke, 2.0 * s, 1.5 * s));
+        }
+        Mode::Chamfer => {
+            painter.line_segment([at(-5.0, 5.0), at(5.0, 5.0)], stroke);
+            painter.line_segment([at(-5.0, 5.0), at(-5.0, -5.0)], stroke);
+            painter.line_segment([at(-5.0, 1.0), at(-1.0, 5.0)], egui::Stroke::new(2.2 * s, colour));
+        }
+        Mode::RectSection => {
+            painter.add(egui::Shape::closed_line(vec![at(-5.0, -4.0), at(5.0, -4.0), at(5.0, 4.0), at(-5.0, 4.0)], stroke));
+            for k in 0..2 {
+                let x = -2.0 + 4.0 * k as f32;
+                painter.line_segment([at(x, -4.0), at(x + 2.5, 4.0)], stroke);
+            }
+        }
+    }
+}
+
+fn paint_slope_format(painter: &egui::Painter, c: Pos2, format: SlopeFormat, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    painter.line_segment([at(-5.0, 5.0), at(5.0, 5.0)], stroke);
+    painter.line_segment([at(-5.0, 5.0), at(5.0, -5.0)], stroke);
+    let dots = match format {
+        SlopeFormat::Ratio | SlopeFormat::Taper => 0,
+        SlopeFormat::Percent => 2,
+        SlopeFormat::PerMille => 3,
+    };
+    for k in 0..dots {
+        let y = -3.0 + 3.5 * k as f32;
+        painter.circle_filled(at(0.0, y), 1.2 * s, colour);
+    }
+}
+
+fn paint_slope_direct(painter: &egui::Painter, c: Pos2, direct: bool, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    if direct {
+        painter.line_segment([at(-6.0, 5.0), at(6.0, -5.0)], stroke);
+        painter.line_segment([at(0.0, 0.0), at(4.0, 1.0)], stroke);
+        painter.add(egui::Shape::convex_polygon(vec![at(5.0, 1.2), at(2.0, 2.4), at(2.6, -0.4)], colour, egui::Stroke::NONE));
+    } else {
+        painter.line_segment([at(-6.0, 4.0), at(6.0, 4.0)], stroke);
+        painter.line_segment([at(1.0, 4.0), at(4.0, -4.0)], stroke);
+        painter.add(egui::Shape::convex_polygon(vec![at(4.4, -5.0), at(1.8, -2.8), at(4.8, -2.0)], colour, egui::Stroke::NONE));
+    }
+}
+
+fn paint_series(painter: &egui::Painter, c: Pos2, series: Series, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    let tick = |x: f32| painter.line_segment([at(x, 1.0), at(x, 5.0)], stroke);
+    match series {
+        Series::Single => {
+            painter.line_segment([at(-5.0, 3.0), at(5.0, 3.0)], stroke);
+            tick(-5.0);
+            tick(5.0);
+        }
+        Series::Baseline => {
+            painter.line_segment([at(-5.0, -5.0), at(-5.0, 5.0)], stroke);
+            painter.line_segment([at(-5.0, 2.0), at(5.0, 2.0)], stroke);
+            painter.line_segment([at(-5.0, -3.0), at(5.0, -3.0)], stroke);
+        }
+        Series::Ordinate => {
+            painter.line_segment([at(-5.0, 5.0), at(5.0, 5.0)], stroke);
+            painter.line_segment([at(-5.0, 2.0), at(-1.0, 2.0)], stroke);
+            painter.line_segment([at(-1.0, 2.0), at(-1.0, -5.0)], stroke);
+            painter.line_segment([at(3.0, 2.0), at(3.0, -5.0)], stroke);
+        }
+        Series::Chain => {
+            painter.line_segment([at(-5.0, 2.0), at(5.0, 2.0)], stroke);
+            tick(-5.0);
+            tick(-1.0);
+            tick(3.0);
+            tick(5.0);
+        }
+    }
+}
+
+fn paint_radius_style(painter: &egui::Painter, c: Pos2, variant: Mode, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    match variant {
+        Mode::SharedRadius => {
+            painter.circle_stroke(at(-4.0, 2.0), 2.5 * s, stroke);
+            painter.circle_stroke(at(4.0, -2.0), 2.5 * s, stroke);
+            painter.line_segment([at(-2.0, 0.0), at(1.0, -4.0)], stroke);
+            painter.line_segment([at(1.0, -4.0), at(5.0, -4.0)], stroke);
+        }
+        Mode::Radius(RadiusStyle::Center) => {
+            painter.circle_stroke(c, 5.5 * s, stroke);
+            painter.line_segment([at(-5.0, 5.0), c], stroke);
+            painter.circle_filled(c, 1.2 * s, colour);
+        }
+        Mode::Radius(RadiusStyle::Jogged) => {
+            painter.circle_stroke(c, 5.5 * s, stroke);
+            painter.add(egui::Shape::line(vec![at(-3.0, 4.0), at(0.0, 1.0), at(3.0, 3.0), at(5.0, 1.0)], stroke));
+        }
+        _ => {
+            painter.circle_stroke(c, 5.5 * s, stroke);
+            painter.line_segment([c, at(-4.0, -4.0)], stroke);
+        }
+    }
+}
+
+fn paint_sphere_prefix(painter: &egui::Painter, c: Pos2, prefix: SpherePrefix, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    match prefix {
+        SpherePrefix::None => {
+            painter.circle_stroke(c, 5.0 * s, stroke);
+        }
+        SpherePrefix::Word => {
+            painter.circle_stroke(c, 5.0 * s, stroke);
+            painter.line_segment([c + egui::vec2(-4.0 * s, 2.0 * s), c + egui::vec2(4.0 * s, 2.0 * s)], stroke);
+        }
+        SpherePrefix::Symbol => {
+            painter.circle_stroke(c, 5.0 * s, stroke);
+            painter.circle_stroke(c, 3.2 * s, stroke);
+        }
+    }
+}
+
+fn paint_diameter_style(painter: &egui::Painter, c: Pos2, style: DiameterStyle, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    painter.circle_stroke(c, 5.5 * s, stroke);
+    match style {
+        DiameterStyle::Inside => {
+            painter.line_segment([at(-4.0, 4.0), at(4.0, -4.0)], stroke);
+        }
+        DiameterStyle::Outside => {
+            painter.line_segment([at(-8.0, 8.0), at(8.0, -8.0)], stroke);
+            painter.circle_stroke(c, 5.5 * s, stroke);
+        }
+        DiameterStyle::Broken => {
+            painter.line_segment([at(-6.0, 6.0), at(-1.5, 1.5)], stroke);
+            painter.line_segment([at(0.5, -0.5), at(1.5, -2.5)], stroke);
+            painter.line_segment([at(1.5, -2.5), at(4.0, -4.0)], stroke);
+        }
+        DiameterStyle::Holes => {
+            painter.circle_stroke(at(-2.0, 2.0), 1.5 * s, stroke);
+            painter.circle_stroke(at(2.0, 2.0), 1.5 * s, stroke);
+            painter.circle_stroke(at(0.0, -2.5), 1.5 * s, stroke);
+        }
+        DiameterStyle::Stepped => {
+            painter.add(egui::Shape::line(vec![at(-5.0, 4.0), at(0.0, 4.0), at(0.0, -1.0), at(5.0, -1.0)], stroke));
+        }
+    }
+}
+
+fn paint_chamfer_omit(painter: &egui::Painter, c: Pos2, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    painter.line_segment([at(-5.0, 5.0), at(5.0, 5.0)], stroke);
+    painter.line_segment([at(-5.0, 5.0), at(-5.0, -5.0)], stroke);
+    painter.line_segment([at(-5.0, 1.0), at(-1.0, 5.0)], egui::Stroke::new(2.2 * s, colour));
+    painter.line_segment([at(-5.0, 5.0), at(-1.0, 1.0)], egui::Stroke::new(1.0 * s, colour));
+}
+
+fn paint_square(painter: &egui::Painter, c: Pos2, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.5 * s, colour);
+    painter.add(egui::Shape::closed_line(
+        vec![
+            c + egui::vec2(-5.0 * s, -5.0 * s),
+            c + egui::vec2(5.0 * s, -5.0 * s),
+            c + egui::vec2(5.0 * s, 5.0 * s),
+            c + egui::vec2(-5.0 * s, 5.0 * s),
+        ],
+        stroke,
+    ));
+}
+
 impl DrawingView {
     pub(crate) fn repair_controls(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n, pages: &[DrawingPage]) {
         let mut current = false;
@@ -358,80 +602,24 @@ impl DrawingView {
         })
     }
 
-    pub(super) fn dimension_toolbar(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
-        use crate::icons::{self, Icon};
-        ui.separator();
-        ui.label(lang.t("drawing-dimensions", "Dimensions"));
-        let linear = Mode::Linear(self.linear.unwrap_or(LinearDirection::Horizontal));
-        let mut chosen = None;
-        let smart = Mode::Smart;
-        let smart_label = smart.label(lang);
-        if icons::tile(
-            ui,
-            smart_label,
-            lang.t("drawing-dimension-smart-hint", "Smart dimension"),
-            self.dimension_active(smart),
-            ui.is_enabled(),
-            |p, c, color| icons::paint(p, c, Icon::Dimension, color),
-        )
-        .clicked()
-        {
-            chosen = Some(smart);
-        }
-        for mode in [linear, Mode::Angular, Mode::Radius(RadiusStyle::Short), Mode::Diameter(DiameterStyle::Inside)] {
-            let label = mode.label(lang);
-            let active = self.dimension_active(mode);
-            let name = if mode == linear { lang.t("drawing-dimension-linear", "Linear dimension") } else { label };
-            if icons::tile(ui, name, label, active, ui.is_enabled(), |p, c, color| {
-                let line = egui::Stroke::new(1.5, color);
-                let at = |x, y| c + egui::vec2(x, y);
-                match mode {
-                    Mode::Angular => {
-                        p.line_segment([at(-6., 5.), at(6., 5.)], line);
-                        p.line_segment([at(-6., 5.), at(3., -6.)], line);
-                        p.line_segment([at(-1., -1.), at(1., 2.)], line);
-                        p.line_segment([at(1., 2.), at(2., 5.)], line);
-                    }
-                    Mode::Diameter(_) | Mode::Radius(_) => {
-                        p.circle_stroke(c, 5.5, line);
-                        let start = if matches!(mode, Mode::Radius(_)) { c } else { at(-6., 6.) };
-                        p.line_segment([start, at(6., -6.)], line);
-                    }
-                    _ => icons::paint(p, c, Icon::Dimension, color),
-                }
-            })
-            .clicked()
-            {
-                chosen = Some(mode);
-            }
-            if mode == linear {
-                ui.menu_button("▾", |ui| {
-                    for variant in MODES.into_iter().filter(|m| matches!(m, Mode::Linear(_))) {
-                        if ui.selectable_label(variant == linear, variant.label(lang)).clicked() {
-                            chosen = Some(variant);
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        }
-        ui.menu_button("▾", |ui| {
+    pub(crate) fn dimension_toolbar(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, keys: &crate::actions::Keys) {
+        ui.horizontal_wrapped(|ui| {
+            let mut chosen = None;
             for mode in MODES {
-                if mode == Mode::Smart {
-                    continue;
+                let label = mode.label(lang);
+                let hint = if mode == Mode::Smart { keys.hint(ui.ctx(), lang, crate::actions::Act::DrawingDimension) } else { label.to_owned() };
+                let active = self.dimension.as_ref().is_some_and(|tool| tool.mode == mode);
+                if crate::icons::tile(ui, label, &hint, active, ui.is_enabled(), |p, c, color| paint_dimension_mode(p, c, mode, color)).clicked() {
+                    chosen = Some((mode, active));
                 }
-                if ui.selectable_label(self.dimension_active(mode), mode.label(lang)).clicked() {
-                    chosen = Some(mode);
-                    ui.close();
+            }
+            if let Some((mode, active)) = chosen {
+                if let Mode::Linear(direction) = mode {
+                    self.linear = Some(direction);
                 }
+                self.dimension = (!active).then(|| DimensionTool::new(mode));
             }
         });
-        if let Some(mode) = chosen {
-            if let Mode::Linear(direction) = mode {
-                self.linear = Some(direction);
-            }
-            self.dimension = (!self.dimension_active(mode)).then(|| DimensionTool::new(mode));
-        }
     }
 
     pub(super) fn dimension_panel(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
@@ -485,37 +673,87 @@ impl DrawingView {
                     let direct_label = if format == SlopeFormat::Taper {
                         i18n.t("drawing-taper-direct", "Above axis")
                     } else {
-                        for (format, label) in [(SlopeFormat::Ratio, "1:n"), (SlopeFormat::Percent, "%"), (SlopeFormat::PerMille, "‰")] {
-                            ui.selectable_value(&mut tool.mode, Mode::Slope(format), label);
+                        for (variant, label) in [(SlopeFormat::Ratio, "1:n"), (SlopeFormat::Percent, "%"), (SlopeFormat::PerMille, "‰")] {
+                            if crate::icons::tile(ui, label, label, tool.mode == Mode::Slope(variant), true, |p, c, colour| {
+                                paint_slope_format(p, c, variant, colour)
+                            })
+                            .clicked()
+                            {
+                                tool.mode = Mode::Slope(variant);
+                            }
                         }
                         ui.separator();
                         i18n.t("drawing-slope-direct", "At surface")
                     };
-                    ui.selectable_value(&mut tool.direct, false, i18n.t("drawing-slope-shelf", "On shelf"));
-                    ui.selectable_value(&mut tool.direct, true, direct_label);
+                    let shelf = i18n.t("drawing-slope-shelf", "On shelf");
+                    if crate::icons::tile(ui, shelf, shelf, !tool.direct, true, |p, c, colour| paint_slope_direct(p, c, false, colour)).clicked() {
+                        tool.direct = false;
+                    }
+                    if crate::icons::tile(ui, direct_label, direct_label, tool.direct, true, |p, c, colour| paint_slope_direct(p, c, true, colour))
+                        .clicked()
+                    {
+                        tool.direct = true;
+                    }
                 });
             } else if tool.mode == Mode::Chamfer {
-                if ui.checkbox(&mut tool.omitted, i18n.t("drawing-chamfer-omit", "Omit chamfer (leg ≤ 1 mm on paper)")).changed() {
+                let omit = i18n.t("drawing-chamfer-omit", "Omit chamfer (leg ≤ 1 mm on paper)");
+                if crate::icons::tile(ui, omit, omit, tool.omitted, true, paint_chamfer_omit).clicked() {
+                    tool.omitted = !tool.omitted;
                     tool.reset();
                 }
             } else if matches!(tool.mode, Mode::Linear(_) | Mode::Angular) {
                 ui.horizontal_wrapped(|ui| {
                     let previous = tool.series;
-                    ui.selectable_value(&mut tool.series, Series::Single, i18n.t("drawing-series-single", "Single"));
-                    ui.selectable_value(&mut tool.series, Series::Baseline, i18n.t("drawing-series-base", "Common base"));
-                    if matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal | LinearDirection::Vertical) | Mode::Angular) {
-                        ui.selectable_value(&mut tool.series, Series::Ordinate, i18n.t("drawing-series-ordinate", "From zero"));
+                    let single = i18n.t("drawing-series-single", "Single");
+                    if crate::icons::tile(ui, single, single, tool.series == Series::Single, true, |p, c, colour| {
+                        paint_series(p, c, Series::Single, colour)
+                    })
+                    .clicked()
+                    {
+                        tool.series = Series::Single;
                     }
-                    ui.selectable_value(&mut tool.series, Series::Chain, i18n.t("drawing-series-chain", "Chain"));
+                    let base = i18n.t("drawing-series-base", "Common base");
+                    if crate::icons::tile(ui, base, base, tool.series == Series::Baseline, true, |p, c, colour| {
+                        paint_series(p, c, Series::Baseline, colour)
+                    })
+                    .clicked()
+                    {
+                        tool.series = Series::Baseline;
+                    }
+                    if matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal | LinearDirection::Vertical) | Mode::Angular) {
+                        let zero = i18n.t("drawing-series-ordinate", "From zero");
+                        if crate::icons::tile(ui, zero, zero, tool.series == Series::Ordinate, true, |p, c, colour| {
+                            paint_series(p, c, Series::Ordinate, colour)
+                        })
+                        .clicked()
+                        {
+                            tool.series = Series::Ordinate;
+                        }
+                    }
+                    let chain = i18n.t("drawing-series-chain", "Chain");
+                    if crate::icons::tile(ui, chain, chain, tool.series == Series::Chain, true, |p, c, colour| {
+                        paint_series(p, c, Series::Chain, colour)
+                    })
+                    .clicked()
+                    {
+                        tool.series = Series::Chain;
+                    }
                     if previous != tool.series {
                         tool.ordinate_placement = None;
                     }
-                    if ui.add_enabled(!matches!(tool.step, Step::First), egui::Button::new(i18n.t("drawing-series-restart", "Start over"))).clicked()
+                    let restart = i18n.t("drawing-series-restart", "Start over");
+                    if crate::icons::tile(ui, restart, restart, false, !matches!(tool.step, Step::First), |p, c, color| {
+                        crate::icons::paint(p, c, crate::icons::Icon::Refresh, color)
+                    })
+                    .clicked()
                     {
                         tool.reset();
                     }
                     if matches!(tool.mode, Mode::Linear(_)) && tool.series != Series::Ordinate {
-                        ui.checkbox(&mut tool.square, i18n.t("drawing-dimension-square", "Square"));
+                        let square = i18n.t("drawing-dimension-square", "Square");
+                        if crate::icons::tile(ui, square, square, tool.square, true, paint_square).clicked() {
+                            tool.square = !tool.square;
+                        }
                     }
                 });
             } else if matches!(tool.mode, Mode::Radius(_) | Mode::SharedRadius) {
@@ -527,7 +765,10 @@ impl DrawingView {
                         (Mode::Radius(RadiusStyle::Jogged), i18n.t("drawing-radius-jog", "Jogged")),
                         (Mode::SharedRadius, i18n.t("drawing-radius-shared", "Shared shelf")),
                     ] {
-                        if ui.selectable_label(tool.mode == variant, label).clicked() && tool.mode != variant {
+                        if crate::icons::tile(ui, label, label, tool.mode == variant, true, |p, c, colour| paint_radius_style(p, c, variant, colour))
+                            .clicked()
+                            && tool.mode != variant
+                        {
                             tool.mode = variant;
                             tool.step = Step::First;
                             tool.invalid_pair = false;
@@ -541,7 +782,13 @@ impl DrawingView {
                             (SpherePrefix::Word, i18n.t("drawing-sphere-word", "Sphere")),
                             (SpherePrefix::Symbol, i18n.t("drawing-sphere-symbol", "○")),
                         ] {
-                            ui.selectable_value(&mut tool.sphere, prefix, label);
+                            if crate::icons::tile(ui, label, label, tool.sphere == prefix, true, |p, c, colour| {
+                                paint_sphere_prefix(p, c, prefix, colour)
+                            })
+                            .clicked()
+                            {
+                                tool.sphere = prefix;
+                            }
                         }
                     }
                 });
@@ -555,7 +802,11 @@ impl DrawingView {
                         (DiameterStyle::Holes, i18n.t("drawing-diameter-holes", "Hole group")),
                         (DiameterStyle::Stepped, i18n.t("drawing-diameter-stepped", "Stepped")),
                     ] {
-                        if ui.selectable_value(style, variant, label).changed() {
+                        if crate::icons::tile(ui, label, label, *style == variant, true, |p, c, colour| paint_diameter_style(p, c, variant, colour))
+                            .clicked()
+                            && *style != variant
+                        {
+                            *style = variant;
                             tool.step = Step::First;
                             tool.invalid_pair = false;
                         }
@@ -571,7 +822,11 @@ impl DrawingView {
                         (SpherePrefix::Word, i18n.t("drawing-sphere-word", "Sphere")),
                         (SpherePrefix::Symbol, i18n.t("drawing-sphere-symbol", "○")),
                     ] {
-                        ui.selectable_value(&mut tool.sphere, prefix, label);
+                        if crate::icons::tile(ui, label, label, tool.sphere == prefix, true, |p, c, colour| paint_sphere_prefix(p, c, prefix, colour))
+                            .clicked()
+                        {
+                            tool.sphere = prefix;
+                        }
                     }
                 });
             }
@@ -588,13 +843,16 @@ impl DrawingView {
                         ui.label(hole_group_candidate_label(i18n, candidate));
                     }
                     ui.horizontal(|ui| {
-                        if ui.button(i18n.t("drawing-hole-group-confirm", "Confirm group")).clicked() {
+                        let confirm = i18n.t("drawing-hole-group-confirm", "Confirm group");
+                        if crate::icons::button(ui, crate::icons::Icon::Done, confirm, confirm, true).clicked() {
                             action = Some(0);
                         }
-                        if ui.button(i18n.t("drawing-hole-group-single", "Single hole")).clicked() {
+                        let single = i18n.t("drawing-hole-group-single", "Single hole");
+                        if crate::icons::button(ui, crate::icons::Icon::Circle, single, single, true).clicked() {
                             action = Some(1);
                         }
-                        if ui.button(i18n.t("drawing-hole-group-cancel", "Cancel")).clicked() {
+                        let cancel = i18n.t("drawing-hole-group-cancel", "Cancel");
+                        if crate::icons::button(ui, crate::icons::Icon::Remove, cancel, cancel, true).clicked() {
                             action = Some(2);
                         }
                     });
@@ -679,6 +937,25 @@ impl DrawingView {
                 Step::Place { .. } => i18n.t("drawing-dimension-place", "Move the pointer to position the dimension, then click to place it."),
             };
             ui.label(hint);
+        }
+    }
+}
+
+impl super::Standalone {
+    /// Whether the smart dimension tool is the active one.
+    pub(crate) fn smart_dimension_active(&self) -> bool {
+        self.view.dimension_active(Mode::Smart)
+    }
+
+    /// The Smart dimension action's key: on when off, off when on, as the first tile does.
+    pub(crate) fn toggle_smart_dimension(&mut self) {
+        let active = self.view.dimension_active(Mode::Smart);
+        self.view.dimension = (!active).then(|| DimensionTool::new(Mode::Smart));
+        if self.view.dimension.is_some() {
+            self.view.creation = None;
+        }
+        if self.view.dimension.is_some() || self.view.creation.is_some() {
+            self.cancel_flat_placement();
         }
     }
 }
@@ -2285,10 +2562,7 @@ mod tests {
         let lang = I18n::of("en");
         egui_kittest::Harness::builder().with_size([1400., 900.]).build_ui_state(
             move |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                if !drawing.picking_direction() {
-                    drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
-                }
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         )
@@ -2308,7 +2582,7 @@ mod tests {
         let (dir, path) = bushing_fixture("linear");
         let mut h = bushing_window(path);
         h.run();
-        h.get_by_label("Linear dimension").click();
+        h.get_by_label("Horizontal dimension").click();
         h.run();
         assert!(h.state().view.dimension.is_some());
 
@@ -2375,7 +2649,7 @@ mod tests {
         let (dir, path) = bushing_fixture("escape");
         let mut h = bushing_window(path);
         h.run();
-        h.get_by_label("Linear dimension").click();
+        h.get_by_label("Horizontal dimension").click();
         h.run();
         let (from, to, _) = front_top_edge(&h);
         let point = [from[0] + (to[0] - from[0]) * 0.25, from[1]];
@@ -2445,7 +2719,7 @@ mod tests {
         let (dir, path) = bushing_fixture("parallel");
         let mut h = bushing_window(path);
         h.run();
-        h.get_by_label("Linear dimension").click();
+        h.get_by_label("Horizontal dimension").click();
         h.run();
         let edges = front_edges(&h);
         let vertical: Vec<_> = edges
@@ -2553,7 +2827,7 @@ mod tests {
         let (dir, path) = bushing_fixture("center-tangent");
         let mut h = bushing_window(path);
         h.run();
-        h.get_by_label("Linear dimension").click();
+        h.get_by_label("Horizontal dimension").click();
         h.run();
         let (center, tangent) = {
             let page = &h.state().pages()[0];
@@ -2628,7 +2902,7 @@ mod tests {
         let (dir, path) = bushing_fixture("sequence");
         let mut h = bushing_window(path);
         h.run();
-        h.get_by_label("Linear dimension").click();
+        h.get_by_label("Horizontal dimension").click();
         h.run();
         let edges = front_edges(&h);
         let mut horizontal: Vec<_> = edges.iter().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 5.0).collect();

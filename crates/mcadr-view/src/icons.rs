@@ -1,7 +1,19 @@
 //! Icons drawn in lines (D119): the window's font has few symbols, and what it lacks shows as a
 //! box on Windows (↶ ↷ ✎ ⇄). One tile for every icon button and the constraint glyphs.
 
-use egui::{Color32, Painter, Pos2, Response, Sense, Stroke, Ui, Vec2, vec2};
+use egui::{Color32, Context, Painter, Pos2, Response, Sense, Stroke, Ui, Vec2, vec2};
+
+const SCALE_ID: &str = "mcadr.icon_scale";
+
+/// Sets the interface icons' scale in `ctx` (1.0 = the drawn size).
+pub fn set_scale(ctx: &Context, scale: f32) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SCALE_ID), scale));
+}
+
+/// The interface icons' scale in `ctx`, 1.0 when none was set.
+pub fn scale(ctx: &Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::new(SCALE_ID))).unwrap_or(1.0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -63,6 +75,20 @@ pub enum Icon {
     SheetAdd,
     SheetRemove,
     Refresh,
+    /// A sheet with a marked table corner: the sheet standard.
+    Standard,
+    /// A cube with an arrow: the base view's orientation.
+    Orientation,
+    /// A freeform outline: a local fragment of a drawing.
+    Fragment,
+    /// An outline placed on a sheet: place the selected local fragment.
+    PlaceFragment,
+    /// A sheet outline beside a model block: a sketch linked to a model.
+    ModelSketch,
+    /// A folder: choose a model file.
+    Folder,
+    /// A folder with a link arrow: locate a moved source file.
+    LocateFile,
 }
 
 /// A square button with `paint` drawing its face in the given colour: `name` for screen
@@ -70,7 +96,8 @@ pub enum Icon {
 pub fn tile(ui: &mut Ui, name: &str, hint: &str, on: bool, enabled: bool, paint: impl FnOnce(&Painter, Pos2, Color32)) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     // As high as a button with text, so a row of both lines up.
-    let side = ui.spacing().interact_size.y.max(20.0);
+    let s = scale(ui.ctx());
+    let side = ui.spacing().interact_size.y.max(20.0) * s;
     let (rect, r) = ui.allocate_exact_size(vec2(side, side), sense);
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, name));
     let visuals = ui.visuals();
@@ -81,10 +108,28 @@ pub fn tile(ui: &mut Ui, name: &str, hint: &str, on: bool, enabled: bool, paint:
     } else {
         visuals.widgets.inactive.weak_bg_fill
     };
-    ui.painter().rect_filled(rect, 3.0, fill);
+    ui.painter().rect_filled(rect, 3.0 * s, fill);
     let colour = if enabled { visuals.strong_text_color() } else { visuals.weak_text_color() };
     paint(ui.painter(), rect.center(), colour);
     r.on_hover_text(hint)
+}
+
+/// An icon tile that opens a menu on click, with `paint` drawing its face: `name` for screen
+/// readers and tests, `hint` on hover. The menu's result is returned.
+pub fn menu_tile<R>(
+    ui: &mut Ui,
+    name: &str,
+    hint: &str,
+    on: bool,
+    enabled: bool,
+    paint: impl FnOnce(&Painter, Pos2, Color32),
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let response = tile(ui, name, hint, on, enabled, paint);
+    if !enabled {
+        return None;
+    }
+    egui::Popup::menu(&response).show(add_contents).map(|r| r.inner)
 }
 
 /// An icon button.
@@ -94,7 +139,7 @@ pub fn button(ui: &mut Ui, icon: Icon, name: &str, hint: &str, enabled: bool) ->
 
 /// A small non-interactive square of the row's height with `icon` painted in `colour`.
 pub fn mark(ui: &mut Ui, icon: Icon, colour: Color32) {
-    let side = ui.spacing().interact_size.y.max(20.0);
+    let side = ui.spacing().interact_size.y.max(20.0) * scale(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
     paint(ui.painter(), rect.center(), icon, colour);
 }
@@ -109,8 +154,9 @@ pub fn marked(ui: &mut Ui, icon: Icon, colour: Color32, text: &str) {
 
 /// Draws `icon` around `c`, about 12 pixels across.
 pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
-    let stroke = Stroke::new(1.6, colour);
-    let at = |x: f32, y: f32| c + vec2(x, y);
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
     // A hook: an arc over the top from the right to the left, its point down at the left end;
     // mirrored for redo.
     let turn = |mirror: f32| {
@@ -123,7 +169,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             .collect();
         let end = pts[pts.len() - 1];
         painter.add(egui::Shape::line(pts, stroke));
-        painter.add(egui::Shape::line(vec![end + Vec2::new(-3.0, -3.0), end, end + Vec2::new(3.0, -3.0)], stroke));
+        painter.add(egui::Shape::line(vec![end + Vec2::new(-3.0 * s, -3.0 * s), end, end + Vec2::new(3.0 * s, -3.0 * s)], stroke));
     };
     // A plane seen aslant, low in the icon.
     let plane = || vec![at(-7.0, 6.5), at(3.0, 6.5), at(7.0, 1.5), at(-3.0, 1.5)];
@@ -161,7 +207,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
         Icon::Line => {
             painter.line_segment([at(-6.0, 5.0), at(6.0, -5.0)], stroke);
             for p in [at(-6.0, 5.0), at(6.0, -5.0)] {
-                painter.rect_filled(egui::Rect::from_center_size(p, vec2(3.0, 3.0)), 0.0, colour);
+                painter.rect_filled(egui::Rect::from_center_size(p, vec2(3.0 * s, 3.0 * s)), 0.0, colour);
             }
         }
         Icon::Arc => {
@@ -172,14 +218,14 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 })
                 .collect();
             painter.add(egui::Shape::line(pts, stroke));
-            painter.circle_filled(at(0.0, 3.0), 1.3, colour);
+            painter.circle_filled(at(0.0, 3.0), 1.3 * s, colour);
         }
         Icon::Circle => {
-            painter.circle_stroke(c, 6.0, stroke);
-            painter.circle_filled(c, 1.3, colour);
+            painter.circle_stroke(c, 6.0 * s, stroke);
+            painter.circle_filled(c, 1.3 * s, colour);
         }
         Icon::Point => {
-            painter.rect_filled(egui::Rect::from_center_size(c, vec2(4.0, 4.0)), 0.0, colour);
+            painter.rect_filled(egui::Rect::from_center_size(c, vec2(4.0 * s, 4.0 * s)), 0.0, colour);
             painter.line_segment([at(-6.0, 0.0), at(-3.5, 0.0)], stroke);
             painter.line_segment([at(3.5, 0.0), at(6.0, 0.0)], stroke);
         }
@@ -187,7 +233,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             painter.line_segment([at(-6.0, -6.0), at(6.0, -6.0)], stroke);
             painter.line_segment([at(0.0, -4.0), at(0.0, 1.0)], stroke);
             painter.add(egui::Shape::convex_polygon(vec![at(0.0, 4.0), at(-2.5, 0.5), at(2.5, 0.5)], colour, Stroke::NONE));
-            painter.line_segment([at(-6.0, 6.0), at(6.0, 6.0)], Stroke::new(2.0, colour));
+            painter.line_segment([at(-6.0, 6.0), at(6.0, 6.0)], Stroke::new(2.0 * s, colour));
         }
         Icon::Trim => {
             painter.line_segment([at(-6.0, 6.0), at(6.0, -6.0)], stroke);
@@ -208,8 +254,8 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 .collect();
             painter.add(egui::Shape::line(pts, stroke));
         }
-        Icon::Group => crate::sketch::paint_glyph(painter, c, crate::sketch::Glyph::Group, colour),
-        Icon::Pattern => crate::sketch::paint_glyph(painter, c, crate::sketch::Glyph::Pattern, colour),
+        Icon::Group => crate::sketch::paint_glyph_scaled(painter, c, crate::sketch::Glyph::Group, colour, s),
+        Icon::Pattern => crate::sketch::paint_glyph_scaled(painter, c, crate::sketch::Glyph::Pattern, colour, s),
         Icon::Mirror => {
             for k in 0..4 {
                 let y = -7.0 + 4.0 * k as f32;
@@ -265,7 +311,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             };
             painter.add(egui::Shape::line(lid(1.0), stroke));
             painter.add(egui::Shape::line(lid(-1.0), stroke));
-            painter.circle_filled(c, 2.3, colour);
+            painter.circle_filled(c, 2.3 * s, colour);
         }
         Icon::Extrude => {
             painter.add(egui::Shape::closed_line(vec![at(-6.0, 3.0), at(6.0, 3.0), at(6.0, 7.0), at(-6.0, 7.0)], stroke));
@@ -273,7 +319,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             painter.add(egui::Shape::line(vec![at(-2.5, -4.5), at(0.0, -7.0), at(2.5, -4.5)], stroke));
         }
         Icon::Revolve => {
-            painter.add(egui::Shape::dashed_line(&[at(0.0, -8.0), at(0.0, 8.0)], stroke, 2.0, 1.5));
+            painter.add(egui::Shape::dashed_line(&[at(0.0, -8.0), at(0.0, 8.0)], stroke, 2.0 * s, 1.5 * s));
             // The front half of an ellipse about the axis, ending in an arrow.
             let turn: Vec<Pos2> = (0..=12).map(|k| k as f32 / 12.0 * std::f32::consts::PI).map(|t| at(-7.0 * t.cos(), 3.0 * t.sin())).collect();
             painter.add(egui::Shape::line(turn, stroke));
@@ -290,7 +336,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
         Icon::Flat => {
             painter.add(egui::Shape::closed_line(vec![at(-7.0, -5.0), at(7.0, -5.0), at(7.0, 5.0), at(-7.0, 5.0)], stroke));
             for x in [-2.0, 2.0] {
-                painter.add(egui::Shape::dashed_line(&[at(x, -5.0), at(x, 5.0)], stroke, 1.5, 1.5));
+                painter.add(egui::Shape::dashed_line(&[at(x, -5.0), at(x, 5.0)], stroke, 1.5 * s, 1.5 * s));
             }
         }
         Icon::Done => {
@@ -303,7 +349,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
         Icon::Warning => {
             painter.add(egui::Shape::closed_line(vec![at(0.0, -6.0), at(6.5, 5.5), at(-6.5, 5.5)], stroke));
             painter.line_segment([at(0.0, -2.0), at(0.0, 1.5)], stroke);
-            painter.circle_filled(at(0.0, 3.6), 0.9, colour);
+            painter.circle_filled(at(0.0, 3.6), 0.9 * s, colour);
         }
         Icon::Measure => {
             // A ruler laid aslant, its ticks.
@@ -331,7 +377,87 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 .collect();
             let end = pts[pts.len() - 1];
             painter.add(egui::Shape::line(pts, stroke));
-            painter.add(egui::Shape::line(vec![end + Vec2::new(-3.5, -1.0), end, end + Vec2::new(-0.5, 3.5)], stroke));
+            painter.add(egui::Shape::line(vec![end + Vec2::new(-3.5 * s, -s), end, end + Vec2::new(-0.5 * s, 3.5 * s)], stroke));
         }
+        Icon::Standard => {
+            painter.add(egui::Shape::closed_line(vec![at(-6.0, -7.0), at(6.0, -7.0), at(6.0, 7.0), at(-6.0, 7.0)], stroke));
+            for y in [-2.5, 2.5] {
+                painter.line_segment([at(-3.5, y), at(3.5, y)], stroke);
+            }
+            painter.line_segment([at(0.0, -2.5), at(0.0, 7.0)], stroke);
+        }
+        Icon::Orientation => {
+            painter.add(egui::Shape::closed_line(vec![at(-5.0, -2.0), at(1.0, -2.0), at(1.0, 6.0), at(-5.0, 6.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-5.0, -2.0), at(-1.0, -6.0), at(5.0, -6.0), at(1.0, -2.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(5.0, -6.0), at(5.0, 2.0), at(1.0, 6.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(4.0, -9.0), at(7.0, -9.0), at(7.0, -5.0)], stroke));
+        }
+        Icon::Fragment => {
+            let outline = [at(-6.0, 1.0), at(-2.5, -5.0), at(3.0, -3.0), at(6.0, 3.0), at(1.0, 6.0), at(-3.0, 4.5), at(-6.0, 1.0)];
+            painter.add(egui::Shape::line(outline.to_vec(), stroke));
+            painter.circle_filled(at(0.0, 0.5), 1.2 * s, colour);
+        }
+        Icon::PlaceFragment => {
+            painter.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 6.0), at(-7.0, 6.0)], stroke));
+            let outline = [at(-4.5, 1.5), at(-2.0, -2.5), at(1.5, -1.0), at(2.5, 2.5), at(-1.0, 3.5), at(-4.5, 1.5)];
+            painter.add(egui::Shape::line(outline.to_vec(), stroke));
+            painter.line_segment([at(3.5, -9.0), at(3.5, -4.5)], stroke);
+            painter.add(egui::Shape::convex_polygon(vec![at(3.5, -3.0), at(1.5, -5.5), at(5.5, -5.5)], colour, Stroke::NONE));
+        }
+        Icon::ModelSketch => {
+            let block = [at(-7.0, -1.0), at(-1.0, -1.0), at(-1.0, 6.0), at(-7.0, 6.0)];
+            painter.add(egui::Shape::closed_line(block.to_vec(), stroke));
+            painter.add(egui::Shape::line(vec![at(-7.0, -1.0), at(-4.0, -5.0), at(2.0, -5.0), at(-1.0, -1.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(2.0, -5.0), at(2.0, 2.0), at(-1.0, 6.0)], stroke));
+            painter.circle_stroke(at(4.5, 3.5), 3.0 * s, stroke);
+        }
+        Icon::Folder => {
+            let outline = [at(-7.0, -4.0), at(-2.0, -4.0), at(-0.5, -6.0), at(6.0, -6.0), at(6.0, 5.0), at(-7.0, 5.0), at(-7.0, -4.0)];
+            painter.add(egui::Shape::line(outline.to_vec(), stroke));
+        }
+        Icon::LocateFile => {
+            let outline = [at(-7.0, -2.0), at(-2.5, -2.0), at(-1.0, -5.0), at(4.0, -5.0), at(4.0, 3.0), at(-7.0, 3.0), at(-7.0, -2.0)];
+            painter.add(egui::Shape::line(outline.to_vec(), stroke));
+            painter.line_segment([at(-1.0, 6.5), at(4.0, 1.5)], stroke);
+            painter.add(egui::Shape::line(vec![at(0.5, 1.5), at(4.0, 1.5), at(4.0, 5.0)], stroke));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_scale_scales_the_tile_and_drawing() {
+        let ctx = egui::Context::default();
+        assert_eq!(scale(&ctx), 1.0);
+        let mut at_default = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = tile(ui, "x", "x", false, true, |p, c, colour| paint(p, c, Icon::Done, colour));
+            at_default = r.rect.width();
+        });
+        out.textures_delta.clear();
+        assert!((at_default - ui_side_1x()).abs() < 0.01, "default tile side {at_default}");
+
+        set_scale(&ctx, 2.0);
+        assert_eq!(scale(&ctx), 2.0);
+        let mut at_double = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = tile(ui, "x", "x", false, true, |p, c, colour| paint(p, c, Icon::Done, colour));
+            at_double = r.rect.width();
+        });
+        out.textures_delta.clear();
+        assert!((at_double - at_default * 2.0).abs() < 0.01, "scaled tile side {at_double} from {at_default}");
+    }
+
+    fn ui_side_1x() -> f32 {
+        let ctx = egui::Context::default();
+        let mut side = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            side = ui.spacing().interact_size.y.max(20.0);
+        });
+        out.textures_delta.clear();
+        side
     }
 }

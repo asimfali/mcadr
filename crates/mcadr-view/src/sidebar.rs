@@ -8,25 +8,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::I18n;
 
-/// A set of sections, by its icon: the environments, as in Inventor (a part; drawings and
-/// assemblies come with their content).
+/// A set of sections, by its icon: the environments, as in Inventor (a part; a drawing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Container {
     Part,
+    Drawing,
 }
 
 impl Container {
-    pub const ALL: [Container; 1] = [Container::Part];
+    pub const ALL: [Container; 2] = [Container::Part, Container::Drawing];
 
     pub fn title(self, i18n: &I18n) -> &str {
         match self {
             Container::Part => i18n.t("container-part", "Part: its parts, parameters, features and the sketch being edited"),
+            Container::Drawing => i18n.t("container-drawing", "Drawing: its sheets, views, dimensions and commands"),
         }
     }
 
     pub fn sections(self) -> &'static [Section] {
         match self {
             Container::Part => &[Section::Parts, Section::Parameters, Section::Features, Section::Sketch],
+            Container::Drawing => {
+                &[Section::DrawingSheet, Section::DrawingViews, Section::DrawingDimensions, Section::DrawingDecoration, Section::DrawingDocument]
+            }
         }
     }
 }
@@ -38,6 +42,11 @@ pub enum Section {
     Parameters,
     Features,
     Sketch,
+    DrawingSheet,
+    DrawingViews,
+    DrawingDimensions,
+    DrawingDecoration,
+    DrawingDocument,
 }
 
 impl Section {
@@ -47,6 +56,11 @@ impl Section {
             Section::Parameters => i18n.t("section-parameters", "PARAMETERS"),
             Section::Features => i18n.t("section-features", "FEATURES"),
             Section::Sketch => i18n.t("section-sketch", "SKETCH"),
+            Section::DrawingSheet => i18n.t("section-drawing-sheet", "SHEET"),
+            Section::DrawingViews => i18n.t("section-drawing-views", "VIEWS"),
+            Section::DrawingDimensions => i18n.t("section-drawing-dimensions", "DIMENSIONS"),
+            Section::DrawingDecoration => i18n.t("section-drawing-decoration", "DECORATION"),
+            Section::DrawingDocument => i18n.t("section-drawing-document", "DOCUMENT"),
         }
     }
 }
@@ -126,8 +140,9 @@ pub fn header(ui: &mut egui::Ui, title: &str, open: bool, hint: &str) -> bool {
 
 /// An icon of the activity bar, drawn (the window's font may lack a glyph), about 20 pixels.
 pub fn icon(painter: &egui::Painter, c: egui::Pos2, container: Container, colour: egui::Color32) {
-    let stroke = egui::Stroke::new(1.8, colour);
-    let at = |x: f32, y: f32| c + egui::vec2(x, y);
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = egui::Stroke::new(1.8 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
     match container {
         // A part: a block seen from a corner.
         Container::Part => {
@@ -135,6 +150,14 @@ pub fn icon(painter: &egui::Painter, c: egui::Pos2, container: Container, colour
             painter.add(egui::Shape::closed_line(front.to_vec(), stroke));
             painter.add(egui::Shape::line(vec![at(-7.0, -2.0), at(-2.0, -7.0), at(7.0, -7.0), at(2.0, -2.0)], stroke));
             painter.add(egui::Shape::line(vec![at(7.0, -7.0), at(7.0, 3.0), at(2.0, 8.0)], stroke));
+        }
+        // A drawing: a sheet with its frame and title block.
+        Container::Drawing => {
+            painter.add(egui::Shape::closed_line(vec![at(-7.0, -7.0), at(7.0, -7.0), at(7.0, 7.0), at(-7.0, 7.0)], stroke));
+            painter.add(egui::Shape::closed_line(vec![at(-4.5, -4.5), at(4.5, -4.5), at(4.5, 4.5), at(-4.5, 4.5)], stroke));
+            let title = stroke.width * 0.8;
+            painter.line_segment([at(-1.0, 3.0), at(4.5, 3.0)], egui::Stroke::new(title, colour));
+            painter.line_segment([at(1.5, 3.0), at(1.5, 4.5)], egui::Stroke::new(title, colour));
         }
     }
 }
@@ -145,10 +168,21 @@ mod tests {
     #[test]
     fn sections_are_titled_in_the_language() {
         let (ru, en) = (I18n::of("ru"), I18n::default());
-        for s in Container::Part.sections() {
-            assert_ne!(s.title(&ru), s.title(&en), "{s:?}");
+        for c in Container::ALL {
+            assert_ne!(c.title(&ru), c.title(&en), "{c:?}");
+            for s in c.sections() {
+                assert_ne!(s.title(&ru), s.title(&en), "{s:?}");
+            }
         }
         assert_eq!((Section::Parts.title(&en), Section::Parts.title(&ru)), ("PARTS", "ДЕТАЛИ"));
+        assert_eq!(
+            Container::Drawing.sections().iter().map(|s| s.title(&en)).collect::<Vec<_>>(),
+            ["SHEET", "VIEWS", "DIMENSIONS", "DECORATION", "DOCUMENT"]
+        );
+        assert_eq!(
+            Container::Drawing.sections().iter().map(|s| s.title(&ru)).collect::<Vec<_>>(),
+            ["ЛИСТ", "ВИДЫ", "РАЗМЕРЫ", "ОФОРМЛЕНИЕ", "ДОКУМЕНТ"]
+        );
     }
 
     use super::*;
@@ -163,6 +197,10 @@ mod tests {
         assert!(!b.visible, "its icon again: hidden");
         b.click(Container::Part);
         assert!(b.visible);
+        assert!(b.is_open(Section::DrawingSheet));
+        b.toggle(Section::DrawingSheet);
+        assert!(!b.is_open(Section::DrawingSheet));
+        assert!(b.is_open(Section::Parameters), "drawing sections fold independently of the part's");
         b.right = true;
         assert_eq!(SideBar::from_text(&b.to_text()), b);
         assert_eq!(SideBar::from_text("nonsense"), SideBar::default());

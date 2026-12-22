@@ -85,14 +85,17 @@ pub enum Act {
     DrawingSheetAdd,
     DrawingSheetRemove,
     DrawingReload,
+    DrawingDimension,
 }
 
-/// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch.
+/// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
+/// standalone drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
     Anywhere,
     Model,
     Sketch,
+    Drawing,
 }
 
 impl Context {
@@ -126,9 +129,9 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
     Some(KeyboardShortcut::new(Modifiers::NONE, key))
 }
 
-use Context::{Anywhere, Model, Sketch};
+use Context::{Anywhere, Drawing, Model, Sketch};
 
-pub const ACTIONS: [Action; 77] = [
+pub const ACTIONS: [Action; 78] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -506,6 +509,14 @@ pub const ACTIONS: [Action; 77] = [
         None,
         Anywhere,
     ),
+    action(
+        Act::DrawingDimension,
+        "drawing.dimension",
+        "Smart dimension",
+        "Click drawing geometry: one or two picks, then where the dimension goes; Tab switches the type, D or Esc ends",
+        plain(Key::D),
+        Drawing,
+    ),
 ];
 
 impl Act {
@@ -608,6 +619,15 @@ mod tests {
         assert_eq!(keys.with(&key), [Act::Line, Act::Loft]);
         assert_eq!(Act::Loft.action().context, Context::Model);
         assert_eq!(Act::Line.action().context, Context::Sketch);
+    }
+
+    #[test]
+    fn d_is_smart_dimension_in_a_drawing_and_dimension_in_a_sketch() {
+        let keys = Keys::default();
+        let key = KeyboardShortcut::new(Modifiers::NONE, Key::D);
+        assert_eq!(keys.with(&key), [Act::Dimension, Act::DrawingDimension]);
+        assert_eq!(Act::Dimension.action().context, Context::Sketch);
+        assert_eq!(Act::DrawingDimension.action().context, Context::Drawing);
     }
 
     #[test]
