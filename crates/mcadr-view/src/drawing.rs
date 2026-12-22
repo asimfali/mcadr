@@ -1084,20 +1084,393 @@ impl Standalone {
         self.pending.is_none() && !self.render_needed && self.replacement.is_none() && self.checking.is_none()
     }
 
-    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
-        self.view.handle_smart_keys(ui);
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.cancel_command();
+    /// Whether the drawing's dimensions can be placed now.
+    pub(crate) fn dimension_ready(&self) -> bool {
+        self.preview_ready() && self.pages().iter().any(|page| !page.dimension_views.is_empty())
+    }
+
+    /// The tree of the drawing: sheets, views, dimensions and technical requirements, with
+    /// selection only; the sheet commands live in their own side bar section.
+    pub(crate) fn show_tree(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        if self.session.is_none() {
+            return;
         }
-        self.view_toolbar(ui, lang);
-        let ready = self.preview_ready() && self.pages().iter().any(|page| !page.dimension_views.is_empty());
-        ui.add_enabled_ui(ready, |ui| self.view.dimension_toolbar(ui, lang));
+        self.refresh_tree(lang);
+        let selected = self.selected_sheet();
+        let Some((_, rows)) = &self.tree else { return };
+        if rows.get(selected).is_none() {
+            return;
+        }
+        let selected_view = self.view.selected_view;
+        let mut sheet_click = None;
+        let mut view_click = None;
+        let tree_height = (ui.available_height() * 0.35).clamp(120.0, 360.0);
+        egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
+            for (index, row) in rows.iter().enumerate() {
+                let title = format!("{} — {} {}", row.name, row.standard, row.format);
+                if ui.selectable_label(selected == index, title).clicked() {
+                    sheet_click = Some(index);
+                }
+                if row.views.is_empty() && row.dimensions.is_none() && row.requirements.is_none() {
+                    continue;
+                }
+                ui.indent(("drawing-sheet-details", index), |ui| {
+                    for view in &row.views {
+                        ui.horizontal(|ui| {
+                            if view.depth > 0 {
+                                ui.add_space(view.depth as f32 * 16.0);
+                            }
+                            let on = row.page_index.is_some_and(|page| selected_view == Some((page, view.key)));
+                            if ui.selectable_label(on, view.label.as_str()).clicked() {
+                                view_click = Some((index, row.page_index, view.key));
+                            }
+                        });
+                    }
+                    if let Some(dimensions) = &row.dimensions {
+                        ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), dimensions.len()));
+                        for dimension in dimensions {
+                            ui.weak(dimension.as_str());
+                        }
+                    }
+                    if let Some(requirements) = &row.requirements {
+                        ui.label(format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len()));
+                        for line in requirements {
+                            ui.weak(line.as_str());
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(index) = sheet_click {
+            self.select_sheet(index);
+        }
+        if let Some((sheet, page_index, key)) = view_click {
+            let command = self.view.creation.take();
+            self.select_sheet(sheet);
+            self.view.section_offset = None;
+            self.view.section_letter = None;
+            self.view.creation = command;
+            self.view.selected_view = page_index.map(|page| (page, key));
+            self.rename = None;
+        }
+        self.clamp_selected_sheet();
+    }
+
+    fn refresh_tree(&mut self, lang: &crate::i18n::I18n) {
+        self.clamp_selected_sheet();
+        if self.tree.as_ref().is_none_or(|(code, _)| code != lang.code()) {
+            self.tree = Some((lang.code().to_owned(), self.sheet_tree(lang)));
+        }
+    }
+
+    /// The "Sheet" section: add, remove and rename a sheet, and its standard.
+    pub(crate) fn sheet_controls(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        use crate::icons::{self, Icon};
+        if self.session.is_none() {
+            return;
+        }
+        self.ensure_standards();
+        self.refresh_tree(lang);
+        let selected = self.selected_sheet();
+        let Some((_, rows)) = &self.tree else { return };
+        let Some(row) = rows.get(selected) else { return };
+        let count = rows.len();
+        let standard = row.standard.clone();
+        let name = row.name.clone();
+        let standards = self.standards.clone().unwrap_or_default();
+        let mut rename = self.rename.take();
+        let mut start_rename = None;
+        let mut commit_rename = None;
+        let mut cancel_rename = false;
+        let mut add = false;
+        let mut remove = false;
+        let mut standard_change = None;
+        let add_label = lang.t("drawing-sheet-add", "Add sheet");
+        let remove_label = lang.t("drawing-sheet-remove", "Remove sheet");
+        let rename_label = lang.t("drawing-sheet-rename", "Rename");
+        ui.horizontal_wrapped(|ui| {
+            if icons::button(ui, Icon::SheetAdd, add_label, add_label, true).clicked() {
+                add = true;
+            }
+            if icons::button(ui, Icon::SheetRemove, remove_label, remove_label, count > 1).clicked() {
+                remove = true;
+            }
+            if rename.as_ref().is_none_or(|(index, _)| *index != selected)
+                && icons::button(ui, Icon::Edit, rename_label, rename_label, true).clicked()
+            {
+                start_rename = Some((selected, name.clone()));
+            }
+            for standard_name in &standards {
+                if icons::tile(ui, standard_name, standard_name, *standard_name == standard, true, |p, c, colour| {
+                    icons::paint(p, c, Icon::Standard, colour)
+                })
+                .clicked()
+                    && *standard_name != standard
+                {
+                    standard_change = Some(standard_name.clone());
+                }
+            }
+        });
+        if let Some((index, text)) = &mut rename
+            && *index == selected
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("drawing-sheet-name", "Name"));
+                let response = ui.add(egui::TextEdit::singleline(text).id_salt("drawing-sheet-rename").desired_width(140.0));
+                let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let clicked = icons::button(ui, Icon::Done, rename_label, rename_label, true).clicked();
+                if escape {
+                    cancel_rename = true;
+                } else if clicked || enter || response.lost_focus() {
+                    commit_rename = Some((*index, text.clone()));
+                }
+            });
+        }
+        if let Some((index, text)) = start_rename {
+            rename = Some((index, text));
+        }
+        if cancel_rename {
+            rename = None;
+        }
+        if let Some((index, text)) = commit_rename {
+            if self.rename_sheet(index, &text).is_ok() {
+                rename = None;
+            } else {
+                rename = Some((index, text));
+            }
+        }
+        if add {
+            let _ = self.add_sheet_copy();
+            rename = None;
+        }
+        if remove {
+            let _ = self.remove_selected_sheet();
+            rename = None;
+        }
+        if let Some(name) = standard_change {
+            let _ = self.update_sheet_standard(selected, &name);
+        }
+        self.rename = rename;
+        self.clamp_selected_sheet();
+    }
+
+    /// The "Views" section: view tools, the base orientation, linked and local sketches, and the
+    /// active view tool's parameters.
+    pub(crate) fn views_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: &crate::i18n::I18n,
+        mut pick: impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
+        mut sources: impl FnMut() -> OpenModels,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            self.view_toolbar(ui, lang);
+            self.orientation_tiles(ui, lang, &mut sources);
+            self.sketch_tool.button(ui, lang, &self.path, &mut sources);
+        });
+        let template = self.sketch_tool.panel(ui, lang, &self.path, &mut pick, &mut sources);
+        self.view.sketch_place = template;
+        if self.sketch_tool.is_active() {
+            self.view.creation = None;
+            self.view.dimension = None;
+            self.view.move_drag = None;
+            self.view.dimension_drag = None;
+            self.view.fragment_place = None;
+        }
+        self.creation_panel(ui, lang, &mut pick, &mut sources);
+        if self.view.creation.is_some() {
+            self.cancel_flat_placement();
+        }
+        self.section_panel(ui, lang, &mut sources);
+    }
+
+    /// The "Dimensions" section: dimension tools and the active tool's parameters.
+    pub(crate) fn dimensions_section(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, keys: &crate::actions::Keys) {
+        let ready = self.dimension_ready();
+        ui.add_enabled_ui(ready, |ui| self.view.dimension_toolbar(ui, lang, keys));
         if self.view.dimension.is_some() {
             self.view.creation = None;
         }
         if self.view.dimension.is_some() || self.view.creation.is_some() {
             self.cancel_flat_placement();
         }
+        self.view.dimension_panel(ui, lang);
+    }
+
+    /// The "Document" section: refresh, the file, warnings and relinking, lost dimensions and errors.
+    pub(crate) fn document_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: &crate::i18n::I18n,
+        mut pick: impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
+        mut sources: impl FnMut() -> OpenModels,
+    ) {
+        use crate::icons::{self, Icon};
+        if self.checking.is_some() {
+            ui.spinner();
+        }
+        if let Some(candidate) = self.replacement.take() {
+            ui.label(&candidate.description);
+            let mut save_clicked = false;
+            let mut cancel = false;
+            let save_label = lang.t("drawing-relink-save", "Save replacement on all sheets");
+            let cancel_label = lang.t("cancel", "Cancel");
+            ui.horizontal(|ui| {
+                if icons::button(ui, Icon::Done, save_label, save_label, true).clicked() {
+                    save_clicked = true;
+                } else if icons::button(ui, Icon::Remove, cancel_label, cancel_label, true).clicked() {
+                    cancel = true;
+                }
+            });
+            if save_clicked {
+                let changed = lang.t("drawing-relink-changed", "Drawing changed on disk. Cancel and refresh.");
+                let result = match self.session.as_mut() {
+                    Some(session) => candidate.save(&self.path, session, changed),
+                    None => Err("the drawing is not open".into()),
+                };
+                match result {
+                    Ok(()) => {
+                        self.loaded = Some(Ok(candidate.drawing));
+                        self.pending = None;
+                        self.render_needed = false;
+                        self.error = None;
+                        self.pages_generation = self.pages_generation.wrapping_add(1);
+                        self.view.section_offset = None;
+                        self.view.section_letter = None;
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        self.replacement = Some(candidate);
+                    }
+                }
+            } else if cancel {
+                self.clear_selection();
+                self.error = None;
+            } else {
+                self.replacement = Some(candidate);
+            }
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if self.replacement.is_none() {
+                self.tree = None;
+            }
+            self.sync_selected_sheet();
+            if self.replacement.is_some() {
+                return;
+            }
+        }
+        let reload_label = lang.t("drawing-reload", "Refresh drawing");
+        let reload = ui
+            .horizontal(|ui| {
+                let clicked = icons::button(ui, Icon::Refresh, reload_label, reload_label, true).clicked();
+                ui.label(self.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(self.path.display().to_string());
+                clicked
+            })
+            .inner;
+        if reload {
+            self.refresh(ui.ctx(), lang, sources());
+            return;
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        let mut chosen = None;
+        if let Some(drawing) = self.current()
+            && !drawing.warnings.is_empty()
+        {
+            egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                for (old, reasons) in &drawing.warnings {
+                    ui.push_id(old, |ui| {
+                        ui.horizontal(|ui| {
+                            let locate = lang.t("drawing-relink", "Locate file…");
+                            if self.replacement.is_none() && icons::button(ui, Icon::LocateFile, locate, locate, true).clicked() {
+                                chosen = Some(old.clone());
+                            }
+                            ui.colored_label(ui.visuals().warn_fg_color, old.display().to_string());
+                        });
+                        ui.label(&reasons[0]).on_hover_text(reasons.join("\n"));
+                    });
+                }
+            });
+        }
+        if let Some(old) = chosen
+            && let Some(file) = pick(self.path.parent().map(Path::to_path_buf))
+            && let Some(base) = self.doc().cloned()
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.cancel_command();
+            self.checking = Some(rx);
+            self.error = None;
+            let path = self.path.clone();
+            let ctx = ui.ctx().clone();
+            let models = sources();
+            std::thread::spawn(move || {
+                let _ = tx.send(Replacement::prepare(&path, &base, &old, &file, &models));
+                ctx.request_repaint();
+            });
+        }
+        match &self.loaded {
+            Some(Ok(drawing)) => {
+                for page in drawing.preview.pages.iter().filter(|p| !p.unresolved_dimensions.is_empty()) {
+                    for dimension in page.lost_dimensions() {
+                        let view = dimension.view();
+                        let [x, y] = dimension.placement();
+                        let reason = if page.dimension_views.contains_key(&view) {
+                            lang.t("drawing-repair-anchor", "Dimension anchors unavailable on this view")
+                        } else {
+                            lang.t("drawing-repair-view", "Dimension view missing")
+                        };
+                        let label = dimensions::view_label(lang, view);
+                        ui.colored_label(ui.visuals().error_fg_color, format!("{reason} · {} · {label} · ({x:.2}, {y:.2})", page.name));
+                    }
+                }
+            }
+            Some(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            None => {
+                ui.weak(lang.t("drawing-loading", "Loading drawing…"));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sections_for_test(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: &crate::i18n::I18n,
+        mut pick: impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
+        mut sources: impl FnMut() -> OpenModels,
+    ) {
+        let keys = crate::actions::Keys::default();
+        self.sheet_controls(ui, lang);
+        self.views_section(ui, lang, &mut pick, &mut sources);
+        self.dimensions_section(ui, lang, &keys);
+        self.document_section(ui, lang, &mut pick, &mut sources);
+    }
+
+    /// Test harness: the side bar's sections in a fixed-width column beside the canvas, as the
+    /// window lays them out (so selecting a view does not move the sheet).
+    #[cfg(test)]
+    pub(crate) fn show_with_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        colors: &BTreeMap<String, [u8; 3]>,
+        lang: &crate::i18n::I18n,
+        mut pick: impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
+        mut sources: impl FnMut() -> OpenModels,
+    ) {
+        let total = ui.available_size();
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(340.0, total.y.max(1.0)), egui::Layout::top_down(egui::Align::Min), |ui| {
+                self.sections_for_test(ui, lang, &mut pick, &mut sources);
+            });
+            ui.allocate_ui_with_layout(egui::vec2((total.x - 340.0).max(1.0), total.y.max(1.0)), egui::Layout::top_down(egui::Align::Min), |ui| {
+                self.show(ui, colors, &mut sources)
+            });
+        });
     }
 
     fn add_dimension(&mut self, name: &str, dimension: DrawingAnnotation) -> Result<(), String> {
@@ -1326,149 +1699,6 @@ impl Standalone {
         }
     }
 
-    pub(crate) fn show_tree(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
-        if self.session.is_none() {
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            return;
-        }
-        self.clamp_selected_sheet();
-        let selected = self.selected_sheet();
-        self.ensure_standards();
-        if self.tree.as_ref().is_none_or(|(code, _)| code != lang.code()) {
-            self.tree = Some((lang.code().to_owned(), self.sheet_tree(lang)));
-        }
-        let Some((_, rows)) = &self.tree else { return };
-        let Some(row) = rows.get(selected) else { return };
-        let standards = self.standards.as_deref().unwrap_or_default();
-        let selected_view = self.view.selected_view;
-        let mut rename = self.rename.take();
-        let mut sheet_click = None;
-        let mut view_click = None;
-        let mut start_rename = None;
-        let mut commit_rename = None;
-        let mut cancel_rename = false;
-        let mut add = false;
-        let mut remove = false;
-        let mut standard_change = None;
-        let tree_height = (ui.available_height() - 140.0).max(120.0);
-        egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
-            for (index, row) in rows.iter().enumerate() {
-                let title = format!("{} — {} {}", row.name, row.standard, row.format);
-                if ui.selectable_label(selected == index, title).clicked() {
-                    sheet_click = Some(index);
-                }
-                if row.views.is_empty() && row.dimensions.is_none() && row.requirements.is_none() {
-                    continue;
-                }
-                ui.indent(("drawing-sheet-details", index), |ui| {
-                    for view in &row.views {
-                        ui.horizontal(|ui| {
-                            if view.depth > 0 {
-                                ui.add_space(view.depth as f32 * 16.0);
-                            }
-                            let on = row.page_index.is_some_and(|page| selected_view == Some((page, view.key)));
-                            if ui.selectable_label(on, view.label.as_str()).clicked() {
-                                view_click = Some((index, row.page_index, view.key));
-                            }
-                        });
-                    }
-                    if let Some(dimensions) = &row.dimensions {
-                        ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), dimensions.len()));
-                        for dimension in dimensions {
-                            ui.weak(dimension.as_str());
-                        }
-                    }
-                    if let Some(requirements) = &row.requirements {
-                        ui.label(format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len()));
-                        for line in requirements {
-                            ui.weak(line.as_str());
-                        }
-                    }
-                });
-            }
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(lang.t("drawing-sheet-add", "Add sheet")).clicked() {
-                add = true;
-            }
-            if ui.add_enabled(rows.len() > 1, egui::Button::new(lang.t("drawing-sheet-remove", "Remove sheet"))).clicked() {
-                remove = true;
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if let Some((index, text)) = &mut rename {
-                if *index == selected {
-                    ui.label(lang.t("drawing-sheet-name", "Name"));
-                    let response = ui.add(egui::TextEdit::singleline(text).id_salt("drawing-sheet-rename").desired_width(140.0));
-                    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let clicked = ui.button(lang.t("drawing-sheet-rename", "Rename")).clicked();
-                    if escape {
-                        cancel_rename = true;
-                    } else if clicked || enter || response.lost_focus() {
-                        commit_rename = Some((*index, text.clone()));
-                    }
-                }
-            } else if ui.button(lang.t("drawing-sheet-rename", "Rename")).clicked() {
-                start_rename = Some((selected, row.name.clone()));
-            }
-            ui.label(lang.t("drawing-sheet-standard", "Standard"));
-            egui::ComboBox::from_id_salt("drawing-sheet-standard").selected_text(&row.standard).show_ui(ui, |ui| {
-                for name in standards {
-                    if ui.selectable_label(*name == row.standard, name).clicked() && *name != row.standard {
-                        standard_change = Some(name.clone());
-                        ui.close();
-                    }
-                }
-            });
-        });
-        if let Some((index, text)) = start_rename {
-            rename = Some((index, text));
-        }
-        if cancel_rename {
-            rename = None;
-        }
-        if let Some((index, text)) = commit_rename {
-            if self.rename_sheet(index, &text).is_ok() {
-                rename = None;
-            } else {
-                rename = Some((index, text));
-            }
-        }
-        if let Some(index) = sheet_click {
-            self.select_sheet(index);
-            rename = None;
-        }
-        if let Some((sheet, page_index, key)) = view_click {
-            let command = self.view.creation.take();
-            self.select_sheet(sheet);
-            self.view.section_offset = None;
-            self.view.section_letter = None;
-            self.view.creation = command;
-            self.view.selected_view = page_index.map(|page| (page, key));
-            rename = None;
-        }
-        if add {
-            let _ = self.add_sheet_copy();
-            rename = None;
-        }
-        if remove {
-            let _ = self.remove_selected_sheet();
-            rename = None;
-        }
-        if let Some(name) = standard_change {
-            let _ = self.update_sheet_standard(selected, &name);
-        }
-        self.rename = rename;
-        self.clamp_selected_sheet();
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-    }
-
     pub(crate) fn selection(&self) -> Option<(usize, mcadr_model::drawing::dimensions::DimensionView)> {
         self.view.selected_view
     }
@@ -1512,20 +1742,10 @@ impl Standalone {
         self.rename = None;
     }
 
-    pub(crate) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        colors: &BTreeMap<String, [u8; 3]>,
-        lang: &crate::i18n::I18n,
-        pick: impl FnOnce(Option<PathBuf>) -> Option<PathBuf>,
-        mut sources: impl FnMut() -> OpenModels,
-    ) {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, mut sources: impl FnMut() -> OpenModels) {
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.spinner();
-                    return;
-                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Ok(Ok(candidate)) => {
                     self.clear_selection();
                     self.replacement = Some(candidate);
@@ -1540,139 +1760,18 @@ impl Standalone {
             self.tree = None;
         }
         self.poll_preview();
-        if let Some(candidate) = self.replacement.take() {
-            ui.label(&candidate.description);
-            let mut save_clicked = false;
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                if ui.button(lang.t("drawing-relink-save", "Save replacement on all sheets")).clicked() {
-                    save_clicked = true;
-                } else if ui.button(lang.t("cancel", "Cancel")).clicked() {
-                    cancel = true;
-                }
-            });
-            if save_clicked {
-                let changed = lang.t("drawing-relink-changed", "Drawing changed on disk. Cancel and refresh.");
-                let result = match self.session.as_mut() {
-                    Some(session) => candidate.save(&self.path, session, changed),
-                    None => Err("the drawing is not open".into()),
-                };
-                match result {
-                    Ok(()) => {
-                        self.loaded = Some(Ok(candidate.drawing));
-                        self.pending = None;
-                        self.render_needed = false;
-                        self.error = None;
-                        self.pages_generation = self.pages_generation.wrapping_add(1);
-                        self.view.section_offset = None;
-                        self.view.section_letter = None;
-                    }
-                    Err(error) => {
-                        self.error = Some(error);
-                        self.replacement = Some(candidate);
-                    }
-                }
-            } else if cancel {
-                self.clear_selection();
-                self.error = None;
-            } else {
-                self.replacement = Some(candidate);
-            }
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if let Some(candidate) = &self.replacement {
-                candidate.drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
-            }
-            if self.replacement.is_none() {
-                self.tree = None;
-            }
+        self.view.handle_smart_keys(ui);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_command();
+        }
+        if let Some(candidate) = &self.replacement {
+            candidate.drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
             self.sync_selected_sheet();
-            if self.replacement.is_some() {
-                return;
-            }
-        }
-        self.arrow_projection(ui);
-        let mut pick = Some(pick);
-        let template = self.sketch_tool.panel(ui, lang, &self.path, |dir| pick.take()?(dir), &mut sources);
-        self.view.sketch_place = template;
-        if self.sketch_tool.is_active() {
-            self.view.creation = None;
-            self.view.dimension = None;
-            self.view.move_drag = None;
-            self.view.dimension_drag = None;
-            self.view.fragment_place = None;
-        }
-        self.creation_panel(ui, lang, |dir| pick.take()?(dir), &mut sources);
-        if self.view.creation.is_some() {
-            self.cancel_flat_placement();
-        }
-        self.view.dimension_panel(ui, lang);
-        self.section_panel(ui, lang, &mut sources);
-        let reload = ui
-            .horizontal(|ui| {
-                self.orientation_menu(ui, lang, &mut sources);
-                let clicked = ui.button(lang.t("drawing-reload", "Refresh drawing")).clicked();
-                ui.label(self.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(self.path.display().to_string());
-                clicked
-            })
-            .inner;
-        if reload {
-            self.refresh(ui.ctx(), lang, sources());
             return;
         }
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        let mut chosen = None;
-        if let Some(drawing) = self.current()
-            && !drawing.warnings.is_empty()
-        {
-            egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                for (old, reasons) in &drawing.warnings {
-                    ui.push_id(old, |ui| {
-                        ui.horizontal(|ui| {
-                            if self.replacement.is_none() && ui.button(lang.t("drawing-relink", "Locate file…")).clicked() {
-                                chosen = Some(old.clone());
-                            }
-                            ui.colored_label(ui.visuals().warn_fg_color, old.display().to_string());
-                        });
-                        ui.label(&reasons[0]).on_hover_text(reasons.join("\n"));
-                    });
-                }
-            });
-        }
-        if let Some(old) = chosen
-            && let Some(file) = pick.and_then(|pick| pick(self.path.parent().map(Path::to_path_buf)))
-            && let Some(base) = self.doc().cloned()
-        {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.cancel_command();
-            self.checking = Some(rx);
-            self.error = None;
-            let path = self.path.clone();
-            let ctx = ui.ctx().clone();
-            let models = sources();
-            std::thread::spawn(move || {
-                let _ = tx.send(Replacement::prepare(&path, &base, &old, &file, &models));
-                ctx.request_repaint();
-            });
-        }
+        self.arrow_projection(ui);
         match &self.loaded {
             Some(Ok(drawing)) => {
-                for page in drawing.preview.pages.iter().filter(|p| !p.unresolved_dimensions.is_empty()) {
-                    for dimension in page.lost_dimensions() {
-                        let view = dimension.view();
-                        let [x, y] = dimension.placement();
-                        let reason = if page.dimension_views.contains_key(&view) {
-                            lang.t("drawing-repair-anchor", "Dimension anchors unavailable on this view")
-                        } else {
-                            lang.t("drawing-repair-view", "Dimension view missing")
-                        };
-                        let label = dimensions::view_label(lang, view);
-                        ui.colored_label(ui.visuals().error_fg_color, format!("{reason} · {} · {label} · ({x:.2}, {y:.2})", page.name));
-                    }
-                }
                 let ready = self.preview_ready();
                 let action = ui.add_enabled_ui(ready, |ui| drawing.preview.show(ui, &mut self.view, colors, |_, _| false)).inner;
                 if let Some(DrawingAction::Create(view)) = action {
@@ -1724,9 +1823,7 @@ impl Standalone {
                     }
                 }
             }
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
+            Some(Err(_)) => {}
             None => {
                 ui.spinner();
             }
@@ -2673,7 +2770,7 @@ mod tests {
     fn run_show(drawing: &mut Standalone, ctx: &egui::Context) {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            drawing.show(ui, &Default::default(), &crate::i18n::I18n::of("en"), |_| None, OpenModels::default);
+            drawing.show(ui, &Default::default(), OpenModels::default);
         });
         output.textures_delta.clear();
     }
@@ -2794,18 +2891,47 @@ mod tests {
         let ctx = egui::Context::default();
         let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
         wait_for_preview(&mut drawing);
+        let lang = crate::i18n::I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 700.0]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                drawing.show(ui, &Default::default(), &crate::i18n::I18n::of("en"), |_| None, OpenModels::default);
+                drawing.show(ui, &Default::default(), OpenModels::default);
             },
             drawing,
         );
         h.run();
-        assert!(h.query_by_label("Refresh drawing").is_some());
-        assert!(h.query_by_label("standalone.drawing.json").is_some());
-        for absent in ["Add sheet", "Remove sheet", "Rename", "Standard", "Format", "Orientation", "Save", "Undo", "Redo", "Views", "Dimensions"] {
+        for absent in [
+            "Refresh drawing",
+            "standalone.drawing.json",
+            "Add sheet",
+            "Remove sheet",
+            "Rename",
+            "Standard",
+            "Format",
+            "Orientation",
+            "Save",
+            "Undo",
+            "Redo",
+            "Views",
+            "Dimensions",
+            "Create view",
+            "Linear dimension",
+        ] {
             assert!(h.query_by_label(absent).is_none(), "{absent}");
         }
+        let section = h.into_state();
+        let mut h = egui_kittest::Harness::builder().with_size([360.0, 700.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.document_section(ui, &lang, |_| None, OpenModels::default);
+            },
+            section,
+        );
+        h.run();
+        assert!(h.query_by_label("Refresh drawing").is_some());
+        assert!(h.query_by_label("standalone.drawing.json").is_some());
+        for absent in ["Add sheet", "Remove sheet", "Rename", "Standard", "Create view", "Linear dimension"] {
+            assert!(h.query_by_label(absent).is_none(), "{absent}");
+        }
+        let _ = h.into_state();
     }
 
     #[test]
@@ -3302,9 +3428,13 @@ mod tests {
         let mut drawing = Standalone::open(path, ctx, OpenModels::default());
         wait_for_preview(&mut drawing);
         let lang = crate::i18n::I18n::of("en");
-        let mut h = egui_kittest::Harness::builder()
-            .with_size([420.0, 900.0])
-            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show_tree(ui, &lang);
+                drawing.sheet_controls(ui, &lang);
+            },
+            drawing,
+        );
         h.run();
         for label in [
             "part — ESKD A4",
@@ -3362,9 +3492,14 @@ mod tests {
         let mut drawing = Standalone::open(path, ctx, OpenModels::default());
         wait_for_preview(&mut drawing);
         let lang = crate::i18n::I18n::of("en");
-        let mut h = egui_kittest::Harness::builder()
-            .with_size([420.0, 900.0])
-            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show_tree(ui, &lang);
+                drawing.sheet_controls(ui, &lang);
+                drawing.document_section(ui, &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
         h.run();
         assert!(h.get_by_label("Remove sheet").accesskit_node().is_disabled());
         h.get_by_label("Add sheet").click();

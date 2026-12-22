@@ -65,6 +65,7 @@ pub(crate) fn language_problem() -> String {
 pub(crate) const THEME_PROBLEM: &str = "`theme`: system, light or dark (the system's stands)";
 pub(crate) const ZOOM_PROBLEM: &str = "`table`: `zoom` from 0.5 to 4 (1 stands)";
 pub(crate) const UI_FONT_SIZE_PROBLEM: &str = "`ui`: `font_size` from 10 to 28 (14 stands)";
+pub(crate) const ICON_SCALE_PROBLEM: &str = "`ui`: `icon_scale` from 0.5 to 3 (1 stands)";
 pub const DEFAULT_VIEW_MM: f64 = 100.0;
 pub(crate) const DEFAULT_VIEW_PROBLEM: &str = "`ui`: `default_view_mm` from 1 to 1000000 (100 stands)";
 
@@ -110,6 +111,8 @@ pub struct Settings {
     pub ui_font: Option<String>,
     /// Interface text height (capital height in points/pixels).
     pub ui_font_size: f32,
+    /// Scale of the interface icons and their tiles.
+    pub icon_scale: f32,
     /// Default empty-document / sketch view span in millimetres.
     pub default_view_mm: f64,
     /// Personal drawing colors by element. Missing entries follow each sheet's standard.
@@ -133,6 +136,7 @@ impl Default for Settings {
             table_zoom: 1.0,
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
+            icon_scale: 1.0,
             default_view_mm: DEFAULT_VIEW_MM,
             screen_colors: BTreeMap::new(),
             tab_colors: BTreeMap::new(),
@@ -227,6 +231,14 @@ pub(crate) fn parse(text: &str) -> Settings {
             match size_val.as_f64().filter(|s| s.is_finite() && (10.0..=28.0).contains(s)) {
                 Some(size) => settings.ui_font_size = size as f32,
                 None => settings.problems.push(UI_FONT_SIZE_PROBLEM.into()),
+            }
+        }
+        if let Some(scale_val) = ui_sec.get("icon_scale")
+            && !scale_val.is_null()
+        {
+            match scale_val.as_f64().filter(|s| s.is_finite() && (0.5..=3.0).contains(s)) {
+                Some(scale) => settings.icon_scale = scale as f32,
+                None => settings.problems.push(ICON_SCALE_PROBLEM.into()),
             }
         }
         if let Some(view_val) = ui_sec.get("default_view_mm")
@@ -628,6 +640,28 @@ mod tests {
         assert_eq!(bad.default_view_mm, DEFAULT_VIEW_MM);
         assert!(bad.problems.join("\n").contains("`ui`: `font_size` from 10 to 28"));
         assert!(bad.problems.join("\n").contains("`ui`: `default_view_mm` from 1 to 1000000"));
+    }
+
+    #[test]
+    fn icon_scale_is_parsed_and_validated() {
+        let def = parse("{}");
+        assert_eq!(def.icon_scale, 1.0);
+        assert!(def.problems.is_empty());
+        let custom = parse(&json!({"ui": {"icon_scale": 2.5}}).to_string());
+        assert!(custom.problems.is_empty(), "{:?}", custom.problems);
+        assert_eq!(custom.icon_scale, 2.5);
+        let edges = parse(&json!({"ui": {"icon_scale": 0.5}}).to_string());
+        assert!(edges.problems.is_empty());
+        assert_eq!(edges.icon_scale, 0.5);
+        for bad_value in [json!(0.4), json!(3.1), json!(0), json!(-1), json!("big"), json!(null)] {
+            let bad = parse(&json!({"ui": {"icon_scale": bad_value}}).to_string());
+            assert_eq!(bad.icon_scale, 1.0, "{bad_value}");
+            if bad_value.is_null() {
+                assert!(bad.problems.is_empty(), "null means the default");
+            } else {
+                assert!(bad.problems.join("\n").contains("`ui`: `icon_scale` from 0.5 to 3"), "{bad_value}: {:?}", bad.problems);
+            }
+        }
     }
 
     /// The fillet tool's presets (D283): radiuses and chamfer sizes, positive numbers; sorted and

@@ -221,9 +221,14 @@ fn glyph_of(c: &Json) -> Option<(Glyph, Vec<String>)> {
 
 /// Draws glyph `g` in a badge centred at `c`.
 pub(crate) fn paint_glyph(painter: &egui::Painter, c: egui::Pos2, g: Glyph, colour: egui::Color32) {
-    let s = 4.5;
+    paint_glyph_scaled(painter, c, g, colour, 1.0);
+}
+
+/// Draws glyph `g` in a badge centred at `c`, scaled by `scale`.
+pub(crate) fn paint_glyph_scaled(painter: &egui::Painter, c: egui::Pos2, g: Glyph, colour: egui::Color32, scale: f32) {
+    let s = 4.5 * scale;
     let p = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
-    let stroke = egui::Stroke::new(1.3, colour);
+    let stroke = egui::Stroke::new(1.3 * scale, colour);
     let line = |a: (f32, f32), b: (f32, f32)| {
         painter.line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
     };

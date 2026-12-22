@@ -80,6 +80,28 @@ impl SketchViewTool {
         }
     }
 
+    /// The "Model sketch" button while the linked sketch tool is off; it flows in the section's
+    /// wrapping row of commands.
+    pub(super) fn button(&mut self, ui: &mut egui::Ui, lang: &I18n, drawing: &Path, mut sources: impl FnMut() -> OpenModels) {
+        if self.active {
+            return;
+        }
+        let name = lang.t("drawing-sketch-view", "Model sketch");
+        let hint = lang.t("drawing-sketch-view-hint", "Place a sketch of a model without building its body");
+        if crate::icons::button(ui, crate::icons::Icon::ModelSketch, name, hint, true).clicked() {
+            self.active = true;
+            self.error = None;
+            let captured = sources();
+            if self.model.is_none()
+                && let Some(model) = captured.default_model()
+            {
+                self.model = Some(model.path.clone());
+                self.level = model.level.clone();
+            }
+            self.reload(drawing, &captured);
+        }
+    }
+
     pub(super) fn panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -89,22 +111,6 @@ impl SketchViewTool {
         mut sources: impl FnMut() -> OpenModels,
     ) -> Option<SketchView> {
         if !self.active {
-            if ui
-                .button(lang.t("drawing-sketch-view", "Model sketch"))
-                .on_hover_text(lang.t("drawing-sketch-view-hint", "Place a sketch of a model without building its body"))
-                .clicked()
-            {
-                self.active = true;
-                self.error = None;
-                let captured = sources();
-                if self.model.is_none()
-                    && let Some(model) = captured.default_model()
-                {
-                    self.model = Some(model.path.clone());
-                    self.level = model.level.clone();
-                }
-                self.reload(drawing, &captured);
-            }
             return None;
         }
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -119,7 +125,8 @@ impl SketchViewTool {
         let mut cancel = false;
         egui::CollapsingHeader::new(lang.t("drawing-sketch-view", "Model sketch")).default_open(true).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(lang.t("drawing-sketch-stop", "Stop sketch view")).clicked() {
+                let stop = lang.t("drawing-sketch-stop", "Stop sketch view");
+                if crate::icons::button(ui, crate::icons::Icon::Remove, stop, stop, true).clicked() {
                     cancel = true;
                 }
                 if !open.is_empty() {
@@ -133,7 +140,8 @@ impl SketchViewTool {
                         }
                     });
                 }
-                if ui.button(lang.t("drawing-sketch-choose-model", "Choose model file…")).clicked()
+                let choose = lang.t("drawing-sketch-choose-model", "Choose model file…");
+                if crate::icons::button(ui, crate::icons::Icon::Folder, choose, choose, true).clicked()
                     && let Some(path) = pick(drawing.parent().map(Path::to_owned))
                 {
                     chosen_model = Some((path, None));

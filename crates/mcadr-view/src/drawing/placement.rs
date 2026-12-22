@@ -22,22 +22,52 @@ pub(crate) enum DirectionPick {
 /// The compact origin and work plane menu, with the planes named by `work_planes`.
 pub(super) fn plane_menu<'a>(ui: &mut egui::Ui, i18n: &crate::i18n::I18n, work_planes: impl IntoIterator<Item = &'a str>) -> Option<DirectionPick> {
     let mut picked = None;
-    ui.menu_button(i18n.t("drawing-view-planes", "Planes"), |ui| {
+    let label = i18n.t("drawing-view-planes", "Planes");
+    crate::icons::menu_tile(
+        ui,
+        label,
+        label,
+        false,
+        true,
+        |p, c, colour| crate::icons::paint(p, c, crate::icons::Icon::WorkPlane, colour),
+        |ui| {
+            for base in mcadr_ops::OriginPlane::ALL {
+                if ui.button(base.name()).clicked() {
+                    picked = Some(DirectionPick::Origin(base));
+                    ui.close();
+                }
+            }
+            let mut planes = work_planes.into_iter().peekable();
+            if planes.peek().is_some() {
+                ui.separator();
+            }
+            for name in planes {
+                if ui.button(name).clicked() {
+                    picked = Some(DirectionPick::Work(name.to_owned()));
+                    ui.close();
+                }
+            }
+        },
+    );
+    picked
+}
+
+/// The origin and work planes as icon tiles in a wrapping row, for the side bar's source panel.
+pub(super) fn plane_tiles<'a>(ui: &mut egui::Ui, work_planes: impl IntoIterator<Item = &'a str>) -> Option<DirectionPick> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        let mut tile = |name: &str, pick: DirectionPick, picked: &mut Option<DirectionPick>| {
+            if crate::icons::tile(ui, name, name, false, true, |p, c, colour| crate::icons::paint(p, c, crate::icons::Icon::WorkPlane, colour))
+                .clicked()
+            {
+                *picked = Some(pick);
+            }
+        };
         for base in mcadr_ops::OriginPlane::ALL {
-            if ui.button(base.name()).clicked() {
-                picked = Some(DirectionPick::Origin(base));
-                ui.close();
-            }
+            tile(base.name(), DirectionPick::Origin(base), &mut picked);
         }
-        let mut planes = work_planes.into_iter().peekable();
-        if planes.peek().is_some() {
-            ui.separator();
-        }
-        for name in planes {
-            if ui.button(name).clicked() {
-                picked = Some(DirectionPick::Work(name.to_owned()));
-                ui.close();
-            }
+        for name in work_planes {
+            tile(name, DirectionPick::Work(name.to_owned()), &mut picked);
         }
     });
     picked

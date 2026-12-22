@@ -220,7 +220,8 @@ impl Source {
                 load = Some(selection);
             }
         }
-        if ui.button(lang.t("drawing-source-file", "Choose model…")).clicked()
+        let choose = lang.t("drawing-source-file", "Choose model…");
+        if crate::icons::button(ui, crate::icons::Icon::Folder, choose, choose, true).clicked()
             && let Some(path) = pick(drawing.parent().map(Path::to_owned))
         {
             let captured = models();
@@ -273,7 +274,8 @@ impl Source {
                     self.reset = true;
                     self.pick_error = None;
                 }
-                if ui.button(lang.t("drawing-direction-3d", "Direction from 3D")).clicked() {
+                let direction = lang.t("drawing-direction-3d", "Direction from 3D");
+                if crate::icons::button(ui, crate::icons::Icon::LookAt, direction, direction, true).clicked() {
                     let (name, source, value) = &out.choices[out.selected];
                     self.isolation =
                         Some(Box::new(crate::app::Isolation::from_output(value, name, source.level.as_deref(), self.camera.unwrap_or_default())));
@@ -282,7 +284,7 @@ impl Source {
             } else {
                 ui.label(lang.t("drawing-no-body", "No bodies in this configuration."));
             }
-            if let Some(pick) = placement::plane_menu(ui, lang, out.work_planes.keys().map(String::as_str)) {
+            if let Some(pick) = placement::plane_tiles(ui, out.work_planes.keys().map(String::as_str)) {
                 plane_pick = Some(pick);
             }
         }
@@ -615,13 +617,23 @@ impl Command {
         ui.strong(dimensions::view_label(lang, parent.key()));
         ui.horizontal_wrapped(|ui| {
             ui.label(lang.t("drawing-section-support", "Trace"));
-            if ui.selectable_label(state.mode == SectionSupportMode::Axis, lang.t("drawing-section-along-axis", "Along view axis")).clicked() {
+            let axis = lang.t("drawing-section-along-axis", "Along view axis");
+            if crate::icons::tile(ui, axis, axis, state.mode == SectionSupportMode::Axis, true, |p, c, colour| {
+                paint_section_support(p, c, false, colour)
+            })
+            .clicked()
+            {
                 state.mode = SectionSupportMode::Axis;
                 state.anchors.clear();
                 state.error = None;
                 state.clear_preview();
             }
-            if ui.selectable_label(state.mode == SectionSupportMode::Anchors, lang.t("drawing-section-two-supports", "Two supports")).clicked() {
+            let two = lang.t("drawing-section-two-supports", "Two supports");
+            if crate::icons::tile(ui, two, two, state.mode == SectionSupportMode::Anchors, true, |p, c, colour| {
+                paint_section_support(p, c, true, colour)
+            })
+            .clicked()
+            {
                 state.mode = SectionSupportMode::Anchors;
                 state.anchors.clear();
                 state.error = None;
@@ -641,7 +653,11 @@ impl Command {
                 (ProjectionDirection::Top, "drawing-section-from-plus-z", "From +Z"),
                 (ProjectionDirection::Bottom, "drawing-section-from-minus-z", "From −Z"),
             ] {
-                if ui.selectable_label(state.direction == direction, lang.t(key, text)).clicked() && state.direction != direction {
+                let label = lang.t(key, text);
+                if crate::icons::tile(ui, label, label, state.direction == direction, true, |p, c, colour| paint_direction(p, c, direction, colour))
+                    .clicked()
+                    && state.direction != direction
+                {
                     state.direction = direction;
                     state.error = None;
                     state.clear_preview();
@@ -656,7 +672,9 @@ impl Command {
                 (SectionKind::Superimposed, lang.t("drawing-section-kind-superimposed", "Superimposed section")),
                 (SectionKind::HalfView, lang.t("drawing-section-kind-half-view", "Half view / section")),
             ] {
-                if ui.selectable_label(state.kind == kind, label).clicked() && state.kind != kind {
+                if crate::icons::tile(ui, label, label, state.kind == kind, true, |p, c, colour| paint_section_kind(p, c, kind, colour)).clicked()
+                    && state.kind != kind
+                {
                     state.kind = kind;
                     state.error = None;
                     state.clear_preview();
@@ -670,7 +688,10 @@ impl Command {
                     (HalfSectionSide::Right, lang.t("drawing-section-half-right", "Right / bottom")),
                     (HalfSectionSide::Left, lang.t("drawing-section-half-left", "Left / top")),
                 ] {
-                    if ui.selectable_label(state.half_side == side, label).clicked() && state.half_side != side {
+                    if crate::icons::tile(ui, label, label, state.half_side == side, true, |p, c, colour| paint_section_half(p, c, side, colour))
+                        .clicked()
+                        && state.half_side != side
+                    {
                         state.half_side = side;
                         state.error = None;
                         state.clear_preview();
@@ -683,7 +704,8 @@ impl Command {
                 ui.label(lang.t("drawing-section-rotation", "Rotation, °"));
                 let response = ui.add(egui::TextEdit::singleline(&mut state.rotation_text).id_salt("drawing-section-rotation").desired_width(64.0));
                 let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let apply = ui.button(lang.t("drawing-section-offset-apply", "Apply")).clicked();
+                let apply_label = lang.t("drawing-section-offset-apply", "Apply");
+                let apply = crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked();
                 if enter || apply {
                     match state.rotation_text.trim().parse::<f64>() {
                         Ok(value) if value.is_finite() => {
@@ -703,7 +725,8 @@ impl Command {
             ui.label(lang.t("drawing-section-offset", "Offset, mm"));
             let response = ui.add(egui::TextEdit::singleline(&mut state.offset_text).id_salt("drawing-section-offset").desired_width(72.0));
             let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let apply = ui.button(lang.t("drawing-section-offset-apply", "Apply")).clicked();
+            let apply_label = lang.t("drawing-section-offset-apply", "Apply");
+            let apply = crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked();
             if enter || apply {
                 match state.offset_text.trim().parse::<f64>() {
                     Ok(value) if value.is_finite() => {
@@ -977,8 +1000,105 @@ fn title(lang: &I18n, derived: bool) -> &str {
     if derived { lang.t("drawing-view-projected", "Projected view") } else { lang.t("drawing-view-create", "Create view") }
 }
 
+/// A cube with `direction`'s face drawn heavier.
+fn paint_direction(painter: &egui::Painter, c: Pos2, direction: ProjectionDirection, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = Stroke::new(1.2 * s, colour);
+    let heavy = Stroke::new(2.2 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    let front = [at(-5.0, -1.0), at(2.0, -1.0), at(2.0, 6.0), at(-5.0, 6.0)];
+    let back = [at(-1.0, -4.0), at(6.0, -4.0), at(6.0, 3.0), at(-1.0, 3.0)];
+    let top = [at(-5.0, -1.0), at(-1.0, -4.0), at(6.0, -4.0), at(2.0, -1.0)];
+    let bottom = [at(-5.0, 6.0), at(2.0, 6.0), at(6.0, 3.0), at(-1.0, 3.0)];
+    let right = [at(2.0, -1.0), at(6.0, -4.0), at(6.0, 3.0), at(2.0, 6.0)];
+    let left = [at(-5.0, -1.0), at(-1.0, -4.0), at(-1.0, 3.0), at(-5.0, 6.0)];
+    painter.add(egui::Shape::closed_line(front.to_vec(), stroke));
+    painter.add(egui::Shape::line(vec![at(-5.0, -1.0), at(-1.0, -4.0), at(6.0, -4.0), at(2.0, -1.0)], stroke));
+    painter.add(egui::Shape::line(vec![at(6.0, -4.0), at(6.0, 3.0), at(2.0, 6.0)], stroke));
+    let face = match direction {
+        ProjectionDirection::Front => Some(front),
+        ProjectionDirection::Back => Some(back),
+        ProjectionDirection::Top => Some(top),
+        ProjectionDirection::Bottom => Some(bottom),
+        ProjectionDirection::Right => Some(right),
+        ProjectionDirection::Left => Some(left),
+        ProjectionDirection::Inclined { .. } => None,
+    };
+    if let Some(face) = face {
+        painter.add(egui::Shape::closed_line(face.to_vec(), heavy));
+    } else {
+        crate::icons::paint(painter, c, crate::icons::Icon::Orientation, colour);
+    }
+}
+
+fn paint_section_support(painter: &egui::Painter, c: Pos2, anchors: bool, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = Stroke::new(1.4 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    if anchors {
+        painter.line_segment([at(-5.0, 4.0), at(5.0, 4.0)], stroke);
+        painter.circle_filled(at(-3.0, 0.0), 1.8 * s, colour);
+        painter.circle_filled(at(3.0, 0.0), 1.8 * s, colour);
+        painter.line_segment([at(-3.0, -2.0), at(-3.0, 2.5)], stroke);
+        painter.line_segment([at(3.0, -2.0), at(3.0, 2.5)], stroke);
+    } else {
+        painter.line_segment([at(-6.0, 5.0), at(-3.0, -5.0)], stroke);
+        painter.line_segment([at(6.0, 5.0), at(3.0, -5.0)], stroke);
+        painter.add(egui::Shape::dashed_line(&[at(0.0, 5.0), at(0.0, -5.0)], stroke, 2.0 * s, 1.5 * s));
+    }
+}
+
+fn paint_section_kind(painter: &egui::Painter, c: Pos2, kind: SectionKind, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = Stroke::new(1.3 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    let square = [at(-6.0, -5.0), at(5.0, -5.0), at(5.0, 5.0), at(-6.0, 5.0)];
+    match kind {
+        SectionKind::Full => {
+            painter.add(egui::Shape::closed_line(square.to_vec(), stroke));
+            for k in 0..4 {
+                let x = -5.0 + 2.6 * k as f32;
+                painter.line_segment([at(x, 5.0), at(x + 4.0, -5.0)], stroke);
+            }
+        }
+        SectionKind::Removed => {
+            painter.add(egui::Shape::closed_line(square.to_vec(), stroke));
+            painter.line_segment([at(-3.0, 0.0), at(3.0, 0.0)], stroke);
+        }
+        SectionKind::Superimposed => {
+            painter.add(egui::Shape::dashed_line(&[square[0], square[1]], stroke, 2.0 * s, 1.5 * s));
+            painter.add(egui::Shape::dashed_line(&[square[1], square[2]], stroke, 2.0 * s, 1.5 * s));
+            painter.add(egui::Shape::dashed_line(&[square[2], square[3]], stroke, 2.0 * s, 1.5 * s));
+            painter.add(egui::Shape::dashed_line(&[square[3], square[0]], stroke, 2.0 * s, 1.5 * s));
+        }
+        SectionKind::HalfView => {
+            painter.add(egui::Shape::closed_line(square.to_vec(), stroke));
+            painter.line_segment([at(0.0, -5.0), at(0.0, 5.0)], Stroke::new(2.2 * s, colour));
+        }
+    }
+}
+
+fn paint_section_half(painter: &egui::Painter, c: Pos2, side: HalfSectionSide, colour: egui::Color32) {
+    let s = crate::icons::scale(painter.ctx());
+    let stroke = Stroke::new(1.3 * s, colour);
+    let heavy = Stroke::new(2.2 * s, colour);
+    let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);
+    painter.add(egui::Shape::closed_line(vec![at(-5.0, -5.0), at(5.0, -5.0), at(5.0, 5.0), at(-5.0, 5.0)], stroke));
+    match side {
+        HalfSectionSide::Right => {
+            painter.line_segment([at(0.0, -5.0), at(0.0, 5.0)], heavy);
+            painter.line_segment([at(0.0, 5.0), at(5.0, 5.0)], heavy);
+        }
+        HalfSectionSide::Left => {
+            painter.line_segment([at(0.0, -5.0), at(0.0, 5.0)], heavy);
+            painter.line_segment([at(-5.0, -5.0), at(0.0, -5.0)], heavy);
+        }
+    }
+}
+
 impl Standalone {
-    pub(super) fn orientation_menu(&mut self, ui: &mut egui::Ui, lang: &I18n, models: &mut impl FnMut() -> OpenModels) {
+    /// The base view's orientation choices as icon tiles, flowing in the section's wrapping row.
+    pub(super) fn orientation_tiles(&mut self, ui: &mut egui::Ui, lang: &I18n, models: &mut impl FnMut() -> OpenModels) {
         if !self.preview_ready() || self.command_active() {
             return;
         }
@@ -989,26 +1109,31 @@ impl Standalone {
             return;
         }
         let mut chosen = None;
-        ui.menu_button(lang.t("drawing-orient", "Base view orientation"), |ui| {
-            let source = doc.view_source(index, root.key()).ok().flatten();
-            if let Some(path) = source.as_ref().map(|s| s.document.as_path()).or(doc.source())
-                && let Some(model) = models().find_open(&doc.path().with_file_name(path))
-                && ui.button(lang.t("drawing-orient-camera", "Use model camera")).clicked()
+        let source = doc.view_source(index, root.key()).ok().flatten();
+        let camera = if let Some(path) = source.as_ref().map(|s| s.document.as_path()).or(doc.source()) {
+            let captured = models();
+            captured.find_open(&doc.path().with_file_name(path)).map(|model| camera_direction(&model.camera))
+        } else {
+            None
+        };
+        if let Some(direction) = camera {
+            let name = lang.t("drawing-orient-camera", "Use model camera");
+            if crate::icons::tile(ui, name, name, false, true, |p, c, colour| crate::icons::paint(p, c, crate::icons::Icon::LookAt, colour)).clicked()
             {
-                chosen = Some(camera_direction(&model.camera));
+                chosen = Some(direction);
             }
-            if ui.button(lang.t("drawing-orient-iso", "Isometric")).clicked() {
-                chosen = Some(ProjectionDirection::from_cube([1, -1, 1]));
+        }
+        let iso = lang.t("drawing-orient-iso", "Isometric");
+        if crate::icons::tile(ui, iso, iso, false, true, |p, c, colour| crate::icons::paint(p, c, crate::icons::Icon::Orientation, colour)).clicked()
+        {
+            chosen = Some(ProjectionDirection::from_cube([1, -1, 1]));
+        }
+        for dir in ProjectionDirection::STANDARD {
+            let label = super::direction_label(lang, dir);
+            if crate::icons::tile(ui, label, label, root.direction == dir, true, |p, c, colour| paint_direction(p, c, dir, colour)).clicked() {
+                chosen = Some(dir);
             }
-            for dir in ProjectionDirection::STANDARD {
-                if ui.selectable_label(root.direction == dir, super::direction_label(lang, dir)).clicked() {
-                    chosen = Some(dir);
-                }
-            }
-            if chosen.is_some() {
-                ui.close();
-            }
-        });
+        }
         if let Some(direction) = chosen.filter(|d| *d != root.direction) {
             let sources = models();
             let cache = Arc::clone(&self.preview);
@@ -1080,15 +1205,14 @@ impl Standalone {
     }
 
     pub(super) fn view_toolbar(&mut self, ui: &mut egui::Ui, lang: &I18n) {
-        ui.separator();
-        ui.label(lang.t("drawing-views", "Views"));
+        let s = crate::icons::scale(ui.ctx());
         for derived in [false, true] {
             let active = self.view.creation.as_ref().is_some_and(|cmd| cmd.section.is_none() && cmd.source.is_none() == derived);
             let enabled = self.preview_ready() && self.doc().is_some() && (!derived || self.pages().iter().any(|p| !p.targets.is_empty()));
             let name = title(lang, derived);
             if crate::icons::tile(ui, name, name, active, enabled, |p, c, color| {
-                let stroke = Stroke::new(1.4, color);
-                let rect = |x, y, w, h| Rect::from_center_size(c + egui::vec2(x, y), egui::vec2(w, h));
+                let stroke = Stroke::new(1.4 * s, color);
+                let rect = |x, y, w, h| Rect::from_center_size(c + egui::vec2(x * s, y * s), egui::vec2(w * s, h * s));
                 let outline = |r| p.rect_stroke(r, 0., stroke, egui::StrokeKind::Middle);
                 if derived {
                     outline(rect(-4., -3., 6., 6.));
@@ -1096,8 +1220,8 @@ impl Standalone {
                     outline(rect(4., -3., 3., 6.));
                 } else {
                     outline(rect(-1., -1., 11., 9.));
-                    p.line_segment([c + egui::vec2(1., 4.), c + egui::vec2(8., 4.)], stroke);
-                    p.line_segment([c + egui::vec2(4.5, 0.5), c + egui::vec2(4.5, 7.5)], stroke);
+                    p.line_segment([c + egui::vec2(1. * s, 4. * s), c + egui::vec2(8. * s, 4. * s)], stroke);
+                    p.line_segment([c + egui::vec2(4.5 * s, 0.5 * s), c + egui::vec2(4.5 * s, 7.5 * s)], stroke);
                 }
             })
             .clicked()
@@ -1121,10 +1245,10 @@ impl Standalone {
             "Section contours with visible edges behind the plane, hatching and designation are shown on the sheet and in the PDF.",
         );
         if crate::icons::tile(ui, name, hint, active, enabled, |p, c, color| {
-            let stroke = Stroke::new(1.4, color);
-            p.line_segment([c + egui::vec2(-8., 4.), c + egui::vec2(8., 4.)], stroke);
-            p.circle_stroke(c + egui::vec2(-4., -3.), 2.5, stroke);
-            p.circle_stroke(c + egui::vec2(4., -3.), 2.5, stroke);
+            let stroke = Stroke::new(1.4 * s, color);
+            p.line_segment([c + egui::vec2(-8. * s, 4. * s), c + egui::vec2(8. * s, 4. * s)], stroke);
+            p.circle_stroke(c + egui::vec2(-4. * s, -3. * s), 2.5 * s, stroke);
+            p.circle_stroke(c + egui::vec2(4. * s, -3. * s), 2.5 * s, stroke);
         })
         .clicked()
         {
@@ -1174,11 +1298,19 @@ impl Standalone {
                 }
                 if let Some(parent) = parent.as_ref().filter(|_| derived) {
                     for (dir, label) in projection_options(parent.direction, lang) {
-                        ui.selectable_value(&mut cmd.direction, Some(dir), label);
+                        if crate::icons::tile(ui, label, label, cmd.direction == Some(dir), true, |p, c, color| paint_direction(p, c, dir, color))
+                            .clicked()
+                        {
+                            cmd.direction = Some(dir);
+                        }
                     }
                 } else {
                     for dir in ProjectionDirection::STANDARD {
-                        if ui.selectable_value(&mut cmd.direction, Some(dir), super::direction_label(lang, dir)).clicked() {
+                        let label = super::direction_label(lang, dir);
+                        if crate::icons::tile(ui, label, label, cmd.direction == Some(dir), true, |p, c, color| paint_direction(p, c, dir, color))
+                            .clicked()
+                        {
+                            cmd.direction = Some(dir);
                             cmd.support = None;
                             cmd.plane = None;
                             if let Some(source) = &mut cmd.source {
@@ -1188,7 +1320,10 @@ impl Standalone {
                     }
                 }
                 if let Some(direction) = cmd.direction.filter(|direction| !derived && !ProjectionDirection::STANDARD.contains(direction)) {
-                    ui.selectable_value(&mut cmd.direction, Some(direction), super::direction_label(lang, direction));
+                    let label = super::direction_label(lang, direction);
+                    if crate::icons::tile(ui, label, label, true, true, |p, c, color| paint_direction(p, c, direction, color)).clicked() {
+                        cmd.direction = Some(direction);
+                    }
                 }
                 if cmd.direction.is_some() && cmd.source.as_ref().is_none_or(|s| s.outputs.as_ref().is_some_and(|o| !o.choices.is_empty())) {
                     ui.label(lang.t("drawing-view-place", "Click to place · Esc to cancel"));
@@ -1318,7 +1453,13 @@ impl Standalone {
                     (ProjectionDirection::Top, "drawing-section-from-plus-z", "From +Z"),
                     (ProjectionDirection::Bottom, "drawing-section-from-minus-z", "From −Z"),
                 ] {
-                    if ui.selectable_label(view.direction == direction, lang.t(key, text)).clicked() && view.direction != direction {
+                    let label = lang.t(key, text);
+                    if crate::icons::tile(ui, label, label, view.direction == direction, true, |p, c, colour| {
+                        paint_direction(p, c, direction, colour)
+                    })
+                    .clicked()
+                        && view.direction != direction
+                    {
                         new_direction = Some(direction);
                     }
                 }
@@ -1331,7 +1472,10 @@ impl Standalone {
                     (SectionKind::Superimposed, lang.t("drawing-section-kind-superimposed", "Superimposed section")),
                     (SectionKind::HalfView, lang.t("drawing-section-kind-half-view", "Half view / section")),
                 ] {
-                    if ui.selectable_label(section.kind == kind, label).clicked() && section.kind != kind {
+                    if crate::icons::tile(ui, label, label, section.kind == kind, true, |p, c, colour| paint_section_kind(p, c, kind, colour))
+                        .clicked()
+                        && section.kind != kind
+                    {
                         new_kind = Some(kind);
                     }
                 }
@@ -1343,7 +1487,12 @@ impl Standalone {
                         (HalfSectionSide::Right, lang.t("drawing-section-half-right", "Right / bottom")),
                         (HalfSectionSide::Left, lang.t("drawing-section-half-left", "Left / top")),
                     ] {
-                        if ui.selectable_label(section.half_side == side, label).clicked() && section.half_side != side {
+                        if crate::icons::tile(ui, label, label, section.half_side == side, true, |p, c, colour| {
+                            paint_section_half(p, c, side, colour)
+                        })
+                        .clicked()
+                            && section.half_side != side
+                        {
                             new_half_side = Some(side);
                         }
                     }
@@ -1353,7 +1502,8 @@ impl Standalone {
                 ui.label(lang.t("drawing-section-offset", "Offset, mm"));
                 let response = ui.add(egui::TextEdit::singleline(&mut offset_text).id_salt("drawing-section-offset").desired_width(72.0));
                 let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let apply = ui.button(lang.t("drawing-section-offset-apply", "Apply")).clicked();
+                let apply_label = lang.t("drawing-section-offset-apply", "Apply");
+                let apply = crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked();
                 if enter || apply {
                     match offset_text.trim().parse::<f64>() {
                         Ok(value) if value.is_finite() => new_offset = Some(value),
@@ -1368,7 +1518,8 @@ impl Standalone {
                 ui.label(lang.t("drawing-section-letter", "Section letter"));
                 let response = ui.add(egui::TextEdit::singleline(&mut letter_text).id_salt("drawing-section-letter").desired_width(72.0));
                 let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let apply = ui.button(lang.t("drawing-section-letter-apply", "Apply letter")).clicked();
+                let apply_label = lang.t("drawing-section-letter-apply", "Apply letter");
+                let apply = crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked();
                 if enter || apply {
                     new_letter = Some(letter_text.trim().to_owned());
                 }
@@ -1556,10 +1707,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
             |ui, d: &mut Standalone| {
-                ui.horizontal(|ui| d.toolbar(ui, &lang));
-                if !d.picking_direction() {
-                    d.show(ui, &BTreeMap::new(), &lang, |_| Some(root.join("variants/b.json")), OpenModels::default);
-                }
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| Some(root.join("variants/b.json")), OpenModels::default);
             },
             drawing,
         );
@@ -1614,10 +1762,9 @@ mod tests {
         let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
         drawing.wait_preview();
         let lang = I18n::of("en");
-        let mut h = egui_kittest::Harness::builder().with_size([1450., 500.]).build_ui_state(
+        let mut h = egui_kittest::Harness::builder().with_size([1450., 700.]).build_ui_state(
             |ui, d: &mut Standalone| {
-                ui.horizontal(|ui| d.toolbar(ui, &lang));
-                d.creation_panel(ui, &lang, |_| None, &mut OpenModels::default);
+                d.sections_for_test(ui, &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -1914,8 +2061,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2093,8 +2239,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2272,8 +2417,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2368,8 +2512,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2471,8 +2614,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2550,8 +2692,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2633,8 +2774,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2732,8 +2872,9 @@ mod tests {
                     ui.vertical(|ui| {
                         ui.set_width(360.0);
                         drawing.show_tree(ui, &lang);
+                        drawing.sections_for_test(ui, &lang, |_| None, OpenModels::default);
                     });
-                    drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                    drawing.show(ui, &BTreeMap::new(), OpenModels::default);
                 });
             },
             drawing,
@@ -2819,8 +2960,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             move |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -2869,8 +3009,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3003,8 +3142,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3100,8 +3238,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3308,8 +3445,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3375,8 +3511,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3417,8 +3552,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3478,8 +3612,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3537,8 +3670,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3608,7 +3740,7 @@ mod tests {
         DrawingSession::new_from_model(&path, &model).unwrap().save().unwrap();
         let mut h = drawing_harness(path.clone());
         h.get_by_label("Create view").click();
-        h.run();
+        h.step();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !h.state().creation_loaded() {
             assert!(std::time::Instant::now() < deadline, "source did not load");
@@ -3682,8 +3814,6 @@ mod tests {
         let center = [parent.origin[0] + parent_size[0] / 2.0, parent.origin[1] + parent_size[1] / 2.0];
         click_at(&mut h, sheet_screen(paper, sheet_size, center));
         assert_eq!(h.state().selection(), Some((0, DimensionView::Front)));
-        h.get_by_label("Base view orientation").click();
-        h.run();
         h.get_by_label("TOP").click();
         h.run();
         wait_ready(&mut h);
@@ -3774,8 +3904,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -3946,8 +4075,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -4061,8 +4189,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -4089,8 +4216,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -4152,8 +4278,7 @@ mod tests {
         let lang = I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
             },
             drawing,
         );
@@ -4230,10 +4355,9 @@ mod tests {
         let source = std::rc::Rc::clone(&supplied);
         let counted = std::rc::Rc::clone(&calls);
         let lang = I18n::of("en");
-        let h = egui_kittest::Harness::builder().with_size([1400., 500.]).build_ui_state(
+        let h = egui_kittest::Harness::builder().with_size([1400., 700.]).build_ui_state(
             move |ui, drawing: &mut Standalone| {
-                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
-                drawing.show(
+                drawing.show_with_sections(
                     ui,
                     &BTreeMap::new(),
                     &lang,
@@ -4661,8 +4785,6 @@ mod tests {
             let joint = out.work_planes.get("joint").expect("joint work plane");
             (joint.reference, joint.direction)
         };
-        v.h.get_by_label("Planes").click();
-        v.h.run();
         v.h.get_by_label("joint").click();
         v.h.run();
         let cmd = v.h.state().view.creation.as_ref().unwrap();
@@ -4804,10 +4926,9 @@ mod tests {
         drawing.wait_preview();
         let lang = I18n::of("en");
         let picked = model.clone();
-        let mut h = egui_kittest::Harness::builder().with_size([1100., 800.]).build_ui_state(
+        let mut h = egui_kittest::Harness::builder().with_size([1100., 900.]).build_ui_state(
             |ui, d: &mut Standalone| {
-                ui.horizontal(|ui| d.toolbar(ui, &lang));
-                d.show(ui, &BTreeMap::new(), &lang, |_| Some(picked.clone()), OpenModels::default);
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| Some(picked.clone()), OpenModels::default);
             },
             drawing,
         );
