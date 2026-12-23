@@ -86,6 +86,7 @@ pub enum Act {
     DrawingSheetRemove,
     DrawingReload,
     DrawingDimension,
+    DrawingSplit,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
@@ -131,7 +132,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, Sketch};
 
-pub const ACTIONS: [Action; 78] = [
+pub const ACTIONS: [Action; 79] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -517,6 +518,14 @@ pub const ACTIONS: [Action; 78] = [
         plain(Key::D),
         Drawing,
     ),
+    action(
+        Act::DrawingSplit,
+        "view.drawing_split",
+        "Split drawing view",
+        "Show the part beside the drawing, or the drawing alone",
+        plain(Key::F11),
+        Anywhere,
+    ),
 ];
 
 impl Act {
@@ -675,6 +684,15 @@ mod tests {
         assert_eq!(keys.with(&key), [Act::Print]);
         assert_eq!(keys.get(Act::ExportPdf), None);
         assert_eq!(Act::Print.action().context, Context::Anywhere);
+    }
+
+    #[test]
+    fn f11_splits_the_drawing_workspace() {
+        let keys = Keys::default();
+        let key = KeyboardShortcut::new(Modifiers::NONE, Key::F11);
+        assert_eq!(keys.with(&key), [Act::DrawingSplit]);
+        assert_eq!(Act::DrawingSplit.action().context, Context::Anywhere);
+        assert_eq!(Act::DrawingSplit.action().name, "view.drawing_split");
     }
 
     #[test]

@@ -73,6 +73,32 @@ pub fn open(dock: &mut DockState<Pane>, pane: Pane) {
     }
 }
 
+/// Opens `pane` beside the 3D view with the main split at `fraction` (0..=1): the layout a
+/// drawing keeps when shown beside the part again.
+pub fn open_with_fraction(dock: &mut DockState<Pane>, pane: Pane, fraction: f32) {
+    open(dock, pane);
+    if pane == Pane::Drawing {
+        set_split_fraction(dock, fraction);
+    }
+}
+
+/// The main split's left fraction, when the 3D view is on the left of a side-by-side layout.
+pub fn split_fraction(dock: &DockState<Pane>) -> Option<f32> {
+    match dock.main_surface().root_node()? {
+        egui_dock::Node::Horizontal(split) => Some(split.fraction),
+        _ => None,
+    }
+}
+
+/// Sets the main split's fraction, when the panes are side by side; kept inside what the dock
+/// can draw.
+pub fn set_split_fraction(dock: &mut DockState<Pane>, fraction: f32) {
+    let fraction = if fraction.is_finite() { fraction.clamp(0.05, 0.95) } else { 0.5 };
+    if let Some(egui_dock::Node::Horizontal(split)) = dock.main_surface_mut().root_node_mut() {
+        split.fraction = fraction;
+    }
+}
+
 /// Closes `pane` if it is open.
 pub fn close(dock: &mut DockState<Pane>, pane: Pane) {
     if let Some(path) = dock.find_tab(&pane) {
@@ -129,6 +155,20 @@ mod tests {
             assert!(!is_open(&restored, Pane::Drawing));
             assert!(!is_open(&restored, Pane::Flat));
         }
+    }
+
+    #[test]
+    fn split_fraction_is_kept_and_opened_with() {
+        let mut dock = default_layout();
+        open_with_fraction(&mut dock, Pane::Drawing, 0.32);
+        assert_eq!(split_fraction(&dock), Some(0.32));
+        assert!(is_open(&dock, Pane::Drawing));
+        set_split_fraction(&mut dock, 0.71);
+        assert_eq!(split_fraction(&dock), Some(0.71));
+        set_split_fraction(&mut dock, 2.0);
+        assert_eq!(split_fraction(&dock), Some(0.95));
+        let restored = from_text(&to_text(&dock));
+        assert!(!is_open(&restored, Pane::Drawing));
     }
 
     #[test]
