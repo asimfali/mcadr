@@ -92,7 +92,8 @@ impl Session {
                     MultiSheet::Separate => mcadr_nest::write_nest_dxf(&nested, &group.parts, &profile, &group_dir)?,
                     MultiSheet::Single { .. } => mcadr_nest::write_nest_dxf(&nested, &group.parts, &profile, &group_dir.join("layout.dxf"))?,
                 };
-                dxf_paths = written.into_iter().map(|path| path.display().to_string()).collect();
+                // The result and report are OS-independent; DXF files still use the real path.
+                dxf_paths = written.into_iter().map(|path| path.display().to_string().replace('\\', "/")).collect();
             }
             group_reports.push(json!({
                 "material": group.material,
