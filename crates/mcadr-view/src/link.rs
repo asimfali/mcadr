@@ -7,9 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use mcadr_model::drawing::dimensions::DimensionView;
-use mcadr_model::drawing::{DrawingDocument, DrawingPage, ProjectionDirection, ViewReference};
+use mcadr_model::drawing::{DrawingDocument, DrawingPage, ProjectionDirection, VIEWS_KEY, ViewReference};
 use mcadr_model::workspace;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// A model output selected by a drawing source: model file, optional configuration level and
 /// output body feature name.
@@ -102,24 +102,85 @@ pub fn normalize_path(path: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// The model output a drawing source names: either an explicit output ID or a legacy body name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IndexedOutput {
+    Output(ViewReference),
+    Body(String),
+}
+
 /// One root source ready for matching against a [`ModelLink`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IndexedSource {
     document: PathBuf,
     level: Option<String>,
-    output: ViewReference,
+    output: IndexedOutput,
     link: DrawingLink,
+}
+
+impl IndexedSource {
+    fn matches(&self, document: &Path, model: &ModelLink) -> bool {
+        self.document.as_path() == document
+            && self.level == model.level
+            && match &self.output {
+                IndexedOutput::Output(output) => *output == ViewReference::feature(&model.body),
+                IndexedOutput::Body(body) => *body == model.body,
+            }
+    }
+}
+
+fn metadata_view_key(view: &Value) -> Option<DimensionView> {
+    if let Some(id) = view.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) {
+        return Some(DimensionView::Instance(id));
+    }
+    match view.get("direction").and_then(Value::as_str) {
+        Some("front") => Some(DimensionView::Front),
+        Some("top") => Some(DimensionView::Top),
+        Some("left") => Some(DimensionView::Left),
+        Some("flat") => Some(DimensionView::Flat),
+        _ => None,
+    }
+}
+
+/// The first root view key of a sheet's metadata, if the sheet has any views.
+fn legacy_first_view(sheet: &Map<String, Value>) -> Option<DimensionView> {
+    let views = sheet.get("metadata")?.get(VIEWS_KEY)?.as_array()?;
+    views.iter().find(|view| view.get("parent").is_none_or(Value::is_null)).and_then(metadata_view_key)
 }
 
 fn sources_in_document(doc: &DrawingDocument, drawing_path: &Path) -> Result<Vec<IndexedSource>, String> {
     let drawing = normalize_path(drawing_path)?;
     let mut out = Vec::new();
-    for root in doc.root_sources()? {
+    let roots = doc.root_sources()?;
+    if roots.is_empty()
+        && let Some(source) = doc.source()
+    {
+        let document = normalize_path(&drawing_path.with_file_name(source))?;
+        let names: BTreeSet<&str> = doc.sheets().iter().filter_map(|sheet| sheet.get("name").and_then(Value::as_str)).collect();
+        for sheet in doc.sheets() {
+            let name = sheet.get("name").and_then(Value::as_str).ok_or("missing sheet name")?;
+            let view = legacy_first_view(sheet).unwrap_or(DimensionView::Front);
+            let Some(inputs) = sheet.get("inputs").and_then(Value::as_array) else { continue };
+            for body in inputs.iter().filter_map(Value::as_str) {
+                if names.iter().any(|other| *other != name && *other == body) {
+                    continue;
+                }
+                out.push(IndexedSource {
+                    document: document.clone(),
+                    level: None,
+                    output: IndexedOutput::Body(body.to_owned()),
+                    link: DrawingLink { drawing: drawing.clone(), sheet: name.to_owned(), view },
+                });
+            }
+        }
+        return Ok(out);
+    }
+    for root in roots {
         let document = normalize_path(&root.source.resolved_document(drawing_path)?)?;
         out.push(IndexedSource {
             document,
             level: root.source.level.clone(),
-            output: root.source.output,
+            output: IndexedOutput::Output(root.source.output),
             link: DrawingLink { drawing: drawing.clone(), sheet: root.sheet_name, view: root.view },
         });
     }
@@ -127,15 +188,11 @@ fn sources_in_document(doc: &DrawingDocument, drawing_path: &Path) -> Result<Vec
 }
 
 /// Root views of `doc` whose source matches `model` by document path, level and output body.
+/// Explicit root sources (D457) come first; legacy document-wide sources match by body name.
 /// Ordered by sheet, then root view key.
 pub fn drawing_links_in_document(doc: &DrawingDocument, drawing_path: &Path, model: &ModelLink) -> Result<Vec<DrawingLink>, String> {
     let document = normalize_path(&model.document)?;
-    let output = ViewReference::feature(&model.body);
-    Ok(sources_in_document(doc, drawing_path)?
-        .into_iter()
-        .filter(|source| source.document == document && source.level == model.level && source.output == output)
-        .map(|source| source.link)
-        .collect())
+    Ok(sources_in_document(doc, drawing_path)?.into_iter().filter(|source| source.matches(&document, model)).map(|source| source.link).collect())
 }
 
 /// Resolve the model target of a drawing sheet view. With `selected` the view's own direction
@@ -171,27 +228,56 @@ pub fn part_target_from_drawing(
         .and_then(Value::as_str)
         .ok_or(LinkError::UnknownSheet { index: sheet })?
         .to_owned();
-    let first = doc.root_sources().map_err(LinkError::Document)?.into_iter().find(|root| root.sheet == sheet);
-    let Some(first) = first else {
+    let sheet_row = doc.sheets().get(sheet).ok_or(LinkError::UnknownSheet { index: sheet })?;
+    let roots = doc.root_sources().map_err(LinkError::Document)?;
+    if let Some(first) = roots.into_iter().find(|root| root.sheet == sheet) {
+        let (root, source) = match selected_view {
+            Some(view) => doc
+                .view_source_with_root(sheet, view)
+                .map_err(|_| LinkError::UnknownView { view })?
+                .ok_or_else(|| LinkError::NoSource { sheet: sheet_name.clone() })?,
+            None => (first.view, first.source),
+        };
+        let page = match selected_page {
+            Some(index) => pages.get(index).ok_or(LinkError::UnknownPage { page: index })?,
+            None => pages.iter().find(|page| page.name == sheet_name).ok_or_else(|| LinkError::MissingPage { sheet: sheet_name.clone() })?,
+        };
+        let document = normalize_path(&source.resolved_document(drawing_path).map_err(LinkError::Document)?).map_err(LinkError::Document)?;
+        let target = page.targets.get(&root).ok_or_else(|| LinkError::TargetUnavailable {
+            document: document.clone(),
+            sheet: sheet_name.clone(),
+            view: root,
+        })?;
+        let view_key = selected_view.unwrap_or(root);
+        let view = page.views.iter().find(|view| view.key() == view_key).ok_or(LinkError::UnknownView { view: view_key })?;
+        return Ok(PartTarget { model: ModelLink { document, level: source.level, body: target.name.clone() }, direction: view.direction });
+    }
+    let Some(source) = doc.source() else {
         return Err(LinkError::NoSource { sheet: sheet_name });
     };
-    let (root, source) = match selected_view {
-        Some(view) => doc
-            .view_source_with_root(sheet, view)
-            .map_err(|_| LinkError::UnknownView { view })?
-            .ok_or_else(|| LinkError::NoSource { sheet: sheet_name.clone() })?,
-        None => (first.view, first.source),
-    };
+    let document = normalize_path(&drawing_path.with_file_name(source)).map_err(LinkError::Document)?;
+    let root_view = selected_view.or_else(|| legacy_first_view(sheet_row)).unwrap_or(DimensionView::Front);
+    if !document.is_file() {
+        return Err(LinkError::TargetUnavailable { document, sheet: sheet_name, view: root_view });
+    }
     let page = match selected_page {
-        Some(index) => pages.get(index).ok_or(LinkError::UnknownPage { page: index })?,
-        None => pages.iter().find(|page| page.name == sheet_name).ok_or_else(|| LinkError::MissingPage { sheet: sheet_name.clone() })?,
+        Some(index) => pages.get(index),
+        None => pages.iter().find(|page| page.name == sheet_name),
     };
-    let document = normalize_path(&source.resolved_document(drawing_path).map_err(LinkError::Document)?).map_err(LinkError::Document)?;
-    let target =
-        page.targets.get(&root).ok_or_else(|| LinkError::TargetUnavailable { document: document.clone(), sheet: sheet_name.clone(), view: root })?;
-    let view_key = selected_view.unwrap_or(root);
-    let view = page.views.iter().find(|view| view.key() == view_key).ok_or(LinkError::UnknownView { view: view_key })?;
-    Ok(PartTarget { model: ModelLink { document, level: source.level, body: target.name.clone() }, direction: view.direction })
+    let Some(page) = page else {
+        if pages.is_empty() {
+            return Err(LinkError::TargetUnavailable { document, sheet: sheet_name, view: root_view });
+        }
+        return Err(LinkError::MissingPage { sheet: sheet_name });
+    };
+    let Some(body) = page.body_name.clone().or_else(|| page.unfold.as_ref().map(|(_, body)| body.clone())) else {
+        return Err(LinkError::NoSource { sheet: sheet_name });
+    };
+    let direction = selected_view
+        .and_then(|key| page.views.iter().find(|view| view.key() == key))
+        .or_else(|| page.views.iter().find(|view| view.parent.is_none()))
+        .map_or(ProjectionDirection::Front, |view| view.direction);
+    Ok(PartTarget { model: ModelLink { document, level: None, body }, direction })
 }
 
 /// Combine links from open drawings (in the given order) with project matches, removing
@@ -252,7 +338,6 @@ impl LinkIndex {
         }
         self.files.retain(|path, _| files.contains(path));
         let Ok(document) = normalize_path(&model.document) else { return Vec::new() };
-        let output = ViewReference::feature(&model.body);
         let mut links = Vec::new();
         for path in files {
             let Ok(metadata) = std::fs::metadata(&path) else { continue };
@@ -264,12 +349,7 @@ impl LinkIndex {
             if let Some(cached) = self.files.get(&path)
                 && let Ok(sources) = &cached.sources
             {
-                links.extend(
-                    sources
-                        .iter()
-                        .filter(|source| source.document == document && source.level == model.level && source.output == output)
-                        .map(|source| source.link.clone()),
-                );
+                links.extend(sources.iter().filter(|source| source.matches(&document, model)).map(|source| source.link.clone()));
             }
         }
         links
@@ -630,6 +710,158 @@ mod tests {
         assert_eq!(
             index.find_in_project(Some(&project), &model),
             vec![DrawingLink { drawing: normalize_path(&moved).unwrap(), sheet: "changed".into(), view: DimensionView::Front }]
+        );
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    fn legacy_drawing(source: &str, sheets: Value) -> Value {
+        json!({"format": "datum-drawing/1", "source": source, "sheets": sheets})
+    }
+
+    #[test]
+    fn legacy_source_links_and_resolves_the_part_target() {
+        let dir = temp_dir("legacy-links");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let model = dir.join("models/flange.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/flange.json"), &model).unwrap();
+        let path = drawings.join("flange.drawing.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange.drawing.json"), &path).unwrap();
+        let doc = DrawingDocument::open(&path).unwrap();
+        let drawing = normalize_path(&path).unwrap();
+        let link = |body: &str, level: Option<&str>, path: &Path| ModelLink {
+            document: normalize_path(path).unwrap(),
+            level: level.map(str::to_owned),
+            body: body.to_owned(),
+        };
+        assert_eq!(
+            drawing_links_in_document(&doc, &path, &link("flange", None, &model)).unwrap(),
+            vec![DrawingLink { drawing: drawing.clone(), sheet: "drawing".into(), view: DimensionView::Front }]
+        );
+        for wrong in [link("outline", None, &model), link("flange", Some("02"), &model), link("flange", None, &dir.join("other.json"))] {
+            assert!(drawing_links_in_document(&doc, &path, &wrong).unwrap().is_empty());
+        }
+
+        let pages = DrawingPreview::default().render(&doc).unwrap().pages;
+        assert_eq!(pages.len(), 1);
+        let target = part_target_from_drawing(&doc, &path, &pages, 0, None).unwrap();
+        assert_eq!(target.model, ModelLink { document: normalize_path(&model).unwrap(), level: None, body: "flange".into() });
+        assert_eq!(target.direction, ProjectionDirection::Front);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_links_use_the_first_root_view_and_skip_sheet_chain_inputs() {
+        let dir = temp_dir("legacy-views");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let model = dir.join("models/flange.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/flange.json"), &model).unwrap();
+        let path = write_drawing(
+            &drawings,
+            "views.drawing.json",
+            &legacy_drawing(
+                "../models/flange.json",
+                json!([
+                    {
+                        "name": "with-id", "op": "drawing_sheet", "inputs": ["flange"],
+                        "standard": "ESKD", "format": "A4",
+                        "metadata": { VIEWS_KEY: [{"id": 4, "direction": "left", "origin": [40, 180], "scale": 1}] }
+                    },
+                    {
+                        "name": "no-id", "op": "drawing_sheet", "inputs": ["flange"],
+                        "standard": "ESKD", "format": "A4",
+                        "metadata": { VIEWS_KEY: [{"direction": "top", "origin": [40, 180], "scale": 1}] }
+                    },
+                    {
+                        "name": "chain", "op": "drawing_sheet", "inputs": ["with-id", "flange"],
+                        "standard": "ESKD", "format": "A4"
+                    }
+                ]),
+            ),
+        );
+        let doc = DrawingDocument::open(&path).unwrap();
+        let drawing = normalize_path(&path).unwrap();
+        let model_link = ModelLink { document: normalize_path(&model).unwrap(), level: None, body: "flange".into() };
+        assert_eq!(
+            drawing_links_in_document(&doc, &path, &model_link).unwrap(),
+            vec![
+                DrawingLink { drawing: drawing.clone(), sheet: "with-id".into(), view: DimensionView::Instance(4) },
+                DrawingLink { drawing: drawing.clone(), sheet: "no-id".into(), view: DimensionView::Top },
+                DrawingLink { drawing: drawing.clone(), sheet: "chain".into(), view: DimensionView::Front },
+            ]
+        );
+        let pages = DrawingPreview::default().render(&doc).unwrap().pages;
+        let first = part_target_from_drawing(&doc, &path, &pages, 0, None).unwrap();
+        assert_eq!(first.model.body, "flange");
+        assert_eq!(first.direction, ProjectionDirection::Left);
+        let second = part_target_from_drawing(&doc, &path, &pages, 1, None).unwrap();
+        assert_eq!(second.direction, ProjectionDirection::Top);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_lost_source_reports_target_unavailable() {
+        let dir = temp_dir("legacy-lost");
+        let drawings = dir.join("drawings");
+        std::fs::create_dir_all(&drawings).unwrap();
+        let path = write_drawing(
+            &drawings,
+            "lost.drawing.json",
+            &legacy_drawing(
+                "../models/missing.json",
+                json!([{
+                    "name": "drawing", "op": "drawing_sheet", "inputs": ["flange"],
+                    "standard": "ESKD", "format": "A4"
+                }]),
+            ),
+        );
+        let doc = DrawingDocument::open(&path).unwrap();
+        let pages = DrawingPreview::default().render(&doc).map(|preview| preview.pages).unwrap_or_default();
+        let missing = normalize_path(&dir.join("models/missing.json")).unwrap();
+        assert_eq!(
+            part_target_from_drawing(&doc, &path, &pages, 0, None),
+            Err(LinkError::TargetUnavailable { document: missing, sheet: "drawing".into(), view: DimensionView::Front })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn link_index_finds_legacy_drawings_in_the_project_folder() {
+        let project = temp_dir("legacy-index");
+        std::fs::write(project.join(workspace::PROJECT_FILE), "{}").unwrap();
+        let drawings = project.join("drawing");
+        std::fs::create_dir_all(&drawings).unwrap();
+        std::fs::create_dir_all(project.join("part")).unwrap();
+        let model = project.join("part/flange.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/flange.json"), &model).unwrap();
+        let path = write_drawing(
+            &drawings,
+            "legacy.drawing.json",
+            &legacy_drawing(
+                "../part/flange.json",
+                json!([{
+                    "name": "drawing", "op": "drawing_sheet", "inputs": ["flange"],
+                    "standard": "ESKD", "format": "A4"
+                }]),
+            ),
+        );
+        let mut index = LinkIndex::default();
+        let model_link = ModelLink { document: normalize_path(&model).unwrap(), level: None, body: "flange".into() };
+        assert_eq!(
+            index.find_in_project(Some(&project), &model_link),
+            vec![DrawingLink { drawing: normalize_path(&path).unwrap(), sheet: "drawing".into(), view: DimensionView::Front }]
+        );
+        assert!(index.find_in_project(Some(&project), &ModelLink { body: "outline".into(), ..model_link.clone() }).is_empty());
+        assert!(index.find_in_project(Some(&project), &ModelLink { level: Some("02".into()), ..model_link.clone() }).is_empty());
+        assert!(
+            index
+                .find_in_project(Some(&project), &ModelLink { document: normalize_path(&project.join("other.json")).unwrap(), ..model_link })
+                .is_empty()
         );
         std::fs::remove_dir_all(project).unwrap();
     }

@@ -4232,7 +4232,9 @@ impl Viewer {
                 Ok(target) => PartFromDrawing::Ready(target),
                 Err(LinkError::TargetUnavailable { document, sheet, view }) => {
                     let sheet_index = doc.sheets().iter().position(|s| s.get("name").and_then(Json::as_str) == Some(sheet.as_str()));
-                    let old = sheet_index.and_then(|index| doc.view_source_with_root(index, view).ok().flatten().map(|(_, source)| source.document));
+                    let old = sheet_index
+                        .and_then(|index| doc.view_source_with_root(index, view).ok().flatten().map(|(_, source)| source.document))
+                        .or_else(|| doc.source().map(Path::to_path_buf));
                     let message = self.i18n.f(
                         "link-source-message",
                         "The model source «{ $document }» of sheet «{ $sheet }» is unavailable",
@@ -27569,6 +27571,68 @@ mod tests {
         assert!(part.accesskit_node().is_disabled());
         drop(top);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_flange_drawing_part_transition_uses_its_document_source() {
+        use crate::dock::{Pane, is_open};
+        use crate::sidebar::Container;
+        let root = std::env::temp_dir().join(format!("mcadr-link-legacy-flange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::create_dir_all(root.join("drawings")).unwrap();
+        std::fs::write(root.join(mcadr_model::workspace::PROJECT_FILE), "{}").unwrap();
+        let model = root.join("models/flange.json");
+        let drawing = root.join("drawings/flange.drawing.json");
+        std::fs::copy(reference_model("flange.json"), &model).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange.drawing.json"), &drawing).unwrap();
+        let mut h = link_harness(&root, &model);
+        open_link_tab(&mut h, &drawing);
+        assert!(h.state().drawing_active());
+        assert!(h.state().available(Act::DrawingToPart.action()), "the legacy drawing resolves its document source");
+        let before_camera = h.state().docs[0].camera;
+        let before_features: Vec<(String, String)> = h.state().docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default().to_owned(), f["op"].as_str().unwrap_or_default().to_owned()))
+            .collect();
+        let part = h.get_by_label("Part");
+        assert!(!part.accesskit_node().is_disabled(), "the Part button is enabled for the legacy source");
+        part.click();
+        h.step();
+        step_until(&mut h, "legacy part transition", |v| {
+            !v.docs[0].busy && v.docs[0].pending_part.is_none() && v.docs[0].model_selection == vec![ModelSelection::Body("flange".into())]
+        });
+        settle(&mut h);
+        let v = h.state();
+        assert_eq!(v.active, 0);
+        assert_eq!(v.docs[0].path.as_deref(), Some(model.as_path()));
+        assert_eq!(v.docs.len(), 1);
+        assert_eq!(v.drawings.len(), 1);
+        assert_eq!(v.workspace_mode, WorkspaceMode::Split);
+        assert_eq!(v.dock_focused_pane(), Some(Pane::Model));
+        assert!(!v.drawing_active());
+        assert!(is_open(&v.dock, Pane::Drawing));
+        assert_eq!(v.side_bar.container, Container::Part);
+        assert_eq!(v.docs[0].model_selection, vec![ModelSelection::Body("flange".into())]);
+        assert_eq!(v.docs[0].selection_mode, SelectionMode::Bodies);
+        let [right, up] = mcadr_model::drawing::ProjectionDirection::Front.camera_frame().unwrap();
+        assert_eq!((v.docs[0].camera.right, v.docs[0].camera.up), (right, up));
+        assert_eq!(
+            (v.docs[0].camera.target, v.docs[0].camera.distance, v.docs[0].camera.fov, v.docs[0].camera.perspective),
+            (before_camera.target, before_camera.distance, before_camera.fov, before_camera.perspective)
+        );
+        assert_eq!(v.docs[0].model.as_ref().unwrap().inspect["modified"], json!(false));
+        let after_features: Vec<(String, String)> = v.docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default().to_owned(), f["op"].as_str().unwrap_or_default().to_owned()))
+            .collect();
+        assert_eq!(after_features, before_features);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

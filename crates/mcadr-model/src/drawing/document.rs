@@ -1755,7 +1755,11 @@ impl DrawingPreview {
     /// Validate the replacement against the same open models as the preview.
     pub fn relink_with(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path, lookup: &Lookup<'_>) -> Result<PreviewResult, String> {
         check_path(&doc.path, new)?;
+        let legacy = doc.source() == Some(old);
         let mut candidate = doc.clone();
+        if legacy {
+            candidate.file.source = Some(new.to_path_buf());
+        }
         let mut affected = BTreeSet::new();
         let mut affected_sketches = BTreeSet::new();
         for sheet in candidate.sheets_mut() {
@@ -1781,7 +1785,7 @@ impl DrawingPreview {
                 }
             }
         }
-        if affected.is_empty() && affected_sketches.is_empty() {
+        if !legacy && affected.is_empty() && affected_sketches.is_empty() {
             return Err(format!("no views reference {}", old.display()));
         }
         let result = self.render_with(&candidate, lookup)?;
@@ -2396,6 +2400,37 @@ mod tests {
         let evaluation = Evaluator::default().evaluate(&graph);
         let (pages, _) = super::super::document_pages(&graph, &evaluation, None).unwrap();
         assert_eq!(pages.iter().map(|page| page.body_name.as_deref()).collect::<Vec<_>>(), [Some("base"), Some("pin")]);
+    }
+
+    #[test]
+    fn relink_replaces_a_legacy_document_source_only_when_it_renders() {
+        let dir = temp_dir("legacy-relink");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model = include_str!("../../../../tests/models/flange.json");
+        fs::write(models.join("flange.json"), model).unwrap();
+        fs::write(models.join("moved.json"), model).unwrap();
+        let path = drawings.join("flange.drawing.json");
+        fs::write(&path, include_str!("../../../../tests/drawings/flange.drawing.json")).unwrap();
+        let old = Path::new("../models/flange.json");
+        let moved = Path::new("../models/moved.json");
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        let mut preview = DrawingPreview::default();
+        assert_eq!(preview.render(&doc).unwrap().pages.len(), 1);
+
+        let missing = Path::new("../models/missing.json");
+        let error = preview.relink(&mut doc, old, missing).err().expect("a missing model fails");
+        assert!(!error.is_empty());
+        assert_eq!(doc.source(), Some(old), "a failed relink leaves the source as it was");
+
+        let result = preview.relink(&mut doc, old, moved).unwrap();
+        assert_eq!(result.pages.len(), 1);
+        assert_eq!(doc.source(), Some(moved));
+        assert!(preview.relink(&mut doc, old, Path::new("../models/flange.json")).is_err(), "the old source is gone");
+        assert_eq!(doc.source(), Some(moved));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
