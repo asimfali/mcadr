@@ -254,7 +254,7 @@ impl DimensionTool {
     }
 }
 
-pub(super) fn view_label(i18n: &crate::i18n::I18n, key: DimensionView) -> String {
+pub(crate) fn view_label(i18n: &crate::i18n::I18n, key: DimensionView) -> String {
     match key {
         DimensionView::Flat => i18n.t("pane-flat", "Flat pattern").to_owned(),
         DimensionView::Front => i18n.t("cube-front", "FRONT").to_owned(),

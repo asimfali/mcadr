@@ -88,6 +88,8 @@ pub enum Act {
     DrawingDimension,
     DrawingSplit,
     DrawingSplitAxis,
+    DrawingForPart,
+    DrawingToPart,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
@@ -133,7 +135,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, Sketch};
 
-pub const ACTIONS: [Action; 80] = [
+pub const ACTIONS: [Action; 82] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -533,6 +535,22 @@ pub const ACTIONS: [Action; 80] = [
         "Switch split orientation",
         "Put the part above the drawing or beside it",
         Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::F11)),
+        Anywhere,
+    ),
+    action(
+        Act::DrawingForPart,
+        "drawing.for_part",
+        "Part drawing",
+        "Open the drawing of the selected body and execution; choose one when several match, create one when none does",
+        None,
+        Anywhere,
+    ),
+    action(
+        Act::DrawingToPart,
+        "drawing.to_part",
+        "Part",
+        "Show the model of the selected drawing view beside the drawing, turned to the view's direction",
+        None,
         Anywhere,
     ),
 ];

@@ -23,6 +23,7 @@ mod placement;
 mod sketch_view;
 mod smart_dimension;
 use dimensions::DimensionTool;
+pub(crate) use dimensions::view_label;
 pub(crate) use placement::{Control, DirectionPick};
 
 use mcadr_drawing::sheet::{DrawingElement, LayerAssignments};
@@ -150,6 +151,18 @@ pub(crate) struct DrawingView {
     section_letter: Option<(String, mcadr_model::drawing::dimensions::DimensionView, Option<String>, String)>,
 }
 
+impl DrawingView {
+    /// The view picked in the sheet: its page and key.
+    pub(crate) fn selected_view(&self) -> Option<(usize, DimensionView)> {
+        self.selected_view
+    }
+
+    /// The sheet page of the picked view.
+    pub(crate) fn selected_sheet(&self) -> Option<usize> {
+        self.selected_view.map(|(page, _)| page)
+    }
+}
+
 pub(crate) enum DrawingAction<'a> {
     Create(Box<mcadr_model::drawing::DrawingView>),
     Views(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
@@ -188,6 +201,10 @@ pub(crate) struct Standalone {
     /// Model projection cache shared by every preview of this document, including undo/redo.
     preview: Arc<Mutex<DrawingPreview>>,
     pub(crate) isolation: Option<crate::app::Isolation>,
+    /// A view to select once the rendered pages are ready: sheet name and root view.
+    pending_link: Option<(String, DimensionView)>,
+    /// A relink preview was saved: the drawing's file links changed.
+    relinked: bool,
     /// Incremented whenever rendered pages are replaced, invalidating creation previews.
     pages_generation: u64,
 }
@@ -758,6 +775,8 @@ impl Standalone {
             sketch_tool: Default::default(),
             preview: Arc::new(Mutex::new(DrawingPreview::default())),
             isolation: None,
+            pending_link: None,
+            relinked: false,
             pages_generation: 0,
         };
         match DrawingSession::open(&standalone.path) {
@@ -811,6 +830,12 @@ impl Standalone {
             self.pages_generation = self.pages_generation.wrapping_add(1);
             self.view.section_offset = None;
             self.view.section_letter = None;
+            let pending = self.pending_link.take();
+            if self.loaded.as_ref().is_some_and(|loaded| loaded.is_ok())
+                && let Some((sheet, view)) = pending
+            {
+                self.apply_link_selection(&sheet, view);
+            }
         }
     }
 
@@ -1080,8 +1105,38 @@ impl Standalone {
         self.view.sketch_place = None;
     }
 
-    fn preview_ready(&self) -> bool {
+    pub(crate) fn preview_ready(&self) -> bool {
         self.pending.is_none() && !self.render_needed && self.replacement.is_none() && self.checking.is_none()
+    }
+
+    /// Selects `sheet` and its root `view` once the preview is ready.
+    pub(crate) fn show_link(&mut self, sheet: &str, view: DimensionView) {
+        if self.session.is_none() {
+            return;
+        }
+        self.pending_link = Some((sheet.to_owned(), view));
+        if self.preview_ready()
+            && self.loaded.as_ref().is_some_and(|loaded| loaded.is_ok())
+            && let Some((sheet, view)) = self.pending_link.take()
+        {
+            self.apply_link_selection(&sheet, view);
+        }
+    }
+
+    fn apply_link_selection(&mut self, sheet: &str, view: DimensionView) {
+        let sheet_index = self.doc().and_then(|doc| doc.sheets().iter().position(|s| s.get("name").and_then(Value::as_str) == Some(sheet)));
+        let Some(page_index) = self.pages().iter().position(|page| page.name == sheet) else {
+            if let Some(index) = sheet_index {
+                self.selected_sheet = index;
+                self.clamp_selected_sheet();
+            }
+            return;
+        };
+        if self.pages().get(page_index).is_some_and(|page| page.views.iter().any(|candidate| candidate.key() == view)) {
+            self.select_view(page_index, view);
+        } else if let Some(index) = sheet_index {
+            self.select_sheet(index);
+        }
     }
 
     /// Whether the drawing's dimensions can be placed now.
@@ -1335,6 +1390,7 @@ impl Standalone {
                         self.pending = None;
                         self.render_needed = false;
                         self.error = None;
+                        self.relinked = true;
                         self.pages_generation = self.pages_generation.wrapping_add(1);
                         self.view.section_offset = None;
                         self.view.section_letter = None;
@@ -1397,19 +1453,10 @@ impl Standalone {
         }
         if let Some(old) = chosen
             && let Some(file) = pick(self.path.parent().map(Path::to_path_buf))
-            && let Some(base) = self.doc().cloned()
         {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.cancel_command();
-            self.checking = Some(rx);
-            self.error = None;
-            let path = self.path.clone();
             let ctx = ui.ctx().clone();
             let models = sources();
-            std::thread::spawn(move || {
-                let _ = tx.send(Replacement::prepare(&path, &base, &old, &file, &models));
-                ctx.request_repaint();
-            });
+            self.begin_relink(old, file, ctx, models);
         }
         match &self.loaded {
             Some(Ok(drawing)) => {
@@ -1630,7 +1677,28 @@ impl Standalone {
         })
     }
 
-    #[cfg(test)]
+    /// Starts the existing relink replacement for `old` (the relative document in the drawing)
+    /// with `file` chosen by the engineer; the replacement is saved from the Document section.
+    pub(crate) fn begin_relink(&mut self, old: PathBuf, file: PathBuf, ctx: egui::Context, sources: OpenModels) -> bool {
+        let Some(base) = self.doc().cloned() else { return false };
+        let path = self.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cancel_command();
+        self.checking = Some(rx);
+        self.error = None;
+        self.replacement = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(Replacement::prepare(&path, &base, &old, &file, &sources));
+            ctx.request_repaint();
+        });
+        true
+    }
+
+    /// Whether a relink replacement was saved since the last call.
+    pub(crate) fn take_relinked(&mut self) -> bool {
+        std::mem::take(&mut self.relinked)
+    }
+
     pub(crate) fn select_view(&mut self, index: usize, key: DimensionView) {
         if self.view.selected_view != Some((index, key)) {
             self.view.section_offset = None;
@@ -1654,6 +1722,7 @@ impl Standalone {
 
     pub(crate) fn clear_selection(&mut self) {
         self.cancel_command();
+        self.pending_link = None;
         self.view.selected_view = None;
         self.view.selected_edge = None;
         self.view.section_offset = None;

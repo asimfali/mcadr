@@ -39,7 +39,7 @@ pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, Lookup, PreviewResult, SketchChoice, SketchView,
+    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, Lookup, PreviewResult, RootSource, SketchChoice, SketchView,
     ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 mod linked;
@@ -1966,7 +1966,7 @@ pub const FRAGMENTS_KEY: &str = "drawing.fragments";
 /// Sheet metadata: linked model sketch instances placed on a sheet (D481).
 pub const SKETCH_VIEWS_KEY: &str = "drawing.sketch_views";
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct ViewReference(pub TopoId);
 
@@ -2010,6 +2010,12 @@ pub enum SupportError {
 }
 
 impl ViewReference {
+    /// The reference of the model graph feature named `name`, derived from its name without
+    /// evaluating the model.
+    pub fn feature(name: &str) -> Self {
+        Self(TopoId::derive("feature").tag(name).finish())
+    }
+
     pub fn direction(self, body: &Body) -> Result<ProjectionDirection, SupportError> {
         let index = body.faces().binary_search_by_key(&self.0, |face| face.id).map_err(|_| SupportError::MissingFace)?;
         let plane = body.faces()[index].surface.plane().ok_or(SupportError::NotPlanar)?;
@@ -2498,6 +2504,13 @@ impl ProjectionDirection {
             return Ok([x, y, z]);
         }
         Self::STANDARD.iter().position(|&d| d == self).map(|i| STANDARD_FRAMES[i]).ok_or("invalid projection direction".into())
+    }
+
+    /// Right and up axes of a camera looking along this projection direction, with the eye on
+    /// the view's normal side as for [`Self::frame`].
+    pub fn camera_frame(self) -> Result<[Vec3; 2], String> {
+        let [right, up, _] = self.frame()?;
+        Ok([right, up])
     }
 
     pub fn projected(self, side: ProjectionSide) -> Result<Self, String> {
@@ -8128,6 +8141,53 @@ mod tests {
     fn repo_fonts() -> FontStore {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
         FontStore::load_dirs(&[root.join("fonts")]).unwrap()
+    }
+
+    #[test]
+    fn view_reference_feature_matches_graph_node_ids() {
+        let text = r#"{"format":"datum/1","features":[
+            {"name":"part1","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":5},
+            {"name":"part2","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8}
+        ]}"#;
+        let graph = crate::parse(text).unwrap();
+        assert_eq!(graph.nodes().len(), 2);
+        for (index, node) in graph.nodes().iter().enumerate() {
+            assert_eq!(ViewReference::feature(&node.name), ViewReference(graph.nodes()[index].id));
+        }
+        assert_eq!(ViewReference::feature("part1"), ViewReference(graph.nodes()[0].id));
+        assert_ne!(ViewReference::feature("missing"), ViewReference(graph.nodes()[0].id));
+    }
+
+    #[test]
+    fn camera_frame_matches_standard_and_inclined_projections() {
+        let x = Vec3::new(1., 0., 0.);
+        let y = Vec3::new(0., 1., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        let expected = [
+            (ProjectionDirection::Front, [x, z]),
+            (ProjectionDirection::Top, [x, y]),
+            (ProjectionDirection::Left, [-y, z]),
+            (ProjectionDirection::Back, [-x, z]),
+            (ProjectionDirection::Bottom, [x, -y]),
+            (ProjectionDirection::Right, [y, z]),
+        ];
+        for (direction, frame) in expected {
+            assert_eq!(direction.camera_frame().unwrap(), frame, "{direction:?}");
+            let [right, up, normal] = direction.frame().unwrap();
+            assert_eq!(right.cross(up), normal, "{direction:?} is right-handed");
+        }
+        let plane = mcadr_ops::SketchPlane { origin: Vec3::ZERO, x_axis: Vec3::new(1., 1., 0.), normal: Vec3::new(1., 1., 1.) };
+        let inclined = ProjectionDirection::from_plane(&plane);
+        assert!(matches!(inclined, ProjectionDirection::Inclined { .. }));
+        let [right, up] = inclined.camera_frame().unwrap();
+        let [x, y, normal] = inclined.frame().unwrap();
+        assert_eq!([right, up], [x, y]);
+        let diff = right.cross(up) - normal;
+        assert!(
+            mcadr_ops::within_rounding(diff.x, 1.0) && mcadr_ops::within_rounding(diff.y, 1.0) && mcadr_ops::within_rounding(diff.z, 1.0),
+            "inclined frame is right-handed: {diff:?}"
+        );
+        assert!(mcadr_ops::within_rounding(right.dot(up), 1.0));
     }
 
     fn line_bits(lines: &[[Vec2; 2]]) -> Vec<[u64; 4]> {

@@ -93,6 +93,12 @@ pub enum Icon {
     SplitPane,
     /// Two panes one above the other, a divider between: the part above the drawing.
     SplitRows,
+    /// A body seen from a corner: the part's model.
+    Part,
+    /// A sheet with a projected body view inside: the part's drawing.
+    PartDrawing,
+    /// Three dots: a menu of more choices.
+    More,
 }
 
 /// A square button with `paint` drawing its face in the given colour: `name` for screen
@@ -432,6 +438,27 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
         Icon::SplitRows => {
             painter.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 6.0), at(-7.0, 6.0)], stroke));
             painter.line_segment([at(-7.0, 0.0), at(7.0, 0.0)], stroke);
+        }
+        Icon::Part => {
+            let front = [at(-6.5, -2.0), at(2.0, -2.0), at(2.0, 7.0), at(-6.5, 7.0)];
+            painter.add(egui::Shape::closed_line(front.to_vec(), stroke));
+            painter.add(egui::Shape::line(vec![at(-6.5, -2.0), at(-2.0, -6.5), at(6.5, -6.5), at(2.0, -2.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(6.5, -6.5), at(6.5, 2.5), at(2.0, 7.0)], stroke));
+        }
+        Icon::PartDrawing => {
+            painter.add(egui::Shape::closed_line(vec![at(-7.0, -7.0), at(7.0, -7.0), at(7.0, 7.0), at(-7.0, 7.0)], stroke));
+            let view = [at(-4.5, 0.5), at(-0.5, 0.5), at(-0.5, 4.5), at(-4.5, 4.5)];
+            painter.add(egui::Shape::closed_line(view.to_vec(), stroke));
+            painter.add(egui::Shape::line(vec![at(-4.5, 0.5), at(-3.0, -1.0), at(1.0, -1.0), at(-0.5, 0.5)], stroke));
+            painter.add(egui::Shape::line(vec![at(1.0, -1.0), at(1.0, 3.0), at(-0.5, 4.5)], stroke));
+            for y in [4.5, 2.0, -0.5] {
+                painter.line_segment([at(1.5, y), at(4.5, y)], stroke);
+            }
+        }
+        Icon::More => {
+            for x in [-4.5, 0.0, 4.5] {
+                painter.circle_filled(at(x, 0.0), 1.5 * s, colour);
+            }
         }
     }
 }
