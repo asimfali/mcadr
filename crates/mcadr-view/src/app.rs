@@ -3445,6 +3445,49 @@ impl Viewer {
         self.drawing_focus && self.drawings.get(self.active_drawing).is_some()
     }
 
+    /// The active tab of the dock leaf that has the window's focus, if any.
+    fn dock_focused_pane(&self) -> Option<crate::dock::Pane> {
+        let path = self.dock.focused_leaf()?;
+        let leaf = self.dock.leaf(path).ok()?;
+        leaf.tabs.get(leaf.active.0).copied()
+    }
+
+    /// The model's own drawing: the Drawing pane shows it while no standalone drawing of the
+    /// active document is open.
+    fn has_embedded_drawing(&self) -> bool {
+        self.drawings.get(self.active_drawing).is_none()
+            && self.docs.get(self.active).is_some_and(|doc| {
+                doc.drawing_open
+                    || doc.model.as_ref().is_some_and(|model| model.drawing.is_some())
+                    || crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing)
+            })
+    }
+
+    /// The embedded drawing's environment: the Drawing pane in the dock has the focus.
+    fn embedded_drawing_focused(&self) -> bool {
+        self.has_embedded_drawing() && self.dock_focused_pane() == Some(crate::dock::Pane::Drawing)
+    }
+
+    /// The active environment is a drawing: a standalone drawing tab or the model's embedded one.
+    fn drawing_environment_active(&self) -> bool {
+        self.drawing_active() || self.embedded_drawing_focused()
+    }
+
+    /// The model's embedded drawing can place dimensions: its preview has dimension geometry
+    /// and no view placement tool is taking the pointer.
+    fn embedded_dimension_ready(&self) -> bool {
+        !self.local_sketch_editing()
+            && self.embedded_drawing_focused()
+            && self.docs.get(self.active).is_some_and(|doc| {
+                !doc.drawing_view.placing_view()
+                    && doc
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.drawing.as_deref())
+                        .is_some_and(|result| result.as_ref().is_ok_and(|preview| preview.pages.iter().any(|page| !page.dimension_views.is_empty())))
+            })
+    }
+
     /// The drawing tab with the window's focus; none while a model tab is active.
     fn active_drawing(&self) -> Option<&crate::drawing::Standalone> {
         if self.drawing_active() { self.drawings.get(self.active_drawing) } else { None }
@@ -6250,59 +6293,7 @@ impl Viewer {
                 }
             }
             ui.separator();
-            if self.drawing_active() {
-                self.drawing_sheet_fields(ui);
-            } else {
-                // Icons, as undo and redo: the name and what it does on hover.
-                for (act, icon) in [
-                    (Act::NewSketch, Icon::NewSketch),
-                    (Act::Extrude, Icon::Extrude),
-                    (Act::Revolve, Icon::Revolve),
-                    (Act::Loft, Icon::Loft),
-                    (Act::EdgeFinish, Icon::Fillet),
-                    (Act::Group, Icon::Group),
-                    (Act::MirrorPart, Icon::Mirror),
-                    (Act::Pattern, Icon::Pattern),
-                    (Act::FlatPane, Icon::Flat),
-                    (Act::WorkPlane, Icon::WorkPlane),
-                    (Act::WorkAxis, Icon::WorkAxis),
-                    (Act::LookAt, Icon::LookAt),
-                    (Act::Measure, Icon::Measure),
-                ] {
-                    if act == Act::Measure {
-                        ui.separator();
-                    }
-                    if act == Act::Group && self.docs[self.active].sketch.is_some() {
-                        continue;
-                    }
-                    let hint = if act == Act::Group {
-                        format!(
-                            "{}\n{}",
-                            self.keys.labelled(ui.ctx(), &self.i18n, act),
-                            self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
-                        )
-                    } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
-                        format!(
-                            "{}\n{}",
-                            self.keys.labelled(ui.ctx(), &self.i18n, act),
-                            self.i18n.t(
-                                "part-pattern-about",
-                                "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
-                            ),
-                        )
-                    } else {
-                        format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
-                    };
-                    let (on, enabled) = (self.checked(act), self.available(act.action()));
-                    let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
-                    self.spots.insert(act.action().name, r.rect);
-                    if r.clicked() {
-                        self.run(ui, act);
-                    }
-                }
-                ui.separator();
-                self.material_and_rule(ui);
-                self.selection_mode_menu(ui);
+            if self.drawing_environment_active() {
                 self.drawing_sheet_fields(ui);
             }
         });
@@ -6364,15 +6355,19 @@ impl Viewer {
         };
         let before = d.selection_mode;
         ui.add_enabled_ui(d.model.is_some() && d.sketch.is_none(), |ui| {
-            egui::ComboBox::from_id_salt("model-selection-mode")
-                .selected_text(label(before))
-                .show_ui(ui, |ui| {
-                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
-                        ui.selectable_value(&mut d.selection_mode, mode, label(mode));
-                    }
-                })
-                .response
-                .on_hover_text(self.i18n.t("selection-mode-label", "Selection mode"));
+            ui.horizontal_wrapped(|ui| {
+                let label_text = self.i18n.t("selection-mode-label", "Selection mode");
+                ui.label(label_text);
+                egui::ComboBox::from_id_salt("model-selection-mode")
+                    .selected_text(label(before))
+                    .show_ui(ui, |ui| {
+                        for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
+                            ui.selectable_value(&mut d.selection_mode, mode, label(mode));
+                        }
+                    })
+                    .response
+                    .on_hover_text(label_text);
+            });
         });
         if d.selection_mode != before {
             d.model_selection.clear();
@@ -6453,11 +6448,12 @@ impl Viewer {
                     }
                 });
                 let landscape = page.is_some_and(|page| sheet_orientation(page) == mcadr_ops::DrawingOrientation::Landscape);
+                let hint = i18n.t("drawing-orientation-hint", "V — portrait, H — landscape");
                 for (portrait, label) in
                     [(true, i18n.t("drawing-orientation-portrait", "Portrait")), (false, i18n.t("drawing-orientation-landscape", "Landscape"))]
                 {
-                    let response = ui.selectable_label(landscape != portrait, label);
-                    if response.on_hover_text(i18n.t("drawing-orientation-hint", "V — portrait, H — landscape")).clicked()
+                    let selected = landscape != portrait;
+                    if orientation_tile(ui, label, hint, portrait, selected, true).clicked()
                         && landscape == portrait
                         && let Some(page) = page
                     {
@@ -6542,30 +6538,8 @@ impl Viewer {
                 [(true, i18n.t("drawing-orientation-portrait", "Portrait")), (false, i18n.t("drawing-orientation-landscape", "Landscape"))]
             {
                 let selected = landscape != portrait;
-                let (width, height) = if portrait { (9.0, 13.0) } else { (13.0, 9.0) };
                 let hint = i18n.t("drawing-orientation-hint", "V — portrait, H — landscape");
-                let response = crate::icons::tile(ui, label, hint, selected, enabled, |p, c, colour| {
-                    let s = crate::icons::scale(p.ctx());
-                    let rect = egui::Rect::from_center_size(c, egui::vec2(width * s, height * s));
-                    let stroke = egui::Stroke::new(1.4 * s, colour);
-                    p.rect_stroke(rect, 1.0 * s, stroke, egui::StrokeKind::Middle);
-                    let inner = rect.shrink(1.8 * s);
-                    let bar = egui::Stroke::new(1.0 * s, colour);
-                    p.line_segment(
-                        [
-                            egui::pos2(inner.left(), inner.bottom() - inner.height() * 0.3),
-                            egui::pos2(inner.right(), inner.bottom() - inner.height() * 0.3),
-                        ],
-                        bar,
-                    );
-                    p.line_segment(
-                        [
-                            egui::pos2(inner.right() - inner.width() * 0.35, inner.bottom() - inner.height() * 0.3),
-                            egui::pos2(inner.right() - inner.width() * 0.35, inner.bottom()),
-                        ],
-                        bar,
-                    );
-                });
+                let response = orientation_tile(ui, label, hint, portrait, selected, enabled);
                 if response.clicked()
                     && landscape == portrait
                     && let Some(index) = sheet_index
@@ -6636,54 +6610,56 @@ impl Viewer {
         let mut apply: Option<Option<String>> = None;
         let mut pick_material: Option<Option<String>> = None;
         ui.add_enabled_ui(enabled, |ui| {
-            ui.label(self.i18n.t("toolbar-material", "Material"));
-            let material_box = egui::ComboBox::from_id_salt("datum_toolbar_material")
-                .selected_text(material.as_deref().unwrap_or("—"))
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(material.is_none(), "—").clicked() {
-                        pick_material = Some(None);
-                    }
-                    let mut sheet_material = false;
-                    for name in self.materials.iter().filter_map(|e| e["name"].as_str()) {
-                        let mut r = ui.selectable_label(material.as_deref() == Some(name), name);
-                        if !sheet_material && !rules_of(&self.rules, Some(name), Some("sheet")).is_empty() {
-                            sheet_material = true;
-                            self.spots.insert("toolbar.material.sheet", r.rect);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(self.i18n.t("toolbar-material", "Material"));
+                let material_box = egui::ComboBox::from_id_salt("datum_toolbar_material")
+                    .selected_text(material.as_deref().unwrap_or("—"))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(material.is_none(), "—").clicked() {
+                            pick_material = Some(None);
                         }
-                        if rules_of(&self.rules, Some(name), kind).is_empty() {
-                            r = r.on_hover_text(self.i18n.t("toolbar-no-rules", "No rules of this material: add one in the View menu, Rules"));
+                        let mut sheet_material = false;
+                        for name in self.materials.iter().filter_map(|e| e["name"].as_str()) {
+                            let mut r = ui.selectable_label(material.as_deref() == Some(name), name);
+                            if !sheet_material && !rules_of(&self.rules, Some(name), Some("sheet")).is_empty() {
+                                sheet_material = true;
+                                self.spots.insert("toolbar.material.sheet", r.rect);
+                            }
+                            if rules_of(&self.rules, Some(name), kind).is_empty() {
+                                r = r.on_hover_text(self.i18n.t("toolbar-no-rules", "No rules of this material: add one in the View menu, Rules"));
+                            }
+                            if r.clicked() {
+                                pick_material = Some(Some(name.to_string()));
+                            }
+                        }
+                    })
+                    .response;
+                self.spots.insert("toolbar.material", material_box.rect);
+                material_box.on_hover_text(self.i18n.t("toolbar-material-hint", "The active part's material; with no part, for the next new one"));
+                ui.label(self.i18n.t("toolbar-rule", "Rule"));
+                let rules = material.as_deref().map_or_else(Vec::new, |m| rules_of(&self.rules, Some(m), kind));
+                let r = egui::ComboBox::from_id_salt("datum_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
+                    if ui.selectable_label(rule.is_none(), "—").clicked() {
+                        apply = Some(None);
+                    }
+                    let mut sheet_rule = false;
+                    for name in &rules {
+                        let r = ui.selectable_label(rule.as_deref() == Some(name), *name);
+                        if !sheet_rule && self.rules.iter().any(|e| e["name"] == *name && e["kind"] == "sheet") {
+                            sheet_rule = true;
+                            self.spots.insert("toolbar.rule.sheet", r.rect);
                         }
                         if r.clicked() {
-                            pick_material = Some(Some(name.to_string()));
+                            apply = Some(Some(name.to_string()));
                         }
                     }
-                })
-                .response;
-            self.spots.insert("toolbar.material", material_box.rect);
-            material_box.on_hover_text(self.i18n.t("toolbar-material-hint", "The active part's material; with no part, for the next new one"));
-            ui.label(self.i18n.t("toolbar-rule", "Rule"));
-            let rules = material.as_deref().map_or_else(Vec::new, |m| rules_of(&self.rules, Some(m), kind));
-            let r = egui::ComboBox::from_id_salt("datum_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
-                if ui.selectable_label(rule.is_none(), "—").clicked() {
-                    apply = Some(None);
-                }
-                let mut sheet_rule = false;
-                for name in &rules {
-                    let r = ui.selectable_label(rule.as_deref() == Some(name), *name);
-                    if !sheet_rule && self.rules.iter().any(|e| e["name"] == *name && e["kind"] == "sheet") {
-                        sheet_rule = true;
-                        self.spots.insert("toolbar.rule.sheet", r.rect);
-                    }
-                    if r.clicked() {
-                        apply = Some(Some(name.to_string()));
-                    }
-                }
+                });
+                self.spots.insert("toolbar.rule", r.response.rect);
+                r.response.on_hover_text(self.i18n.t(
+                    "toolbar-rule-hint",
+                    "The active part's rule: material, and for a sheet its thickness and bend radius; with no part, for the next new one (E)",
+                ));
             });
-            self.spots.insert("toolbar.rule", r.response.rect);
-            r.response.on_hover_text(self.i18n.t(
-                "toolbar-rule-hint",
-                "The active part's rule: material, and for a sheet its thickness and bend radius; with no part, for the next new one (E)",
-            ));
         });
         if let Some(chosen) = pick_material {
             // The first rule of the material; none: the material alone is shown.
@@ -7034,7 +7010,7 @@ impl Viewer {
         self.apply_icon_scale(ui);
         let local = self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some());
         if !local {
-            self.side_bar.container = if self.drawing_active() { Container::Drawing } else { Container::Part };
+            self.side_bar.container = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
         }
         if self.drawing_active() && !local {
             let active = self.active;
@@ -7065,6 +7041,24 @@ impl Viewer {
                 drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[active]));
                 self.drawn = None;
                 ui.ctx().request_repaint();
+            }
+            return;
+        }
+        if self.embedded_drawing_focused() && !local {
+            let list: Vec<Section> = Container::Drawing.sections().to_vec();
+            for (k, s) in list.iter().enumerate() {
+                if header(ui, s.title(&self.i18n), self.side_bar.is_open(*s), "") {
+                    self.side_bar.toggle(*s);
+                }
+                if !self.side_bar.is_open(*s) {
+                    continue;
+                }
+                let room = (ui.available_height() - HEADER * (list.len() - k - 1) as f32).max(HEADER);
+                egui::ScrollArea::vertical()
+                    .id_salt(("datum_section", *s))
+                    .auto_shrink([false, true])
+                    .max_height(room)
+                    .show(ui, |ui| self.embedded_drawing_section(ui, *s));
             }
             return;
         }
@@ -7100,9 +7094,214 @@ impl Viewer {
                 }
                 Section::Parameters => self.parameters_section(ui),
                 Section::Features => self.features_section(ui),
+                Section::PartCommands => self.part_commands_section(ui),
                 Section::Sketch => self.sketch_section(ui),
                 _ => {}
             });
+        }
+    }
+
+    /// The part's commands, material and rule, and the selection mode, in the side bar.
+    fn part_commands_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            // Icons, as undo and redo: the name and what it does on hover.
+            for (act, icon) in [
+                (Act::NewSketch, Icon::NewSketch),
+                (Act::Extrude, Icon::Extrude),
+                (Act::Revolve, Icon::Revolve),
+                (Act::Loft, Icon::Loft),
+                (Act::EdgeFinish, Icon::Fillet),
+                (Act::Group, Icon::Group),
+                (Act::MirrorPart, Icon::Mirror),
+                (Act::Pattern, Icon::Pattern),
+                (Act::FlatPane, Icon::Flat),
+                (Act::WorkPlane, Icon::WorkPlane),
+                (Act::WorkAxis, Icon::WorkAxis),
+                (Act::LookAt, Icon::LookAt),
+                (Act::Measure, Icon::Measure),
+            ] {
+                if act == Act::Group && self.docs[self.active].sketch.is_some() {
+                    continue;
+                }
+                let hint = if act == Act::Group {
+                    format!(
+                        "{}\n{}",
+                        self.keys.labelled(ui.ctx(), &self.i18n, act),
+                        self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
+                    )
+                } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
+                    format!(
+                        "{}\n{}",
+                        self.keys.labelled(ui.ctx(), &self.i18n, act),
+                        self.i18n.t(
+                            "part-pattern-about",
+                            "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
+                        ),
+                    )
+                } else {
+                    format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
+                };
+                let (on, enabled) = (self.checked(act), self.available(act.action()));
+                let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
+                self.spots.insert(act.action().name, r.rect);
+                if r.clicked() {
+                    self.run(ui, act);
+                }
+            }
+        });
+        ui.separator();
+        self.material_and_rule(ui);
+        self.selection_mode_menu(ui);
+    }
+
+    /// One section of the model's embedded drawing: the same commands as a standalone drawing's.
+    fn embedded_drawing_section(&mut self, ui: &mut egui::Ui, section: crate::sidebar::Section) {
+        use crate::sidebar::Section;
+        match section {
+            Section::DrawingSheet => self.embedded_drawing_sheet_section(ui),
+            Section::DrawingViews => self.embedded_drawing_views_section(ui),
+            Section::DrawingDimensions => self.embedded_drawing_dimensions_section(ui),
+            Section::DrawingDecoration => self.embedded_drawing_decoration_section(ui),
+            Section::DrawingDocument => self.embedded_drawing_document_section(ui),
+            _ => {}
+        }
+    }
+
+    fn embedded_preview_result(&self) -> Option<crate::drawing::PreviewResult> {
+        self.docs.get(self.active).and_then(|doc| doc.model.as_ref()).and_then(|model| model.drawing.clone())
+    }
+
+    fn embedded_drawing_sheet_section(&mut self, ui: &mut egui::Ui) {
+        use crate::icons::{Icon, button, paint, tile};
+        let Some(result) = self.embedded_preview_result() else { return };
+        let Ok(preview) = &*result else { return };
+        let i18n = &self.i18n;
+        let mut command: Option<(&'static str, Json)> = None;
+        let add_label = i18n.t("table-fill-new-sheet", "Add sheet for table (ESKD)");
+        if button(ui, Icon::SheetAdd, add_label, add_label, true).clicked() {
+            let page = selected_drawing_view(&self.docs[self.active].drawing_view, self.docs[self.active].drawing_pick, &preview.pages)
+                .map(|(page, _)| page)
+                .or(preview.pages.first());
+            let (add_format, add_orientation) =
+                page.map_or(("A4".to_owned(), mcadr_ops::DrawingOrientation::Portrait), |page| (page.sheet.format.clone(), sheet_orientation(page)));
+            let name = self
+                .docs
+                .get(self.active)
+                .and_then(|doc| doc.model.as_ref())
+                .map_or_else(|| "table_sheet".to_owned(), |model| free_feature_name(&model.inspect, "table_sheet"));
+            command = Some((
+                "add",
+                json!({"name":name,"op":"drawing_sheet","standard":"ESKD","format":add_format,"title_block":"form2","orientation":orientation_name(add_orientation)}),
+            ));
+        }
+        let mut shown = BTreeSet::new();
+        for page in &preview.pages {
+            if !shown.insert(&page.name) {
+                continue;
+            }
+            ui.strong(&page.name);
+            ui.horizontal_wrapped(|ui| {
+                for name in page.available_standards.iter() {
+                    let selected = name == &page.standard_name;
+                    if tile(ui, name, name, selected, true, |p, c, colour| paint(p, c, Icon::Standard, colour)).clicked() && !selected {
+                        command = Some(("update_sheet_standard", json!({"sheet": page.name, "standard": name})));
+                    }
+                }
+            });
+            match &page.standard_changes {
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                Ok(changes) if changes.is_empty() => {
+                    ui.weak(i18n.t("sheet-standard-current", "Up to date"));
+                }
+                Ok(changes) => {
+                    let label = i18n.t("sheet-standard-update", "Update");
+                    let hint = i18n.t("sheet-standard-available", "Sheet standard · Update available");
+                    if tile(ui, label, hint, false, true, |p, c, colour| paint(p, c, Icon::Refresh, colour)).clicked() {
+                        command = Some(("update_sheet_standard", json!({"sheet": page.name})));
+                    }
+                    for change in changes {
+                        ui.add(egui::Label::new(change).wrap());
+                    }
+                }
+            }
+        }
+        if let Some((name, params)) = command {
+            self.send(Request::Command(name, params));
+        }
+    }
+
+    fn embedded_drawing_views_section(&mut self, ui: &mut egui::Ui) {
+        let Some(result) = self.embedded_preview_result() else { return };
+        let Ok(preview) = &*result else { return };
+        let active = self.active;
+        let doc = &mut self.docs[active];
+        if doc.drawing_view.wants_direction() && doc.picking != Some(Purpose::DrawingDirection) {
+            doc.drawing_view.cancel_views();
+        }
+        let control = doc.drawing_view.view_controls(ui, &self.i18n, &preview.pages);
+        if doc.picking == Some(Purpose::DrawingDirection) && !doc.drawing_view.wants_direction() {
+            doc.picking = None;
+        }
+        match control {
+            Some(crate::drawing::Control::Pick) => self.pick(Purpose::DrawingDirection),
+            Some(crate::drawing::Control::Plane(pick)) => self.drawing_direction(pick),
+            Some(crate::drawing::Control::Delete(params)) => {
+                self.send(Request::Command("delete_drawing_view", params));
+            }
+            None => {}
+        }
+    }
+
+    fn embedded_drawing_dimensions_section(&mut self, ui: &mut egui::Ui) {
+        if !self.embedded_dimension_ready() {
+            return;
+        }
+        let active = self.active;
+        let doc = &mut self.docs[active];
+        doc.drawing_view.dimension_toolbar(ui, &self.i18n, &self.keys);
+        doc.drawing_view.dimension_panel(ui, &self.i18n);
+    }
+
+    fn embedded_drawing_decoration_section(&mut self, ui: &mut egui::Ui) {
+        let Some(result) = self.embedded_preview_result() else { return };
+        let Ok(preview) = &*result else { return };
+        let active = self.active;
+        let path = self.docs[active].path.clone();
+        let project = self.project.clone();
+        let i18n = &self.i18n;
+        let doc = &mut self.docs[active];
+        let params = table_fill::show(ui, &mut doc.table_fill, &preview.pages, i18n, || {
+            mcadr_model::workspace::project_of(path.as_deref(), project.as_deref())
+        });
+        if let Some(params) = params {
+            self.send(Request::Command("set_sheet_table", params));
+        }
+    }
+
+    fn embedded_drawing_document_section(&mut self, ui: &mut egui::Ui) {
+        let Some(result) = self.embedded_preview_result() else {
+            if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
+                ui.weak(self.i18n.t("drawing-loading", "Loading drawing…"));
+            }
+            return;
+        };
+        match &*result {
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            Ok(preview) => {
+                if preview.pages.is_empty() {
+                    ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
+                }
+                let active = self.active;
+                let i18n = &self.i18n;
+                let doc = &mut self.docs[active];
+                if !doc.drawing_view.placing_view() {
+                    doc.drawing_view.repair_controls(ui, i18n, &preview.pages);
+                }
+            }
         }
     }
 
@@ -7149,7 +7348,7 @@ impl Viewer {
         use crate::sidebar::Container;
         self.apply_icon_scale(ui);
         let icon_scale = crate::icons::scale(ui.ctx());
-        let active = if self.drawing_active() { Container::Drawing } else { Container::Part };
+        let active = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
         self.side_bar.container = active;
         // Under the icons: they take clicks, the bar drags.
         let bar = ui.interact(ui.max_rect(), ui.id().with("datum_activity_bar"), egui::Sense::click_and_drag());
@@ -7180,6 +7379,12 @@ impl Viewer {
                                 self.activate(index);
                                 self.side_bar.container = c;
                                 self.side_bar.visible = true;
+                            } else if self.embedded_drawing_focused() {
+                                self.focus_model();
+                                self.focus_dock_pane(crate::dock::Pane::Model);
+                                self.side_bar.container = c;
+                                self.side_bar.visible = true;
+                                ui.ctx().request_repaint();
                             }
                         }
                         Container::Drawing => {
@@ -7188,6 +7393,17 @@ impl Viewer {
                                 self.activate_drawing(index);
                                 self.side_bar.container = c;
                                 self.side_bar.visible = true;
+                            } else if self
+                                .docs
+                                .get(self.active)
+                                .is_some_and(|doc| doc.drawing_open || doc.model.as_ref().is_some_and(|model| model.drawing.is_some()))
+                                || crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing)
+                            {
+                                crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+                                self.focus_dock_pane(crate::dock::Pane::Drawing);
+                                self.side_bar.container = c;
+                                self.side_bar.visible = true;
+                                ui.ctx().request_repaint();
                             }
                         }
                     }
@@ -13644,7 +13860,7 @@ impl Viewer {
             Context::Anywhere => true,
             Context::Model => self.docs[self.active].sketch.is_none(),
             Context::Sketch => self.docs[self.active].sketch.is_some(),
-            Context::Drawing => false,
+            Context::Drawing => self.embedded_drawing_focused(),
         };
         here && match a.act {
             Act::Save
@@ -13666,7 +13882,8 @@ impl Viewer {
             Act::NewDrawing => true,
             Act::Print => self.has_printable(),
             Act::DrawingFromModel => self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
-            Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload | Act::DrawingDimension => false,
+            Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload => false,
+            Act::DrawingDimension => self.embedded_dimension_ready(),
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -13750,7 +13967,15 @@ impl Viewer {
             Act::SideBarRight => self.side_bar.right,
             Act::FlatPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Flat),
             Act::Drawing => crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing),
-            Act::DrawingDimension => self.active_drawing().is_some_and(crate::drawing::Standalone::smart_dimension_active),
+            Act::DrawingDimension => {
+                if self.drawing_active() {
+                    self.active_drawing().is_some_and(crate::drawing::Standalone::smart_dimension_active)
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.smart_dimension_active()
+                } else {
+                    false
+                }
+            }
             Act::LibraryPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Library),
             Act::ParameterTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Parameters),
             Act::Rib => self.docs[self.active].rib.is_some(),
@@ -13791,8 +14016,12 @@ impl Viewer {
                 self.drawn = None;
             }
             Act::DrawingDimension => {
-                if let Some(drawing) = self.active_drawing_mut() {
-                    drawing.toggle_smart_dimension();
+                if self.drawing_active() {
+                    if let Some(drawing) = self.active_drawing_mut() {
+                        drawing.toggle_smart_dimension();
+                    }
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.toggle_smart_dimension();
                 }
             }
             Act::Save => {
@@ -14353,6 +14582,30 @@ fn scale_name(scale: f64) -> &'static str {
     mcadr_model::drawing::DRAWING_SCALES.iter().find(|&&(value, _)| value == scale).map_or("—", |&(_, label)| label)
 }
 
+/// An orientation tile for the top bar: a sheet outline with its title block, upright or flat.
+fn orientation_tile(ui: &mut egui::Ui, label: &str, hint: &str, portrait: bool, selected: bool, enabled: bool) -> egui::Response {
+    crate::icons::tile(ui, label, hint, selected, enabled, |p, c, colour| {
+        let s = crate::icons::scale(p.ctx());
+        let (width, height) = if portrait { (9.0, 13.0) } else { (13.0, 9.0) };
+        let rect = egui::Rect::from_center_size(c, egui::vec2(width * s, height * s));
+        let stroke = egui::Stroke::new(1.4 * s, colour);
+        p.rect_stroke(rect, 1.0 * s, stroke, egui::StrokeKind::Middle);
+        let inner = rect.shrink(1.8 * s);
+        let bar = egui::Stroke::new(1.0 * s, colour);
+        p.line_segment(
+            [egui::pos2(inner.left(), inner.bottom() - inner.height() * 0.3), egui::pos2(inner.right(), inner.bottom() - inner.height() * 0.3)],
+            bar,
+        );
+        p.line_segment(
+            [
+                egui::pos2(inner.right() - inner.width() * 0.35, inner.bottom() - inner.height() * 0.3),
+                egui::pos2(inner.right() - inner.width() * 0.35, inner.bottom()),
+            ],
+            bar,
+        );
+    })
+}
+
 impl egui_dock::TabViewer for Tabs<'_> {
     type Tab = crate::dock::Pane;
 
@@ -14466,6 +14719,14 @@ impl Viewer {
         let open = self.docs[self.active].path.as_deref().is_some_and(|path| self.drawing_documents.contains(&Self::drawing_document_key(path)));
         self.set_drawing_open(open);
         self.restore_drawing_dock();
+    }
+
+    /// Gives `pane` the dock focus and makes it the active tab of its leaf.
+    fn focus_dock_pane(&mut self, pane: crate::dock::Pane) {
+        if let Some(path) = self.dock.find_tab(&pane) {
+            let _ = self.dock.set_active_tab(path);
+            self.dock.set_focused_node_and_surface(path.node_path());
+        }
     }
 
     fn restore_drawing_dock(&mut self) {
@@ -14604,126 +14865,20 @@ impl Viewer {
         let Some(model) = &doc.model else { return };
         let preview = match model.drawing.as_deref() {
             Some(Ok(preview)) => preview,
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                return;
-            }
-            None => {
-                ui.weak(self.i18n.t("drawing-loading", "Loading drawing…"));
-                return;
-            }
+            Some(Err(_)) | None => return,
         };
-        let page = selected_drawing_view(&doc.drawing_view, doc.drawing_pick, &preview.pages).map(|(page, _)| page).or(preview.pages.first());
-        let i18n = &self.i18n;
-        let mut command: Option<(&'static str, Json)> = None;
-        let (add_format, add_orientation) =
-            page.map_or(("A4".to_owned(), mcadr_ops::DrawingOrientation::Portrait), |page| (page.sheet.format.clone(), sheet_orientation(page)));
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(i18n.t("table-fill-new-sheet", "Add sheet for table (ESKD)")).clicked() {
-                let name = free_feature_name(&model.inspect, "table_sheet");
-                let orientation = orientation_name(add_orientation);
-                command = Some((
-                    "add",
-                    json!({"name":name,"op":"drawing_sheet","standard":"ESKD","format":add_format,"title_block":"form2","orientation":orientation}),
-                ));
-                return;
-            }
-            if !preview.pages.is_empty() {
-                let title = if preview.pages.iter().any(|page| page.standard_changes.as_ref().is_ok_and(|changes| !changes.is_empty())) {
-                    i18n.t("sheet-standard-available", "Sheet standard · Update available")
-                } else {
-                    i18n.t("sheet-standard", "Sheet standard")
-                };
-                let mut update = None;
-                ui.menu_button(title, |ui| {
-                    ui.set_max_width(440.0);
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        let mut shown = BTreeSet::new();
-                        for page in &preview.pages {
-                            if !shown.insert(&page.name) {
-                                continue;
-                            }
-                            if shown.len() > 1 {
-                                ui.separator();
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(&page.name);
-                                egui::ComboBox::from_id_salt(("sheet-standard", &page.name)).selected_text(&page.standard_name).show_ui(ui, |ui| {
-                                    for name in page.available_standards.iter() {
-                                        let selected = name == &page.standard_name;
-                                        if ui.selectable_label(selected, name).clicked() && !selected {
-                                            update = Some(("update_sheet_standard", json!({"sheet":page.name,"standard":name})));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                            });
-                            match &page.standard_changes {
-                                Err(error) => {
-                                    ui.colored_label(ui.visuals().error_fg_color, error);
-                                }
-                                Ok(changes) if changes.is_empty() => {
-                                    ui.weak(i18n.t("sheet-standard-current", "Up to date"));
-                                }
-                                Ok(changes) => {
-                                    if ui.button(i18n.t("sheet-standard-update", "Update")).clicked() {
-                                        update = Some(("update_sheet_standard", json!({"sheet":page.name})));
-                                        ui.close();
-                                    }
-                                    for change in changes {
-                                        ui.add(egui::Label::new(change).wrap());
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
-                if update.is_some() {
-                    command = update;
-                }
-            }
-            if command.is_none()
-                && let Some(params) = table_fill::show(ui, &mut doc.table_fill, &preview.pages, i18n, || {
-                    mcadr_model::workspace::project_of(doc.path.as_deref(), self.project.as_deref())
-                })
-            {
-                command = Some(("set_sheet_table", params));
-            }
-        });
-        if let Some((name, params)) = command {
-            self.send(Request::Command(name, params));
+        if preview.pages.is_empty() {
             return;
         }
-        if preview.pages.is_empty() {
-            ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
-            return;
+        doc.drawing_view.dimension_keys(ui);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            doc.drawing_view.cancel_views();
         }
         if doc.drawing_view.wants_direction() && doc.picking != Some(Purpose::DrawingDirection) {
             doc.drawing_view.cancel_views();
         }
-        match doc.drawing_view.view_controls(ui, &self.i18n, &preview.pages) {
-            Some(crate::drawing::Control::Pick) => {
-                self.pick(Purpose::DrawingDirection);
-                return;
-            }
-            Some(crate::drawing::Control::Plane(pick)) => {
-                self.drawing_direction(pick);
-                return;
-            }
-            Some(crate::drawing::Control::Delete(params)) => {
-                self.send(Request::Command("delete_drawing_view", params));
-                return;
-            }
-            None => {}
-        }
         if doc.picking == Some(Purpose::DrawingDirection) && !doc.drawing_view.wants_direction() {
             doc.picking = None;
-        }
-        if !doc.drawing_view.placing_view() {
-            doc.drawing_view.repair_controls(ui, &self.i18n, &preview.pages);
-            if preview.pages.iter().any(|page| !page.dimension_views.is_empty()) {
-                doc.drawing_view.dimension_controls(ui, &self.i18n);
-            }
         }
         let active = |page: &mcadr_model::drawing::DrawingPage, id| {
             doc.drawing_pick == Some(id)
@@ -15019,12 +15174,16 @@ impl Viewer {
                 self.viewport(ui, frame.and_then(eframe::Frame::wgpu_render_state));
                 return;
             }
+            let focused = self.dock_focused_pane();
             let mut dock = std::mem::replace(&mut self.dock, egui_dock::DockState::new(Vec::new()));
             let style = egui_dock::Style::from_egui(ui.style());
             let rs = frame.and_then(eframe::Frame::wgpu_render_state);
             egui_dock::DockArea::new(&mut dock).style(style).show_add_buttons(false).show_inside(ui, &mut Tabs { v: self, rs });
             self.stamp_after_dock(ui);
             self.dock = dock;
+            if self.dock_focused_pane() != focused {
+                ui.ctx().request_repaint();
+            }
         });
         let drawing_open = crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing);
         if !self.drawings.is_empty() {
@@ -16923,7 +17082,7 @@ mod tests {
         v.rules = vec![json!({"name":"Sheet","kind":"sheet"})];
         v.docs[v.active].next_rule = None;
         let label = v.i18n.label(Act::Loft).to_string();
-        let mut h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.toolbar(ui), v);
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.part_commands_section(ui), v);
 
         h.get_by_label(&label).click();
         h.run();
@@ -18191,7 +18350,7 @@ mod tests {
         let (mut v, inbox) = sketching();
         {
             let shot = std::env::var_os("DATUM_CONSTRAIN_SHOT");
-            let builder = egui_kittest::Harness::builder().with_size([360.0, 700.0]);
+            let builder = egui_kittest::Harness::builder().with_size([360.0, 1000.0]);
             let builder = if shot.is_some() { builder.wgpu() } else { builder };
             let mut h = builder.build_ui(|ui| {
                 egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
@@ -20235,7 +20394,7 @@ mod tests {
         let preview = Arc::new(crate::drawing::Preview::new(&session));
         let page_name = preview.as_ref().as_ref().unwrap().pages[0].name.clone();
         let (mut v, inbox) = viewer("drawing-flange.json");
-        v.docs[0].path = Some(model_path);
+        v.docs[0].path = Some(model_path.clone());
         v.docs[0].model.as_mut().unwrap().drawing = Some(preview);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
         let ctx = egui::Context::default();
@@ -20244,12 +20403,23 @@ mod tests {
         v.activate(0);
         assert!(!v.drawing_active());
         assert!(v.shown_drawing().is_some());
-        let drawing_before = v.shown_drawing().unwrap().doc().unwrap().sheets().to_vec();
+        assert_eq!(v.title_path(), Some(model_path.as_path()), "the model path stays the active tab's");
         let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         h.run();
+        assert!(h.query_by_label("Scale").is_none(), "the part environment has no sheet fields");
+        assert!(h.query_by_label("Format").is_none());
+        assert!(h.query_by_label("New sketch").is_none(), "and no command ribbon");
+        let mut v = h.into_state();
+        assert!(v.apply_drawing_close(DrawingClose::Discard));
+        crate::dock::open(&mut v.dock, crate::dock::Pane::Drawing);
+        v.focus_dock_pane(crate::dock::Pane::Drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        h.run();
+        assert!(h.state().embedded_drawing_focused());
         assert!(h.query_by_label("Scale").is_some());
         assert!(h.query_by_label("Format").is_some());
-        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 2);
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
         h.run();
         h.get_by_label("1:1").click();
         h.run();
@@ -20261,8 +20431,7 @@ mod tests {
             sent.iter().any(|request| matches!(request, Request::Command("update_sheet_format", params) if params["sheet"] == page_name && params["orientation"] == "landscape")),
             "{sent:?}"
         );
-        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
-        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
         h.run();
         h.get_by_label("A3").click();
         h.run();
@@ -20271,7 +20440,6 @@ mod tests {
             sent.iter().any(|request| matches!(request, Request::Command("update_sheet_format", params) if params["sheet"] == page_name && params["format"] == "A3")),
             "{sent:?}"
         );
-        assert_eq!(h.state().shown_drawing().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
         drop(h);
     }
 
@@ -20757,7 +20925,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
-                v.toolbar(ui);
+                v.part_commands_section(ui);
                 v.viewport(ui, None);
             },
             v,
@@ -22241,7 +22409,7 @@ mod tests {
         v.materials = vec![json!({"name": "steel"})];
         v.rules =
             vec![json!({"name": "body", "kind": "part", "material": "steel"}), json!({"name": "plate_s", "kind": "sheet", "material": "steel"})];
-        let h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.toolbar(ui), v);
+        let h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.part_commands_section(ui), v);
         (h, inbox)
     }
 
@@ -23746,15 +23914,16 @@ mod tests {
         top.state_mut().activate(0);
         top.run();
         assert!(!top.state().drawing_active());
-        assert!(top.query_by_label("New sketch").is_some());
-        assert!(top.query_by_label("Extrude").is_some());
+        assert!(top.query_by_label("New sketch").is_none(), "the part's commands live in the side bar");
+        assert!(top.query_by_label("Extrude").is_none());
         assert!(top.query_by_label("Add sheet").is_none());
         assert!(top.query_by_label("Remove sheet").is_none());
         assert!(top.query_by_label("Refresh drawing").is_none());
-        assert!(top.query_by_label("Scale").is_some());
-        assert!(top.query_by_label("Format").is_some());
-        assert!(top.query_by_label("Portrait").is_some());
-        assert!(top.query_by_label("Landscape").is_some());
+        assert!(top.query_by_label("Scale").is_none());
+        assert!(top.query_by_label("Format").is_none());
+        assert!(top.query_by_label("Portrait").is_none());
+        assert!(top.query_by_label("Landscape").is_none());
+        assert!(top.query_by_role(egui::accesskit::Role::ComboBox).is_none());
         let mut v = top.into_state();
 
         v.drawing_focus = true;
@@ -23781,6 +23950,7 @@ mod tests {
         side.run();
         assert!(side.query_by_label("sheet — ESKD A4").is_none());
         assert!(side.query_by_label("PARTS").is_some(), "the model tree is back");
+        assert!(side.query_by_label("COMMANDS").is_some(), "the part's commands are in the side bar");
         assert!(side.query_by_label("Add sheet").is_none());
         assert_eq!(side.state().side_bar.folded, folded, "the model's folded sections are kept");
         assert_eq!(side.state().side_bar.container, crate::sidebar::Container::Part);
@@ -24865,13 +25035,23 @@ mod tests {
         v.open_path(&ctx, a.clone());
         v.shown_drawing_mut().unwrap().wait_preview();
 
-        let mut h = egui_kittest::Harness::builder().with_size([400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
+        let mut h = egui_kittest::Harness::builder().with_size([400.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.side(ui);
+            },
+            v,
+        );
         h.run();
         h.get_by_label("Local fragment").click();
         h.run();
+        assert!(h.state().available(Act::Dimension.action()), "the sketch dimension tool stays available while a local sketch is edited");
+        assert!(!h.state().available(Act::DrawingDimension.action()), "D belongs to the local sketch there");
+        h.key_press(egui::Key::D);
+        h.run();
+        assert_eq!(h.state().docs[h.state().active].sketch.as_ref().unwrap().draft.tool, Tool::Dimension);
+        assert!(!h.state().docs[h.state().active].drawing_view.smart_dimension_active());
         let mut v = h.into_state();
-        assert!(v.available(Act::Dimension.action()), "the sketch dimension tool stays available while a local sketch is edited");
-        assert!(!v.available(Act::DrawingDimension.action()), "D belongs to the local sketch there");
         let active = v.active;
         let id = v.docs[active].local_sketch.as_ref().unwrap().id.clone();
         v.docs[active]
@@ -24909,5 +25089,449 @@ mod tests {
         assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "closing discarded the local draft");
         assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The part's commands live in their own folding side bar section; the top bar carries none.
+    #[test]
+    fn part_top_bar_has_no_command_ribbon_and_side_commands_work() {
+        use crate::sidebar::Section;
+        let (v, inbox) = viewer("symmetric_plate.json");
+        let labels: Vec<String> = [
+            Act::NewSketch,
+            Act::Extrude,
+            Act::Revolve,
+            Act::Loft,
+            Act::EdgeFinish,
+            Act::Group,
+            Act::MirrorPart,
+            Act::Pattern,
+            Act::FlatPane,
+            Act::WorkPlane,
+            Act::WorkAxis,
+            Act::LookAt,
+            Act::Measure,
+        ]
+        .into_iter()
+        .map(|act| v.i18n.label(act).to_owned())
+        .collect();
+        let mut top = egui_kittest::Harness::builder().with_size([1400.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        top.run();
+        assert!(top.query_by_label("Undo").is_some());
+        for label in labels.iter().map(String::as_str).chain(["Material", "Rule", "Selection mode", "Scale", "Format"]) {
+            assert!(top.query_by_label(label).is_none(), "{label} stays off the top bar");
+        }
+        let mut v = top.into_state();
+        v.docs[0].model.as_mut().unwrap().inspect["parts"] = json!([{"part": "plate", "rule": null}]);
+        v.materials = vec![json!({"name": "steel"})];
+        v.rules =
+            vec![json!({"name": "body", "kind": "part", "material": "steel"}), json!({"name": "plate_s", "kind": "sheet", "material": "steel"})];
+        v.docs[0].part = Some("plate".into());
+        v.docs[0].material = Some((Some("plate".into()), "steel".into()));
+        v.side_bar.folded = vec![Section::Parts, Section::Parameters, Section::Features];
+        let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        side.run();
+        assert!(side.query_by_label("COMMANDS").is_some());
+        for label in &labels {
+            assert!(side.query_by_label(label).is_some(), "{label} is in the commands section");
+        }
+        for label in ["Material", "Rule", "Selection mode"] {
+            assert!(side.query_by_label(label).is_some(), "{label} field in the section");
+        }
+        side.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+        side.run();
+        side.get_by_label("body").click();
+        side.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("set_part", params) if *params == json!({"body": "plate", "rule": "body"}))),
+            "{sent:?}"
+        );
+        side.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).unwrap().click();
+        side.run();
+        side.get_by_label("Bodies").click();
+        side.run();
+        assert!(matches!(side.state().docs[0].selection_mode, SelectionMode::Bodies));
+        side.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+        side.run();
+        side.get_by_label("—").click();
+        side.run();
+        assert!(side.state().docs[0].material.is_none());
+        let work_plane = side.state().i18n.label(Act::WorkPlane).to_owned();
+        side.get_by_label(&work_plane).click();
+        side.run();
+        assert_eq!(side.state().docs[0].picking, Some(Purpose::Plane));
+
+        let v = side.into_state();
+        let mut narrow = egui_kittest::Harness::builder().with_size([200.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
+        narrow.run();
+        let first = narrow.get_by_label(&labels[0]).rect();
+        let second = narrow.get_by_label(&labels[1]).rect();
+        let last = narrow.get_by_label(labels.last().unwrap()).rect();
+        assert!((first.top() - second.top()).abs() < 1.0, "the tiles flow in a row");
+        assert!(last.top() > first.top() + 4.0, "the row wraps by the panel width");
+
+        let mut v = narrow.into_state();
+        v.i18n = crate::i18n::I18n::of("ru");
+        let mut ru = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        ru.run();
+        assert!(ru.query_by_label("КОМАНДЫ").is_some());
+    }
+
+    #[test]
+    fn part_commands_fold_is_kept_between_environments_and_in_the_settings_text() {
+        use crate::sidebar::{Container, Section, SideBar};
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let (v, _inbox) = viewer("symmetric_plate.json");
+        let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        h.run();
+        h.get_by_label("COMMANDS").click();
+        h.run();
+        assert!(!h.state().side_bar.is_open(Section::PartCommands));
+        assert!(h.query_by_label("New sketch").is_none(), "the folded commands are hidden");
+        let folded = h.state().side_bar.folded.clone();
+        let ctx = egui::Context::default();
+        h.state_mut().open_path(&ctx, path);
+        h.run();
+        assert_eq!(h.state().side_bar.container, Container::Drawing);
+        h.state_mut().activate(0);
+        h.run();
+        assert_eq!(h.state().side_bar.container, Container::Part);
+        assert_eq!(h.state().side_bar.folded, folded);
+        assert!(!h.state().side_bar.is_open(Section::PartCommands));
+        assert_eq!(SideBar::from_text(&h.state().side_bar.to_text()).folded, folded);
+        let mut v = h.into_state();
+        v.side_bar.toggle(Section::PartCommands);
+        assert!(v.side_bar.is_open(Section::PartCommands));
+        let restored = SideBar::from_text(&SideBar { folded: vec![Section::PartCommands], ..SideBar::default() }.to_text());
+        assert!(!restored.is_open(Section::PartCommands), "the new section is kept in the settings text");
+    }
+
+    /// The model's embedded drawing is the drawing environment while its dock pane has the focus.
+    #[test]
+    fn embedded_drawing_environment_follows_dock_focus_and_activity_bar() {
+        use crate::dock::Pane;
+        use crate::sidebar::Container;
+        let model_path = reference_model("drawing-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": model_path.display().to_string()})).unwrap();
+        let preview = Arc::new(crate::drawing::Preview::new(&session));
+        let (mut v, _inbox) = viewer("drawing-flange.json");
+        v.docs[0].path = Some(model_path);
+        v.docs[0].model.as_mut().unwrap().drawing = Some(preview);
+        v.docs[0].drawing_open = true;
+        crate::dock::open(&mut v.dock, Pane::Drawing);
+        v.focus_dock_pane(Pane::Drawing);
+        let (part_label, drawing_label) =
+            (Container::Part.title(&crate::i18n::I18n::default()).to_string(), Container::Drawing.title(&crate::i18n::I18n::default()).to_string());
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert!(h.state().drawing_environment_active());
+        assert_eq!(h.state().side_bar.container, Container::Drawing);
+        assert!(h.query_by_label("SHEET").is_some());
+        for field in ["Scale", "Format", "Portrait", "Landscape"] {
+            assert!(h.query_by_label(field).is_some(), "{field} in the drawing's top bar");
+        }
+        assert!(h.state().available(Act::DrawingDimension.action()), "D is available for the embedded drawing");
+        assert!(h.query_by_label("Dimension").is_some(), "and the smart tile is in the dimensions section");
+
+        h.get_by_label(&part_label).click();
+        h.run();
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Model));
+        assert!(!h.state().drawing_environment_active());
+        assert_eq!(h.state().side_bar.container, Container::Part);
+        assert!(h.query_by_label("PARTS").is_some());
+        assert!(h.query_by_label("SHEET").is_none());
+        for field in ["Scale", "Format", "Portrait", "Landscape"] {
+            assert!(h.query_by_label(field).is_none(), "{field} leaves the part's top bar");
+        }
+        assert!(!h.state().available(Act::DrawingDimension.action()), "D does not belong to the part environment");
+        h.key_press(egui::Key::D);
+        h.run();
+        assert!(!h.state().checked(Act::DrawingDimension) && !h.state().docs[0].drawing_view.smart_dimension_active());
+
+        h.get_by_label(&drawing_label).click();
+        h.run();
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
+        assert!(h.state().drawing_environment_active());
+        assert!(h.query_by_label("SHEET").is_some());
+        assert!(h.query_by_label("Scale").is_some());
+
+        // A click in the Drawing pane's body focuses it for the next frame too.
+        h.get_by_label(&part_label).click();
+        h.run();
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Model));
+        click_with(&mut h, egui::pos2(1150.0, 400.0), egui::Modifiers::NONE);
+        h.run();
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
+        assert!(h.state().drawing_environment_active());
+        assert!(h.query_by_label("SHEET").is_some());
+
+        // D toggles smart dimension; Esc cancels it with the side bar hidden.
+        h.key_press(egui::Key::D);
+        h.run();
+        assert!(h.state().checked(Act::DrawingDimension));
+        assert!(h.state().docs[0].drawing_view.smart_dimension_active());
+        assert!(h.query_by_label("Click drawing geometry to dimension.").is_some());
+        h.key_press(egui::Key::D);
+        h.run();
+        assert!(!h.state().checked(Act::DrawingDimension));
+        assert!(!h.state().docs[0].drawing_view.smart_dimension_active());
+        assert!(h.query_by_label("Click drawing geometry to dimension.").is_none());
+        h.key_press(egui::Key::D);
+        h.run();
+        assert!(h.state().docs[0].drawing_view.smart_dimension_active());
+        h.state_mut().side_bar.visible = false;
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.state_mut().side_bar.visible = true;
+        h.run();
+        assert!(!h.state().docs[0].drawing_view.smart_dimension_active());
+        assert!(!h.state().checked(Act::DrawingDimension));
+        assert!(h.query_by_label("Click drawing geometry to dimension.").is_none(), "Esc cancelled the smart dimension with the side bar hidden");
+
+        h.get_by_label("Views").click();
+        h.run();
+        h.get_by_label("New view from 3D · drawing").click();
+        h.run();
+        assert_eq!(h.state().docs[0].picking, Some(Purpose::DrawingDirection));
+        h.state_mut().side_bar.visible = false;
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.state_mut().side_bar.visible = true;
+        h.run();
+        assert_eq!(h.state().docs[0].picking, None);
+        assert!(h.query_by_label("New view from 3D · drawing").is_none(), "Esc cancelled the placement with the side bar hidden");
+    }
+
+    /// The model's embedded drawing has the drawing environment's side sections, and its canvas
+    /// shows only the sheet.
+    #[test]
+    fn embedded_drawing_uses_drawing_side_sections_and_clean_canvas() {
+        use crate::dock::Pane;
+        use mcadr_model::drawing::dimensions::METADATA_KEY;
+        use mcadr_model::drawing::{STANDARD_KEY, VIEWS_KEY};
+        let model_path = reference_model("drawing-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": model_path.display().to_string()})).unwrap();
+        let mut standard = session
+            .graph()
+            .nodes()
+            .iter()
+            .find(|node| node.name == "drawing")
+            .and_then(|node| node.metadata.get(STANDARD_KEY))
+            .cloned()
+            .unwrap_or_else(|| serde_json::to_value(mcadr_model::drawing::load_standard("ESKD", None).unwrap()).unwrap());
+        standard["strokes_mm"]["thick"] = json!(0.99);
+        session
+            .execute(
+                "edit_metadata",
+                &json!({
+                    "name": "drawing",
+                    "target": "feature",
+                    "set": {
+                        (STANDARD_KEY): standard,
+                        (VIEWS_KEY): json!([
+                            {"direction":"front","origin":[89.,238.],"scale":2.},
+                            {"id":17,"direction":"front","origin":[36.,77.],"scale":0.5}
+                        ]),
+                        (METADATA_KEY): json!([{
+                            "view":{"instance":17}, "diameter_target":"lost", "fraction":0.25, "placement":[143.,177.]
+                        }])
+                    }
+                }),
+            )
+            .unwrap();
+        let preview = Arc::new(crate::drawing::Preview::new(&session));
+        let (size, view_center, page_name) = {
+            let preview = preview.as_ref().as_ref().unwrap();
+            let page = &preview.pages[0];
+            let size = preview
+                .pages
+                .iter()
+                .fold([0.0_f64; 2], |m, page| [m[0].max(page.sheet.origin_x_mm + page.sheet.size_mm[0]), m[1].max(page.sheet.size_mm[1])]);
+            let view = page.views.iter().find(|view| view.id == Some(17)).expect("the lost dimension's view");
+            let vs = page.view_size(view).expect("the view's size");
+            ([size[0], size[1]], [view.origin[0] + vs[0] * 0.5, view.origin[1] + vs[1] * 0.5], page.name.clone())
+        };
+        let (mut v, inbox) = viewer("drawing-flange.json");
+        v.docs[0].path = Some(model_path);
+        v.docs[0].model.as_mut().unwrap().drawing = Some(preview);
+        v.docs[0].drawing_open = true;
+        crate::dock::open(&mut v.dock, Pane::Drawing);
+        v.focus_dock_pane(Pane::Drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([1260.0, 1400.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").exact_size(360.0).show(ui, |ui| v.side(ui));
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| v.drawing_pane(ui));
+            },
+            v,
+        );
+        h.run();
+        for title in ["SHEET", "VIEWS", "DIMENSIONS", "DECORATION", "DOCUMENT"] {
+            assert!(h.query_by_label(title).is_some(), "{title} section in the embedded drawing side bar");
+        }
+        for absent in ["PARTS", "PARAMETERS", "FEATURES", "COMMANDS"] {
+            assert!(h.query_by_label(absent).is_none(), "{absent} is not a drawing section");
+        }
+        for present in ["Add sheet for table (ESKD)", "ESKD", "Update", "Pick anchors", "Horizontal dimension", "Views"] {
+            assert!(h.query_by_label(present).is_some(), "{present} in the side bar");
+        }
+
+        h.get_by_label("Update").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("update_sheet_standard", params) if params["sheet"] == page_name)),
+            "{sent:?}"
+        );
+        h.get_by_label("Add sheet for table (ESKD)").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|request| matches!(request, Request::Command("add", params) if params["op"] == "drawing_sheet" && params["standard"] == "ESKD")),
+            "{sent:?}"
+        );
+
+        h.get_by_label("Views").click();
+        h.run();
+        assert!(h.query_by_label(&format!("New view from 3D · {page_name}")).is_some());
+        h.get_by_label(&format!("New view from 3D · {page_name}")).click();
+        h.run();
+        assert_eq!(h.state().docs[0].picking, Some(Purpose::DrawingDirection));
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(h.state().docs[0].picking, None);
+
+        let scale = (900.0_f64 / size[0]).min(1400.0 / size[1]) * 0.9;
+        let on_sheet =
+            |[x, y]: [f64; 2]| egui::pos2(360.0 + 450.0 + ((x - size[0] * 0.5) * scale) as f32, 700.0 - ((y - size[1] * 0.5) * scale) as f32);
+        let at = on_sheet(view_center);
+        h.get_by_label("Views").click();
+        h.run();
+        click_with(&mut h, at, egui::Modifiers::NONE);
+        h.run();
+        for command in ["Move", "Delete", "Choose support in 3D"] {
+            assert!(h.query_by_label(command).is_some(), "{command} for the selected view");
+        }
+        h.get_by_label("Move").click();
+        h.run();
+        click_with(&mut h, at + egui::vec2(4.0, 0.0), egui::Modifiers::NONE);
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("set_drawing_views", params) if params["sheet"] == page_name)),
+            "{sent:?}"
+        );
+        h.get_by_label("Views").click();
+        h.run();
+        click_with(&mut h, at, egui::Modifiers::NONE);
+        h.run();
+        h.get_by_label("Delete").click();
+        h.run();
+        assert!(h.query_by_label("Cancel").is_some(), "the deletion asks first");
+        h.get_by_label("Delete").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("delete_drawing_view", params) if params["sheet"] == page_name)),
+            "{sent:?}"
+        );
+
+        h.get_by_label("Horizontal dimension").click();
+        h.run();
+        assert!(h.query_by_label("Single").is_some(), "the dimension tool's parameters are in the section");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.query_by_label("Single").is_none());
+
+        h.get_by_label("Pick anchors").click();
+        h.run();
+        assert!(h.query_by_label("Picking anchors · Esc to cancel").is_some());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.query_by_label("Picking anchors · Esc to cancel").is_none());
+
+        let v = h.into_state();
+        let mut pane = egui_kittest::Harness::builder().with_size([900.0, 1400.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        pane.run();
+        for absent in ["New view from 3D", "Add sheet for table (ESKD)", "Sheet standard", "Pick anchors", "Update", "Views", "Horizontal dimension"]
+        {
+            assert!(pane.query_by_label_contains(absent).is_none(), "{absent} is not on the canvas");
+        }
+        let mut v = pane.into_state();
+        v.docs[0].model.as_mut().unwrap().drawing = Some(Arc::new(Err("broken drawing".into())));
+        let mut pane = egui_kittest::Harness::builder().with_size([900.0, 700.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        pane.run();
+        assert!(pane.query_by_label_contains("broken drawing").is_none());
+        let v = pane.into_state();
+        let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        side.run();
+        assert!(side.query_by_label_contains("broken drawing").is_some(), "the error is in the Document section");
+        let mut v = side.into_state();
+        v.docs[0].model.as_mut().unwrap().drawing = None;
+        let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        side.run();
+        assert!(side.query_by_label("Loading drawing…").is_some());
+
+        // A free drawing sheet fills its table from the Decoration section.
+        let mut table_session = Session::default();
+        table_session.execute("add", &json!({"name": "sheet", "op": "drawing_sheet", "standard": "ESKD", "format": "A4"})).unwrap();
+        let table_preview = Arc::new(crate::drawing::Preview::new(&table_session));
+        let (mut tv, tinbox) = viewer("symmetric_plate.json");
+        let model_path = reference_model("symmetric_plate.json");
+        tv.docs[0].path = Some(model_path);
+        tv.docs[0].model.as_mut().unwrap().drawing = Some(table_preview);
+        tv.docs[0].drawing_open = true;
+        crate::dock::open(&mut tv.dock, Pane::Drawing);
+        tv.focus_dock_pane(Pane::Drawing);
+        let mut table = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            tv,
+        );
+        table.run();
+        assert!(table.query_by_label("Fill table").is_some());
+        table.get_by_label("Fill table").click();
+        table.run();
+        table
+            .get_all_by_label("sheet")
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+            .expect("the sheet in the Fill table menu")
+            .click();
+        table.run();
+        assert!(table.query_by_label("Place on sheet").is_some());
+        table.get_by_label("Place on sheet").click();
+        table.run();
+        let sent: Vec<Request> = tinbox.try_iter().collect();
+        assert!(sent.iter().any(|request| matches!(request, Request::Command("set_sheet_table", params) if params["sheet"] == "sheet")), "{sent:?}");
     }
 }

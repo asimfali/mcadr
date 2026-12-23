@@ -1001,7 +1001,7 @@ fn title(lang: &I18n, derived: bool) -> &str {
 }
 
 /// A cube with `direction`'s face drawn heavier.
-fn paint_direction(painter: &egui::Painter, c: Pos2, direction: ProjectionDirection, colour: egui::Color32) {
+pub(super) fn paint_direction(painter: &egui::Painter, c: Pos2, direction: ProjectionDirection, colour: egui::Color32) {
     let s = crate::icons::scale(painter.ctx());
     let stroke = Stroke::new(1.2 * s, colour);
     let heavy = Stroke::new(2.2 * s, colour);

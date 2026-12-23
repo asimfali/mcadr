@@ -533,8 +533,11 @@ impl DrawingView {
                     ui.colored_label(ui.visuals().error_fg_color, format!("{reason} · {} · {label} · ({x:.2}, {y:.2})", page.name));
                     if selected {
                         ui.label(i18n.t("drawing-repair-active", "Picking anchors · Esc to cancel"));
-                    } else if exists && ui.button(i18n.t("drawing-repair-start", "Pick anchors")).clicked() {
-                        start = Some((page.name.clone(), dimension.clone()));
+                    } else if exists {
+                        let label = i18n.t("drawing-repair-start", "Pick anchors");
+                        if crate::icons::button(ui, crate::icons::Icon::Dimension, label, label, true).clicked() {
+                            start = Some((page.name.clone(), dimension.clone()));
+                        }
                     }
                 });
             }
@@ -574,12 +577,35 @@ impl DrawingView {
         tab || enter || space || escape
     }
 
-    pub(crate) fn dimension_controls(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
+    pub(crate) fn smart_dimension_active(&self) -> bool {
+        self.dimension_active(Mode::Smart)
+    }
+
+    /// Toggles the smart dimension tool on this drawing view, dropping competing creation and
+    /// placement modes when it is turned on.
+    pub(crate) fn toggle_smart_dimension(&mut self) {
+        let active = self.smart_dimension_active();
+        self.dimension = (!active).then(|| DimensionTool::new(Mode::Smart));
+        if self.dimension.is_some() {
+            self.creation = None;
+            self.fragment_place = None;
+            self.sketch_place = None;
+        }
+    }
+
+    /// Consumes the dimension tools' keys without showing any controls, so they work with the
+    /// side bar hidden too.
+    pub(crate) fn dimension_keys(&mut self, ui: &egui::Ui) {
         self.handle_smart_keys(ui);
         if self.dimension.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.dimension = None;
             self.repair = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dimension_controls(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
+        self.dimension_keys(ui);
         ui.horizontal_wrapped(|ui| {
             for mode in MODES {
                 let label = mode.label(i18n);
@@ -622,7 +648,7 @@ impl DrawingView {
         });
     }
 
-    pub(super) fn dimension_panel(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+    pub(crate) fn dimension_panel(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
         if let Some(tool) = &self.dimension {
             egui::CollapsingHeader::new(tool.mode.label(lang))
                 .id_salt("dimension-settings")
@@ -944,16 +970,12 @@ impl DrawingView {
 impl super::Standalone {
     /// Whether the smart dimension tool is the active one.
     pub(crate) fn smart_dimension_active(&self) -> bool {
-        self.view.dimension_active(Mode::Smart)
+        self.view.smart_dimension_active()
     }
 
     /// The Smart dimension action's key: on when off, off when on, as the first tile does.
     pub(crate) fn toggle_smart_dimension(&mut self) {
-        let active = self.view.dimension_active(Mode::Smart);
-        self.view.dimension = (!active).then(|| DimensionTool::new(Mode::Smart));
-        if self.view.dimension.is_some() {
-            self.view.creation = None;
-        }
+        self.view.toggle_smart_dimension();
         if self.view.dimension.is_some() || self.view.creation.is_some() {
             self.cancel_flat_placement();
         }
