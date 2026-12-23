@@ -9,6 +9,7 @@ mod loft_session;
 mod metadata;
 mod mirror;
 mod model;
+mod nest;
 mod part_rule;
 mod plate;
 mod projection;

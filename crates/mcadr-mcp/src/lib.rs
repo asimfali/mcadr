@@ -31,6 +31,7 @@ const SHORTCUTS: &[(&str, &str, &str)] = &[
         "query_faces",
         "Faces of a feature's body with stable IDs, unit normals, plane offsets and areas; filter by `normal` within `tolerance_deg`.",
     ),
+    ("nest", "nest", "Nest the sheet-metal bodies of the level onto sheets by the nesting profile; writes DXF and returns the JSON report."),
 ];
 
 #[derive(Default)]

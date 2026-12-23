@@ -1690,8 +1690,24 @@ dependencies = [
  "mcadr-drawing",
  "mcadr-graph",
  "mcadr-math",
+ "mcadr-nest",
  "mcadr-ops",
  "mcadr-sketch",
+ "rayon",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mcadr-nest"
+version = "0.6.3"
+dependencies = [
+ "libm",
+ "mcadr-brep",
+ "mcadr-math",
+ "mcadr-ops",
+ "proptest",
  "rayon",
  "schemars",
  "serde",

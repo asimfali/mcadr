@@ -19,6 +19,7 @@ mcadr-math = { workspace = true }
 mcadr-sketch = { workspace = true }
 mcadr-ops = { workspace = true }
 mcadr-drawing = { workspace = true }
+mcadr-nest = { workspace = true }
 libm = { workspace = true }
 blake3 = { workspace = true }
 

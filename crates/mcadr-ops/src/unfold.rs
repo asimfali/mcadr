@@ -16,6 +16,8 @@ use std::ops::Range;
 
 use mcadr_brep::{Body, BrepError, Curve, Cylinder, Ix, Surface, TopoId};
 use mcadr_math::{Carrier, Sign, Vec2, Vec3, crossings, orient2d};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::sketch::{find_face, opposite_cylinder};
 
@@ -35,7 +37,7 @@ pub(crate) fn next_piece(w: TopoId) -> TopoId {
 /// `end` (radians); a hole cut by a circle is one. A polyline stands for a curve with no exact
 /// DXF entity (a plane's cut through a rolled sheet, D211), within [`POLYLINE_DEVIATION`]: the
 /// DXF holds it only when the engineer agrees (D147).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum FlatPiece {
     Line(Vec2, Vec2),
     Arc {
@@ -152,7 +154,8 @@ impl FlatPiece {
 }
 
 /// Bend direction as seen from the side developed onto the drawing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum BendDirection {
     Up,
     Down,
@@ -1852,6 +1855,31 @@ impl Flat {
     }
 }
 
+/// A single-line DXF text entity at the left end of its baseline, in millimetres.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DxfText {
+    pub text: String,
+    pub at: Vec2,
+    pub height: f64,
+}
+
+fn dxf_escape_text(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' => out.push(' '),
+            ch if ch.is_ascii() => out.push(ch),
+            ch => {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "\\U+{:04X}", ch as u32);
+            }
+        }
+    }
+    out
+}
+
 /// Write `cuts` (layer `0`) and optional `bend_curves` (layer `BEND`) as DXF R2000 (AC1015).
 pub fn dxf_from_pieces(cuts: &[FlatPiece], bend_curves: &[FlatPiece]) -> String {
     dxf_from_layers(cuts, &[("BEND", 7, bend_curves)])
@@ -1859,6 +1887,12 @@ pub fn dxf_from_pieces(cuts: &[FlatPiece], bend_curves: &[FlatPiece]) -> String 
 
 /// Write `cuts` (layer `0`) and optional named extra layers (`(name, ACI color, pieces)`) as DXF R2000.
 pub fn dxf_from_layers(cuts: &[FlatPiece], extra_layers: &[(&str, u16, &[FlatPiece])]) -> String {
+    dxf_from_layers_with_texts(cuts, extra_layers, &[])
+}
+
+/// Write `cuts` (layer `0`), optional named extra layers and named text layers (`(name, ACI
+/// color, texts)`) as DXF R2000 (AC1015).
+pub fn dxf_from_layers_with_texts(cuts: &[FlatPiece], extra_layers: &[(&str, u16, &[FlatPiece])], text_layers: &[(&str, u16, &[DxfText])]) -> String {
     const TEMPLATE: &str = include_str!("dxf2000.dxf");
     const SEED: &str = "$HANDSEED\n  5\n32\n";
     const ENTITIES: &str = "ENTITIES\n  0\nENDSEC\n";
@@ -1875,13 +1909,26 @@ pub fn dxf_from_layers(cuts: &[FlatPiece], extra_layers: &[(&str, u16, &[FlatPie
         let _ = writeln!(s, "{code:>3}\n{x:?}");
     }
     let active_extra: Vec<(&str, u16, &[FlatPiece])> = extra_layers.iter().copied().filter(|(_, _, pcs)| !pcs.is_empty()).collect();
+    let mut table_layers: Vec<(&str, u16)> = Vec::new();
+    for &(name, color, pieces) in extra_layers {
+        let active = !pieces.is_empty() || text_layers.iter().any(|&(text_layer, _, _)| text_layer == name);
+        if active && name != "0" && !table_layers.iter().any(|&(existing, _)| existing == name) {
+            table_layers.push((name, color));
+        }
+    }
+    for &(name, color, _) in text_layers {
+        if name != "0" && !table_layers.iter().any(|&(existing, _)| existing == name) {
+            table_layers.push((name, color));
+        }
+    }
     let total_pieces = cuts.len() + active_extra.iter().map(|(_, _, p)| p.len()).sum::<usize>();
-    let mut s = String::with_capacity(total_pieces * 160 + 200);
+    let total_texts = text_layers.iter().map(|(_, _, texts)| texts.len()).sum::<usize>();
+    let mut s = String::with_capacity(total_pieces * 160 + total_texts * 120 + 200);
     let mut handle = FIRST;
-    let extra_table = (!active_extra.is_empty()).then(|| {
-        let new_count = 2 + active_extra.len();
+    let extra_table = (!table_layers.is_empty()).then(|| {
+        let new_count = 2 + table_layers.len();
         let mut table = LAYER_TABLE.replacen(" 70\n2\n", &format!(" 70\n{new_count}\n"), 1);
-        for &(layer_name, color, _) in &active_extra {
+        for &(layer_name, color) in &table_layers {
             put(&mut table, 0, "LAYER");
             put(&mut table, 5, format_args!("{handle:X}"));
             put(&mut table, 330, "1");
@@ -1956,6 +2003,23 @@ pub fn dxf_from_layers(cuts: &[FlatPiece], extra_layers: &[(&str, u16, &[FlatPie
                     num(&mut s, 20, q.y);
                 }
             }
+        }
+    }
+    for &(layer, _, texts) in text_layers {
+        for text in texts {
+            put(&mut s, 0, "TEXT");
+            put(&mut s, 5, format_args!("{handle:X}"));
+            put(&mut s, 330, MODEL_SPACE);
+            put(&mut s, 100, "AcDbEntity");
+            put(&mut s, 8, layer);
+            put(&mut s, 100, "AcDbText");
+            num(&mut s, 10, text.at.x);
+            num(&mut s, 20, text.at.y);
+            num(&mut s, 30, 0.0);
+            num(&mut s, 40, text.height);
+            put(&mut s, 1, dxf_escape_text(&text.text));
+            put(&mut s, 100, "AcDbText");
+            handle += 1;
         }
     }
     let dxf = TEMPLATE.replacen(SEED, &format!("$HANDSEED\n  5\n{handle:X}\n"), 1).replacen(ENTITIES, &format!("ENTITIES\n{s}  0\nENDSEC\n"), 1);

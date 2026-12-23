@@ -297,6 +297,11 @@ pub fn parallel2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     orient3d_coords(at(a, 0.0), at(b, 0.0), at(c, 1.0), at(d, 1.0)) == Sign::Zero
 }
 
+/// The rounding bound of an f64 computation at scale `size`; not a geometric tolerance.
+pub fn within_rounding(x: f64, size: f64) -> bool {
+    x.abs() <= 64.0 * f64::EPSILON * size
+}
+
 /// Exact position of `d` relative to the circle through `a, b, c` (counterclockwise):
 /// `Positive` inside, `Zero` on it.
 pub fn incircle(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Sign {

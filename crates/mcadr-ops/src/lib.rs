@@ -58,8 +58,8 @@ pub use sketch::{
     face_plane, open_curves, parallel, place, profile_curves, profile_regions,
 };
 pub use unfold::{
-    BendCenter, BendDirection, DxfCurveMode, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers,
-    dxf_from_pieces, sheet_sides, sketch_dxf, sketch_dxf_with, unfold, unfold_side,
+    BendCenter, BendDirection, DxfCurveMode, DxfText, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers,
+    dxf_from_layers_with_texts, dxf_from_pieces, sheet_sides, sketch_dxf, sketch_dxf_with, unfold, unfold_side,
 };
 
 /// Live source data resolved by the graph before evaluating a sheet pattern.
