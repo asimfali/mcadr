@@ -202,7 +202,7 @@ fn headless_picture() {
     };
     assert_eq!(rgba.len(), (w * h * 4) as usize);
     let at = |x: u32, y: u32| &rgba[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize];
-    let background = mcadr_view::render::BACKGROUND.map(|c| (c * 255.0).round() as u8);
+    let background = mcadr_view::palette::Palette::light().background.map(|c| (c * 255.0).round() as u8);
     assert_eq!(at(0, 0), background);
     assert_eq!(at(w - 1, h - 1), background);
     assert_ne!(at(w / 2, h / 2), background);

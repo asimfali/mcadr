@@ -26,6 +26,7 @@ mod mirror;
 mod number;
 mod offset;
 mod origin;
+pub mod palette;
 mod pattern;
 mod polygon;
 mod presets;

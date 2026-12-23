@@ -240,9 +240,10 @@ pub fn show(ui: &mut Ui, view: Rect, camera: &Camera, i18n: &I18n) -> Option<Ask
 
     let painter = ui.painter().with_clip_rect(view);
     let visuals = ui.visuals();
-    // The view's background is light whatever the window's theme (`render::BACKGROUND`): the
-    // cube is too, as in Inventor; the cell under the cursor takes the selection's colour.
-    let (fill, line, text) = (Color32::from_rgb(214, 219, 227), Color32::from_rgb(130, 136, 148), Color32::from_rgb(70, 75, 86));
+    // The cube takes the view's palette for the window's theme; the cell under the cursor takes
+    // the selection's colour.
+    let palette = crate::palette::Palette::current(ui.ctx());
+    let (fill, line, text) = (palette.cube_fill, palette.cube_line, palette.cube_text);
     for cell in &cells {
         let lit = hover.is_some_and(|h| h.look == cell.look);
         let colour = if lit { visuals.selection.bg_fill } else { fill };

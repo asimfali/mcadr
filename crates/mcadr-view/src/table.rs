@@ -1339,6 +1339,8 @@ pub struct SettingsState<'a> {
     pub ui_font_size: f32,
     pub icon_scale: f32,
     pub default_view_mm: f64,
+    pub grid_step_mm: f64,
+    pub grid_snap: bool,
     pub fillet_presets: &'a [f64],
     pub chamfer_presets: &'a [crate::presets::ChamferPreset],
     /// The settings file; none: there is none yet.
@@ -1364,6 +1366,8 @@ pub enum SettingsSection {
     /// The interface's own settings and the settings file.
     #[default]
     Interface,
+    /// The sketch grid's step and snap.
+    Part,
     /// The drawing standard editor.
     Drawings,
     /// The actions and the keys in force.
@@ -1385,6 +1389,7 @@ pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, section: 
     match section {
         SettingsSection::Keys => settings_keys(ctx, keys, i18n),
         SettingsSection::Interface => settings_interface(cur, i18n),
+        SettingsSection::Part => settings_part(cur, i18n),
         SettingsSection::Drawings => unreachable!("the drawing standard editor has no settings table"),
     }
 }
@@ -1443,6 +1448,24 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
     t
 }
 
+/// The part's own settings: the sketch grid's step and snap.
+fn settings_part(cur: &SettingsState, i18n: &I18n) -> Table {
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 3);
+    settings_header(&mut t, i18n);
+    let snap = i18n.t(if cur.grid_snap { "settings-yes" } else { "settings-no" }, if cur.grid_snap { "yes" } else { "no" });
+    let rows = [
+        (i18n.t("settings-grid-step", "Grid step, mm"), crate::settings::point(cur.grid_step_mm), "part_grid.step_mm"),
+        (i18n.t("settings-grid-snap", "Snap to grid"), snap.to_string(), "part_grid.snap"),
+    ];
+    for (k, (label, value, name)) in rows.into_iter().enumerate() {
+        let r = 1 + k;
+        t.set(r, 0, label);
+        t.set(r, 1, value);
+        t.set(r, 3, name);
+    }
+    t
+}
+
 /// The cells of the settings table that can be edited (D376): the value column of the actions on
 /// the keys tab and of the interface's own rows, not the header's, not the file's.
 pub fn editable_settings(section: SettingsSection, row: usize, column: usize) -> bool {
@@ -1450,6 +1473,7 @@ pub fn editable_settings(section: SettingsSection, row: usize, column: usize) ->
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
             SettingsSection::Interface => (1..=9).contains(&row),
+            SettingsSection::Part => (1..=2).contains(&row),
             SettingsSection::Drawings => false,
         }
 }
@@ -1467,6 +1491,8 @@ pub enum Change {
     UiFontSize(f32),
     IconScale(f32),
     DefaultViewMm(f64),
+    GridStep(f64),
+    GridSnap(bool),
 }
 
 /// Prefer a single decimal value. Keep reading comma-separated lists from older settings.
@@ -1495,7 +1521,10 @@ fn chamfer_pair(part: &str) -> Option<crate::presets::ChamferPreset> {
 /// nothing; only the value column of the section's table is read. The edits come in that table's
 /// rows.
 pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], i18n: &I18n) -> (Vec<Change>, Option<String>) {
-    use crate::settings::{DEFAULT_VIEW_PROBLEM, ICON_SCALE_PROBLEM, THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM};
+    use crate::settings::{
+        DEFAULT_VIEW_PROBLEM, GRID_SNAP_PROBLEM, GRID_STEP_PROBLEM, ICON_SCALE_PROBLEM, MAX_GRID_STEP_MM, MIN_GRID_STEP_MM, THEME_PROBLEM,
+        UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM,
+    };
     let mut changes = Vec::new();
     let mut error = None;
     for (row, column, text) in edits {
@@ -1505,6 +1534,33 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
         let text = text.trim();
         let change = match section {
             SettingsSection::Drawings => continue,
+            SettingsSection::Part => match *row {
+                1 => {
+                    let step = crate::number::parse(text).filter(|v| v.is_finite() && (MIN_GRID_STEP_MM..=MAX_GRID_STEP_MM).contains(v));
+                    match step {
+                        Some(v) => (v != cur.grid_step_mm).then_some(Change::GridStep(v)),
+                        None => {
+                            error = Some(GRID_STEP_PROBLEM.to_string());
+                            None
+                        }
+                    }
+                }
+                2 => {
+                    let snap = match text.to_ascii_lowercase().as_str() {
+                        "yes" | "да" | "true" | "on" | "1" => Some(true),
+                        "no" | "нет" | "false" | "off" | "0" => Some(false),
+                        _ => None,
+                    };
+                    match snap {
+                        Some(v) => (v != cur.grid_snap).then_some(Change::GridSnap(v)),
+                        None => {
+                            error = Some(GRID_SNAP_PROBLEM.to_string());
+                            None
+                        }
+                    }
+                }
+                _ => continue,
+            },
             SettingsSection::Keys => {
                 let Some(act) = row.checked_sub(1).and_then(|k| ACTIONS.get(k)).map(|a| a.act) else { continue };
                 let key = if text.is_empty() || text == "\u{2014}" {
@@ -1642,6 +1698,8 @@ mod tests {
             ui_font_size: 14.0,
             icon_scale: 1.0,
             default_view_mm: 100.0,
+            grid_step_mm: 1.0,
+            grid_snap: true,
             fillet_presets: &[2.0, 5.0],
             chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
@@ -1712,6 +1770,8 @@ mod tests {
             ui_font_size: 14.0,
             icon_scale: 1.0,
             default_view_mm: 100.0,
+            grid_step_mm: 1.0,
+            grid_snap: true,
             fillet_presets: &[2.0, 5.0],
             chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
@@ -1745,6 +1805,17 @@ mod tests {
         let file = std::path::Path::new("/tmp/settings.json");
         let state = SettingsState { file: Some(file), ..state };
         assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(10, 1), "/tmp/settings.json");
+        let part = settings(&ctx, &keys, &state, SettingsSection::Part, &I18n::default());
+        assert_eq!(part.rows().len(), 3);
+        assert_eq!(row(&part, 0), ["Action", "Key", "Where", "Name in file"]);
+        assert_eq!(row(&part, 1), ["Grid step, mm", "1", "", "part_grid.step_mm"]);
+        assert_eq!(row(&part, 2), ["Snap to grid", "yes", "", "part_grid.snap"]);
+        assert!(editable_settings(SettingsSection::Part, 1, 1) && editable_settings(SettingsSection::Part, 2, 1));
+        assert!(
+            !editable_settings(SettingsSection::Part, 0, 1)
+                && !editable_settings(SettingsSection::Part, 3, 1)
+                && !editable_settings(SettingsSection::Part, 1, 0)
+        );
     }
 
     /// The search filters the rows of its own tab only (D377): an action's name is not in the
@@ -1810,6 +1881,15 @@ mod tests {
         assert_eq!(run(interface, &[(5, 1, "2x30d, 2×30°")]).0, [Change::Chamfer(vec![(2., Some(crate::presets::Dimension::Angle(30.)))])]);
         assert_eq!(run(interface, &[(5, 1, "2x4, 3")]).0, [Change::Chamfer(vec![(2.0, Some(crate::presets::Dimension::Length(4.0))), (3.0, None)])]);
         assert!(run(interface, &[(5, 1, "2x")]).1.unwrap().contains("Chamfer 1"));
+        let part = SettingsSection::Part;
+        assert_eq!(run(part, &[(1, 1, "0,5")]).0, [Change::GridStep(0.5)], "a comma is a point");
+        assert_eq!(run(part, &[(1, 1, "1")]).0, [], "the step it has changes nothing");
+        assert!(run(part, &[(1, 1, "0")]).1.unwrap().contains("`part_grid`: `step_mm`"));
+        assert!(run(part, &[(1, 1, "20000")]).1.unwrap().contains("`part_grid`: `step_mm`"));
+        assert_eq!(run(part, &[(2, 1, "no")]).0, [Change::GridSnap(false)]);
+        assert_eq!(run(part, &[(2, 1, "нет")]).0, [Change::GridSnap(false)], "Russian too");
+        assert_eq!(run(part, &[(2, 1, "yes")]).0, [], "the snap it has changes nothing");
+        assert!(run(part, &[(2, 1, "maybe")]).1.unwrap().contains("`part_grid`: `snap`"));
     }
 
     /// A cell too narrow for its text is cut off and says so; one that fits is not (D377).

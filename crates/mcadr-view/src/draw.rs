@@ -12,6 +12,7 @@ use mcadr_ops::Placed;
 use serde_json::{Map, Value as Json, json};
 
 use crate::i18n::I18n;
+use crate::palette::Palette;
 use crate::sketch::SketchEdit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub enum Snap {
         x: Option<String>,
         y: Option<String>,
     },
+    /// A visible grid dot, the weakest snap: geometry and tracking come first.
+    Grid,
     Free,
 }
 
@@ -324,10 +327,6 @@ pub(crate) const SNAP_CURVE: f64 = 8.0;
 /// Degrees within which a line is taken as horizontal, vertical, parallel or perpendicular.
 const LEAN_DEG: f64 = 3.0;
 
-pub(crate) const DRAFT: egui::Color32 = egui::Color32::from_rgb(235, 110, 20);
-/// What the trim tool would take away.
-const GONE: egui::Color32 = egui::Color32::from_rgb(220, 40, 40);
-
 /// What of `sources` (features by name) sketch `placed` can project, as it falls on its plane:
 /// a body's vertices and edges, another sketch's points and curves; an arc or circle only if
 /// it lies parallel to the plane (else it would fall as an ellipse), a line seen end on as its
@@ -499,6 +498,18 @@ pub fn projectable(sources: &[(String, mcadr_graph::ValueRef)], placed: &Placed,
     let mut kept: Vec<usize> = keyed.into_iter().map(|(_, _, i)| i).collect();
     kept.sort_unstable();
     kept.into_iter().map(|i| out[i].clone()).collect()
+}
+
+/// A free spot on the grid's visible level when the grid is on and snaps, else `[at]` free;
+/// Shift disables it too.
+fn grid_or_free(edit: &SketchEdit, at: [f64; 2], height: f64, tool: Tool, free: bool) -> Spot {
+    let drawing = matches!(tool, Tool::Line | Tool::Arc | Tool::Circle | Tool::Point | Tool::Template);
+    if !free && drawing && edit.grid.enabled && edit.grid.snap {
+        let step = crate::sketch::grid_level(edit.grid.step_mm, edit.camera.per_pixel(height));
+        let snap = |v: f64| (v / step).round() * step;
+        return Spot { at: [snap(at[0]), snap(at[1])], snap: Snap::Grid };
+    }
+    Spot { at, snap: Snap::Free }
 }
 
 impl Draft {
@@ -677,10 +688,10 @@ impl Draft {
     /// Where a click at pixel offset `(dx, dy)` would land, `free` (Shift) without snaps.
     pub fn spot(&self, edit: &SketchEdit, dx: f64, dy: f64, height: f64, free: bool) -> Spot {
         let at = edit.camera.at(dx, dy, height);
-        let free_spot = Spot { at, snap: Snap::Free };
-        let Ok(p) = &edit.placed else { return free_spot };
+        let free_spot = || grid_or_free(edit, at, height, self.tool, free);
+        let Ok(p) = &edit.placed else { return free_spot() };
         if free {
-            return free_spot;
+            return free_spot();
         }
         let px = |q: [f64; 2]| {
             let (x, y) = edit.camera.offset(q, height);
@@ -695,7 +706,7 @@ impl Draft {
             let done = edit.projected();
             let left = || self.projectable.iter().enumerate().filter(|(_, c)| !done.contains(&(c.from.clone(), c.entry.1.clone())));
             if let Some(t) = &edit.turned {
-                return t.spot(left(), dx, dy).map_or(free_spot, |i| Spot { at, snap: Snap::Source(i) });
+                return t.spot(left(), dx, dy).map_or_else(free_spot, |i| Spot { at, snap: Snap::Source(i) });
             }
             let points = left().filter_map(|(i, c)| match c.shape {
                 Flat::Point(q) => Some((px(q), Spot { at: q, snap: Snap::Source(i) })),
@@ -711,7 +722,7 @@ impl Draft {
                     .max_by(|a, b| a.1.height.total_cmp(&b.1.height))
                     .map(|(i, _)| Spot { at, snap: Snap::Source(i) })
             };
-            return nearest(points.collect(), SNAP_POINT).or_else(|| nearest(curves.collect(), SNAP_CURVE)).or_else(face).unwrap_or(free_spot);
+            return nearest(points.collect(), SNAP_POINT).or_else(|| nearest(curves.collect(), SNAP_CURVE)).or_else(face).unwrap_or_else(free_spot);
         }
         let points = p
             .solved
@@ -734,7 +745,7 @@ impl Draft {
                 on.push((px(q), Spot { at: q, snap: Snap::On(n.clone()) }));
             }
         }
-        nearest(on, SNAP_CURVE).unwrap_or(free_spot)
+        nearest(on, SNAP_CURVE).unwrap_or_else(free_spot)
     }
 
     /// The constraint a line from `from` to the free spot `to` leans to, and where that puts
@@ -862,7 +873,7 @@ impl Draft {
         }
         let mut spot = self.spot(edit, dx, dy, height, free);
         self.lean = None;
-        let leaning = !free && spot.snap == Snap::Free;
+        let leaning = !free && matches!(spot.snap, Snap::Free | Snap::Grid);
         let found = match (self.tool, &self.chain, &self.clicks[..]) {
             _ if !leaning => None,
             // Inferring off: no constraint but the tangent asked for.
@@ -876,6 +887,9 @@ impl Draft {
             _ => None,
         };
         if let Some((lean, at)) = found {
+            if spot.snap == Snap::Grid && at != spot.at {
+                spot.snap = Snap::Free;
+            }
             spot.at = at;
             self.lean = Some(lean);
         }
@@ -885,7 +899,10 @@ impl Draft {
             // A lean fixes the line's direction: the spot slides along it (a horizontal line meets
             // only an X, a vertical one only a Y, a tangent or parallel one either).
             let along = self.lean.as_ref().and(self.chain.as_ref()).map(|c| c.at);
-            if let Some(tracked) = self.tracking(edit, spot.at, height, along) {
+            // The lean moves the spot along its line; the grid's own point must not hide a nearby
+            // point of the sketch.
+            let tracking_at = if spot.snap == Snap::Grid && self.lean.is_none() { edit.camera.at(dx, dy, height) } else { spot.at };
+            if let Some(tracked) = self.tracking(edit, tracking_at, height, along) {
                 spot = tracked;
             }
         }
@@ -1075,12 +1092,14 @@ impl Draft {
     /// Draws what is half drawn and where the cursor would click.
     pub fn paint(&self, edit: &SketchEdit, painter: &egui::Painter, rect: egui::Rect, i18n: &I18n) {
         let Some(spot) = self.cursor.as_ref().filter(|_| self.tool != Tool::Select) else { return };
+        let palette = Palette::current(painter.ctx());
+        let draft = palette.draft;
         let height = f64::from(rect.height());
         let screen = |q: [f64; 2]| {
             let (x, y) = edit.camera.offset(q, height);
             rect.center() + egui::vec2(x as f32, y as f32)
         };
-        let stroke = egui::Stroke::new(1.6, DRAFT);
+        let stroke = egui::Stroke::new(1.6, draft);
         let polyline = |pts: Vec<[f64; 2]>| dashed(painter, &pts.into_iter().map(screen).collect::<Vec<_>>(), stroke, 6.0, 3.0);
         let arc = |c: [f64; 2], r: f64, start: f64, sweep: f64| {
             let n = ((sweep.abs() / std::f64::consts::TAU) * 64.0).ceil().max(2.0) as usize;
@@ -1093,8 +1112,8 @@ impl Draft {
         };
         // Projecting: what can be projected, faint; what the click would project, bold.
         if self.tool == Tool::Project {
-            let faint = egui::Stroke::new(1.0, DRAFT.gamma_multiply(0.45));
-            let bold = egui::Stroke::new(2.5, DRAFT);
+            let faint = egui::Stroke::new(1.0, draft.gamma_multiply(0.45));
+            let bold = egui::Stroke::new(2.5, draft);
             let done = edit.projected();
             for (i, c) in self.projectable.iter().enumerate().filter(|(_, c)| !done.contains(&(c.from.clone(), c.entry.1.clone()))) {
                 let stroke = if spot.snap == Snap::Source(i) { bold } else { faint };
@@ -1116,18 +1135,18 @@ impl Draft {
         if let Some(t) = self.plan.as_ref().filter(|_| matches!(self.tool, Tool::Trim | Tool::Fillet | Tool::Mirror | Tool::Offset)) {
             let pts = |v: &[[f64; 2]]| v.iter().copied().map(screen).collect::<Vec<_>>();
             for g in t.gone.iter().filter(|g| g.len() > 1) {
-                dashed(painter, &pts(g), egui::Stroke::new(3.0, GONE), 6.0, 3.0);
+                dashed(painter, &pts(g), egui::Stroke::new(3.0, palette.gone), 6.0, 3.0);
                 if self.tool == Tool::Fillet && self.chamfer && self.second.is_some() {
-                    painter.line_segment([screen(g[0]), screen(g[1])], egui::Stroke::new(4.0, DRAFT));
+                    painter.line_segment([screen(g[0]), screen(g[1])], egui::Stroke::new(4.0, draft));
                 }
             }
             for a in t.added.iter().filter(|a| a.len() > 1) {
-                dashed(painter, &pts(a), egui::Stroke::new(2.5, DRAFT), 6.0, 3.0);
+                dashed(painter, &pts(a), egui::Stroke::new(2.5, draft), 6.0, 3.0);
             }
         }
         // What the dimension or constraint tool has picked so far, marked.
         if let Ok(p) = &edit.placed {
-            let mark = egui::Stroke::new(3.0, DRAFT);
+            let mark = egui::Stroke::new(3.0, draft);
             for pick in &self.picks {
                 match pick {
                     crate::dims::Pick2::Point(n) => {
@@ -1189,7 +1208,7 @@ impl Draft {
                         && let Some((_, segments)) = edit.place(p, &c)
                     {
                         for [a, b] in segments {
-                            dashed(painter, &[screen(a), screen(b)], egui::Stroke::new(1.4, DRAFT), 5.0, 3.0);
+                            dashed(painter, &[screen(a), screen(b)], egui::Stroke::new(1.4, draft), 5.0, 3.0);
                         }
                     }
                     let kind = match c["type"].as_str() {
@@ -1203,7 +1222,7 @@ impl Draft {
                 }
                 None => i18n.f("dim-picked", "{ $n } picked: a second, or click where the dimension goes", &[("n", &self.picks.len().to_string())]),
             };
-            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), DRAFT);
+            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), draft);
         }
         // The fillet's radius or the chamfer's size by the cursor, or what to type; the tool's
         // presets (D283) beside, the one the size now is, larger.
@@ -1228,7 +1247,7 @@ impl Draft {
                 }
                 (None, false, _) => i18n.t("offset-type-size", "Type the offset (Tab: middle line)").into(),
             };
-            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), DRAFT);
+            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), draft);
         }
         // What the mirror does with the original, and what to click.
         if self.tool == Tool::Mirror {
@@ -1237,7 +1256,7 @@ impl Draft {
             } else {
                 i18n.t("mirror-copies", "Mirror: click the axis; a copy (Tab: the original goes)")
             };
-            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), DRAFT);
+            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), draft);
         }
         // The polygon's sides, or what to type.
         if self.tool == Tool::Polygon && edit.field.is_none() {
@@ -1245,18 +1264,18 @@ impl Draft {
                 Some((_, v)) => i18n.f("polygon-sides", "Polygon: { $v } sides", &[("v", &short(*v).to_string())]),
                 None => i18n.t("polygon-type-sides", "Type the sides count").into(),
             };
-            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), DRAFT);
+            painter.text(screen(spot.at) + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), draft);
         }
         // Tracking: dashed from the points the spot is in line with.
         if let (Snap::Track { x, y }, Ok(p)) = (&spot.snap, &edit.placed) {
-            let thin = egui::Stroke::new(1.0, DRAFT);
+            let thin = egui::Stroke::new(1.0, draft);
             for q in [x, y].into_iter().flatten().filter_map(|n| p.solved.points.get(n)) {
                 dashed(painter, &[screen([q.x, q.y]), screen(spot.at)], thin, 4.0, 4.0);
             }
         }
         // Where the click lands, and what it ties to.
         let at = screen(spot.at);
-        painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, DRAFT));
+        painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, draft));
         let mark: std::borrow::Cow<str> = match (&spot.snap, &self.lean) {
             (Snap::Point(_), _) => i18n.t("snap-point", "point").into(),
             (Snap::Middle(_), _) => i18n.t("snap-middle", "middle").into(),
@@ -1268,6 +1287,12 @@ impl Draft {
                 Some(c) => format!("{}: {}", c.from, i18n.t("snap-edge", "edge")).into(),
                 None => "".into(),
             },
+            (Snap::Grid, Some(Lean::Horizontal)) => "H".into(),
+            (Snap::Grid, Some(Lean::Vertical)) => "V".into(),
+            (Snap::Grid, Some(Lean::Parallel(_))) => i18n.t("snap-parallel", "parallel").into(),
+            (Snap::Grid, Some(Lean::Perpendicular(_))) => i18n.t("snap-perpendicular", "perpendicular").into(),
+            (Snap::Grid, Some(Lean::Tangent(_))) => i18n.t("snap-tangent", "tangent").into(),
+            (Snap::Grid, None) => i18n.t("snap-grid", "grid").into(),
             (Snap::Free | Snap::Track { .. }, Some(Lean::Horizontal)) => "H".into(),
             (Snap::Free | Snap::Track { .. }, Some(Lean::Vertical)) => "V".into(),
             (Snap::Free | Snap::Track { .. }, Some(Lean::Parallel(_))) => i18n.t("snap-parallel", "parallel").into(),
@@ -1275,8 +1300,13 @@ impl Draft {
             (Snap::Free | Snap::Track { .. }, Some(Lean::Tangent(_))) => i18n.t("snap-tangent", "tangent").into(),
             (Snap::Free | Snap::Track { .. }, None) => "".into(),
         };
+        if spot.snap == Snap::Grid {
+            let marker = egui::Rect::from_center_size(at, egui::vec2(7.0, 7.0));
+            painter.rect_filled(marker, 1.0, palette.grid_snap);
+            painter.rect_stroke(marker, 1.0, egui::Stroke::new(1.0, palette.background_color), egui::StrokeKind::Inside);
+        }
         if !mark.is_empty() {
-            painter.text(at + egui::vec2(9.0, -9.0), egui::Align2::LEFT_BOTTOM, mark, egui::FontId::proportional(12.0), DRAFT);
+            painter.text(at + egui::vec2(9.0, -9.0), egui::Align2::LEFT_BOTTOM, mark, egui::FontId::proportional(12.0), draft);
         }
     }
 }
@@ -1491,7 +1521,8 @@ pub(crate) fn size_hint(
         (None, false) => i18n.t("fillet-type-radius", "Type the radius").into(),
         (None, true) => i18n.t("fillet-type-chamfer", "Type the chamfer's size").into(),
     };
-    painter.text(at + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), DRAFT);
+    let draft = Palette::current(painter.ctx()).draft;
+    painter.text(at + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), draft);
     let now = (size.unwrap_or(f64::NAN), second.map(crate::presets::Dimension::from_input));
     let mut chamfer_presets = chamfer_presets.peekable();
     if chamfer && chamfer_presets.peek().is_some() {
@@ -1512,6 +1543,7 @@ pub(crate) fn preset_row(
     i18n: &I18n,
     entries: impl Iterator<Item = crate::presets::ChamferPreset>,
 ) {
+    let draft = Palette::current(painter.ctx()).draft;
     let mut x = 0.0;
     for (a, b) in entries {
         let label = if chamfer {
@@ -1520,8 +1552,8 @@ pub(crate) fn preset_row(
             format!("R{}", short(a))
         };
         let font = egui::FontId::proportional(if (a, b) == now { 15.0 } else { 13.0 });
-        let wide = painter.layout_no_wrap(label.clone(), font.clone(), DRAFT).size().x;
-        painter.text(at + egui::vec2(x, 0.0), egui::Align2::LEFT_TOP, label, font, DRAFT);
+        let wide = painter.layout_no_wrap(label.clone(), font.clone(), draft).size().x;
+        painter.text(at + egui::vec2(x, 0.0), egui::Align2::LEFT_TOP, label, font, draft);
         x += wide + 10.0;
     }
     painter.text(
@@ -1529,7 +1561,7 @@ pub(crate) fn preset_row(
         egui::Align2::LEFT_TOP,
         i18n.t("fillet-presets", "Up/Down: a preset"),
         egui::FontId::proportional(13.0),
-        DRAFT,
+        draft,
     );
 }
 
@@ -1669,6 +1701,56 @@ pub(crate) mod tests {
     fn rectangle() -> Json {
         json!({"points": {"a": [0, 0], "b": [20, 0], "c": [20, 10], "d": [0, 10]},
                "lines": {"bottom": {"from": "a", "to": "b"}, "right": {"from": "b", "to": "c"}, "top": {"from": "c", "to": "d"}, "left": {"from": "d", "to": "a"}}})
+    }
+
+    fn grid_editor(sketch: Json) -> SketchEdit {
+        let mut e = editor(sketch, false);
+        e.grid = crate::settings::PartGrid { step_mm: 1.0, snap: true, enabled: true };
+        e
+    }
+
+    /// A free point snaps to the visible grid, Shift and the mode's off state disable it, and
+    /// geometry or tracking wins over the grid.
+    #[test]
+    fn a_free_point_snaps_to_the_grid_under_geometry() {
+        let mut e = grid_editor(json!({"points": {}}));
+        e.draft.tool = Tool::Point;
+        let spot = hover_at(&mut e, [13.3, 8.7], false);
+        assert_eq!(spot.snap, Snap::Grid);
+        assert_eq!(spot.at, [13.0, 9.0]);
+        let p = click_at(&mut e, [13.3, 8.7], false).unwrap();
+        assert_eq!(p["points"]["p1"], json!([13.0, 9.0]), "{p}");
+        // Shift gives the free point.
+        let spot = hover_at(&mut e, [13.3, 8.7], true);
+        assert_eq!(spot.snap, Snap::Free);
+        assert_eq!(spot.at, [13.3, 8.7]);
+        // The mode off: no snapping.
+        e.grid.enabled = false;
+        let spot = hover_at(&mut e, [21.3, 7.7], false);
+        assert_eq!((spot.snap, spot.at), (Snap::Free, [21.3, 7.7]));
+        e.grid.enabled = true;
+        // A point of the sketch is stronger than the grid.
+        let mut e = grid_editor(json!({"points": {"known": [15.0, 25.0]}}));
+        e.draft.tool = Tool::Point;
+        let spot = hover_at(&mut e, [15.2, 25.1], false);
+        assert_eq!(spot.snap, Snap::Point("known".into()));
+        // Tracking to a point's line is stronger than the grid too.
+        let mut e = grid_editor(json!({"points": {"r": [15.4, 25.0]}}));
+        e.draft.tool = Tool::Point;
+        let spot = hover_at(&mut e, [15.4, 8.2], false);
+        assert_eq!(spot.snap, Snap::Track { x: Some("r".into()), y: None });
+        assert_eq!(spot.at, [15.4, 8.2]);
+    }
+
+    /// Zoomed far out, the cursor snaps to the visible (coarser) grid level, not to a hidden dot.
+    #[test]
+    fn grid_snap_follows_the_visible_level() {
+        let mut e = grid_editor(json!({"points": {}}));
+        e.camera.half_height = 300.0;
+        e.draft.tool = Tool::Point;
+        let spot = hover_at(&mut e, [13.3, 8.7], false);
+        assert_eq!(spot.snap, Snap::Grid);
+        assert_eq!(spot.at, [10.0, 10.0], "1 mm is under 8 px here: the 10 mm grid shows");
     }
 
     /// Moves the cursor to sketch point `q` without clicking: where it would click.

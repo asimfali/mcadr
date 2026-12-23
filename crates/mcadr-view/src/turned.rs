@@ -10,9 +10,6 @@ use crate::draw::{Projectable, SNAP_CURVE, SNAP_POINT};
 use crate::scene::Scene;
 use crate::sketch::SketchEdit;
 
-const SKETCH: egui::Color32 = egui::Color32::from_rgb(214, 96, 32);
-const CHOSEN: egui::Color32 = egui::Color32::from_rgb(235, 110, 20);
-
 /// The face under the cursor: of which feature's body, and how far along the ray.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Under {
@@ -117,6 +114,7 @@ impl Turned {
 
     /// The sketch's curves in place, what the cursor is on, and how to go back.
     pub fn paint(&self, sk: &SketchEdit, painter: &egui::Painter, rect: egui::Rect, hint: &str) {
+        let palette = crate::palette::Palette::current(painter.ctx());
         let m = self.view_projection();
         let screen = |p: Vec3| self.offset(&m, p).map(|(x, y)| rect.center() + egui::vec2(x as f32, y as f32));
         if let Ok(p) = &sk.placed {
@@ -124,17 +122,17 @@ impl Turned {
             for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.ellipses.keys()) {
                 let pts: Vec<egui::Pos2> =
                     SketchEdit::curve_points(p, n).into_iter().flatten().filter_map(|q| screen(o + x * q[0] + y * q[1])).collect();
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, SKETCH)));
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, palette.selected)));
             }
         }
         if let Some(c) = sk.draft.chosen() {
             for line in &c.world {
                 if let [p] = line[..] {
                     if let Some(at) = screen(p) {
-                        painter.circle_filled(at, 4.0, CHOSEN);
+                        painter.circle_filled(at, 4.0, palette.selected);
                     }
                 } else {
-                    painter.add(egui::Shape::line(line.iter().filter_map(|&p| screen(p)).collect(), egui::Stroke::new(3.0, CHOSEN)));
+                    painter.add(egui::Shape::line(line.iter().filter_map(|&p| screen(p)).collect(), egui::Stroke::new(3.0, palette.selected)));
                 }
             }
         }
@@ -143,7 +141,7 @@ impl Turned {
             egui::Align2::CENTER_BOTTOM,
             hint,
             egui::FontId::proportional(13.0),
-            egui::Color32::from_rgb(60, 65, 75),
+            palette.canvas_text,
         );
     }
 }

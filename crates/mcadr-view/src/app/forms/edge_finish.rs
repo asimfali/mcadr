@@ -707,7 +707,9 @@ mod tests {
         v.docs[v.active].requests = requests;
         v.docs[v.active].models = models;
         v.docs[v.active].model = None;
-        std::thread::spawn(move || crate::app::worker(inbox, outbox, egui::Context::default()));
+        std::thread::spawn(move || {
+            crate::app::worker(inbox, outbox, egui::Context::default(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        });
         let model: Json = serde_json::from_str(include_str!("../../../../../tests/models/edge-finish-set.json")).unwrap();
         for feature in &model["features"].as_array().unwrap()[..2] {
             v.send(Request::Command("add", feature.clone()));

@@ -57,7 +57,7 @@ impl Offscreen {
     fn frame(&self, scene: &Scene, geometry: &Arc<Geometry>, camera: &Camera) -> Frame {
         let radius = scene.bounds.map_or(1.0, |(lo, hi)| (hi - lo).dot(hi - lo).sqrt() * 0.5);
         let (view_projection, eye) = camera.matrices(scene.anchor(), f64::from(self.width) / f64::from(self.height), radius);
-        Frame { geometry: geometry.clone(), highlight: None, view_projection, eye }
+        Frame { geometry: geometry.clone(), highlight: None, view_projection, eye, background: crate::palette::LIGHT_BACKGROUND }
     }
 }
 

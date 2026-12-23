@@ -21,7 +21,9 @@
 //! `fillet_presets` and `chamfer_presets` (D283) are the sizes the fillet tool offers: radiuses,
 //! and chamfers (one length, two lengths, or a length and an angle). Section `drawing_screen_colors`
 //! holds personal screen colours of drawing elements; section `ui_tab_colors` holds background
-//! colours of document tabs by kind: `part`, `drawing`, `assembly`, each `#RRGGBB`.
+//! colours of document tabs by kind: `part`, `drawing`, `assembly`, each `#RRGGBB`. Section
+//! `part_grid` holds the sketch grid's step, snap and mode; section `ui` also keeps the side
+//! bar's width (`side_width`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -68,6 +70,37 @@ pub(crate) const UI_FONT_SIZE_PROBLEM: &str = "`ui`: `font_size` from 10 to 28 (
 pub(crate) const ICON_SCALE_PROBLEM: &str = "`ui`: `icon_scale` from 0.5 to 3 (1 stands)";
 pub const DEFAULT_VIEW_MM: f64 = 100.0;
 pub(crate) const DEFAULT_VIEW_PROBLEM: &str = "`ui`: `default_view_mm` from 1 to 1000000 (100 stands)";
+pub const DEFAULT_SIDE_WIDTH: f32 = 360.0;
+pub const MIN_SIDE_WIDTH: f32 = 180.0;
+pub const MAX_SIDE_WIDTH: f32 = 800.0;
+pub(crate) const SIDE_WIDTH_PROBLEM: &str = "`ui`: `side_width` from 180 to 800 (360 stands)";
+pub const DEFAULT_GRID_STEP_MM: f64 = 1.0;
+pub const MIN_GRID_STEP_MM: f64 = 0.001;
+pub const MAX_GRID_STEP_MM: f64 = 10_000.0;
+pub(crate) const GRID_STEP_PROBLEM: &str = "`part_grid`: `step_mm` from 0.001 to 10000 (1 stands)";
+pub(crate) const GRID_SNAP_PROBLEM: &str = "`part_grid`: `snap` is true or false (true stands)";
+pub(crate) const GRID_ENABLED_PROBLEM: &str = "`part_grid`: `enabled` is true or false (false stands)";
+pub(crate) const PART_GRID_PROBLEM: &str = "`part_grid`: expected an object (the defaults stand)";
+
+/// The sketch grid's settings: its step in millimetres, whether the cursor snaps to it, and
+/// whether the grid mode is on (F5). Kept in `settings.json`'s `part_grid` section.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartGrid {
+    pub step_mm: f64,
+    pub snap: bool,
+    pub enabled: bool,
+}
+
+impl Default for PartGrid {
+    fn default() -> Self {
+        Self { step_mm: DEFAULT_GRID_STEP_MM, snap: true, enabled: false }
+    }
+}
+
+/// The `part_grid` section as the file writes it.
+pub(crate) fn part_grid_json(grid: &PartGrid) -> Json {
+    json!({"step_mm": grid.step_mm, "snap": grid.snap, "enabled": grid.enabled})
+}
 
 /// Why the `i`th fillet preset is not one, as the settings file says it.
 pub(crate) fn fillet_problem(i: usize) -> String {
@@ -115,6 +148,10 @@ pub struct Settings {
     pub icon_scale: f32,
     /// Default empty-document / sketch view span in millimetres.
     pub default_view_mm: f64,
+    /// The side bar's width in pixels, dragged by the engineer.
+    pub side_width: f32,
+    /// The sketch grid: step, snap and whether its mode is on.
+    pub part_grid: PartGrid,
     /// Personal drawing colors by element. Missing entries follow each sheet's standard.
     pub screen_colors: BTreeMap<String, [u8; 3]>,
     /// Personal tab background colors by document kind (`part`, `drawing`, `assembly`).
@@ -138,6 +175,8 @@ impl Default for Settings {
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             icon_scale: 1.0,
             default_view_mm: DEFAULT_VIEW_MM,
+            side_width: DEFAULT_SIDE_WIDTH,
+            part_grid: PartGrid::default(),
             screen_colors: BTreeMap::new(),
             tab_colors: BTreeMap::new(),
             fillet_presets: vec![2.0, 5.0],
@@ -165,8 +204,20 @@ pub(crate) fn parse(text: &str) -> Settings {
     settings.problems = sections
         .keys()
         .filter(|k| {
-            !["keys", "language", "theme", "table", "ui", SCREEN_COLORS, TAB_COLORS, "metadata_presets", "fillet_presets", "chamfer_presets"]
-                .contains(&k.as_str())
+            ![
+                "keys",
+                "language",
+                "theme",
+                "table",
+                "ui",
+                SCREEN_COLORS,
+                TAB_COLORS,
+                "metadata_presets",
+                "fillet_presets",
+                "chamfer_presets",
+                "part_grid",
+            ]
+            .contains(&k.as_str())
         })
         .map(|k| format!("`{k}`: no such section"))
         .collect();
@@ -248,6 +299,38 @@ pub(crate) fn parse(text: &str) -> Settings {
                 Some(v) => settings.default_view_mm = v,
                 None => settings.problems.push(DEFAULT_VIEW_PROBLEM.into()),
             }
+        }
+        if let Some(width_val) = ui_sec.get("side_width")
+            && !width_val.is_null()
+        {
+            match width_val.as_f64().filter(|v| v.is_finite() && (f64::from(MIN_SIDE_WIDTH)..=f64::from(MAX_SIDE_WIDTH)).contains(v)) {
+                Some(v) => settings.side_width = v as f32,
+                None => settings.problems.push(SIDE_WIDTH_PROBLEM.into()),
+            }
+        }
+    }
+    if let Some(grid) = sections.get("part_grid") {
+        if let Some(object) = grid.as_object() {
+            if let Some(step) = object.get("step_mm").filter(|v| !v.is_null()) {
+                match step.as_f64().filter(|v| v.is_finite() && (MIN_GRID_STEP_MM..=MAX_GRID_STEP_MM).contains(v)) {
+                    Some(v) => settings.part_grid.step_mm = v,
+                    None => settings.problems.push(GRID_STEP_PROBLEM.into()),
+                }
+            }
+            if let Some(snap) = object.get("snap").filter(|v| !v.is_null()) {
+                match snap.as_bool() {
+                    Some(v) => settings.part_grid.snap = v,
+                    None => settings.problems.push(GRID_SNAP_PROBLEM.into()),
+                }
+            }
+            if let Some(enabled) = object.get("enabled").filter(|v| !v.is_null()) {
+                match enabled.as_bool() {
+                    Some(v) => settings.part_grid.enabled = v,
+                    None => settings.problems.push(GRID_ENABLED_PROBLEM.into()),
+                }
+            }
+        } else {
+            settings.problems.push(PART_GRID_PROBLEM.into());
         }
     }
     // The fillet tool's presets (D283): positive numbers; what is not one is said, what is, stays.
@@ -761,6 +844,69 @@ mod tests {
         let mut keys = Keys::default();
         keys.set(Act::Save, Act::Save.action().key);
         assert_eq!(keys_json(&keys), json!([]));
+    }
+
+    /// The sketch grid's section: its step, snap and mode with defaults, validation and a round
+    /// trip through the file, keeping the other sections.
+    #[test]
+    fn the_part_grid_is_parsed_and_validated() {
+        let def = parse("{}");
+        assert_eq!(def.part_grid, PartGrid { step_mm: 1.0, snap: true, enabled: false });
+        assert!(def.problems.is_empty(), "{:?}", def.problems);
+        let custom = parse(r#"{"part_grid":{"step_mm":0.1,"snap":false,"enabled":true}}"#);
+        assert!(custom.problems.is_empty(), "{:?}", custom.problems);
+        assert_eq!(custom.part_grid, PartGrid { step_mm: 0.1, snap: false, enabled: true });
+        for bad_value in [json!(0.0), json!(-1.0), json!(0.0001), json!(20000.0), json!("1"), Json::Null] {
+            let text = json!({"part_grid": {"step_mm": bad_value}}).to_string();
+            let bad = parse(&text);
+            assert_eq!(bad.part_grid.step_mm, 1.0, "{bad_value}");
+            if bad_value.is_null() {
+                assert!(bad.problems.is_empty(), "null means the default");
+            } else {
+                assert!(bad.problems.join("\n").contains("`part_grid`: `step_mm` from 0.001 to 10000"), "{bad_value}: {:?}", bad.problems);
+            }
+        }
+        let bad = parse(r#"{"part_grid":{"step_mm":2,"snap":"yes","enabled":1}}"#);
+        assert_eq!(bad.part_grid, PartGrid { step_mm: 2.0, snap: true, enabled: false });
+        let said = bad.problems.join("\n");
+        assert!(said.contains("`part_grid`: `snap` is true or false"), "{said}");
+        assert!(said.contains("`part_grid`: `enabled` is true or false"), "{said}");
+        let not_object = parse(r#"{"part_grid":[]}"#);
+        assert_eq!(not_object.part_grid, PartGrid::default());
+        assert!(not_object.problems.join("\n").contains("`part_grid`: expected an object"), "{:?}", not_object.problems);
+        let dir = std::env::temp_dir().join(format!("datum-part-grid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark","ui":{"font_size":16}}"#).unwrap();
+        let grid = PartGrid { step_mm: 0.5, snap: false, enabled: true };
+        save(&path, &[("part_grid".to_string(), part_grid_json(&grid))]).unwrap();
+        let read = load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.part_grid, grid);
+        assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "the rest kept");
+        assert_eq!(read.ui_font_size, 16.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The side bar's width is kept in `ui.side_width`, checked and kept when other `ui` keys change.
+    #[test]
+    fn the_side_width_is_parsed_and_validated() {
+        let def = parse("{}");
+        assert_eq!(def.side_width, DEFAULT_SIDE_WIDTH);
+        assert!(def.problems.is_empty());
+        let custom = parse(r#"{"ui":{"side_width":420}}"#);
+        assert_eq!(custom.side_width, 420.0);
+        assert!(custom.problems.is_empty(), "{:?}", custom.problems);
+        for bad in [json!(100), json!(900), json!("wide"), json!(null)] {
+            let s = parse(&json!({"ui": {"side_width": bad}}).to_string());
+            assert_eq!(s.side_width, DEFAULT_SIDE_WIDTH, "{bad}");
+            if bad.is_null() {
+                assert!(s.problems.is_empty());
+            } else {
+                assert!(s.problems.join("\n").contains("`ui`: `side_width` from 180 to 800"), "{bad}: {:?}", s.problems);
+            }
+        }
     }
 
     #[test]

@@ -463,14 +463,6 @@ pub const TRIANGLE_VERTEX: u64 = 28;
 pub const LINE_VERTEX: u64 = 16;
 pub const CONTOUR_VERTEX: u64 = 80;
 
-const BODY: [u8; 4] = [168, 182, 199, 255];
-const EDGE: [u8; 4] = [32, 36, 44, 255];
-/// A turned copy of a part (D247): a warm grey beside the cold one of the parts.
-const COPY: [u8; 4] = [206, 196, 178, 255];
-const SKETCH: [u8; 4] = [214, 96, 32, 255];
-/// The rest of the product, faded: its edges, faint.
-const FADED: [u8; 4] = [150, 158, 170, 255];
-
 /// A vertex's bytes: `floats`, then `colour`.
 fn vertex<const N: usize>(floats: &[f32], colour: [u8; 4]) -> [u8; N] {
     let mut v = [0u8; N];
@@ -481,8 +473,16 @@ fn vertex<const N: usize>(floats: &[f32], colour: [u8; 4]) -> [u8; N] {
 }
 
 impl Geometry {
-    /// Vertices of `scene` relative to `anchor`: subtracted in `f64`, then rounded (D24).
+    /// Vertices of `scene` relative to `anchor`: subtracted in `f64`, then rounded (D24), in the
+    /// light palette (the pictures without a window).
     pub fn new(scene: &Scene, anchor: Vec3) -> Self {
+        Self::with_palette(scene, anchor, &crate::palette::Palette::light())
+    }
+
+    /// Vertices of `scene` relative to `anchor`, coloured by `palette`.
+    pub fn with_palette(scene: &Scene, anchor: Vec3, palette: &crate::palette::Palette) -> Self {
+        let (body, edge, copy, sketch, faded) =
+            (palette.scene_body, palette.scene_edge, palette.scene_copy, palette.scene_sketch, palette.scene_faded);
         let rel = |p: Vec3| {
             let d = p - anchor;
             [d.x as f32, d.y as f32, d.z as f32]
@@ -495,7 +495,7 @@ impl Geometry {
         // Solid: the bodies, and the product around them unless it is faded.
         let solid: Vec<&BodyMesh> = scene.bodies.iter().chain(scene.context.iter().filter(|_| !scene.faded)).map(|m| &**m).collect();
         let bodies = &solid;
-        let colours: Vec<[u8; 4]> = (0..solid.len()).map(|b| if scene.copies.contains(&b) { COPY } else { BODY }).collect();
+        let colours: Vec<[u8; 4]> = (0..solid.len()).map(|b| if scene.copies.contains(&b) { copy } else { body }).collect();
         let triangles = bodies.iter().enumerate().flat_map(|(b, m)| m.triangles.iter().enumerate().map(move |(i, t)| key(t, b, i))).collect();
         let triangles = Part::new(triangles, 1, |b, i| {
             let (m, i) = (bodies[b as usize], i as usize);
@@ -506,13 +506,13 @@ impl Geometry {
             })
         });
         // Edges of the bodies, of the product around them, then the sketch lines: a group each.
-        let around = if scene.faded { FADED } else { EDGE };
+        let around = if scene.faded { faded } else { edge };
         let groups: Vec<(&[[Vec3; 2]], [u8; 4])> = scene
             .bodies
             .iter()
-            .map(|m| (&m.edges[..], EDGE))
+            .map(|m| (&m.edges[..], edge))
             .chain(scene.context.iter().map(|m| (&m.edges[..], around)))
-            .chain([(&scene.sketch_lines[..], SKETCH)])
+            .chain([(&scene.sketch_lines[..], sketch)])
             .collect();
         let lines = groups.iter().enumerate().flat_map(|(g, (e, _))| e.iter().enumerate().map(move |(i, e)| key(e, g, i))).collect::<Vec<_>>();
         let lines = Part::new(lines, 1, |g, i| {
@@ -521,7 +521,7 @@ impl Geometry {
         });
         // The outlines of the bodies, then of the product around them.
         let meshes: Vec<(&BodyMesh, [u8; 4])> =
-            scene.bodies.iter().map(|m| (&**m, EDGE)).chain(scene.context.iter().map(|m| (&**m, around))).collect();
+            scene.bodies.iter().map(|m| (&**m, edge)).chain(scene.context.iter().map(|m| (&**m, around))).collect();
         let order = meshes.iter().enumerate().flat_map(|(g, (m, _))| m.contours.iter().map(move |&i| key(&m.triangles[i], g, i))).collect();
         let contours = Part::new(order, 3, |g, i| {
             let (m, colour) = meshes[g as usize];
