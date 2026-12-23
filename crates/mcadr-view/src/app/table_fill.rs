@@ -26,39 +26,51 @@ pub(super) fn show(
 ) -> Option<Value> {
     let title = i18n.t("table-fill", "Fill table");
     if pages.iter().any(|p| p.can_fill_table) {
-        ui.menu_button(title, |ui| {
-            for page in pages.iter().filter(|p| p.can_fill_table) {
-                if ui.button(&page.name).clicked() {
-                    let mut templates = Vec::new();
-                    if page.linked_table.is_none() {
-                        for (name, template) in page.standard_tables.iter() {
-                            if template.header_rows < template.rows_mm.len() {
-                                let label = format!("[{}] {name}", i18n.t("drawing-settings-standard-tag", "Standard"));
-                                templates.push((label, template.clone(), None));
+        crate::icons::menu_tile(
+            ui,
+            title,
+            title,
+            false,
+            true,
+            |p, c, colour| crate::icons::paint(p, c, crate::icons::Icon::Standard, colour),
+            |ui| {
+                for page in pages.iter().filter(|p| p.can_fill_table) {
+                    if crate::icons::tile(ui, &page.name, &page.name, false, true, |p, c, colour| {
+                        crate::icons::paint(p, c, crate::icons::Icon::Standard, colour)
+                    })
+                    .clicked()
+                    {
+                        let mut templates = Vec::new();
+                        if page.linked_table.is_none() {
+                            for (name, template) in page.standard_tables.iter() {
+                                if template.header_rows < template.rows_mm.len() {
+                                    let label = format!("[{}] {name}", i18n.t("drawing-settings-standard-tag", "Standard"));
+                                    templates.push((label, template.clone(), None));
+                                }
+                            }
+                            for entry in mcadr_model::library::load("table", project().as_deref()).entries {
+                                if let Ok(template) = serde_json::from_value::<TableTemplate>(entry.element["table"].clone())
+                                    && template.header_rows < template.rows_mm.len()
+                                {
+                                    let source = serde_json::from_value(entry.element["source"].clone()).ok();
+                                    templates.push((entry.name().to_owned(), template, source));
+                                }
                             }
                         }
-                        for entry in mcadr_model::library::load("table", project().as_deref()).entries {
-                            if let Ok(template) = serde_json::from_value::<TableTemplate>(entry.element["table"].clone())
-                                && template.header_rows < template.rows_mm.len()
-                            {
-                                let source = serde_json::from_value(entry.element["source"].clone()).ok();
-                                templates.push((entry.name().to_owned(), template, source));
-                            }
-                        }
-                    }
-                    *editor = Some(Editor {
-                        sheet: page.name.clone(),
-                        source: templates.first().and_then(|t| t.2).unwrap_or(TableSource::Parameters),
-                        templates,
-                        selected: 0,
+                        *editor = Some(Editor {
+                            sheet: page.name.clone(),
+                            source: templates.first().and_then(|t| t.2).unwrap_or(TableSource::Parameters),
+                            templates,
+                            selected: 0,
 
-                        initial: page.linked_table.clone(),
-                        draft: page.linked_table.clone(),
-                    });
-                    ui.close();
+                            initial: page.linked_table.clone(),
+                            draft: page.linked_table.clone(),
+                        });
+                        ui.close();
+                    }
                 }
-            }
-        });
+            },
+        );
     }
     let state = editor.as_mut()?;
     let Some(page) = pages.iter().find(|p| p.can_fill_table && p.name == state.sheet) else {

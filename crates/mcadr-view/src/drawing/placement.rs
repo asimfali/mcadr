@@ -19,39 +19,6 @@ pub(crate) enum DirectionPick {
     Face { body: String, face: mcadr_brep::TopoId, point: Vec3 },
 }
 
-/// The compact origin and work plane menu, with the planes named by `work_planes`.
-pub(super) fn plane_menu<'a>(ui: &mut egui::Ui, i18n: &crate::i18n::I18n, work_planes: impl IntoIterator<Item = &'a str>) -> Option<DirectionPick> {
-    let mut picked = None;
-    let label = i18n.t("drawing-view-planes", "Planes");
-    crate::icons::menu_tile(
-        ui,
-        label,
-        label,
-        false,
-        true,
-        |p, c, colour| crate::icons::paint(p, c, crate::icons::Icon::WorkPlane, colour),
-        |ui| {
-            for base in mcadr_ops::OriginPlane::ALL {
-                if ui.button(base.name()).clicked() {
-                    picked = Some(DirectionPick::Origin(base));
-                    ui.close();
-                }
-            }
-            let mut planes = work_planes.into_iter().peekable();
-            if planes.peek().is_some() {
-                ui.separator();
-            }
-            for name in planes {
-                if ui.button(name).clicked() {
-                    picked = Some(DirectionPick::Work(name.to_owned()));
-                    ui.close();
-                }
-            }
-        },
-    );
-    picked
-}
-
 /// The origin and work planes as icon tiles in a wrapping row, for the side bar's source panel.
 pub(super) fn plane_tiles<'a>(ui: &mut egui::Ui, work_planes: impl IntoIterator<Item = &'a str>) -> Option<DirectionPick> {
     let mut picked = None;
@@ -204,7 +171,11 @@ impl DrawingView {
         }
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(self.placing_view(), i18n.t("drawing-views", "Views")).clicked() {
+            let label = i18n.t("drawing-views", "Views");
+            let active = self.placing_view();
+            if crate::icons::tile(ui, label, label, active, true, |p, c, colour| crate::icons::paint(p, c, crate::icons::Icon::Select, colour))
+                .clicked()
+            {
                 self.placement = self.placement.is_none().then(Tool::default);
                 self.dimension = None;
                 self.repair = None;
@@ -225,8 +196,10 @@ impl DrawingView {
                         }
                     });
                     ui.horizontal(|ui| {
-                        cancel = ui.button(i18n.t("cancel", "Cancel")).clicked();
-                        if ui.button(i18n.t("drawing-view-delete", "Delete")).clicked() {
+                        let cancel_label = i18n.t("cancel", "Cancel");
+                        cancel = crate::icons::button(ui, crate::icons::Icon::Failed, cancel_label, cancel_label, true).clicked();
+                        let delete_label = i18n.t("drawing-view-delete", "Delete");
+                        if crate::icons::button(ui, crate::icons::Icon::Remove, delete_label, delete_label, true).clicked() {
                             command = Some(Control::Delete(json!({"sheet":deletion.sheet,"view":deletion.views[0].key(),"confirm":deletion})));
                         }
                     });
@@ -242,7 +215,7 @@ impl DrawingView {
                 }
                 ui.label(i18n.t("drawing-view-pick", "Pick on the cube, a plane or a planar face · Esc to cancel"));
                 let names = pages.iter().find(|p| p.name == *sheet).map(|page| page.work_planes.keys().map(String::as_str)).into_iter().flatten();
-                if let Some(pick) = plane_menu(ui, i18n, names) {
+                if let Some(pick) = plane_tiles(ui, names) {
                     command = Some(Control::Plane(pick));
                 }
                 if let Some(error) = tool.error {
@@ -258,7 +231,12 @@ impl DrawingView {
                 *tool = Tool::default();
                 ui.label(i18n.t("drawing-view-select", "Select a view on the sheet"));
                 for page in pages.iter().filter(|p| p.body_name.is_some()) {
-                    if ui.button(format!("{} · {}", i18n.t("drawing-view-root", "New view from 3D"), page.name)).clicked() {
+                    let label = format!("{} · {}", i18n.t("drawing-view-root", "New view from 3D"), page.name);
+                    if crate::icons::tile(ui, &label, &label, false, true, |p, c, colour| {
+                        crate::icons::paint(p, c, crate::icons::Icon::Orientation, colour)
+                    })
+                    .clicked()
+                    {
                         tool.picking = Some((page.name.clone(), None));
                         command = Some(Control::Pick);
                     }
@@ -266,21 +244,39 @@ impl DrawingView {
                 return;
             };
             ui.strong(view_label(i18n, view.key()));
-            if view.parent.is_none() && ui.button(i18n.t("drawing-view-support", "Choose support in 3D")).clicked() {
-                tool.action = None;
-                tool.picking = Some((page.name.clone(), Some(view.key())));
-                command = Some(Control::Pick);
+            if view.parent.is_none() {
+                let label = i18n.t("drawing-view-support", "Choose support in 3D");
+                if crate::icons::button(ui, crate::icons::Icon::WorkPlane, label, label, true).clicked() {
+                    tool.action = None;
+                    tool.picking = Some((page.name.clone(), Some(view.key())));
+                    command = Some(Control::Pick);
+                }
             }
-            if ui.button(i18n.t("drawing-view-delete", "Delete")).clicked() {
-                tool.action = None;
-                tool.deletion = page.view_deletion(view.key());
+            {
+                let label = i18n.t("drawing-view-delete", "Delete");
+                if crate::icons::button(ui, crate::icons::Icon::Remove, label, label, true).clicked() {
+                    tool.action = None;
+                    tool.deletion = page.view_deletion(view.key());
+                }
             }
-            if ui.selectable_label(matches!(tool.action, Some(Action::Move)), i18n.t("drawing-view-move", "Move")).clicked() {
-                tool.action = Some(Action::Move);
-                tool.detached = view.detached;
+            {
+                let label = i18n.t("drawing-view-move", "Move");
+                if crate::icons::tile(ui, label, label, matches!(tool.action, Some(Action::Move)), true, |p, c, colour| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Orientation, colour)
+                })
+                .clicked()
+                {
+                    tool.action = Some(Action::Move);
+                    tool.detached = view.detached;
+                }
             }
             for (direction, label) in super::creation::projection_options(view.direction, i18n) {
-                if ui.selectable_label(matches!(tool.action, Some(Action::Add(d)) if d == direction), format!("+ {label}")).clicked() {
+                let name = format!("+ {label}");
+                if crate::icons::tile(ui, &name, &name, matches!(tool.action, Some(Action::Add(d)) if d == direction), true, |p, c, colour| {
+                    super::creation::paint_direction(p, c, direction, colour)
+                })
+                .clicked()
+                {
                     match page.prepare_projection(direction) {
                         Ok(projection) => {
                             tool.pending_projection = Some(projection);

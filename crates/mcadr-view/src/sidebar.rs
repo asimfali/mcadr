@@ -27,7 +27,7 @@ impl Container {
 
     pub fn sections(self) -> &'static [Section] {
         match self {
-            Container::Part => &[Section::Parts, Section::Parameters, Section::Features, Section::Sketch],
+            Container::Part => &[Section::Parts, Section::Parameters, Section::Features, Section::PartCommands, Section::Sketch],
             Container::Drawing => {
                 &[Section::DrawingSheet, Section::DrawingViews, Section::DrawingDimensions, Section::DrawingDecoration, Section::DrawingDocument]
             }
@@ -41,6 +41,7 @@ pub enum Section {
     Parts,
     Parameters,
     Features,
+    PartCommands,
     Sketch,
     DrawingSheet,
     DrawingViews,
@@ -55,6 +56,7 @@ impl Section {
             Section::Parts => i18n.t("section-parts", "PARTS"),
             Section::Parameters => i18n.t("section-parameters", "PARAMETERS"),
             Section::Features => i18n.t("section-features", "FEATURES"),
+            Section::PartCommands => i18n.t("section-part-commands", "COMMANDS"),
             Section::Sketch => i18n.t("section-sketch", "SKETCH"),
             Section::DrawingSheet => i18n.t("section-drawing-sheet", "SHEET"),
             Section::DrawingViews => i18n.t("section-drawing-views", "VIEWS"),
@@ -175,6 +177,11 @@ mod tests {
             }
         }
         assert_eq!((Section::Parts.title(&en), Section::Parts.title(&ru)), ("PARTS", "ДЕТАЛИ"));
+        assert_eq!((Section::PartCommands.title(&en), Section::PartCommands.title(&ru)), ("COMMANDS", "КОМАНДЫ"));
+        assert_eq!(
+            Container::Part.sections().iter().map(|s| s.title(&en)).collect::<Vec<_>>(),
+            ["PARTS", "PARAMETERS", "FEATURES", "COMMANDS", "SKETCH"]
+        );
         assert_eq!(
             Container::Drawing.sections().iter().map(|s| s.title(&en)).collect::<Vec<_>>(),
             ["SHEET", "VIEWS", "DIMENSIONS", "DECORATION", "DOCUMENT"]
