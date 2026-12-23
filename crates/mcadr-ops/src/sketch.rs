@@ -427,11 +427,8 @@ pub fn parallel(a: Vec3, b: Vec3) -> bool {
     [minor(0, 1), minor(1, 2), minor(0, 2)] == [Sign::Zero; 3]
 }
 
-/// Whether `x`, worked out from coordinates up to `size`, is no more than the bits a bend's turn
-/// and a plane's normal leave (D229).
-pub fn within_rounding(x: f64, size: f64) -> bool {
-    x.abs() <= 64.0 * f64::EPSILON * size
-}
+/// The rounding bound of an f64 computation at scale `size`; not a geometric tolerance (D229).
+pub use mcadr_math::within_rounding;
 
 /// Whether `a` and `b` lie along one line but for those bits: the two faces of a wall not along the
 /// axes, or bends turned one after another, are not parallel exactly (D233).

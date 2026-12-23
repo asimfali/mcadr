@@ -1,0 +1,162 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "plate_a_sketch",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "ab": {
+            "from": "a",
+            "to": "b"
+          },
+          "bc": {
+            "from": "b",
+            "to": "c"
+          },
+          "cd": {
+            "from": "c",
+            "to": "d"
+          },
+          "da": {
+            "from": "d",
+            "to": "a"
+          }
+        },
+        "points": {
+          "a": [
+            0.0,
+            0.0
+          ],
+          "b": [
+            120.0,
+            0.0
+          ],
+          "c": [
+            120.0,
+            60.0
+          ],
+          "d": [
+            0.0,
+            60.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "plate_a_sketch"
+      ],
+      "name": "plate_a",
+      "op": "plate",
+      "thickness": 2
+    },
+    {
+      "name": "plate_b_sketch",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "ab": {
+            "from": "a",
+            "to": "b"
+          },
+          "bc": {
+            "from": "b",
+            "to": "c"
+          },
+          "cd": {
+            "from": "c",
+            "to": "d"
+          },
+          "da": {
+            "from": "d",
+            "to": "a"
+          }
+        },
+        "points": {
+          "a": [
+            0.0,
+            0.0
+          ],
+          "b": [
+            80.0,
+            0.0
+          ],
+          "c": [
+            80.0,
+            40.0
+          ],
+          "d": [
+            0.0,
+            40.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "plate_b_sketch"
+      ],
+      "name": "plate_b",
+      "op": "plate",
+      "thickness": 2
+    },
+    {
+      "name": "bent_path",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "base": {
+            "from": "p",
+            "to": "q"
+          },
+          "wall": {
+            "from": "q",
+            "to": "r"
+          }
+        },
+        "points": {
+          "p": [
+            0.0,
+            0.0
+          ],
+          "q": [
+            20.0,
+            0.0
+          ],
+          "r": [
+            20.0,
+            15.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "bent_path"
+      ],
+      "name": "bent",
+      "op": "sheet",
+      "radius": 2,
+      "side": "left",
+      "start": "p",
+      "thickness": 2,
+      "z0": 0.0,
+      "z1": 10.0
+    }
+  ],
+  "parts": {
+    "bent": {
+      "rule": "Лист 2 мм"
+    },
+    "plate_a": {
+      "rule": "Лист 2 мм"
+    },
+    "plate_b": {
+      "rule": "Лист 2 мм"
+    }
+  }
+}

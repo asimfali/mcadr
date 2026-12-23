@@ -26,6 +26,9 @@ const USAGE: &str = "usage:
                                                         flat blank of an unfold feature as DXF (R2000);
                                                         --approximate: curves with no exact entity
                                                         (a trim's cut) as polylines (D147, D211)
+  mcadr nest <model.json> --profile <profile.json> [--out <dir>] [--report <file>] [--counts <json>]
+                                                        nesting of sheet-metal bodies with DXF and JSON report;
+                                                        --out: DXF directory; --counts: JSON object of counts
   mcadr pdf <drawing.json|model.json>... --out <file.pdf> [--monochrome|--color] [--thin-lines|--standard-lines]
                                                         vector PDF, one row per drawing or legacy model
                                                         in the supplied top-to-bottom order;
@@ -43,7 +46,7 @@ const USAGE: &str = "usage:
   mcadr bench-view <model.json> [--size WxH] [--frames N] [--set name=value]...
                                                         GPU time per frame, whole model and close up
   mcadr mcp                                             MCP server on stdin/stdout
---level <name>: build, dxf, pdf, snapshot and bench-view take that variant of a part (D169)
+--level <name>: build, dxf, pdf, nest, snapshot and bench-view take that variant of a part (D169)
 threads: RAYON_NUM_THREADS (default: all cores)";
 
 fn main() -> ExitCode {
@@ -105,6 +108,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some((cmd, rest)) if cmd == "drawing" => cmd_drawing(rest),
         Some((cmd, rest)) if cmd == "extract-drawing" || cmd == "extract_drawing" => cmd_extract_drawing(rest),
         Some((cmd, rest)) if cmd == "dxf" => cmd_dxf(rest, level),
+        Some((cmd, rest)) if cmd == "nest" => cmd_nest(rest, level),
         Some((cmd, rest)) if cmd == "determinism-check" => cmd_determinism(rest),
         Some((cmd, rest)) if cmd == "snapshot" => cmd_snapshot(rest, level),
         Some((cmd, rest)) if cmd == "bench-view" => cmd_bench_view(rest, level),
@@ -289,6 +293,51 @@ fn cmd_dxf(args: &[String], level: Option<&str>) -> Result<(), String> {
     let polylines = mcadr_model::write_dxf(flat, Path::new(out), approximate)?;
     let [lines, arcs, circles] = flat.counts();
     println!("{name}: {:.3} × {:.3} mm, {lines} lines, {arcs} arcs, {circles} circles, {polylines} polylines → {out}", flat.size.x, flat.size.y);
+    Ok(())
+}
+
+/// Nest the sheet-metal bodies of a model, writing DXF and returning the JSON report.
+fn cmd_nest(args: &[String], level: Option<&str>) -> Result<(), String> {
+    let [model, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let (mut profile, mut out, mut report, mut counts) = (None, None, None, None);
+    let mut index = 0;
+    while index < rest.len() {
+        let flag = rest[index].as_str();
+        let Some(value) = rest.get(index + 1) else {
+            return Err(USAGE.into());
+        };
+        match flag {
+            "--profile" if profile.is_none() => profile = Some(value.as_str()),
+            "--out" if out.is_none() => out = Some(value.as_str()),
+            "--report" if report.is_none() => report = Some(value.as_str()),
+            "--counts" if counts.is_none() => {
+                counts = Some(serde_json::from_str::<serde_json::Value>(value).map_err(|e| format!("--counts: {e}"))?);
+            }
+            _ => return Err(USAGE.into()),
+        }
+        index += 2;
+    }
+    let profile = profile.ok_or(USAGE)?;
+    let mut params = serde_json::Map::new();
+    params.insert("profile_path".into(), serde_json::json!(profile));
+    if let Some(out) = out {
+        params.insert("out".into(), serde_json::json!(out));
+    }
+    if let Some(report) = report {
+        params.insert("report".into(), serde_json::json!(report));
+    }
+    if let Some(counts) = counts {
+        params.insert("counts".into(), counts);
+    }
+    if let Some(level) = level {
+        params.insert("level".into(), serde_json::json!(level));
+    }
+    let mut session = mcadr_model::Session::default();
+    session.execute("open", &serde_json::json!({"path": model}))?;
+    let value = session.execute("nest", &serde_json::Value::Object(params))?;
+    println!("{}", serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
     Ok(())
 }
 

@@ -19,6 +19,7 @@ use crate::workspace;
 use crate::{SketchPatch, add_feature, feature_json, library, parse_doc, to_json_doc};
 
 mod extrude;
+mod nest;
 mod sheet;
 mod stamp;
 pub use sheet::{sheet_extent, sheet_width};
@@ -1376,6 +1377,28 @@ const COMMANDS: &[Command] = &[
                       is no sheet.",
         params: no_params,
         run: |s, _| Ok(s.flats_report()),
+    },
+    Command {
+        name: "nest",
+        description: "Nest the sheet-metal bodies of the level worked in onto sheets by nesting profile `profile` or JSON file \
+                      `profile_path` (exactly one), writing DXF under directory `out` (one `group-N` folder per material and \
+                      thickness) and a JSON report to `report`. `counts` maps a part id to a non-negative integer (default 1); \
+                      unknown ids and invalid counts are errors. Returns `groups` with material, thickness, report and DXF paths.",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "object"},
+                    "profile_path": {"type": "string"},
+                    "counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+                    "out": {"type": "string"},
+                    "report": {"type": "string"}
+                },
+                "oneOf": [{"required": ["profile"]}, {"required": ["profile_path"]}],
+                "additionalProperties": false
+            })
+        },
+        run: |s, p| s.nest_command(p),
     },
     Command {
         name: "set_flat",

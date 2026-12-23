@@ -185,6 +185,14 @@
     "sketch2": "f7594625f5f299a995e7ef9b9ad0ba33afef07ea7bb1e16028f5dfed6dd1f18a",
     "sketch3": "30ed5d4eea1b6216a8a12ced1422884eaa1aafd8471e4e598d25a62992e36e38"
   },
+  "nest_parts.json": {
+    "bent": "911f4411f06d5a2e990414dd0faf0132a766e56608387c34b128fbc118e8f72f",
+    "bent_path": "beab0e49a2ce2394ec9cb444b472cf2ed47110a16c563b919cb114e3c93599b0",
+    "plate_a": "c6fc0e15124d12bb86b54d1c87ab5b1b519ca0555238247f09915c06eb22fd1c",
+    "plate_a_sketch": "724b5d8434e611dcc634cbe33aefd3fa0a9f1f2a012146afc8c0e22901433e40",
+    "plate_b": "4334b61b238e8fe12b5703f6cb1e306cbd1a6cfa3c045158828e688be32a3241",
+    "plate_b_sketch": "65e7a28584fa68c949dcf0c46f1d996f27200fee7eaf298519ede390fd8f70f0"
+  },
   "parametric.json": {
     "drilled": "9f65ab72f40fa33f9aab1e302a91dbcc358852191c59be648828d91f5950cd8e",
     "first": "110706260cce18bd6a5ddec5dc369caacd4435915ff8d5c924bacd8eb62b4fb5",
