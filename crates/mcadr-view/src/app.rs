@@ -27172,7 +27172,7 @@ mod tests {
         click_to_drawing(&mut h, "Part drawing");
         assert!(h.state().drawing_active(), "the linked drawing opens in the drawing environment");
         assert_eq!(h.state().drawings.len(), 1);
-        assert_eq!(h.state().drawings[0].path(), path.as_path());
+        assert_eq!(link::normalize_path(h.state().drawings[0].path()).unwrap(), link::normalize_path(&path).unwrap());
         let selected = h.state().drawings[0].selection();
         assert_eq!(selected.map(|(page, _)| page), Some(1), "the linked sheet is selected: {selected:?}");
         assert_eq!(selected.map(|(_, key)| key), Some(DimensionView::Front));
@@ -27270,7 +27270,7 @@ mod tests {
         settle(&mut h);
         assert_eq!(h.state().drawings.len(), 1);
         assert_eq!(h.state().active_drawing, 0);
-        assert_eq!(h.state().drawings[0].path(), d2.as_path());
+        assert_eq!(link::normalize_path(h.state().drawings[0].path()).unwrap(), link::normalize_path(&d2).unwrap());
         assert_eq!(h.state().drawings[0].selection().map(|(_, key)| key), Some(DimensionView::Left));
 
         h.state_mut().activate(0);
@@ -27292,7 +27292,7 @@ mod tests {
         settle(&mut h);
         assert_eq!(h.state().drawings.len(), 2);
         assert_eq!(h.state().active_drawing, 1);
-        assert_eq!(h.state().drawings[1].path(), d1.as_path());
+        assert_eq!(link::normalize_path(h.state().drawings[1].path()).unwrap(), link::normalize_path(&d1).unwrap());
 
         h.state_mut().activate(0);
         h.step();
@@ -27607,7 +27607,7 @@ mod tests {
         settle(&mut h);
         let v = h.state();
         assert_eq!(v.active, 0);
-        assert_eq!(v.docs[0].path.as_deref(), Some(model.as_path()));
+        assert_eq!(v.docs[0].path.as_deref().map(|path| link::normalize_path(path).unwrap()), Some(link::normalize_path(&model).unwrap()));
         assert_eq!(v.docs.len(), 1);
         assert_eq!(v.drawings.len(), 1);
         assert_eq!(v.workspace_mode, WorkspaceMode::Split);
@@ -27653,7 +27653,7 @@ mod tests {
         settle(&mut h);
         let v = h.state();
         assert_eq!(v.active, 1);
-        assert_eq!(v.docs[1].path.as_deref(), Some(model.as_path()));
+        assert_eq!(v.docs[1].path.as_deref().map(|path| link::normalize_path(path).unwrap()), Some(link::normalize_path(&model).unwrap()));
         assert_eq!(v.docs[1].model_selection, vec![ModelSelection::Body("part3".into())]);
         let [right, up] = mcadr_model::drawing::ProjectionDirection::Front.camera_frame().unwrap();
         assert_eq!((v.docs[1].camera.right, v.docs[1].camera.up), (right, up));

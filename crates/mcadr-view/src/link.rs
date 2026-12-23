@@ -83,23 +83,75 @@ impl std::fmt::Display for LinkError {
 impl std::error::Error for LinkError {}
 
 /// Absolute path normalized with `.`/`..` removed, resolved through filesystem links when the
-/// path exists.
+/// path exists. A missing path resolves its nearest existing ancestor the same way and keeps
+/// the remaining tail; on Windows the `\\?\` verbatim prefix is removed.
 pub fn normalize_path(path: &Path) -> Result<PathBuf, String> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
-        return Ok(canonical);
+        return Ok(clean_path(canonical));
     }
     let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(|error| error.to_string())?.join(path) };
-    let mut out = PathBuf::new();
+    let mut normalized = PathBuf::new();
     for component in joined.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                normalized.pop();
             }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(component.as_os_str()),
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => normalized.push(component.as_os_str()),
         }
     }
-    Ok(out)
+    let mut ancestor = normalized.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let mut out = clean_path(canonical);
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
+        }
+        let Some(name) = ancestor.file_name() else { break };
+        tail.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else { break };
+        if parent == ancestor {
+            break;
+        }
+        ancestor = parent;
+    }
+    Ok(normalized)
+}
+
+fn clean_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        const PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        if !wide.starts_with(&PREFIX) {
+            return path;
+        }
+        let rest = &wide[PREFIX.len()..];
+        let is_unc = rest.len() >= 4
+            && rest[3] == b'\\' as u16
+            && rest[..3]
+                .iter()
+                .zip([b'U' as u16, b'N' as u16, b'C' as u16])
+                .all(|(actual, expected)| *actual == expected || *actual == u16::from((expected as u8).to_ascii_lowercase()));
+        let out = if is_unc {
+            let mut out = Vec::with_capacity(rest.len() - 2);
+            out.extend_from_slice(&[b'\\' as u16, b'\\' as u16]);
+            out.extend_from_slice(&rest[4..]);
+            out
+        } else {
+            rest.to_vec()
+        };
+        return PathBuf::from(OsString::from_wide(&out));
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 /// The model output a drawing source names: either an explicit output ID or a legacy body name.
@@ -582,10 +634,37 @@ mod tests {
         let sheet = dir.join("sheets");
         std::fs::create_dir_all(&sheet).unwrap();
         let canonical = std::fs::canonicalize(&model).unwrap();
-        assert_eq!(normalize_path(&sheet.join("..").join("part.json")).unwrap(), canonical);
+        let present = normalize_path(&sheet.join("..").join("part.json")).unwrap();
+        assert_eq!(present, clean_path(canonical));
+        assert_eq!(present, normalize_path(&model).unwrap());
+        #[cfg(windows)]
+        assert!(!present.to_string_lossy().starts_with(r"\\?\"));
         let missing = normalize_path(&dir.join("missing").join("..").join("absent.json")).unwrap();
         assert!(missing.is_absolute());
         assert_eq!(missing, normalize_path(&dir).unwrap().join("absent.json"));
+        assert!(missing.components().all(|component| !matches!(component, Component::CurDir | Component::ParentDir)));
+        let nested = normalize_path(&dir.join("missing").join("deeper").join("absent.json")).unwrap();
+        assert_eq!(nested, normalize_path(&dir).unwrap().join("missing").join("deeper").join("absent.json"));
+        assert!(nested.components().all(|component| !matches!(component, Component::CurDir | Component::ParentDir)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_removes_the_verbatim_prefix() {
+        assert_eq!(clean_path(PathBuf::from(r"\\?\C:\work\part.json")), PathBuf::from(r"C:\work\part.json"));
+        assert_eq!(clean_path(PathBuf::from(r"\\?\UNC\server\share\part.json")), PathBuf::from(r"\\server\share\part.json"));
+        let dir = temp_dir("normalize-verbatim");
+        let file = dir.join("part.json");
+        std::fs::write(&file, "{}").unwrap();
+        let raw = std::fs::canonicalize(&file).unwrap();
+        assert!(raw.to_string_lossy().starts_with(r"\\?\"));
+        let normalized = normalize_path(&file).unwrap();
+        assert!(!normalized.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(normalized, clean_path(raw));
+        let missing = normalize_path(&dir.join("missing.json")).unwrap();
+        assert!(!missing.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(missing, normalize_path(&dir).unwrap().join("missing.json"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
