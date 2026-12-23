@@ -277,8 +277,13 @@ impl Source {
                 let direction = lang.t("drawing-direction-3d", "Direction from 3D");
                 if crate::icons::button(ui, crate::icons::Icon::LookAt, direction, direction, true).clicked() {
                     let (name, source, value) = &out.choices[out.selected];
-                    self.isolation =
-                        Some(Box::new(crate::app::Isolation::from_output(value, name, source.level.as_deref(), self.camera.unwrap_or_default())));
+                    self.isolation = Some(Box::new(crate::app::Isolation::from_output(
+                        value,
+                        name,
+                        source.level.as_deref(),
+                        self.camera.unwrap_or_default(),
+                        ui.ctx().theme() == egui::Theme::Dark,
+                    )));
                     ui.ctx().request_repaint();
                 }
             } else {
@@ -4902,7 +4907,7 @@ mod tests {
             let (name, _, value) = out.choices.get(out.selected).unwrap();
             (name.clone(), value.clone())
         };
-        v.h.state_mut().isolation = Some(crate::app::Isolation::from_output(&value, &name, None, Camera::default()));
+        v.h.state_mut().isolation = Some(crate::app::Isolation::from_output(&value, &name, None, Camera::default(), false));
         assert!(v.h.state_mut().visible_output().is_none(), "old selected-view isolation must not cover direct 3D creation");
         assert!(v.h.state_mut().pick_direction(DirectionPick::Cube([-1, 0, 0])));
         v.h.run();

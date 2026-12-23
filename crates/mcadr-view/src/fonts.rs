@@ -124,6 +124,7 @@ pub fn available_ui_fonts() -> Vec<String> {
     names
 }
 
+/// The interface face: the requested font file, else the first upright (regular) GOST face.
 fn resolve_ui_face(ui_font: Option<&str>) -> Option<&'static FontFace> {
     let store = store()?;
     let requested = ui_font.map(str::trim).filter(|s| !s.is_empty() && *s != "auto");
@@ -132,7 +133,7 @@ fn resolve_ui_face(ui_font: Option<&str>) -> Option<&'static FontFace> {
     {
         return Some(face);
     }
-    store.faces().iter().find(|face| face.slant() == Slant::Slanted).or_else(|| store.faces().first()).map(|arc| arc.as_ref())
+    store.faces().iter().find(|face| face.slant() == Slant::Regular).or_else(|| store.faces().first()).map(|arc| arc.as_ref())
 }
 
 fn base_definitions() -> FontDefinitions {
@@ -159,7 +160,7 @@ pub fn register(ctx: &egui::Context) {
 }
 
 /// Registers drawing fonts and configures `FontFamily::Proportional` + global text sizes
-/// using `ui_font` (or the first slanted font in `fonts/` by default) and `ui_font_size`.
+/// using `ui_font` (or the first upright font in `fonts/` by default) and `ui_font_size`.
 pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size: f32) {
     let mut definitions = base_definitions();
     let ui_face = resolve_ui_face(ui_font);
@@ -562,6 +563,17 @@ mod tests {
         let mut galley = natural.clone();
         compress(&mut galley, 0.8);
         assert!((galley.size().x - natural.size().x * 0.8).abs() < 0.5);
+    }
+
+    /// The interface's default face is upright, not the slanted drawing face; a chosen file wins.
+    #[test]
+    fn the_default_ui_face_is_upright() {
+        assert_eq!(resolve_ui_face(None).map(|face| face.slant()), Some(Slant::Regular));
+        assert_eq!(resolve_ui_face(Some("auto")).map(|face| face.slant()), Some(Slant::Regular));
+        let slanted = available_ui_fonts().into_iter().find(|name| name.to_lowercase().contains("slanted"));
+        if let Some(name) = slanted {
+            assert_eq!(resolve_ui_face(Some(&name)).map(|face| face.slant()), Some(Slant::Slanted), "a chosen file stands");
+        }
     }
 
     #[test]

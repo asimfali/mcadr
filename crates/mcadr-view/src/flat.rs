@@ -20,7 +20,7 @@ const LINE: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);
 /// The bend lines, guides: faint, dashed.
 const BEND: egui::Color32 = egui::Color32::from_rgb(120, 130, 150);
 const OVERLAP: egui::Color32 = egui::Color32::from_rgba_premultiplied(200, 40, 40, 110);
-const PAPER: egui::Color32 = egui::Color32::from_rgb(250, 250, 248);
+pub(crate) const PAPER: egui::Color32 = egui::Color32::from_rgb(250, 250, 248);
 
 impl FlatView {
     /// Draws `flat` filling `ui`, and takes the mouse: a right or middle drag moves it, the wheel
@@ -110,13 +110,15 @@ fn paint(
     pick
 }
 
-/// The paper and the blank faint beneath a sketch drawn on it, seen as the sketch's camera does.
+/// The canvas and the blank faint beneath a sketch drawn on it, seen as the sketch's camera does,
+/// in the window theme's palette.
 pub fn paint_under(painter: &egui::Painter, rect: egui::Rect, flat: &Flat, camera: &crate::camera::SketchCamera) {
-    painter.rect_filled(rect, 0.0, PAPER);
+    let palette = crate::palette::Palette::current(painter.ctx());
+    painter.rect_filled(rect, 0.0, palette.flat_paper);
     let h = f64::from(rect.height());
     let screen = |q: [f64; 2]| {
         let (x, y) = camera.offset(q, h);
         rect.center() + egui::vec2(x as f32, y as f32)
     };
-    paint(painter, flat, screen, (LINE.gamma_multiply(0.35), BEND.gamma_multiply(0.6)), None, |_| false);
+    paint(painter, flat, screen, (palette.flat_ink.gamma_multiply(0.35), palette.flat_bend.gamma_multiply(0.6)), None, |_| false);
 }

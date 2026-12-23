@@ -14,6 +14,7 @@ use serde_json::{Value as Json, json};
 use crate::camera::SketchCamera;
 use crate::draw::{Draft, projectable};
 use crate::measure::{Shape, Taken};
+use crate::palette::Palette;
 
 /// What the background thread knows of the sketch being edited: its feature's ID (for
 /// `Op::eval`), its inputs by name (the body or work plane it lies on, what it projects from)
@@ -106,6 +107,8 @@ pub struct SketchEdit {
     pub conflict: Option<crate::dims::Conflict>,
     /// Why the last command did nothing (a section that cannot be projected), until the next.
     pub notice: Option<String>,
+    /// The grid's settings as the window has them: shown and snapped only while enabled.
+    pub grid: crate::settings::PartGrid,
 }
 
 /// The parts a drag step that would turn a tangency over is taken in (D241).
@@ -308,21 +311,10 @@ const NEAR_POINT: f64 = 8.0;
 const NEAR_LABEL: f64 = 7.0;
 const NEAR_CURVE: f64 = 6.0;
 
-const DEFINED: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);
-const FREE: egui::Color32 = egui::Color32::from_rgb(30, 90, 210);
-/// `FREE` as panel text: lighter on the dark theme, where `FREE` is too dim to read.
+/// `FREE` as panel text: the theme's free-point colour, readable in the side bar on dark too.
 pub fn free_text(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode { egui::Color32::from_rgb(110, 160, 255) } else { FREE }
+    Palette::current(ui.ctx()).free
 }
-const PROJECTED: egui::Color32 = egui::Color32::from_rgb(150, 110, 20);
-const SELECTED: egui::Color32 = egui::Color32::from_rgb(235, 110, 20);
-const DIMENSION: egui::Color32 = egui::Color32::from_rgb(20, 120, 60);
-const NAME: egui::Color32 = egui::Color32::from_rgb(110, 110, 120);
-/// A pattern's copies: drawn by the pattern, not by hand.
-/// What the measure tool took (D177): not a dimension's colour, it changes nothing.
-const MEASURE: egui::Color32 = egui::Color32::from_rgb(150, 50, 190);
-const COPY: egui::Color32 = egui::Color32::from_rgb(90, 100, 120);
-const FILL: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(60, 110, 200, 45);
 
 /// A label as shown: its pixel offset from the middle of the picture, and its size.
 pub type Laid = (Label, (f64, f64), (f64, f64));
@@ -403,6 +395,104 @@ impl Sign {
 /// The room for a dimension's sign before its text, in pixels.
 const SIGN: f64 = 12.0;
 
+/// The closest grid dots on screen are shown, in pixels; a finer level is skipped.
+pub(crate) const GRID_MIN_PX: f64 = 8.0;
+/// Every this many visible steps a dot is larger and stronger.
+pub(crate) const GRID_MAJOR_EVERY: i64 = 10;
+
+/// The grid as shown: its visible step and the dot indices inside the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GridView {
+    pub step: f64,
+    pub x: (i64, i64),
+    pub y: (i64, i64),
+}
+
+impl GridView {
+    /// The sketch point of dot `(i, j)`.
+    pub fn point(&self, i: i64, j: i64) -> [f64; 2] {
+        [i as f64 * self.step, j as f64 * self.step]
+    }
+
+    /// Whether the dot is on a ten-step level.
+    pub fn major(&self, i: i64, j: i64) -> bool {
+        i.rem_euclid(GRID_MAJOR_EVERY) == 0 && j.rem_euclid(GRID_MAJOR_EVERY) == 0
+    }
+}
+
+/// The smallest `step × 10ⁿ` whose dots are at least [`GRID_MIN_PX`] apart on screen.
+pub(crate) fn grid_level(configured: f64, per_pixel: f64) -> f64 {
+    let base = if configured.is_finite() && configured > 0.0 { configured } else { crate::settings::DEFAULT_GRID_STEP_MM };
+    if !per_pixel.is_finite() || per_pixel <= 0.0 {
+        return base;
+    }
+    let mut step = base;
+    for _ in 0..300 {
+        if step / per_pixel >= GRID_MIN_PX {
+            break;
+        }
+        let next = step * 10.0;
+        if !next.is_finite() {
+            break;
+        }
+        step = next;
+    }
+    step
+}
+
+/// The visible grid level and the dots in `rect` for `camera`.
+pub(crate) fn visible_grid(camera: &SketchCamera, rect: egui::Rect, step_mm: f64) -> GridView {
+    let height = f64::from(rect.height());
+    let per_pixel = camera.per_pixel(height);
+    let step = grid_level(step_mm, per_pixel);
+    let half_w = f64::from(rect.width()) * 0.5 * per_pixel;
+    let half_h = height * 0.5 * per_pixel;
+    let index = |v: f64| if v.is_finite() { libm::ceil((v / step).clamp(-1e15, 1e15)) } else { 0.0 };
+    let floor = |v: f64| if v.is_finite() { libm::floor((v / step).clamp(-1e15, 1e15)) } else { 0.0 };
+    let x0 = index(camera.center[0] - half_w) as i64;
+    let x1 = floor(camera.center[0] + half_w) as i64;
+    let y0 = index(camera.center[1] - half_h) as i64;
+    let y1 = floor(camera.center[1] + half_h) as i64;
+    GridView { step, x: (x0, x1), y: (y0, y1) }
+}
+
+/// Draws the grid's dots under the sketch's geometry: only the visible dots, larger on ten-step
+/// levels.
+pub(crate) fn paint_grid(painter: &egui::Painter, camera: &SketchCamera, rect: egui::Rect, step_mm: f64, palette: &Palette) {
+    let grid = visible_grid(camera, rect, step_mm);
+    if grid.x.0 > grid.x.1 || grid.y.0 > grid.y.1 {
+        return;
+    }
+    let height = f64::from(rect.height());
+    let screen = |q: [f64; 2]| {
+        let (x, y) = camera.offset(q, height);
+        rect.center() + egui::vec2(x as f32, y as f32)
+    };
+    let (mut minor, mut major) = (egui::Mesh::default(), egui::Mesh::default());
+    for i in grid.x.0..=grid.x.1 {
+        for j in grid.y.0..=grid.y.1 {
+            let at = screen(grid.point(i, j));
+            if !rect.contains(at) {
+                continue;
+            }
+            let (mesh, colour, half) = if grid.major(i, j) { (&mut major, palette.grid_major, 1.8) } else { (&mut minor, palette.grid_minor, 1.0) };
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(at + egui::vec2(-half, -half), colour);
+            mesh.colored_vertex(at + egui::vec2(half, -half), colour);
+            mesh.colored_vertex(at + egui::vec2(half, half), colour);
+            mesh.colored_vertex(at + egui::vec2(-half, half), colour);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+    }
+    if !minor.is_empty() {
+        painter.add(egui::Shape::mesh(minor));
+    }
+    if !major.is_empty() {
+        painter.add(egui::Shape::mesh(major));
+    }
+}
+
 impl SketchEdit {
     /// Starts editing feature `feature`, listed as `json`, viewed whole in a picture of width /
     /// height `aspect`; `scene` is the model's middle and size, for an empty sketch.
@@ -438,6 +528,7 @@ impl SketchEdit {
             field: None,
             conflict: None,
             notice: None,
+            grid: crate::settings::PartGrid::default(),
         };
         s.solve();
         // A new sketch shows what there is to project, however small it starts (D220).
@@ -1789,12 +1880,14 @@ impl SketchEdit {
         if measured.is_empty() {
             return;
         }
+        let palette = Palette::current(painter.ctx());
+        let measure = palette.measure;
         let height = f64::from(rect.height());
         let screen = |q: [f64; 2]| {
             let (x, y) = self.camera.offset(q, height);
             rect.center() + egui::vec2(x as f32, y as f32)
         };
-        let stroke = egui::Stroke::new(3.0, MEASURE);
+        let stroke = egui::Stroke::new(3.0, measure);
         let ring = |c: [f64; 2], r: f64, start: f64, sweep: f64| -> Vec<egui::Pos2> {
             (0..=64)
                 .map(|k| {
@@ -1834,7 +1927,7 @@ impl SketchEdit {
                             }
                         }
                         pts.extend(pts.first().copied());
-                        painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, MEASURE)));
+                        painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, measure)));
                     }
                 }
             }
@@ -1851,24 +1944,25 @@ impl SketchEdit {
                 _ => None,
             };
             if let Some((p, q)) = ends {
-                crate::draw::dashed(painter, &[screen(p), screen(q)], egui::Stroke::new(1.4, MEASURE), 6.0, 4.0);
+                crate::draw::dashed(painter, &[screen(p), screen(q)], egui::Stroke::new(1.4, measure), 6.0, 4.0);
             }
         }
-        let galley = painter.layout_no_wrap(lines.join("\n"), LABEL, MEASURE);
+        let galley = painter.layout_no_wrap(lines.join("\n"), LABEL, measure);
         let r = egui::Rect::from_min_size(screen(self.draft.measured_at) + egui::vec2(14.0, 14.0), galley.size()).expand(4.0);
-        painter.rect_filled(r, 3.0, egui::Color32::from_white_alpha(230));
-        painter.rect_stroke(r, 3.0, egui::Stroke::new(1.0, MEASURE), egui::StrokeKind::Inside);
-        painter.galley(r.min + egui::vec2(4.0, 4.0), galley, MEASURE);
+        painter.rect_filled(r, 3.0, palette.label_background);
+        painter.rect_stroke(r, 3.0, egui::Stroke::new(1.0, measure), egui::StrokeKind::Inside);
+        painter.galley(r.min + egui::vec2(4.0, 4.0), galley, measure);
     }
 
     pub fn paint_frame(&self, painter: &egui::Painter, rect: egui::Rect) {
         let Some(f) = self.frame else { return };
+        let palette = Palette::current(painter.ctx());
         let at = |q: (f64, f64)| rect.center() + egui::vec2(q.0 as f32, q.1 as f32);
         let r = egui::Rect::from_two_pos(at(f.ends[0]), at(f.ends[1]));
         let (fill, stroke) = if f.crossing() {
-            (egui::Color32::from_rgba_unmultiplied(40, 160, 60, 30), egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 140, 60)))
+            (palette.frame_touch_fill, egui::Stroke::new(1.0, palette.frame_touch_stroke))
         } else {
-            (egui::Color32::from_rgba_unmultiplied(40, 100, 220, 30), egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 100, 220)))
+            (palette.frame_inside_fill, egui::Stroke::new(1.0, palette.frame_inside_stroke))
         };
         painter.rect_filled(r, 0.0, fill);
         if f.crossing() {
@@ -1883,7 +1977,7 @@ impl SketchEdit {
     /// The insertion points of a selection being kept in the library, marked 1 and 2.
     pub fn paint_anchors(&self, painter: &egui::Painter, rect: egui::Rect, anchors: &[String]) {
         let Ok(p) = &self.placed else { return };
-        let color = egui::Color32::from_rgb(230, 120, 20);
+        let color = Palette::current(painter.ctx()).selected;
         for (k, n) in anchors.iter().enumerate() {
             let Some(q) = p.solved.points.get(n) else { continue };
             let (x, y) = self.camera.offset([q.x, q.y], f64::from(rect.height()));
@@ -1894,7 +1988,12 @@ impl SketchEdit {
     }
 
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let palette = Palette::current(painter.ctx());
+        if self.grid.enabled {
+            paint_grid(painter, &self.camera, rect, self.grid.step_mm, &palette);
+        }
         let Ok(p) = &self.placed else { return };
+        let Palette { defined, free, projected, selected, dimension, name, copy: copy_colour, fill, .. } = palette;
         let height = f64::from(rect.height());
         let screen = |q: [f64; 2]| {
             let (x, y) = self.camera.offset(q, height);
@@ -1917,20 +2016,20 @@ impl SketchEdit {
         let marked = |pick: &Pick| self.selected.contains(pick) || self.hover.as_ref() == Some(pick) || held.contains(pick);
         let colour = |pick: &Pick, ends: &[String]| {
             if self.selected.contains(pick) || tied.contains(pick) {
-                SELECTED
+                selected
             } else if matches!(pick, Pick::Projection(_)) {
-                PROJECTED
+                projected
             } else if ends.iter().any(|e| p.solved.free.contains_key(e)) {
-                FREE
+                free
             } else {
-                DEFINED
+                defined
             }
         };
         let mut regions = egui::Mesh::default();
         for t in &self.fill {
             let base = regions.vertices.len() as u32;
             for &q in t {
-                regions.colored_vertex(screen(q), FILL);
+                regions.colored_vertex(screen(q), fill);
             }
             regions.add_triangle(base, base + 1, base + 2);
         }
@@ -1976,7 +2075,7 @@ impl SketchEdit {
                         (m, egui::vec2(d.y, -d.x).normalized())
                     }
                 };
-                let galley = painter.layout_no_wrap(n.clone(), egui::FontId::proportional(11.0), NAME);
+                let galley = painter.layout_no_wrap(n.clone(), egui::FontId::proportional(11.0), name);
                 // Clear of the line by its half size that way, and more; on the other side if a
                 // dimension's label is there, left out if both are taken: the dimension matters more.
                 let reach = 10.0 + (side.x.abs() * galley.size().x + side.y.abs() * galley.size().y) * 0.5;
@@ -1985,13 +2084,13 @@ impl SketchEdit {
                     .map(|s| egui::Rect::from_center_size(screen(m) + s * reach, galley.size()))
                     .find(|r| !taken.iter().any(|t| t.intersects(*r)));
                 if let Some(r) = at {
-                    painter.galley(r.min, galley, NAME);
+                    painter.galley(r.min, galley, name);
                 }
             }
         }
         // Text outlines (with stencil bridges applied when configured).
         if !self.text_loops.is_empty() {
-            let stroke = egui::Stroke::new(1.4, DEFINED);
+            let stroke = egui::Stroke::new(1.4, defined);
             for lp in &self.text_loops {
                 let pts: Vec<egui::Pos2> = lp.iter().copied().map(screen).collect();
                 painter.add(egui::Shape::line(pts, stroke));
@@ -2001,7 +2100,7 @@ impl SketchEdit {
         // the cursor always; many are seen by the regions they open.
         for c in &p.patterns {
             for copy in &c.chains {
-                painter.add(egui::Shape::line(copy.outline().into_iter().map(screen).collect(), egui::Stroke::new(1.0, COPY)));
+                painter.add(egui::Shape::line(copy.outline().into_iter().map(screen).collect(), egui::Stroke::new(1.0, copy_colour)));
             }
             let few = c.at.len() <= 2000;
             for (k, place) in &c.at {
@@ -2010,7 +2109,7 @@ impl SketchEdit {
                 if (c.source && *k == [0, 0]) || !(few || lit) {
                     continue;
                 }
-                let stroke = egui::Stroke::new(if lit { 2.5 } else { 1.0 }, if self.selected.contains(&pick) { SELECTED } else { COPY });
+                let stroke = egui::Stroke::new(if lit { 2.5 } else { 1.0 }, if self.selected.contains(&pick) { selected } else { copy_colour });
                 for pts in Self::copy_outline(p, c, place) {
                     painter.add(egui::Shape::line(pts.into_iter().map(screen).collect(), stroke));
                 }
@@ -2019,7 +2118,7 @@ impl SketchEdit {
         // The model's origin: its axes, faint, to the edges of the view.
         if let Some(o) = p.solved.points.get(mcadr_ops::ORIGIN) {
             let at = screen([o.x, o.y]);
-            let faint = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(40, 40, 50, 70));
+            let faint = egui::Stroke::new(1.0, palette.origin_line);
             painter.line_segment([egui::pos2(rect.left(), at.y), egui::pos2(rect.right(), at.y)], faint);
             painter.line_segment([egui::pos2(at.x, rect.top()), egui::pos2(at.x, rect.bottom())], faint);
         }
@@ -2030,13 +2129,13 @@ impl SketchEdit {
             let at = screen([v.x, v.y]);
             painter.rect_filled(egui::Rect::from_center_size(at, egui::vec2(2.0 * r, 2.0 * r)), 0.0, c);
             if self.modes.names && self.drawn().contains_key(n) {
-                painter.text(at + egui::vec2(5.0, 5.0), egui::Align2::LEFT_TOP, n, egui::FontId::proportional(11.0), NAME);
+                painter.text(at + egui::vec2(5.0, 5.0), egui::Align2::LEFT_TOP, n, egui::FontId::proportional(11.0), name);
             }
         }
         for b in self.badges(height) {
-            let c = if marked(&b.pick) { SELECTED } else { NAME };
+            let c = if marked(&b.pick) { selected } else { name };
             let r = egui::Rect::from_center_size(rect.center() + egui::vec2(b.at.0 as f32, b.at.1 as f32), egui::vec2(BADGE as f32, BADGE as f32));
-            painter.rect_filled(r, 2.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+            painter.rect_filled(r, 2.0, palette.badge_background);
             painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, c), egui::StrokeKind::Inside);
             paint_glyph(painter, r.center(), b.glyph, c);
             if let (Pick::Group(g) | Pick::Pattern(g), true) = (&b.pick, self.modes.names) {
@@ -2045,15 +2144,15 @@ impl SketchEdit {
         }
         // Dimension lines under all the labels.
         for (l, _, _) in &laid {
-            let c = if self.selected.contains(&l.pick) { SELECTED } else { DIMENSION };
+            let c = if self.selected.contains(&l.pick) { selected } else { dimension };
             for [a, b] in &l.line {
                 crate::draw::dashed(painter, &[screen(*a), screen(*b)], egui::Stroke::new(1.0, c), 5.0, 3.0);
             }
         }
         for (l, at, size) in laid {
-            let c = if self.selected.contains(&l.pick) { SELECTED } else { DIMENSION };
+            let c = if self.selected.contains(&l.pick) { selected } else { dimension };
             let r = to_rect(at, size);
-            painter.rect_filled(r, 2.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+            painter.rect_filled(r, 2.0, palette.label_background);
             if marked(&l.pick) {
                 painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, c), egui::StrokeKind::Inside);
             }
@@ -2170,6 +2269,30 @@ fn segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The grid's level follows the zoom: the smallest step × 10ⁿ at least 8 pixels apart; the
+    /// visible range holds only dots in the picture, and ten-step dots are major.
+    #[test]
+    fn the_grid_level_and_visible_range_follow_the_view() {
+        assert_eq!(grid_level(1.0, 0.1), 1.0);
+        assert_eq!(grid_level(0.1, 0.1), 1.0);
+        assert_eq!(grid_level(0.1, 10.0), 100.0);
+        assert_eq!(grid_level(1.0, 0.2), 10.0);
+        assert_eq!(grid_level(f64::NAN, 0.1), 1.0);
+        let camera = SketchCamera { frame: [mcadr_math::Vec3::ZERO; 4], center: [0.0, 0.0], half_height: 30.0 };
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let grid = visible_grid(&camera, rect, 1.0);
+        assert_eq!(grid.step, 1.0);
+        assert_eq!(grid.x, (-40, 40));
+        assert_eq!(grid.y, (-30, 30));
+        assert!(grid.major(10, -10) && !grid.major(5, 10));
+        assert_eq!(grid.point(2, -3), [2.0, -3.0]);
+        let far = SketchCamera { half_height: 3000.0, ..camera };
+        let grid = visible_grid(&far, rect, 1.0);
+        assert!(grid.step / far.per_pixel(600.0) >= GRID_MIN_PX, "the dots stay readable: {}", grid.step);
+        assert!((grid.x.1 - grid.x.0 + 1) as f64 <= 800.0 / GRID_MIN_PX + 2.0, "{:?}", grid.x);
+        assert!((grid.y.1 - grid.y.0 + 1) as f64 <= 600.0 / GRID_MIN_PX + 2.0, "{:?}", grid.y);
+    }
 
     #[test]
     fn numbers_read_short() {

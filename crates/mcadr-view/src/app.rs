@@ -13,7 +13,7 @@ mod table_fill;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::SystemTime;
 
@@ -28,7 +28,7 @@ use crate::dims::{Axis, Entry, Field, Pick2, value_of};
 use crate::draw::Tool;
 use crate::icons::Icon;
 use crate::link::{self, DrawingLink, LinkError, ModelLink};
-use crate::render::{BACKGROUND, Frame, Renderer};
+use crate::render::{Frame, Renderer};
 use crate::scene::{BodyMesh, Geometry, MeshCache, Scene};
 use crate::sketch::{Context, SketchEdit};
 use crate::sketch::{Pick, SelectFrame};
@@ -776,7 +776,7 @@ fn confirm_library_part(ctx: &egui::Context, id: &str, i18n: &crate::i18n::I18n,
     result.or_else(|| dialog.should_close().then_some(false))
 }
 
-fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context) {
+fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context, dark: Arc<AtomicBool>) {
     let mut session = Session::default();
     let mut meshes = MeshCache::default();
     let mut editing: Option<String> = None;
@@ -956,7 +956,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         }
         let drawing = show_drawing.then(|| drawing_cache.update(&session));
         let picture = |session: &Session, meshes: &mut MeshCache| {
-            picture_at_input(session, editing.as_deref(), using.as_deref(), show_input.as_deref(), meshes)
+            picture_at_input(session, editing.as_deref(), using.as_deref(), show_input.as_deref(), meshes, dark.load(Ordering::Relaxed))
         };
         let mut committed = None;
         let base = edge_base.get_or_insert_with(|| {
@@ -1158,10 +1158,17 @@ fn free_feature_name(inspect: &Json, prefix: &str) -> String {
 /// The picture of the model `session` holds, sketch `editing` drawn by the window.
 #[cfg(test)]
 fn picture(session: &Session, editing: Option<&str>, using: Option<&str>, meshes: &mut MeshCache) -> Picture {
-    picture_at_input(session, editing, using, None, meshes)
+    picture_at_input(session, editing, using, None, meshes, false)
 }
 
-fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str>, show_input: Option<&str>, meshes: &mut MeshCache) -> Picture {
+fn picture_at_input(
+    session: &Session,
+    editing: Option<&str>,
+    using: Option<&str>,
+    show_input: Option<&str>,
+    meshes: &mut MeshCache,
+    dark: bool,
+) -> Picture {
     let (graph, evaluation) = (session.graph(), session.evaluation());
     // In a variant, its part alone, the other parts as the product has them faded around it;
     // in the base, the product whole: every part in its chosen variant (D160, D169). The
@@ -1238,7 +1245,7 @@ fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str
             .collect();
         Some((name.to_string(), Context { id: graph.nodes()[node].id, inputs, sources }))
     });
-    let geometry = Arc::new(Geometry::new(&scene, scene.anchor()));
+    let geometry = Arc::new(Geometry::with_palette(&scene, scene.anchor(), &crate::palette::Palette::for_dark(dark)));
     let inspect = session.inspect();
     // What a work plane may go through: the origin, the corners of the bodies shown, the points of
     // the sketches shown.
@@ -1394,7 +1401,7 @@ fn showing_input(
 /// What a form says of the feature it changes, and how a click changes that (see `uses_note`).
 fn uses_note(ui: &mut egui::Ui, note: Option<&(String, Option<String>)>) {
     let Some((text, hint)) = note else { return };
-    ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(235, 110, 20)));
+    ui.label(egui::RichText::new(text).color(crate::palette::Palette::current(ui.ctx()).selected));
     if let Some(hint) = hint {
         ui.small(hint);
     }
@@ -1574,22 +1581,23 @@ pub(crate) struct Isolation {
     camera: Camera,
     fitted: bool,
     label: String,
+    dark: bool,
 }
 
 impl Isolation {
-    fn for_document(target: &mcadr_model::drawing::ViewTarget, doc: &Document) -> Option<Self> {
+    fn for_document(target: &mcadr_model::drawing::ViewTarget, doc: &Document, dark: bool) -> Option<Self> {
         let path = doc.path.as_deref()?;
         if doc.model.is_none() || doc.sketch.is_some() || Viewer::drawing_document_key(path) != Viewer::drawing_document_key(&target.document) {
             return None;
         }
-        Some(Self::from_output(&target.value, &target.name, target.level.as_deref(), doc.camera))
+        Some(Self::from_output(&target.value, &target.name, target.level.as_deref(), doc.camera, dark))
     }
 
-    pub(crate) fn from_output(value: &mcadr_graph::ValueRef, name: &str, level: Option<&str>, camera: Camera) -> Self {
+    pub(crate) fn from_output(value: &mcadr_graph::ValueRef, name: &str, level: Option<&str>, camera: Camera, dark: bool) -> Self {
         let scene = Scene::new(&[value.as_ref()], &mut MeshCache::default());
-        let geometry = Arc::new(Geometry::new(&scene, scene.anchor()));
+        let geometry = Arc::new(Geometry::with_palette(&scene, scene.anchor(), &crate::palette::Palette::for_dark(dark)));
         let label = level.map_or_else(|| name.to_owned(), |level| format!("{name} · {level}"));
-        Self { scene, geometry, camera, fitted: false, label }
+        Self { scene, geometry, camera, fitted: false, label, dark }
     }
 }
 
@@ -1950,6 +1958,8 @@ struct Viewer {
     /// language.
     theme: egui::ThemePreference,
     theme_chosen: bool,
+    /// The theme the scene geometry was last coloured for; a change recolours it.
+    scene_dark: Arc<AtomicBool>,
     i18n: crate::i18n::I18n,
     settings: Option<PathBuf>,
     settings_problems: Vec<String>,
@@ -1972,6 +1982,12 @@ struct Viewer {
     ui_font_size: f32,
     icon_scale: f32,
     default_view_mm: f64,
+    /// The sketch grid: step, snap and whether its mode is on (F5).
+    grid: crate::settings::PartGrid,
+    /// The side bar's width in pixels (`ui.side_width`).
+    side_width: f32,
+    /// The side bar's edge is being dragged; its width is written once the button is let go.
+    side_width_dragging: bool,
     screen_colors: BTreeMap<String, [u8; 3]>,
     /// Personal tab background colours by document kind (`part`, `drawing`, `assembly`).
     tab_colors: BTreeMap<String, [u8; 3]>,
@@ -2939,11 +2955,11 @@ fn mode_name<'a>(i18n: &'a crate::i18n::I18n, mode: &'a str) -> &'a str {
 impl Document {
     /// A document on its own thread: its session's channels, its worker, and the model at `path`
     /// asked for once the thread runs.
-    fn spawn(path: Option<&Path>, project: Option<PathBuf>, perspective: bool, ctx: &egui::Context) -> Self {
+    fn spawn(path: Option<&Path>, project: Option<PathBuf>, perspective: bool, ctx: &egui::Context, dark: Arc<AtomicBool>) -> Self {
         let (requests, inbox) = channel();
         let (outbox, models) = channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || worker(inbox, outbox, ctx));
+        std::thread::spawn(move || worker(inbox, outbox, ctx, dark));
         let geometry = Arc::new(Geometry::new(&Scene::default(), mcadr_math::Vec3::ZERO));
         let doc = Document {
             id: next_document_id(),
@@ -3141,6 +3157,54 @@ impl Viewer {
         crate::icons::set_scale(ui.ctx(), self.icon_scale);
     }
 
+    /// Gives every open sketch the window's grid settings.
+    fn sync_grid(&mut self) {
+        let grid = self.grid;
+        for doc in &mut self.docs {
+            if let Some(sk) = &mut doc.sketch {
+                sk.grid = grid;
+            }
+        }
+    }
+
+    /// Writes section `name` of `settings.json` as the window has it; without a settings path the
+    /// change stays in the session.
+    fn persist_section(&mut self, name: &str) {
+        let Some(path) = self.settings.clone() else { return };
+        let value = self.settings_section(name);
+        if let Err(error) = crate::settings::save(&path, &[(name.to_string(), value)]) {
+            crate::log::write(&format!("settings: {error}"));
+        }
+    }
+
+    /// Recolours the scene's geometry when the window's theme changed, and keeps the workers on
+    /// the same palette for their next picture.
+    fn sync_dark(&mut self, ctx: &egui::Context) {
+        let dark = ctx.theme() == egui::Theme::Dark;
+        if self.scene_dark.swap(dark, Ordering::Relaxed) == dark {
+            return;
+        }
+        let palette = crate::palette::Palette::for_dark(dark);
+        for doc in &mut self.docs {
+            let geometry = doc.model.as_ref().map(|model| Arc::new(Geometry::with_palette(&model.scene, model.scene.anchor(), &palette)));
+            if let Some(geometry) = geometry {
+                if let Some(model) = &mut doc.model {
+                    model.geometry = geometry.clone();
+                }
+                doc.geometry = geometry;
+            }
+        }
+        for drawing in &mut self.drawings {
+            if let Some(isolation) = &mut drawing.isolation {
+                let geometry = Arc::new(Geometry::with_palette(&isolation.scene, isolation.scene.anchor(), &palette));
+                isolation.geometry = geometry;
+                isolation.dark = dark;
+            }
+        }
+        self.element_highlight = None;
+        self.drawn = None;
+    }
+
     fn new(path: Option<PathBuf>, project: Option<PathBuf>, ctx: egui::Context) -> Self {
         let settings = crate::settings::path();
         let loaded = crate::settings::load(settings.as_deref());
@@ -3163,13 +3227,17 @@ impl Viewer {
             ui_font_size,
             icon_scale,
             default_view_mm,
+            side_width,
+            part_grid,
             screen_colors,
             tab_colors,
             fillet_presets,
             chamfer_presets,
             problems: settings_problems,
         } = loaded;
-        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx);
+        crate::palette::apply_contrast(&ctx);
+        let scene_dark = Arc::new(AtomicBool::new(ctx.theme() == egui::Theme::Dark));
+        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx, scene_dark.clone());
         if path.is_none() {
             doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(default_view_mm) };
         }
@@ -3239,6 +3307,7 @@ impl Viewer {
             language_chosen: false,
             theme: theme.unwrap_or_default(),
             theme_chosen: false,
+            scene_dark,
             settings,
             settings_problems,
             table_zoom,
@@ -3252,6 +3321,9 @@ impl Viewer {
             ui_font_size,
             icon_scale,
             default_view_mm,
+            grid: part_grid,
+            side_width,
+            side_width_dragging: false,
             screen_colors,
             tab_colors,
             tab_colors_dirty: false,
@@ -4338,8 +4410,11 @@ impl Viewer {
         if let Some(drawing) = self.drawings.get_mut(index) {
             drawing.show_link(&link.sheet, link.view);
         }
-        let isolation =
-            self.drawings.get(index).and_then(|drawing| drawing.target()).and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
+        let isolation = self
+            .drawings
+            .get(index)
+            .and_then(|drawing| drawing.target())
+            .and_then(|target| Isolation::for_document(target, &self.docs[self.active], ctx.theme() == egui::Theme::Dark));
         if let Some(drawing) = self.drawings.get_mut(index) {
             drawing.isolation = isolation;
         }
@@ -5123,7 +5198,7 @@ impl Viewer {
 
     /// A new empty tab, activated: its own thread and channels.
     fn new_tab(&mut self, ctx: &egui::Context) {
-        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, ctx);
+        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, ctx, self.scene_dark.clone());
         doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(self.default_view_mm) };
         let index = self.push_model_tab(doc);
         self.activate(index);
@@ -6985,6 +7060,7 @@ impl Viewer {
             Some((context, json, params)) => match &mut d.sketch {
                 Some(s) => {
                     s.refresh(context, json, params);
+                    s.grid = self.grid;
                     s.draft.fillet_presets = self.fillet_presets.clone();
                     s.draft.chamfer_presets = self.chamfer_presets.clone();
                 }
@@ -6993,6 +7069,7 @@ impl Viewer {
                         m.scene.bounds.filter(|_| d.forming_owner.is_none()).map(|(lo, hi)| (m.scene.anchor(), (hi - lo).dot(hi - lo).sqrt() * 0.5));
                     let mut sk = SketchEdit::new(name, context, json, params, scene);
                     sk.modes = self.modes;
+                    sk.grid = self.grid;
                     // On the blank: in the flat pattern pane, framing the blank (there).
                     if sk.on_blank() {
                         d.flat.chosen = sk.json["inputs"][0].as_str().map(String::from);
@@ -7943,7 +8020,9 @@ impl Viewer {
                 if let Some(drawing) = self.drawings.get_mut(index)
                     && before != drawing.selection()
                 {
-                    drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[active]));
+                    drawing.isolation = drawing
+                        .target()
+                        .and_then(|target| Isolation::for_document(target, &self.docs[active], ui.ctx().theme() == egui::Theme::Dark));
                     self.drawn = None;
                     ui.ctx().request_repaint();
                 }
@@ -8410,10 +8489,16 @@ impl Viewer {
                 .filter_map(|feature| Some((feature["name"].as_str()?.to_owned(), feature["error"].as_str()?.to_owned())))
                 .collect()
         };
-        let (mut done, mut cancel_local, mut pattern) = (false, false, false);
+        let (mut done, mut cancel_local, mut pattern, mut toggle_grid) = (false, false, false, false);
         let mut sent = Vec::new();
         if let Some(sk) = &mut d.sketch {
             ui.heading(self.i18n.f("sketch-heading", "Sketch { $name }", &[("name", &sk.feature)]));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.i18n.t("sketch-dimension-tip", "Dimension — D; the value can be set by a parameter formula")).small(),
+                )
+                .wrap(),
+            );
             match &sk.placed {
                 Ok(p) if p.solved.dof == 0 => ui.label(self.i18n.t("fully-defined", "Fully defined")),
                 Ok(p) => ui.colored_label(
@@ -8481,17 +8566,57 @@ impl Viewer {
                     pattern = true;
                 }
             });
-            // A mode as a checkbox, its key beside it (D167).
-            let check = |ui: &mut egui::Ui, on: &mut bool, act: Act| {
-                ui.checkbox(on, self.keys.labelled(ui.ctx(), &self.i18n, act)).on_hover_text(self.keys.hint(ui.ctx(), &self.i18n, act));
-            };
+            // Modes as compact icon tiles with their state and hints (D167), so a narrow side bar
+            // keeps every button whole.
             ui.horizontal_wrapped(|ui| {
+                let grid_hint = self.keys.hint(ui.ctx(), &self.i18n, Act::Grid);
+                let r = crate::icons::tile(ui, self.i18n.label(Act::Grid), &grid_hint, self.grid.enabled, true, |p, c, colour| {
+                    paint_grid_icon(p, c, colour);
+                });
+                self.spots.insert(Act::Grid.action().name, r.rect);
+                if r.clicked() {
+                    toggle_grid = true;
+                }
                 // Checked: drawing construction geometry; with curves selected, the key changes theirs.
-                check(ui, &mut sk.draft.construction, Act::Construction);
-                check(ui, &mut sk.modes.infer, Act::Infer);
-                check(ui, &mut sk.modes.presets, Act::Presets);
-                if sk.draft.tool == Tool::Line && sk.draft.chain.as_ref().is_some_and(|c| c.last.is_some()) {
-                    ui.checkbox(&mut sk.draft.tangent, self.keys.labelled(ui.ctx(), &self.i18n, Act::Tangent));
+                if mode_tile(ui, &self.i18n, &self.keys, Act::Construction, sk.draft.construction, |p, c, colour| {
+                    crate::icons::paint(p, c, Icon::Line, colour);
+                }) {
+                    sk.draft.construction = !sk.draft.construction;
+                }
+                if mode_tile(ui, &self.i18n, &self.keys, Act::Infer, sk.modes.infer, |p, c, colour| {
+                    crate::sketch::paint_glyph_scaled(p, c, crate::sketch::Glyph::Parallel, colour, crate::icons::scale(p.ctx()));
+                }) {
+                    sk.modes.infer = !sk.modes.infer;
+                }
+                if mode_tile(ui, &self.i18n, &self.keys, Act::Presets, sk.modes.presets, |p, c, colour| {
+                    let s = crate::icons::scale(p.ctx());
+                    p.text(c, egui::Align2::CENTER_CENTER, "P", egui::FontId::proportional(13.0 * s), colour);
+                }) {
+                    sk.modes.presets = !sk.modes.presets;
+                }
+                if sk.draft.tool == Tool::Line
+                    && sk.draft.chain.as_ref().is_some_and(|c| c.last.is_some())
+                    && mode_tile(ui, &self.i18n, &self.keys, Act::Tangent, sk.draft.tangent, |p, c, colour| {
+                        crate::icons::paint(p, c, Icon::Arc, colour);
+                    })
+                {
+                    sk.draft.tangent = !sk.draft.tangent;
+                }
+                if mode_tile(ui, &self.i18n, &self.keys, Act::Badges, sk.modes.badges, |p, c, colour| {
+                    crate::sketch::paint_glyph_scaled(p, c, crate::sketch::Glyph::Coincident, colour, crate::icons::scale(p.ctx()));
+                }) {
+                    sk.modes.badges = !sk.modes.badges;
+                }
+                if mode_tile(ui, &self.i18n, &self.keys, Act::Names, sk.modes.names, |p, c, colour| {
+                    let s = crate::icons::scale(p.ctx());
+                    p.text(c, egui::Align2::CENTER_CENTER, "A", egui::FontId::proportional(13.0 * s), colour);
+                }) {
+                    sk.modes.names = !sk.modes.names;
+                }
+                if mode_tile(ui, &self.i18n, &self.keys, Act::Dimensions, sk.modes.dimensions, |p, c, colour| {
+                    crate::icons::paint(p, c, Icon::Dimension, colour);
+                }) {
+                    sk.modes.dimensions = !sk.modes.dimensions;
                 }
                 // The dimension tool's sub-mode, by the mouse too.
                 if sk.draft.tool == Tool::Dimension {
@@ -8527,10 +8652,6 @@ impl Viewer {
                     }
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                check(ui, &mut sk.modes.badges, Act::Badges);
-                check(ui, &mut sk.modes.dimensions, Act::Dimensions);
-            });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let hint = self.i18n.t(
@@ -8561,7 +8682,6 @@ impl Viewer {
                     }
                 }
             });
-            check(ui, &mut sk.modes.names, Act::Names);
             // A dimension that would over-constrain the sketch: as a reference one, or not at all.
             let (mut reference, mut dismiss) = (false, false);
             if let Some(c) = &sk.conflict {
@@ -8770,6 +8890,9 @@ impl Viewer {
             self.cancel_local_sketch_edit();
         } else if done {
             self.leave();
+        }
+        if toggle_grid {
+            self.run(ui, Act::Grid);
         }
         if pattern {
             self.run(ui, Act::Pattern);
@@ -9381,7 +9504,7 @@ impl Viewer {
                 egui::Align2::CENTER_BOTTOM,
                 measured.join(" · "),
                 egui::FontId::proportional(13.0),
-                egui::Color32::from_rgb(60, 65, 75),
+                crate::palette::Palette::current(painter.ctx()).canvas_text,
             );
         }
         if let Some(k) = self.keeping.as_ref().filter(|k| !k.of_library) {
@@ -9497,7 +9620,7 @@ impl Viewer {
     }
 
     fn paint_frame(&mut self, ui: &egui::Ui, rs: Option<&egui_wgpu::RenderState>, rect: egui::Rect, frame: Frame) {
-        let Frame { ref geometry, ref highlight, view_projection, eye } = frame;
+        let Frame { ref geometry, ref highlight, view_projection, eye, .. } = frame;
         let ppp = ui.ctx().pixels_per_point();
         let [w, h] = [rect.width(), rect.height()].map(|x| (x * ppp).round() as u32);
         if w == 0 || h == 0 {
@@ -9548,6 +9671,7 @@ impl Viewer {
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
+        let palette = crate::palette::Palette::current(ui.ctx());
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.docs[self.active].viewport = rect;
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
@@ -9569,7 +9693,13 @@ impl Viewer {
             let anchor = isolated.scene.anchor();
             let radius = sphere(&isolated.scene).1;
             let (view_projection, eye) = isolated.camera.matrices(anchor, aspect, radius);
-            let frame = Frame { geometry: isolated.geometry.clone(), highlight: None, view_projection, eye };
+            let frame = Frame {
+                geometry: isolated.geometry.clone(),
+                highlight: None,
+                view_projection,
+                eye,
+                background: crate::palette::Palette::for_dark(isolated.dark).background,
+            };
             let hint = if picking {
                 self.i18n.t("drawing-pick-cube", "Select a direction on the cube, a plane or a planar face")
             } else {
@@ -9811,13 +9941,13 @@ impl Viewer {
                     elements
                         .iter()
                         .find(|(element, _)| element == name)
-                        .map(|(_, selected)| if *selected { [235, 127, 55, 255] } else { [225, 161, 110, 255] })
+                        .map(|(_, selected)| if *selected { palette.highlight_selected } else { palette.highlight_hover })
                 });
                 self.element_highlight = Some(ElementHighlight { geometry: document.geometry.clone(), elements, faces: Arc::new(faces) });
             }
             self.element_highlight.as_ref().map(|cached| cached.faces.clone())
         };
-        let frame = Frame { geometry: document.geometry.clone(), highlight, view_projection, eye };
+        let frame = Frame { geometry: document.geometry.clone(), highlight, view_projection, eye, background: palette.background };
         self.paint_frame(ui, rs, rect, frame);
         let document = &self.docs[self.active];
         let Some(m) = &document.model else { return };
@@ -9825,15 +9955,14 @@ impl Viewer {
         if sketched {
             self.paint_sketch(&painter, rect);
         }
-        let edge_lines =
-            self.edge_finish_selection().into_iter().flatten().map(|line| (line, egui::Stroke::new(2.0, egui::Color32::from_rgb(235, 110, 20))));
-        let guides = self.edge_finish_guides().into_iter().map(|line| (line, egui::Stroke::new(4., egui::Color32::from_rgb(0, 165, 195))));
-        let hover_lines = edge_hover.into_iter().flatten().map(|line| (line, egui::Stroke::new(3.0, crate::draw::DRAFT)));
+        let edge_lines = self.edge_finish_selection().into_iter().flatten().map(|line| (line, egui::Stroke::new(2.0, palette.selected)));
+        let guides = self.edge_finish_guides().into_iter().map(|line| (line, egui::Stroke::new(4., palette.guide)));
+        let hover_lines = edge_hover.into_iter().flatten().map(|line| (line, egui::Stroke::new(3.0, palette.draft)));
         let model_edges = document
             .model_selection
             .iter()
-            .map(|s| (s, egui::Color32::from_rgb(235, 110, 20)))
-            .chain(selection_hover.iter().filter(|s| !document.model_selection.contains(s)).map(|s| (s, crate::draw::DRAFT)))
+            .map(|s| (s, palette.selected))
+            .chain(selection_hover.iter().filter(|s| !document.model_selection.contains(s)).map(|s| (s, palette.draft)))
             .filter_map(|(selection, color)| match selection {
                 ModelSelection::Edge(body, id) if !sketched => Some((m.edge_segments(body, *id)?, egui::Stroke::new(3.0, color))),
                 _ => None,
@@ -9848,7 +9977,7 @@ impl Viewer {
                 m.edge_group(name)
             })
             .flat_map(|(body, edges)| edges.filter_map(move |id| m.edge_segments(body, id)).flatten().copied())
-            .map(|line| (line, egui::Stroke::new(3.0, egui::Color32::from_rgb(235, 110, 20))));
+            .map(|line| (line, egui::Stroke::new(3.0, palette.selected)));
         for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges).chain(selected_group_edges).chain(guides) {
             if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
                 painter.line_segment([a, b], stroke);
@@ -9856,7 +9985,7 @@ impl Viewer {
         }
         if !sketched && let Some(outline) = &m.feature_outline {
             let project = |p| on_screen(&view_projection, p - anchor, rect);
-            let colour = egui::Color32::from_rgb(235, 110, 20);
+            let colour = palette.selected;
             for &[a, b] in &outline.lines {
                 if let (Some(a), Some(b)) = (project(a), project(b)) {
                     painter.line_segment([a, b], egui::Stroke::new(2.5, colour));
@@ -9869,9 +9998,9 @@ impl Viewer {
         if let Some(f) = self.docs[self.active].cut_pattern.as_ref().filter(|f| f.instances.picking) {
             for contour in &m.pattern_contours {
                 let colour = if f.instances.selected.contains(&contour.cell) {
-                    egui::Color32::from_rgb(235, 110, 20)
+                    palette.selected
                 } else if instance_hover == Some(contour.cell) {
-                    crate::draw::DRAFT
+                    palette.draft
                 } else if contour.suppressed {
                     ui.visuals().weak_text_color().gamma_multiply(0.55)
                 } else {
@@ -9886,10 +10015,8 @@ impl Viewer {
         }
         let selected = &self.docs[self.active].model_selection;
         let project = |p| on_screen(&view_projection, p - anchor, rect);
-        for (selection, colour) in selected
-            .iter()
-            .map(|s| (s, egui::Color32::from_rgb(235, 110, 20)))
-            .chain(selection_hover.iter().filter(|s| !selected.contains(s)).map(|s| (s, crate::draw::DRAFT)))
+        for (selection, colour) in
+            selected.iter().map(|s| (s, palette.selected)).chain(selection_hover.iter().filter(|s| !selected.contains(s)).map(|s| (s, palette.draft)))
         {
             if let ModelSelection::Body(name) = selection
                 && let Some(ix) = m.bodies.iter().position(|body| body == name)
@@ -9908,7 +10035,7 @@ impl Viewer {
         if self.loft_is_picking() {
             let project = |point| on_screen(&view_projection, point - anchor, rect);
             for (i, profile) in m.loft_profiles.iter().enumerate().filter(|(_, p)| self.loft_can_pick(&p.name)) {
-                let colour = if loft_hover == Some(i) { egui::Color32::from_rgb(235, 110, 20) } else { egui::Color32::from_rgb(40, 90, 200) };
+                let colour = if loft_hover == Some(i) { palette.selected } else { palette.free };
                 for line in profile.screen(&project) {
                     painter.line_segment(line, egui::Stroke::new(if loft_hover == Some(i) { 3.0 } else { 1.5 }, colour));
                 }
@@ -9963,9 +10090,9 @@ impl Viewer {
                         || d.tree.selected.as_ref() == Some(name)
                         || d.tree.additional.contains(name)
                     {
-                        egui::Stroke::new(2.5, crate::draw::DRAFT)
+                        egui::Stroke::new(2.5, palette.draft)
                     } else {
-                        egui::Stroke::new(1.5, egui::Color32::from_rgb(65, 110, 190))
+                        egui::Stroke::new(1.5, palette.free)
                     };
                     painter.extend(egui::Shape::dashed_line(&[a, b], stroke, 7.0, 4.0));
                 }
@@ -9982,13 +10109,14 @@ impl Viewer {
                     continue;
                 }
                 if let Some(at) = on_screen(&view_projection, *p - anchor, rect) {
-                    let colour = if sketch { egui::Color32::from_rgb(40, 90, 200) } else { egui::Color32::from_rgb(90, 95, 105) };
+                    let colour = if sketch { palette.free } else { palette.name };
                     painter.circle_filled(at, if sketch { 3.0 } else { 2.5 }, colour);
                 }
             }
         }
         // The edges picked for a flange, and the face under the cursor while one is asked for.
         let tint = |face: mcadr_brep::TopoId, body: usize, alpha: u8| {
+            let selected = palette.selected;
             let mesh = &m.scene.bodies[body];
             let mut tint = egui::Mesh::default();
             for t in mesh.triangles.iter().zip(&mesh.faces).filter(|(_, id)| **id == face).map(|(t, _)| t) {
@@ -9996,7 +10124,7 @@ impl Viewer {
                 if let Some(c) = corners {
                     let base = tint.vertices.len() as u32;
                     for p in c {
-                        tint.colored_vertex(p, egui::Color32::from_rgba_unmultiplied(235, 110, 20, alpha));
+                        tint.colored_vertex(p, egui::Color32::from_rgba_unmultiplied(selected.r(), selected.g(), selected.b(), alpha));
                     }
                     tint.add_triangle(base, base + 1, base + 2);
                 }
@@ -10007,8 +10135,13 @@ impl Viewer {
             // An end's long edges too: it is picked by them.
             for (_, _, [a, b]) in m.ends.iter().filter(|e| e.0 == body && e.1 == face) {
                 if let (Some(a), Some(b)) = (on_screen(&view_projection, *a - anchor, rect), on_screen(&view_projection, *b - anchor, rect)) {
-                    painter
-                        .line_segment([a, b], egui::Stroke::new(3.0, egui::Color32::from_rgba_unmultiplied(235, 110, 20, alpha.saturating_add(80))));
+                    painter.line_segment(
+                        [a, b],
+                        egui::Stroke::new(
+                            3.0,
+                            egui::Color32::from_rgba_unmultiplied(selected.r(), selected.g(), selected.b(), alpha.saturating_add(80)),
+                        ),
+                    );
                 }
             }
         };
@@ -10051,8 +10184,8 @@ impl Viewer {
             && !self.edge_finish_is_picking()
             && let Some(u) = &m.uses
         {
-            let used = egui::Color32::from_rgb(235, 110, 20);
-            let free = egui::Color32::from_rgb(70, 120, 210);
+            let used = palette.selected;
+            let free = palette.free;
             let draw = |l: &[mcadr_math::Vec3; 2], stroke: egui::Stroke| {
                 if let (Some(a), Some(b)) = (on_screen(&view_projection, l[0] - anchor, rect), on_screen(&view_projection, l[1] - anchor, rect)) {
                     painter.line_segment([a, b], stroke);
@@ -10100,7 +10233,7 @@ impl Viewer {
         let d = &self.docs[self.active];
         let draw_bend_line = |[a, b]: [mcadr_math::Vec3; 2]| {
             if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
-                painter.line_segment([a, b], egui::Stroke::new(3.0, egui::Color32::from_rgb(235, 110, 20)));
+                painter.line_segment([a, b], egui::Stroke::new(3.0, palette.selected));
             }
         };
         if let Some(selection) = d.bend.as_ref().and_then(|f| f.selection.as_ref().ok()) {
@@ -10117,7 +10250,7 @@ impl Viewer {
         if let Some(purpose) = hint_purpose {
             // A plane through points (D204): those picked, numbered, and the one under the cursor.
             if matches!(purpose, Purpose::Plane | Purpose::Axis) {
-                let orange = egui::Color32::from_rgb(235, 110, 20);
+                let orange = palette.selected;
                 for (k, (_, p)) in self.docs[self.active].plane_points.iter().enumerate() {
                     if let Some(at) = on_screen(&view_projection, *p - anchor, rect) {
                         painter.circle_filled(at, 5.0, orange);
@@ -10174,7 +10307,7 @@ impl Viewer {
                 egui::Align2::CENTER_BOTTOM,
                 hint,
                 egui::FontId::proportional(13.0),
-                egui::Color32::from_rgb(60, 65, 75),
+                palette.canvas_text,
             );
         }
         // Scale bar in the top-left corner (no background grid).
@@ -10189,7 +10322,7 @@ impl Viewer {
         let bar_y = rect.top() + 20.0;
         let bar_x0 = rect.left() + 12.0;
         let bar_x1 = bar_x0 + bar_px;
-        let bar_color = egui::Color32::from_rgb(90, 96, 108);
+        let bar_color = palette.canvas_text;
         let stroke = egui::Stroke::new(1.5, bar_color);
         let painter = ui.painter();
         painter.line_segment([egui::pos2(bar_x0, bar_y), egui::pos2(bar_x1, bar_y)], stroke);
@@ -10795,6 +10928,9 @@ impl Viewer {
                 (SettingsSection::Interface, 1, 7) => ["12", "13", "14", "15", "16", "18", "20"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 8) => ["0.5", "1", "1.5", "2", "2.5", "3"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 9) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Part, 1, 2) => {
+                    vec![i18n.t("settings-yes", "yes").to_string(), i18n.t("settings-no", "no").to_string()]
+                }
                 _ => Vec::new(),
             }
         };
@@ -10809,6 +10945,7 @@ impl Viewer {
         let default_size = match section {
             SettingsSection::Drawings => egui::vec2(width, 560.0),
             SettingsSection::Interface => egui::vec2(width, 640.0),
+            SettingsSection::Part => egui::vec2(width, 260.0),
             SettingsSection::Keys => egui::vec2(width, 500.0),
         };
         let closed = self.native_windows.show(
@@ -10832,6 +10969,7 @@ impl Viewer {
                     ui.horizontal(|ui| {
                         for (s, label) in [
                             (SettingsSection::Interface, i18n.t("settings-tab-interface", "Interface")),
+                            (SettingsSection::Part, i18n.t("settings-tab-part", "Part")),
                             (SettingsSection::Drawings, i18n.t("settings-tab-drawings", "Drawings")),
                             (SettingsSection::Keys, i18n.t("settings-tab-keys", "Hotkeys")),
                         ] {
@@ -10940,6 +11078,8 @@ impl Viewer {
             ui_font_size: self.ui_font_size,
             icon_scale: self.icon_scale,
             default_view_mm: self.default_view_mm,
+            grid_step_mm: self.grid.step_mm,
+            grid_snap: self.grid.snap,
             fillet_presets: &self.fillet_presets,
             chamfer_presets: &self.chamfer_presets,
             file,
@@ -11056,6 +11196,16 @@ impl Viewer {
                     }
                     touched.insert("ui");
                 }
+                Change::GridStep(step) => {
+                    self.grid.step_mm = step;
+                    self.sync_grid();
+                    touched.insert("part_grid");
+                }
+                Change::GridSnap(snap) => {
+                    self.grid.snap = snap;
+                    self.sync_grid();
+                    touched.insert("part_grid");
+                }
             }
         }
         let sections: Vec<(String, Json)> = touched.into_iter().map(|name| (name.to_string(), self.settings_section(name))).collect();
@@ -11082,7 +11232,9 @@ impl Viewer {
                 "font_size": self.ui_font_size,
                 "icon_scale": self.icon_scale,
                 "default_view_mm": self.default_view_mm,
+                "side_width": self.side_width,
             }),
+            "part_grid" => crate::settings::part_grid_json(&self.grid),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
             _ => unreachable!("a section the window does not write"),
@@ -14564,6 +14716,28 @@ fn mode(m: &mut crate::sketch::Modes, act: Act) -> &mut bool {
     }
 }
 
+/// A small grid of dots, the sketch grid's mode icon.
+fn paint_grid_icon(p: &egui::Painter, c: egui::Pos2, colour: egui::Color32) {
+    let s = crate::icons::scale(p.ctx());
+    for (x, y) in [(-4.0, -4.0), (0.0, -4.0), (4.0, -4.0), (-4.0, 0.0), (0.0, 0.0), (4.0, 0.0), (-4.0, 4.0), (0.0, 4.0), (4.0, 4.0)] {
+        let r = if x == 0.0 && y == 0.0 { 1.4 } else { 0.9 };
+        p.circle_filled(c + egui::vec2(x * s, y * s), r * s, colour);
+    }
+}
+
+/// A sketch mode as an icon tile with its state and hint; clicked, true.
+fn mode_tile(
+    ui: &mut egui::Ui,
+    i18n: &crate::i18n::I18n,
+    keys: &Keys,
+    act: Act,
+    on: bool,
+    paint: impl FnOnce(&egui::Painter, egui::Pos2, egui::Color32),
+) -> bool {
+    let hint = keys.hint(ui.ctx(), i18n, act);
+    crate::icons::tile(ui, i18n.label(act), &hint, on, true, paint).clicked()
+}
+
 /// The sketch tool action `act` takes up.
 fn tool(act: Act) -> Tool {
     match act {
@@ -14757,7 +14931,7 @@ impl Viewer {
                 Act::DrawingSplitAxis => return self.workspace_mode == WorkspaceMode::Split,
                 Act::DrawingForPart => return self.drawing_for_part_available(),
                 Act::DrawingToPart => return self.drawing_to_part_available(),
-                Act::Dimension => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
+                Act::Dimension | Act::Grid => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
                 Act::New
                 | Act::Open
                 | Act::Exit
@@ -14884,6 +15058,7 @@ impl Viewer {
                 let mut m = self.docs[self.active].sketch.as_ref().map_or(self.modes, |sk| sk.modes);
                 *mode(&mut m, act)
             }
+            Act::Grid => self.grid.enabled,
             Act::SideBar => self.side_bar.visible,
             Act::SideBarRight => self.side_bar.right,
             Act::FlatPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Flat),
@@ -15180,6 +15355,11 @@ impl Viewer {
                     *on = !*on;
                 }
             }
+            Act::Grid => {
+                self.grid.enabled = !self.grid.enabled;
+                self.sync_grid();
+                self.persist_section("part_grid");
+            }
             Act::Mirror => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
                     sk.start_mirror();
@@ -15250,6 +15430,9 @@ impl Viewer {
                 self.split_fraction = 0.5;
                 self.split_axis = crate::dock::SplitAxis::Vertical;
                 self.side_bar = crate::sidebar::SideBar::default();
+                self.side_width = crate::settings::DEFAULT_SIDE_WIDTH;
+                self.side_width_dragging = false;
+                self.persist_section("ui");
                 // What egui keeps apart from ours: the side bar's width, floating panes' places.
                 // The window as a first run has it: 1280 × 800 restored, then maximized.
                 ui.ctx().memory_mut(|m| {
@@ -15347,6 +15530,7 @@ impl Viewer {
             self.item(ui, Act::Home, true);
             self.item(ui, Act::LookAt, true);
             self.item(ui, Act::Measure, true);
+            self.item(ui, Act::Grid, true);
             self.item(ui, Act::ParameterTable, true);
             self.item(ui, Act::MaterialTable, true);
             self.item(ui, Act::RuleTable, true);
@@ -15573,8 +15757,8 @@ impl egui_dock::TabViewer for Tabs<'_> {
         use crate::dock::Pane;
         match tab {
             Pane::Model => {
-                let [r, g, b] = BACKGROUND.map(|c| (c * 255.0).round() as u8);
-                ui.painter().rect_filled(ui.max_rect(), 0.0, egui::Color32::from_rgb(r, g, b));
+                let palette = crate::palette::Palette::current(ui.ctx());
+                ui.painter().rect_filled(ui.max_rect(), 0.0, palette.background_color);
                 self.v.viewport(ui, self.rs);
             }
             Pane::Flat => self.v.flat_pane(ui),
@@ -15639,7 +15823,7 @@ impl Viewer {
         match (&blank, &d.sketch) {
             (Some(flat), Some(sk)) => crate::flat::paint_under(&painter, rect, flat, &sk.camera),
             _ => {
-                painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+                painter.rect_filled(rect, 0.0, crate::palette::Palette::current(ui.ctx()).background_color);
             }
         }
         self.sketch_input(ui, rect, &r, offset);
@@ -15807,7 +15991,8 @@ impl Viewer {
             let active = self.active;
             drawing.show(ui, &self.screen_colors, || OpenModels::capture(docs, active));
             if before != drawing.selection() {
-                drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &docs[active]));
+                drawing.isolation =
+                    drawing.target().and_then(|target| Isolation::for_document(target, &docs[active], ui.ctx().theme() == egui::Theme::Dark));
                 self.drawn = None;
                 ui.ctx().request_repaint();
             }
@@ -16073,6 +16258,8 @@ impl Viewer {
             self.maximized = ui.input(|i| i.viewport().maximized.unwrap_or(self.maximized));
         }
         self.receive();
+        self.sync_dark(ui.ctx());
+        self.sync_grid();
         self.spots.clear();
         // eframe delivers Close as a new close request, which must pass once exit is confirmed.
         let ready_to_quit = self.quitting == Some(false)
@@ -16107,7 +16294,25 @@ impl Viewer {
         };
         activity.exact_size((44.0 * self.icon_scale).max(24.0)).resizable(false).show(ui, |ui| self.activity(ui));
         if self.side_bar.visible {
-            side.default_size(360.0).min_size(240.0).show(ui, |ui| self.side(ui));
+            let shown = side
+                .resizable(true)
+                .default_size(self.side_width)
+                .min_size(crate::settings::MIN_SIDE_WIDTH)
+                .max_size(crate::settings::MAX_SIDE_WIDTH)
+                .show(ui, |ui| self.side(ui));
+            let width = shown.response.rect.width();
+            let (down, pointer) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos()));
+            let edge = if self.side_bar.right { shown.response.rect.left() } else { shown.response.rect.right() };
+            // Only the dragged edge changes the kept width: content wider than a narrow panel
+            // must not overwrite what the engineer chose.
+            if down && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0) && (width - self.side_width).abs() > 0.5 {
+                self.side_width = width.clamp(crate::settings::MIN_SIDE_WIDTH, crate::settings::MAX_SIDE_WIDTH);
+                self.side_width_dragging = true;
+            }
+            if self.side_width_dragging && !down {
+                self.side_width_dragging = false;
+                self.persist_section("ui");
+            }
         }
         self.keep(ui.ctx());
         self.plane_window(ui.ctx());
@@ -16402,6 +16607,7 @@ mod tests {
             language_chosen: false,
             theme: egui::ThemePreference::default(),
             theme_chosen: false,
+            scene_dark: Arc::new(AtomicBool::new(false)),
             i18n: crate::i18n::I18n::default(),
             settings: None,
             settings_problems: Vec::new(),
@@ -16416,6 +16622,9 @@ mod tests {
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             icon_scale: 1.0,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
+            grid: crate::settings::PartGrid::default(),
+            side_width: crate::settings::DEFAULT_SIDE_WIDTH,
+            side_width_dragging: false,
             screen_colors: BTreeMap::new(),
             tab_colors: BTreeMap::new(),
             tab_colors_dirty: false,
@@ -17052,7 +17261,7 @@ mod tests {
         let builder = egui_kittest::Harness::builder().with_size([360.0, 420.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| {
-            egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
         });
         h.run();
         for text in ["floor_count", "hole * 2.5", "w / 2"] {
@@ -17072,7 +17281,7 @@ mod tests {
         let (mut v, inbox) = viewer("symmetric_plate.json");
         {
             let mut h = egui_kittest::Harness::builder().with_size([360.0, 600.0]).build_ui(|ui| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             });
             h.run();
             h.get_by_label("Edit the sketch").click();
@@ -17567,7 +17776,7 @@ mod tests {
         let (mut v, _inbox) = viewer("parametric.json");
         v.i18n = crate::i18n::I18n::of("ru");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui(|ui| {
-            egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
         });
         h.run();
         for text in ["ДЕТАЛИ", "ПАРАМЕТРЫ", "ОПЕРАЦИИ", "Добавить", "Записывать действия для агента"]
@@ -17623,6 +17832,11 @@ mod tests {
         h.run();
         assert!(h.state().theme_chosen && h.state().theme == egui::ThemePreference::Dark);
         assert_eq!(h.ctx.options(|o| o.theme_preference), egui::ThemePreference::Dark);
+        assert_eq!(crate::palette::Palette::current(&h.ctx).background, crate::palette::DARK_BACKGROUND);
+        let ctx = h.ctx.clone();
+        h.state_mut().set_theme(&ctx, egui::ThemePreference::Light);
+        h.run();
+        assert_eq!(crate::palette::Palette::current(&h.ctx).background, crate::palette::LIGHT_BACKGROUND);
     }
 
     /// A step typed as 0 on its way to 0.5: no error says so while the field is being typed in; it
@@ -19374,7 +19588,7 @@ mod tests {
             let builder = egui_kittest::Harness::builder().with_size([360.0, 1000.0]);
             let builder = if shot.is_some() { builder.wgpu() } else { builder };
             let mut h = builder.build_ui(|ui| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             });
             h.run();
             if let Some(path) = shot {
@@ -20066,7 +20280,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 700.0]).with_pixels_per_point(1.0).build_ui(|ui| {
             egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
             if v.side_bar.visible {
-                egui::Panel::left("datum_side").exact_size(360.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
             }
         });
         h.run();
@@ -20213,7 +20427,7 @@ mod tests {
         tx.send(Request::Open { path, project: None }).unwrap();
         tx.send(Request::SetParameter("height".into(), json!(19))).unwrap();
         tx.send(Request::DrawingSource(reply.clone())).unwrap();
-        let thread = std::thread::spawn(move || worker(requests, models, egui::Context::default()));
+        let thread = std::thread::spawn(move || worker(requests, models, egui::Context::default(), Arc::new(AtomicBool::new(false))));
         assert_eq!(snapshot.recv().unwrap().root.parameters()["height"], mcadr_math::expr::Num::Value(19.0));
         assert!(rx.recv().unwrap().error.is_none());
         tx.send(Request::DrawingSource(reply)).unwrap();
@@ -20237,7 +20451,7 @@ mod tests {
         let geometry = doc.geometry.clone();
         for (id, height) in [(1, 15.), (2, 30.), (3, 15.), (4, 30.)] {
             let target = &targets[&Instance(id)];
-            let mut isolated = Isolation::for_document(target, doc).unwrap();
+            let mut isolated = Isolation::for_document(target, doc, false).unwrap();
             assert_eq!(isolated.scene.bodies.len(), 1);
             let edges = &preview.pages[1].sources[target.contour.clone()];
             assert!(!edges.is_empty());
@@ -20248,7 +20462,7 @@ mod tests {
             assert_eq!(hi.z - lo.z, height);
             isolated.camera.orbit(15., 20.);
         }
-        assert!(Isolation::for_document(&targets[&Instance(5)], doc).is_none());
+        assert!(Isolation::for_document(&targets[&Instance(5)], doc, false).is_none());
         assert_eq!(doc.camera, camera);
         assert!(Arc::ptr_eq(&geometry, &doc.geometry));
         assert!(inbox.try_iter().next().is_none());
@@ -21558,7 +21772,7 @@ mod tests {
         let (v, _inbox) = viewer("sheet_panel.json");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 600.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -21584,7 +21798,7 @@ mod tests {
     fn a_work_plane_offset_changes_in_its_row() {
         let (mut v, inbox) = viewer("work_planes.json");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 600.0]).build_ui(|ui| {
-            egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
         });
         h.run();
         for row in ["front  ·  XZ +", "back  ·  front +", "on_top  ·  a face of block +"] {
@@ -21616,7 +21830,7 @@ mod tests {
         let h = egui_kittest::Harness::builder().with_size([600.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
                 v.extrusion_form(ui.ctx());
             },
             v,
@@ -22433,7 +22647,7 @@ mod tests {
         let mut session = Session::default();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_mirror_flange_group.json");
         session.execute("open", &json!({"path": path})).unwrap();
-        let pic = picture_at_input(&session, None, None, Some("mirror1"), &mut MeshCache::default());
+        let pic = picture_at_input(&session, None, None, Some("mirror1"), &mut MeshCache::default(), false);
         assert_eq!(pic.bodies, ["pattern1"]);
     }
 
@@ -23032,7 +23246,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size([600.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
                 v.extrusion_form(ui.ctx());
             },
             v,
@@ -24409,6 +24623,13 @@ mod tests {
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Interface);
         assert!(h.query_by_label("Create file").is_some(), "the interface has them");
+        h.get_by_label("Part").click();
+        h.run();
+        assert_eq!(h.state().settings_tab, SettingsSection::Part);
+        assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
+        let table = crate::table::settings(&h.ctx, &h.state().keys, &h.state().settings_state(Some(&path)), SettingsSection::Part, &h.state().i18n);
+        assert_eq!(table.cell(1, 0), "Grid step, mm");
+        assert_eq!(table.cell(2, 0), "Snap to grid");
         h.get_by_label("Hotkeys").click();
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Keys);
@@ -24950,7 +25171,7 @@ mod tests {
         v.drawing_focus = true;
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -25089,7 +25310,7 @@ mod tests {
         inbox.try_iter().for_each(drop);
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 700.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -25125,7 +25346,7 @@ mod tests {
         v.shown_drawing_mut().unwrap().wait_preview();
         let mut side = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(400.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(400.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -25155,7 +25376,7 @@ mod tests {
 
         let mut side = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(400.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(400.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -25257,7 +25478,7 @@ mod tests {
             |ui, v: &mut Viewer| {
                 egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
                 if v.side_bar.visible {
-                    egui::Panel::left("datum_side").exact_size(360.0).show(ui, |ui| v.side(ui));
+                    egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
                 }
             },
             v,
@@ -25415,7 +25636,7 @@ mod tests {
         v.shown_drawing_mut().unwrap().wait_preview();
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").exact_size(360.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -26156,7 +26377,7 @@ mod tests {
         v.side_bar.folded = vec![Section::Parts, Section::Parameters, Section::Features];
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -26205,7 +26426,7 @@ mod tests {
         v.i18n = crate::i18n::I18n::of("ru");
         let mut ru = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -26220,7 +26441,7 @@ mod tests {
         let (v, _inbox) = viewer("symmetric_plate.json");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -26405,7 +26626,7 @@ mod tests {
         v.focus_dock_pane(Pane::Drawing);
         let mut h = egui_kittest::Harness::builder().with_size([1260.0, 1400.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").exact_size(360.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| v.drawing_pane(ui));
             },
             v,
@@ -26511,7 +26732,7 @@ mod tests {
         let v = pane.into_state();
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -26521,7 +26742,7 @@ mod tests {
         v.docs[0].model.as_mut().unwrap().drawing = None;
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -26541,7 +26762,7 @@ mod tests {
         tv.focus_dock_pane(Pane::Drawing);
         let mut table = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             tv,
         );
@@ -27112,7 +27333,7 @@ mod tests {
         let ctx = h.ctx.clone();
         {
             let v = h.state_mut();
-            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, &ctx);
+            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, &ctx, v.scene_dark.clone());
             v.set_path(Some(model.to_path_buf()));
         }
         step_until(&mut h, "model loads", |v| !v.docs[0].busy && v.docs[0].model.is_some());
@@ -27691,5 +27912,243 @@ mod tests {
         assert_eq!(h.state_mut().link_index.find_in_project(Some(&root), &mlink)[0].sheet, "bbbb", "saving the drawing invalidates its cached links");
         drop(h);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// The settings window's Part tab edits the grid's step and snap, writes `part_grid`, keeps
+    /// the open sketch in step, and says what a bad value cannot take.
+    #[test]
+    fn the_settings_part_tab_edits_the_grid_and_writes_part_grid() {
+        use crate::table::SettingsSection;
+        let (mut v, _inbox) = viewer_in_sketch();
+        let dir = std::env::temp_dir().join(format!("datum-settings-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        v.settings = Some(path.clone());
+        v.settings_editor = Some(Default::default());
+        v.settings_tab = SettingsSection::Part;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 600.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        // Row 1, the value: type the step.
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        h.event(egui::Event::Text("0,5".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().grid.step_mm, 0.5);
+        assert_eq!(h.state().docs[0].sketch.as_ref().unwrap().grid.step_mm, 0.5, "the open sketch follows");
+        let read = crate::settings::load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.part_grid, crate::settings::PartGrid { step_mm: 0.5, snap: true, enabled: false });
+        // Row 2, the snap: choose "no" from the offered values.
+        h.event(egui::Event::Text("no".into()));
+        h.run();
+        h.get_by_label("no").click();
+        h.run();
+        assert!(!h.state().grid.snap);
+        assert!(!h.state().docs[0].sketch.as_ref().unwrap().grid.snap);
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.part_grid, crate::settings::PartGrid { step_mm: 0.5, snap: false, enabled: false });
+        // A step the file cannot take changes nothing and is said under the table.
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        h.event(egui::Event::Text("0".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().grid.step_mm, 0.5);
+        let said = h.state().settings_editor.as_ref().unwrap().error.clone().unwrap_or_default();
+        assert!(said.contains("`part_grid`: `step_mm`"), "{said}");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F5 turns the grid mode on and off in the window, the open sketch follows it, the mode is
+    /// written to `settings.json`, and the sketch's dimension hint is in the side bar.
+    #[test]
+    fn f5_toggles_the_grid_mode_and_the_sketch_hint_is_shown() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        v.i18n = crate::i18n::I18n::of("ru");
+        let dir = std::env::temp_dir().join(format!("datum-grid-f5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        v.settings = Some(path.clone());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 900.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert!(h.query_by_label_contains("Размер — D").is_some(), "the dimension hint is in the sketch's side section");
+        assert!(!h.state().grid.enabled);
+        h.key_press(egui::Key::F5);
+        h.run();
+        assert!(h.state().grid.enabled, "F5 turns the grid on");
+        assert!(h.state().docs[0].sketch.as_ref().unwrap().grid.enabled);
+        let read = crate::settings::load(Some(&path));
+        assert!(read.part_grid.enabled, "written for the next run");
+        h.key_press(egui::Key::F5);
+        h.run();
+        assert!(!h.state().grid.enabled, "F5 again turns it off");
+        assert!(!h.state().docs[0].sketch.as_ref().unwrap().grid.enabled);
+        let read = crate::settings::load(Some(&path));
+        assert!(!read.part_grid.enabled);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sketch section stays whole and readable in a narrow side bar: every tool and mode is
+    /// an icon tile inside the panel, and the dimension hint wraps under the heading.
+    #[test]
+    fn the_compact_sketch_section_fits_a_narrow_side_bar() {
+        let (v, _inbox) = viewer_in_sketch();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([200.0, 1400.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        assert!(h.query_by_label_contains("Dimension — D").is_some(), "the hint is shown");
+        for label in
+            ["Grid", "Construction", "Infer constraints", "By presets", "Badges", "Names", "Dimensions", "Line", "Arc", "Circle", "Dimension"]
+        {
+            let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
+            let r = node.rect();
+            assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
+        }
+    }
+
+    /// `ui.side_width` is read at startup, written after a change, and kept when another `ui`
+    /// setting is written.
+    #[test]
+    fn side_width_is_loaded_saved_and_kept_with_ui_settings() {
+        use crate::table::SettingsSection;
+        let dir = std::env::temp_dir().join(format!("datum-side-width-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"ui":{"side_width":420,"font_size":14}}"#).unwrap();
+        let loaded = crate::settings::load(Some(&path));
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let mut v = Viewer::with_settings(None, None, egui::Context::default(), Some(path.clone()), loaded);
+        assert_eq!(v.side_width, 420.0, "read at startup");
+        v.side_width = 300.0;
+        v.persist_section("ui");
+        assert_eq!(crate::settings::load(Some(&path)).side_width, 300.0, "saved");
+        let ctx = egui::Context::default();
+        assert_eq!(v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(7, 1, "16".into())]), None);
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.ui_font_size, 16.0);
+        assert_eq!(read.side_width, 300.0, "kept when another ui setting is written");
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        // The window opens with the saved width and saves a dragged one.
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert_eq!(h.state().side_width, 300.0, "content does not overwrite the kept width");
+        let panel_width =
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side panel was shown").outer_rect.width();
+        let start = egui::pos2(44.0 + panel_width, 300.0);
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(start + egui::vec2(50.0, 0.0));
+        h.run();
+        h.drop_at(start + egui::vec2(50.0, 0.0));
+        h.run();
+        let dragged = h.state().side_width;
+        assert!(dragged > panel_width + 20.0 && dragged < 420.0, "dragged width: {dragged} from {panel_width}");
+        assert!((crate::settings::load(Some(&path)).side_width - dragged).abs() < 0.5, "the dragged width is written");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The settings window's Interface tab chooses the UI font and its size; both apply and are
+    /// written to `ui`.
+    #[test]
+    fn settings_window_switches_ui_font_and_size() {
+        use crate::table::SettingsSection;
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-settings-font-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        v.settings_editor = Some(Default::default());
+        v.settings_tab = SettingsSection::Interface;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        let before_size = h.ctx.style_of(egui::Theme::Dark).text_styles.get(&egui::TextStyle::Body).map_or(0.0, |f| f.size);
+        // Row 6, the font: a double click offers the fonts, click one.
+        let at = settings_cell(&h, &path, SettingsSection::Interface, 6);
+        settings_double_click(&mut h, at);
+        assert!(h.query_by_label("auto").is_some(), "the fonts are offered");
+        let font = "GOST2.304-81TypeB-Bold.ttf";
+        h.get_by_label(font).click();
+        h.run();
+        assert_eq!(h.state().ui_font.as_deref(), Some(font));
+        // Row 7, the size: down to it, Enter offers the sizes, click 16.
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(h.query_by_label("16").is_some(), "the sizes are offered");
+        h.get_by_label("16").click();
+        h.run();
+        assert_eq!(h.state().ui_font_size, 16.0);
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.ui_font.as_deref(), Some(font));
+        assert_eq!(read.ui_font_size, 16.0);
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        let after_size = h.ctx.style_of(egui::Theme::Dark).text_styles.get(&egui::TextStyle::Body).map_or(0.0, |f| f.size);
+        assert!(after_size != before_size, "the interface text size changed: {before_size} -> {after_size}");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A theme switch recolours an open drawing's isolated view too: its geometry follows the
+    /// palette and its background flag follows the theme.
+    #[test]
+    fn switching_theme_recolours_drawing_isolation() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange.drawing.json");
+        let (mut v, _inbox) = viewer("parametric.json");
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::default());
+        let body = mcadr_brep::cuboid(
+            mcadr_brep::TopoId::derive("theme-isolation").finish(),
+            mcadr_math::Vec3::ZERO,
+            mcadr_math::Vec3::new(10.0, 10.0, 10.0),
+        )
+        .unwrap();
+        let value: mcadr_graph::ValueRef = Arc::new(mcadr_graph::Value::Body(body));
+        let isolation = Isolation::from_output(&value, "part", None, Camera::default(), false);
+        let edge = |isolation: &Isolation| {
+            isolation.geometry.lines.vertices.chunks(crate::scene::LINE_VERTEX as usize).next().map(|v| [v[12], v[13], v[14], v[15]])
+        };
+        assert_eq!(edge(&isolation), Some(crate::palette::Palette::light().scene_edge));
+        drawing.isolation = Some(isolation);
+        v.drawings.push(drawing);
+        let light_geometry = v.drawings[0].isolation.as_ref().unwrap().geometry.clone();
+        ctx.set_theme(egui::ThemePreference::Dark);
+        v.sync_dark(&ctx);
+        let isolation = v.drawings[0].isolation.as_ref().unwrap();
+        assert!(isolation.dark);
+        assert!(!Arc::ptr_eq(&light_geometry, &isolation.geometry), "the dark geometry is rebuilt");
+        assert_eq!(edge(isolation), Some(crate::palette::Palette::for_dark(true).scene_edge));
+        ctx.set_theme(egui::ThemePreference::Light);
+        v.sync_dark(&ctx);
+        let isolation = v.drawings[0].isolation.as_ref().unwrap();
+        assert!(!isolation.dark);
+        assert_eq!(edge(isolation), Some(crate::palette::Palette::light().scene_edge));
     }
 }

@@ -133,9 +133,6 @@ fn crossing(p: vec3<f32>, q: vec3<f32>, np: vec3<f32>, nq: vec3<f32>, a: f32, b:
 /// gamma-encoded), so the window and a PNG agree.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// The viewport's background.
-pub const BACKGROUND: [f64; 3] = [0.93, 0.94, 0.96];
-
 /// What one frame draws: the geometry (re-uploaded when it is not the one already loaded, by
 /// identity) and the camera.
 #[derive(Clone)]
@@ -147,6 +144,8 @@ pub struct Frame {
     /// Where the light comes from (see [`crate::camera::Camera::matrices`]): the eye relative to
     /// the anchor (w 1), or the direction toward the viewer (w 0).
     pub eye: [f32; 4],
+    /// The viewport background, from the window theme's palette.
+    pub background: [f64; 3],
 }
 
 /// Samples per pixel of a smooth (multisampled) picture.
@@ -323,7 +322,7 @@ impl Renderer {
             });
         }
         let (view, resolve_target, depth) = if smooth { (&t.multisampled[0], Some(&t.view), &t.multisampled[1]) } else { (&t.view, None, &t.depth) };
-        let [r, g, b] = BACKGROUND;
+        let [r, g, b] = frame.background;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mcadr_view"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
