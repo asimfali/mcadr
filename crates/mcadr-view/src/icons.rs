@@ -91,6 +91,8 @@ pub enum Icon {
     LocateFile,
     /// Two panes side by side, a divider between: the part beside the drawing.
     SplitPane,
+    /// Two panes one above the other, a divider between: the part above the drawing.
+    SplitRows,
 }
 
 /// A square button with `paint` drawing its face in the given colour: `name` for screen
@@ -426,6 +428,10 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
         Icon::SplitPane => {
             painter.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 6.0), at(-7.0, 6.0)], stroke));
             painter.line_segment([at(0.0, -6.0), at(0.0, 6.0)], stroke);
+        }
+        Icon::SplitRows => {
+            painter.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 6.0), at(-7.0, 6.0)], stroke));
+            painter.line_segment([at(-7.0, 0.0), at(7.0, 0.0)], stroke);
         }
     }
 }

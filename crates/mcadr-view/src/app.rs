@@ -116,8 +116,9 @@ const MAXIMIZED: &str = "datum_maximized";
 const LAYOUT: &str = "datum_layout";
 /// Whether the drawing workspace shows one screen or the part beside the drawing.
 const WORKSPACE_MODE: &str = "datum_workspace_mode";
-/// The split's left share (the 3D view beside the drawing), kept across runs.
+/// The split's first share (the 3D view beside or above the drawing), kept across runs.
 const WORKSPACE_SPLIT: &str = "datum_workspace_split";
+const WORKSPACE_SPLIT_AXIS: &str = "datum_workspace_split_axis";
 /// The language the menu chose (D174).
 const LANGUAGE: &str = "datum_language";
 /// The theme the menu chose.
@@ -1880,6 +1881,8 @@ struct Viewer {
     /// The drawing workspace mode: the drawing or the part alone, or both side by side (D161).
     workspace_mode: WorkspaceMode,
     split_fraction: f32,
+    /// How the split places the part and the drawing: left/right or above/below.
+    split_axis: crate::dock::SplitAxis,
     /// Closing the window: once the model is saved (`true`), or at once, its changes dropped.
     quitting: Option<bool>,
     /// The unsaved tabs dialog is showing: the close waited for the engineer's choice.
@@ -3175,6 +3178,7 @@ impl Viewer {
             dock: crate::dock::default_layout(),
             workspace_mode: WorkspaceMode::Single,
             split_fraction: 0.5,
+            split_axis: crate::dock::SplitAxis::Vertical,
             quitting: None,
             quitting_dialog: false,
             worked_in: None,
@@ -3636,7 +3640,7 @@ impl Viewer {
         self.tab_order.push(TabRef::Drawing(index));
         self.active_drawing = index;
         self.drawing_focus = true;
-        crate::dock::open_with_fraction(&mut self.dock, crate::dock::Pane::Drawing, self.split_fraction);
+        crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
         self.focus_dock_pane(crate::dock::Pane::Drawing);
         index
     }
@@ -3661,7 +3665,7 @@ impl Viewer {
         self.cancel_stamp_placement();
         self.active_drawing = index;
         self.drawing_focus = true;
-        crate::dock::open_with_fraction(&mut self.dock, crate::dock::Pane::Drawing, self.split_fraction);
+        crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
         self.focus_dock_pane(crate::dock::Pane::Drawing);
         self.drawn = None;
     }
@@ -3732,7 +3736,22 @@ impl Viewer {
         };
         if self.workspace_mode == WorkspaceMode::Split {
             self.restore_drawing_dock();
-            crate::dock::set_split_fraction(&mut self.dock, self.split_fraction);
+        }
+    }
+
+    /// Switches the split between the part beside and above the drawing, when the layout allows;
+    /// a layout the engineer rearranged keeps its axis.
+    fn toggle_drawing_split_axis(&mut self) {
+        if self.workspace_mode != WorkspaceMode::Split || !self.drawing_present() {
+            return;
+        }
+        self.restore_drawing_dock();
+        let next = self.split_axis.toggled();
+        if crate::dock::set_split_axis(&mut self.dock, next) {
+            self.split_axis = next;
+            if let Some(fraction) = crate::dock::split_fraction(&self.dock) {
+                self.split_fraction = fraction;
+            }
         }
     }
 
@@ -3868,7 +3887,7 @@ impl Viewer {
                 Some(TabRef::Drawing(j)) if j < self.drawings.len() => {
                     self.active_drawing = j;
                     self.drawing_focus = true;
-                    crate::dock::open_with_fraction(&mut self.dock, crate::dock::Pane::Drawing, self.split_fraction);
+                    crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
                     self.focus_dock_pane(crate::dock::Pane::Drawing);
                 }
                 Some(TabRef::Model(m)) => {
@@ -3940,7 +3959,7 @@ impl Viewer {
             self.drawings[index] = drawing;
             self.active_drawing = index;
             self.drawing_focus = true;
-            crate::dock::open_with_fraction(&mut self.dock, crate::dock::Pane::Drawing, self.split_fraction);
+            crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
             self.focus_dock_pane(crate::dock::Pane::Drawing);
             Ok(index)
         } else {
@@ -6372,6 +6391,9 @@ impl Viewer {
             if self.available(Act::DrawingSplit.action()) {
                 self.drawing_split_button(ui);
             }
+            if self.available(Act::DrawingSplitAxis.action()) {
+                self.drawing_split_axis_button(ui);
+            }
             ui.separator();
             if self.drawing_environment_active() {
                 self.drawing_sheet_fields(ui);
@@ -6403,6 +6425,39 @@ impl Viewer {
         };
         let on = self.checked(act);
         let r = crate::icons::tile(ui, label, &hint, on, true, |p, c, colour| crate::icons::paint(p, c, Icon::SplitPane, colour));
+        self.spots.insert(act.action().name, r.rect);
+        if r.clicked() {
+            self.run(ui, act);
+        }
+    }
+
+    /// The split axis the switch takes the workspace to next.
+    fn next_split_axis(&self) -> crate::dock::SplitAxis {
+        self.split_axis.toggled()
+    }
+
+    /// The drawing workspace's axis switch label: the layout the button gives from the current.
+    fn drawing_split_axis_label(&self) -> &str {
+        match self.next_split_axis() {
+            crate::dock::SplitAxis::Vertical => self.i18n.t("drawing-split-vertical", "Split left/right"),
+            crate::dock::SplitAxis::Horizontal => self.i18n.t("drawing-split-horizontal", "Split top/bottom"),
+        }
+    }
+
+    /// The top bar's split axis switch, its icon and name following the axis it turns to.
+    fn drawing_split_axis_button(&mut self, ui: &mut egui::Ui) {
+        let act = Act::DrawingSplitAxis;
+        let label = self.drawing_split_axis_label();
+        let icon = match self.next_split_axis() {
+            crate::dock::SplitAxis::Vertical => Icon::SplitPane,
+            crate::dock::SplitAxis::Horizontal => Icon::SplitRows,
+        };
+        let about = self.i18n.about(act);
+        let hint = match self.keys.get(act) {
+            Some(k) => format!("{label}\n{about} ({})\n{}", ui.ctx().format_shortcut(k), act.action().name),
+            None => format!("{label}\n{about}\n{}", act.action().name),
+        };
+        let r = crate::icons::tile(ui, label, &hint, false, true, |p, c, colour| crate::icons::paint(p, c, icon, colour));
         self.spots.insert(act.action().name, r.rect);
         if r.clicked() {
             self.run(ui, act);
@@ -7510,7 +7565,7 @@ impl Viewer {
                                 .is_some_and(|doc| doc.drawing_open || doc.model.as_ref().is_some_and(|model| model.drawing.is_some()))
                                 || crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing)
                             {
-                                crate::dock::open_with_fraction(&mut self.dock, crate::dock::Pane::Drawing, self.split_fraction);
+                                crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
                                 self.focus_dock_pane(crate::dock::Pane::Drawing);
                                 self.side_bar.container = c;
                                 self.side_bar.visible = true;
@@ -13952,6 +14007,7 @@ impl Viewer {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::dimension_ready);
                 }
                 Act::DrawingSplit => return true,
+                Act::DrawingSplitAxis => return self.workspace_mode == WorkspaceMode::Split,
                 Act::Dimension => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
                 Act::New
                 | Act::Open
@@ -13997,6 +14053,7 @@ impl Viewer {
             Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload => false,
             Act::DrawingDimension => self.embedded_dimension_ready(),
             Act::DrawingSplit => self.drawing_present(),
+            Act::DrawingSplitAxis => self.workspace_mode == WorkspaceMode::Split && self.drawing_present(),
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -14165,6 +14222,7 @@ impl Viewer {
             Act::PreviousTab => self.cycle_tab(-1),
             Act::Drawing => self.toggle_drawing(),
             Act::DrawingSplit => self.toggle_drawing_split(),
+            Act::DrawingSplitAxis => self.toggle_drawing_split_axis(),
             Act::ExportPdf => {
                 let target = if self.drawing_active() {
                     self.active_drawing().map(|drawing| PdfExportTarget::Drawing(Self::drawing_document_key(drawing.path())))
@@ -14429,6 +14487,7 @@ impl Viewer {
                 self.dock = crate::dock::default_layout();
                 self.workspace_mode = WorkspaceMode::Single;
                 self.split_fraction = 0.5;
+                self.split_axis = crate::dock::SplitAxis::Vertical;
                 self.side_bar = crate::sidebar::SideBar::default();
                 // What egui keeps apart from ours: the side bar's width, floating panes' places.
                 // The window as a first run has it: 1280 × 800 restored, then maximized.
@@ -14448,6 +14507,7 @@ impl Viewer {
         let a = act.action();
         let label = match act {
             Act::DrawingSplit => self.drawing_split_label(),
+            Act::DrawingSplitAxis => self.drawing_split_axis_label(),
             _ => self.i18n.label(act),
         };
         let mut button = egui::Button::new(label).selected(self.checked(act));
@@ -14536,7 +14596,7 @@ impl Viewer {
             self.item(ui, Act::Touchpad, true);
             self.item(ui, Act::Perspective, true);
             ui.separator();
-            for act in [Act::SideBar, Act::SideBarRight, Act::FlatPane, Act::Drawing, Act::DrawingSplit, Act::LibraryPane] {
+            for act in [Act::SideBar, Act::SideBarRight, Act::FlatPane, Act::Drawing, Act::DrawingSplit, Act::DrawingSplitAxis, Act::LibraryPane] {
                 self.item(ui, act, true);
             }
             self.item(ui, Act::ResetLayout, true);
@@ -14853,8 +14913,8 @@ impl Viewer {
     fn restore_drawing_dock(&mut self) {
         use crate::dock::{Pane, close, is_open};
         if !self.drawings.is_empty() || self.docs[self.active].drawing_open {
-            if !is_open(&self.dock, Pane::Drawing) {
-                crate::dock::open_with_fraction(&mut self.dock, Pane::Drawing, self.split_fraction);
+            if !is_open(&self.dock, Pane::Drawing) || self.workspace_mode == WorkspaceMode::Split {
+                crate::dock::open_with_split(&mut self.dock, Pane::Drawing, self.split_axis, self.split_fraction);
             }
         } else {
             close(&mut self.dock, Pane::Drawing);
@@ -15184,6 +15244,7 @@ impl eframe::App for Viewer {
         storage.set_string(LAYOUT, crate::dock::to_text(&self.dock));
         storage.set_string(WORKSPACE_MODE, self.workspace_mode.word().to_string());
         storage.set_string(WORKSPACE_SPLIT, self.split_fraction.to_string());
+        storage.set_string(WORKSPACE_SPLIT_AXIS, self.split_axis.word().to_string());
         storage.set_string(SIDE_BAR, self.side_bar.to_text());
         storage.set_string(TOUCHPAD, self.touchpad.to_string());
         storage.set_string(PERSPECTIVE, self.docs[self.active].camera.perspective.to_string());
@@ -15215,6 +15276,9 @@ impl Viewer {
         }
         if let Some(fraction) = storage.and_then(|s| s.get_string(WORKSPACE_SPLIT)).and_then(|f| f.parse::<f32>().ok()) {
             self.split_fraction = if fraction.is_finite() { fraction.clamp(0.05, 0.95) } else { 0.5 };
+        }
+        if let Some(axis) = storage.and_then(|s| s.get_string(WORKSPACE_SPLIT_AXIS)) {
+            self.split_axis = crate::dock::SplitAxis::from_word(&axis);
         }
     }
 
@@ -15330,7 +15394,7 @@ impl Viewer {
             self.stamp_after_dock(ui);
             self.dock = dock;
             if hide_drawing {
-                crate::dock::open_with_fraction(&mut self.dock, crate::dock::Pane::Drawing, fraction.unwrap_or(self.split_fraction));
+                crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, fraction.unwrap_or(self.split_fraction));
                 let restore = focused
                     .filter(|pane| *pane != crate::dock::Pane::Drawing && crate::dock::is_open(&self.dock, *pane))
                     .unwrap_or(crate::dock::Pane::Model);
@@ -15543,6 +15607,7 @@ mod tests {
             dock: crate::dock::default_layout(),
             workspace_mode: WorkspaceMode::Single,
             split_fraction: 0.5,
+            split_axis: crate::dock::SplitAxis::Vertical,
             quitting: None,
             quitting_dialog: false,
             worked_in: None,
@@ -26012,5 +26077,190 @@ mod tests {
         assert!(!top.state().checked(Act::DrawingSplit));
         assert_eq!(top.state().drawings.len(), 1);
         assert_eq!(top.state().tab_order, tab_order, "no tabs were created or closed");
+    }
+
+    /// The split axis turns the panes from side by side to one above the other and back,
+    /// keeping focus, side bar, camera and the share; the axis is saved and restored.
+    #[test]
+    fn drawing_split_axis_switches_layout_and_keeps_state() {
+        use crate::dock::{Pane, SplitAxis, is_open, split_axis, split_fraction};
+        use crate::sidebar::Container;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(reference_model("symmetric_plate.json"));
+        let mut camera = v.docs[0].camera;
+        camera.orbit(0.2, 0.1);
+        v.docs[0].camera = camera;
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        v.shown_drawing_mut().unwrap().wait_preview();
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert_eq!(h.state().split_axis, SplitAxis::Vertical);
+        assert!(!h.state().available(Act::DrawingSplitAxis.action()), "the axis switch belongs to split");
+        assert!(h.query_by_label("Split top/bottom").is_none() && h.query_by_label("Split left/right").is_none());
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F11);
+        h.run();
+        assert_eq!(h.state().workspace_mode, WorkspaceMode::Single, "Shift+F11 leaves one screen alone");
+        assert_eq!(h.state().split_axis, SplitAxis::Vertical);
+
+        h.key_press(egui::Key::F11);
+        h.run();
+        assert_eq!(h.state().workspace_mode, WorkspaceMode::Split);
+        assert!(h.state().available(Act::DrawingSplitAxis.action()));
+        assert!(!h.state().checked(Act::DrawingSplitAxis));
+        assert!(h.query_by_label("Split top/bottom").is_some(), "the switch says where it takes the split");
+        assert!(h.query_by_label("Split left/right").is_none());
+        crate::dock::set_split_fraction(&mut h.state_mut().dock, 0.37);
+        h.run();
+        h.state_mut().focus_dock_pane(Pane::Drawing);
+        h.run();
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
+        assert!(h.state().drawing_environment_active());
+        assert_eq!(h.state().side_bar.container, Container::Drawing);
+        let folded = h.state().side_bar.folded.clone();
+        let tab_order = h.state().tab_order.clone();
+        let features = h.state().docs[0].model.as_ref().unwrap().inspect["features"].clone();
+        let pane_rect = |state: &Viewer, pane: Pane| {
+            let path = state.dock.find_tab(&pane).unwrap();
+            state.dock[path.surface][path.node].rect().expect("laid out")
+        };
+        let (model_before, drawing_before) = (pane_rect(h.state(), Pane::Model), pane_rect(h.state(), Pane::Drawing));
+        assert!(model_before.right() <= drawing_before.left() + 1.0, "the 3D view is left of the drawing: {model_before:?} {drawing_before:?}");
+        assert!(model_before.width() < model_before.height());
+        assert!((split_fraction(&h.state().dock).unwrap() - 0.37).abs() < 1e-3);
+
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F11);
+        h.run();
+        assert_eq!(h.state().split_axis, SplitAxis::Horizontal);
+        assert_eq!(split_axis(&h.state().dock), Some(SplitAxis::Horizontal));
+        assert!((split_fraction(&h.state().dock).unwrap() - 0.37).abs() < 1e-3, "the share is kept across the turn");
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing), "the drawing keeps the focus");
+        assert!(h.state().drawing_environment_active());
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().side_bar.container, Container::Drawing);
+        assert_eq!(h.state().side_bar.folded, folded);
+        assert_eq!(h.state().tab_order, tab_order);
+        assert_eq!(h.state().drawings.len(), 1);
+        assert!(is_open(&h.state().dock, Pane::Drawing));
+        assert_eq!(h.state().docs[0].camera, camera);
+        assert_eq!(h.state().docs[0].model.as_ref().unwrap().inspect["features"], features);
+        assert!(h.query_by_label("SHEET").is_some() && h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("Split left/right").is_some(), "now the switch offers left and right");
+        assert!(h.query_by_label("Split top/bottom").is_none());
+        let (model_after, drawing_after) = (pane_rect(h.state(), Pane::Model), pane_rect(h.state(), Pane::Drawing));
+        assert!(model_after.bottom() <= drawing_after.top() + 1.0, "the 3D view is above the drawing: {model_after:?} {drawing_after:?}");
+        assert!(model_after.width() > model_after.height());
+        assert!(model_after.width() > model_before.width() * 1.5);
+        assert!(model_after.height() < model_before.height() * 0.75);
+
+        let mut storage = TestStorage::default();
+        eframe::App::save(h.state_mut(), &mut storage);
+        assert_eq!(storage.0.get(WORKSPACE_SPLIT_AXIS).map(String::as_str), Some("horizontal"));
+        let (mut restored, _inbox) = viewer("symmetric_plate.json");
+        restored.restore_layout(Some(&storage));
+        assert_eq!(restored.workspace_mode, WorkspaceMode::Split);
+        assert_eq!(restored.split_axis, SplitAxis::Horizontal);
+        assert!((restored.split_fraction - 0.37).abs() < 1e-3);
+        let ctx = egui::Context::default();
+        restored.open_path(&ctx, path.clone());
+        assert_eq!(split_axis(&restored.dock), Some(SplitAxis::Horizontal));
+        assert!((split_fraction(&restored.dock).unwrap() - 0.37).abs() < 1e-3);
+
+        h.get_by_label("Split left/right").click();
+        h.run();
+        assert_eq!(h.state().split_axis, SplitAxis::Vertical);
+        assert_eq!(split_axis(&h.state().dock), Some(SplitAxis::Vertical));
+        assert!((split_fraction(&h.state().dock).unwrap() - 0.37).abs() < 1e-3);
+        let (model_back, drawing_back) = (pane_rect(h.state(), Pane::Model), pane_rect(h.state(), Pane::Drawing));
+        assert!(model_back.right() <= drawing_back.left() + 1.0);
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
+        assert_eq!(h.state().side_bar.folded, folded);
+        assert_eq!(h.state().docs[0].camera, camera);
+
+        h.state_mut().focus_dock_pane(Pane::Model);
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F11);
+        h.run();
+        assert_eq!(h.state().split_axis, SplitAxis::Horizontal);
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Model), "the part keeps the focus");
+        assert!(!h.state().drawing_environment_active());
+        assert_eq!(h.state().drawings.len(), 1);
+        assert_eq!(h.state().docs[0].camera, camera);
+    }
+
+    /// The embedded drawing's split turns between left/right and top/bottom keeping its state.
+    #[test]
+    fn embedded_drawing_split_axis_turns_and_keeps_drawing_state() {
+        use crate::dock::{Pane, SplitAxis, is_open, split_axis, split_fraction};
+        use crate::sidebar::{Container, Section};
+        let model_path = reference_model("drawing-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": model_path.display().to_string()})).unwrap();
+        let preview = Arc::new(crate::drawing::Preview::new(&session));
+        let (mut v, _inbox) = viewer("drawing-flange.json");
+        v.docs[0].path = Some(model_path);
+        v.docs[0].model.as_mut().unwrap().drawing = Some(preview);
+        v.docs[0].drawing_open = true;
+        crate::dock::open_with_split(&mut v.dock, Pane::Drawing, SplitAxis::Vertical, 0.4);
+        v.focus_dock_pane(Pane::Drawing);
+        v.workspace_mode = WorkspaceMode::Split;
+        v.side_bar.toggle(Section::DrawingDecoration);
+        let folded = v.side_bar.folded.clone();
+        let features = v.docs[0].model.as_ref().unwrap().inspect["features"].clone();
+        let selection = v.docs[0].model_selection.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert_eq!(split_axis(&h.state().dock), Some(SplitAxis::Vertical));
+        assert!((split_fraction(&h.state().dock).unwrap() - 0.4).abs() < 1e-3);
+        let pane_rect = |state: &Viewer, pane: Pane| {
+            let path = state.dock.find_tab(&pane).unwrap();
+            state.dock[path.surface][path.node].rect().expect("laid out")
+        };
+        let model_before = pane_rect(h.state(), Pane::Model);
+        let drawing_before = pane_rect(h.state(), Pane::Drawing);
+        assert!(model_before.right() <= drawing_before.left() + 1.0);
+
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F11);
+        h.run();
+        assert_eq!(h.state().split_axis, SplitAxis::Horizontal);
+        assert_eq!(split_axis(&h.state().dock), Some(SplitAxis::Horizontal));
+        assert!((split_fraction(&h.state().dock).unwrap() - 0.4).abs() < 1e-3);
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
+        assert!(h.state().embedded_drawing_focused());
+        assert!(h.state().drawing_environment_active());
+        assert!(h.state().docs[0].drawing_open);
+        assert_eq!(h.state().side_bar.container, Container::Drawing);
+        assert_eq!(h.state().side_bar.folded, folded);
+        assert_eq!(h.state().docs[0].model.as_ref().unwrap().inspect["features"], features);
+        assert!(h.state().docs[0].model_selection == selection);
+        assert!(is_open(&h.state().dock, Pane::Drawing));
+        assert!(h.query_by_label("SHEET").is_some() && h.query_by_label("Scale").is_some());
+        let model_after = pane_rect(h.state(), Pane::Model);
+        let drawing_after = pane_rect(h.state(), Pane::Drawing);
+        assert!(model_after.bottom() <= drawing_after.top() + 1.0, "the part is above the drawing: {model_after:?} {drawing_after:?}");
+        assert!(model_after.width() > model_after.height());
+        assert!(h.query_by_label("Split left/right").is_some());
+        h.get_by_label("Split left/right").click();
+        h.run();
+        assert_eq!(h.state().split_axis, SplitAxis::Vertical);
+        assert_eq!(split_axis(&h.state().dock), Some(SplitAxis::Vertical));
+        assert!(h.state().embedded_drawing_focused());
+        assert_eq!(h.state().side_bar.folded, folded);
+    }
+
+    /// Reset layout puts the split axis back to side by side with its default mode and share.
+    #[test]
+    fn reset_layout_resets_the_split_axis() {
+        use crate::dock::SplitAxis;
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.workspace_mode = WorkspaceMode::Split;
+        v.split_axis = SplitAxis::Horizontal;
+        v.split_fraction = 0.31;
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 400.0]).build_ui_state(|ui, v: &mut Viewer| v.run(ui, Act::ResetLayout), v);
+        h.step();
+        assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
+        assert_eq!(h.state().split_axis, SplitAxis::Vertical);
+        assert!((h.state().split_fraction - 0.5).abs() < 1e-6);
     }
 }
