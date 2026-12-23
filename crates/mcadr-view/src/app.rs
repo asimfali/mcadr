@@ -27,6 +27,7 @@ use crate::camera::Camera;
 use crate::dims::{Axis, Entry, Field, Pick2, value_of};
 use crate::draw::Tool;
 use crate::icons::Icon;
+use crate::link::{self, DrawingLink, LinkError, ModelLink};
 use crate::render::{BACKGROUND, Frame, Renderer};
 use crate::scene::{BodyMesh, Geometry, MeshCache, Scene};
 use crate::sketch::{Context, SketchEdit};
@@ -1676,7 +1677,7 @@ impl TreeRows {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SelectionMode {
     Elements,
     #[default]
@@ -1685,7 +1686,7 @@ enum SelectionMode {
     Auxiliary,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ModelSelection {
     Element(String),
     Body(String),
@@ -1715,6 +1716,34 @@ fn local_sketch_feature(id: &str, sketch: &mcadr_sketch::Sketch) -> Json {
 
 fn local_sketch_context(id: &str) -> Context {
     Context { id: mcadr_brep::TopoId::derive("drawing.local_sketch").tag(id).finish(), inputs: Vec::new(), sources: Vec::new() }
+}
+
+/// A model target waiting for the model to load or its execution to be switched to.
+struct PendingPart {
+    target: link::PartTarget,
+    activate_sent: bool,
+    awaiting_model: bool,
+}
+
+/// What the modal for the part/drawing link asks.
+enum LinkPrompt {
+    /// Several bodies match: choose the one whose drawing opens.
+    Bodies { bodies: Vec<String> },
+    /// Several drawings match the body: choose one.
+    Drawings { model: ModelLink, links: Vec<DrawingLink> },
+    /// No drawing matches the body: offer to create one.
+    NoDrawing { model: ModelLink },
+    /// The source of the drawing view is unavailable: show its path and offer to locate it.
+    Locate { document: PathBuf, old: Option<PathBuf>, message: String },
+    /// A short notice, dismissed by OK or Esc.
+    Notice(String),
+}
+
+/// What the drawing's Part button resolves to now.
+enum PartFromDrawing {
+    Ready(link::PartTarget),
+    Unavailable { document: PathBuf, old: Option<PathBuf>, message: String },
+    Disabled(String),
 }
 
 /// One open model: its session's channels, its picture, and everything the engineer does
@@ -1820,6 +1849,8 @@ struct Document {
     /// part has no rule, with the part it was chosen for. Window state, not saved.
     next_rule: Option<String>,
     material: Option<(Option<String>, String)>,
+    /// Opened or created in this document and waiting for its model/execution for the part link.
+    pending_part: Option<PendingPart>,
     /// The viewport's rectangle at the last frame: where the sketch's pixels are.
     viewport: egui::Rect,
     /// The rectangle of the pane showing the sketch edited (the 3D view's, or the flat pattern's
@@ -1967,6 +1998,14 @@ struct Viewer {
     lesson_pick_place: bool,
     /// Active single-step test run from the lesson editor.
     lesson_test: Option<StepTest>,
+    /// The drawings a body's last search found, for its menu without scanning every frame.
+    link_candidates: BTreeMap<ModelLink, Vec<DrawingLink>>,
+    /// The last drawing chosen for a model output.
+    preferred_links: BTreeMap<ModelLink, DrawingLink>,
+    /// Cached links of the project's drawing folder.
+    link_index: link::LinkIndex,
+    /// The open body/drawing/lost-source modal.
+    link_prompt: Option<LinkPrompt>,
     /// The materials and the rules of the project itself, not of the program beside it.
     own_records: (Vec<Json>, Vec<Json>),
     /// This frame's places a lesson can point at, by action or place name.
@@ -2966,6 +3005,7 @@ impl Document {
             part: None,
             next_rule: None,
             material: None,
+            pending_part: None,
             viewport: egui::Rect::ZERO,
             sketch_rect: egui::Rect::ZERO,
             blank_fitted: false,
@@ -3226,6 +3266,10 @@ impl Viewer {
             lesson_record: None,
             lesson_pick_place: false,
             lesson_test: None,
+            link_candidates: BTreeMap::new(),
+            preferred_links: BTreeMap::new(),
+            link_index: link::LinkIndex::default(),
+            link_prompt: None,
             own_records: Default::default(),
             spots: BTreeMap::new(),
         };
@@ -3244,6 +3288,8 @@ impl Viewer {
     fn open(&mut self, path: PathBuf) {
         self.focus_model();
         self.leave();
+        self.docs[self.active].pending_part = None;
+        self.link_prompt = None;
         self.set_path(Some(path.clone()));
         self.docs[self.active].file_state = None;
         self.send(Request::Open { path, project: self.project.clone() });
@@ -3632,6 +3678,7 @@ impl Viewer {
     /// Opens `drawing` as a new tab at the end of the strip and focuses it.
     fn add_drawing_tab(&mut self, drawing: crate::drawing::Standalone) -> usize {
         self.finish_local_sketch_before_switch();
+        self.link_prompt = None;
         self.clear_drawing_selection();
         self.cancel_stamp_placement();
         self.drawn = None;
@@ -3650,6 +3697,7 @@ impl Viewer {
         if index >= self.drawings.len() {
             return;
         }
+        self.link_prompt = None;
         if self.drawing_active() && self.active_drawing == index {
             self.focus_dock_pane(crate::dock::Pane::Drawing);
             return;
@@ -3827,6 +3875,7 @@ impl Viewer {
         if index >= self.drawings.len() {
             return true;
         }
+        let drawing_path = self.drawings[index].path().to_path_buf();
         let was_active = self.drawing_active() && self.active_drawing == index;
         if self.commit_or_discard_local_draft(index, choice).is_err() {
             self.restore_drawing_dock();
@@ -3845,6 +3894,8 @@ impl Viewer {
             }
             DrawingClose::Discard => {}
         }
+        self.invalidate_link_for(&drawing_path);
+        self.link_prompt = None;
         let pos = self.tab_order.iter().position(|tab| *tab == TabRef::Drawing(index));
         self.drawings.remove(index);
         self.tab_order.retain(|tab| *tab != TabRef::Drawing(index));
@@ -3946,6 +3997,7 @@ impl Viewer {
             None => mcadr_model::drawing::DrawingSession::new_empty(&path)?,
         };
         session.save()?;
+        self.invalidate_link_for(&path);
         let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
@@ -3969,6 +4021,10 @@ impl Viewer {
 
     /// The model's file, and with it the project whose library elements are listed.
     fn set_path(&mut self, path: Option<PathBuf>) {
+        if self.docs[self.active].path != path {
+            self.docs[self.active].pending_part = None;
+            self.link_prompt = None;
+        }
         self.clear_drawing_selection();
         if let Some(p) = &path {
             remember(&mut self.recent, std::path::absolute(p).unwrap_or_else(|_| p.clone()));
@@ -4008,6 +4064,614 @@ impl Viewer {
     /// rules), else, for a model without a file, the project open.
     fn current_project(&self) -> Option<PathBuf> {
         mcadr_model::workspace::project_of(self.docs[self.active].path.as_deref(), self.project.as_deref())
+    }
+
+    /// Drops cached project links of `path` and the remembered candidate lists.
+    fn invalidate_link_for(&mut self, path: &Path) {
+        self.link_index.invalidate(Some(path));
+        self.link_candidates.clear();
+    }
+
+    /// The output bodies the part drawing would be searched for: the selected bodies first, then
+    /// the active part's body, then the only body or all bodies.
+    fn part_bodies(&self, doc: &Document) -> Vec<String> {
+        let Some(model) = doc.model.as_ref() else { return Vec::new() };
+        let mut out: Vec<String> = Vec::new();
+        for selection in &doc.model_selection {
+            let name = match selection {
+                ModelSelection::Body(name) | ModelSelection::Element(name) => name,
+                ModelSelection::Edge(body, _) | ModelSelection::CylinderFace(body, _) => body,
+                ModelSelection::Origin(_) | ModelSelection::Plane(_) | ModelSelection::Axis(_) => continue,
+            };
+            if model.bodies.iter().any(|body| body == name) && !out.iter().any(|body| body == name) {
+                out.push(name.clone());
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        if let Some(part) = self.active_part()
+            && let Some(index) = model.begun.iter().position(|begun| begun == &part)
+            && let Some(body) = model.bodies.get(index)
+        {
+            out.push(body.clone());
+            return out;
+        }
+        if model.bodies.len() == 1 {
+            out.push(model.bodies[0].clone());
+        } else {
+            out.extend(model.bodies.iter().cloned());
+        }
+        out
+    }
+
+    /// Whether a part drawing can be searched for now, with the reason when not.
+    fn drawing_for_part_state(&self) -> Result<Vec<String>, String> {
+        let doc = self.docs.get(self.active).ok_or_else(|| self.i18n.t("link-no-model", "No model open").to_string())?;
+        let model = doc.model.as_ref().ok_or_else(|| self.i18n.t("link-no-model", "No model open").to_string())?;
+        if model.bodies.is_empty() {
+            return Err(self.i18n.t("link-no-bodies", "The model has no bodies").to_string());
+        }
+        if doc.path.as_deref().is_none_or(|path| path.as_os_str().is_empty()) {
+            return Err(self.i18n.t("link-model-needs-file", "Save the model to a file first").to_string());
+        }
+        Ok(self.part_bodies(doc))
+    }
+
+    fn drawing_for_part_available(&self) -> bool {
+        !self.drawing_environment_active() && self.drawing_for_part_state().is_ok()
+    }
+
+    fn drawing_to_part_available(&self) -> bool {
+        self.drawing_environment_active() && !matches!(self.part_from_drawing_state(), PartFromDrawing::Disabled(_))
+    }
+
+    /// The model link of output `body` in the active model, at its active execution.
+    fn model_link_for_body(&self, body: &str) -> Result<ModelLink, String> {
+        let doc = self.docs.get(self.active).ok_or_else(|| self.i18n.t("link-no-model", "No model open").to_string())?;
+        let model = doc.model.as_ref().ok_or_else(|| self.i18n.t("link-no-model", "No model open").to_string())?;
+        if !model.bodies.iter().any(|name| name == body) {
+            return Err(self.i18n.f("link-body-missing", "Body «{ $body }» is not in the model", &[("body", body)]));
+        }
+        let path = doc
+            .path
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| self.i18n.t("link-model-needs-file", "Save the model to a file first").to_string())?;
+        let document = link::normalize_path(path)
+            .map_err(|error| self.i18n.f("link-drawing-error", "Cannot resolve the drawing source: { $error }", &[("error", &error)]))?;
+        Ok(ModelLink { document, level: model.inspect["level"].as_str().map(str::to_owned), body: body.to_owned() })
+    }
+
+    /// Finds drawings linking `model`, in open drawing tabs first and then in the project folder.
+    fn search_drawing_links(&mut self, model: &ModelLink) -> Vec<DrawingLink> {
+        let mut open = Vec::new();
+        let mut visited = BTreeSet::new();
+        let order: Vec<usize> = self
+            .tab_order
+            .iter()
+            .filter_map(|tab| match tab {
+                TabRef::Drawing(index) => Some(*index),
+                TabRef::Model(_) => None,
+            })
+            .chain(0..self.drawings.len())
+            .filter(|&index| self.drawings.get(index).is_some() && visited.insert(index))
+            .collect();
+        for index in order {
+            let Some(drawing) = self.drawings.get(index) else { continue };
+            let Some(doc) = drawing.doc() else { continue };
+            if let Ok(links) = link::drawing_links_in_document(doc, drawing.path(), model) {
+                open.extend(links);
+            }
+        }
+        let project = self.current_project();
+        let indexed = self.link_index.find_in_project(project.as_deref(), model);
+        let links = link::merge_links(&open, &indexed);
+        if links.is_empty() {
+            self.link_candidates.remove(model);
+        } else {
+            self.link_candidates.insert(model.clone(), links.clone());
+        }
+        links
+    }
+
+    fn drawing_link_label(&self, link: &DrawingLink) -> String {
+        format!("{} · {} · {}", link.drawing.display(), link.sheet, crate::drawing::view_label(&self.i18n, link.view))
+    }
+
+    /// The link of the standalone drawing now shown: its path, sheet and the root view of the
+    /// selected view (or the sheet's first root).
+    fn current_drawing_link(&self) -> Option<DrawingLink> {
+        let drawing = self.drawings.get(self.active_drawing)?;
+        let doc = drawing.doc()?;
+        let pages = drawing.pages();
+        let selection = drawing.selection();
+        let sheet_name = selection.and_then(|(page, _)| pages.get(page)).map(|page| page.name.clone()).or_else(|| {
+            let sheet = doc.sheets().get(drawing.selected_sheet())?;
+            Some(sheet.get("name")?.as_str()?.to_owned())
+        })?;
+        let sheet_index = doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Json::as_str) == Some(sheet_name.as_str()))?;
+        let root = match selection {
+            Some((_, view)) => doc.view_source_with_root(sheet_index, view).ok()?.map(|(root, _)| root)?,
+            None => doc.root_sources().ok()?.into_iter().find(|root| root.sheet == sheet_index)?.view,
+        };
+        let path = link::normalize_path(drawing.path()).ok()?;
+        Some(DrawingLink { drawing: path, sheet: sheet_name, view: root })
+    }
+
+    fn link_error_reason(&self, error: &LinkError) -> String {
+        match error {
+            LinkError::NoSource { sheet } => {
+                self.i18n.f("link-drawing-no-source", "Sheet «{ $sheet }» has no view linked to a model", &[("sheet", sheet)])
+            }
+            LinkError::MissingPage { sheet } => self.i18n.f("link-drawing-no-page", "Sheet «{ $sheet }» has no rendered page", &[("sheet", sheet)]),
+            LinkError::UnknownView { .. } => self.i18n.t("link-drawing-no-view", "The view is not placed on the sheet").to_string(),
+            LinkError::TargetUnavailable { document, sheet, .. } => self.i18n.f(
+                "link-source-message",
+                "The model source «{ $document }» of sheet «{ $sheet }» is unavailable",
+                &[("document", &document.display().to_string()), ("sheet", sheet)],
+            ),
+            other => self.i18n.f("link-drawing-error", "Cannot resolve the drawing source: { $error }", &[("error", &other.to_string())]),
+        }
+    }
+
+    /// What the Part button of the drawing environment resolves to: a model target, a lost
+    /// source diagnostic, or the reason it is off.
+    fn part_from_drawing_state(&self) -> PartFromDrawing {
+        if !self.drawing_environment_active() {
+            return PartFromDrawing::Disabled(self.i18n.t("link-no-model", "No model open").to_string());
+        }
+        if let Some(drawing) = self.drawings.get(self.active_drawing) {
+            let Some(doc) = drawing.doc() else {
+                return PartFromDrawing::Disabled(self.i18n.t("drawing-loading", "Loading drawing…").to_string());
+            };
+            if !drawing.preview_ready() {
+                return PartFromDrawing::Disabled(self.i18n.t("drawing-loading", "Loading drawing…").to_string());
+            }
+            return match link::part_target_from_drawing(doc, drawing.path(), drawing.pages(), drawing.selected_sheet(), drawing.selection()) {
+                Ok(target) => PartFromDrawing::Ready(target),
+                Err(LinkError::TargetUnavailable { document, sheet, view }) => {
+                    let sheet_index = doc.sheets().iter().position(|s| s.get("name").and_then(Json::as_str) == Some(sheet.as_str()));
+                    let old = sheet_index
+                        .and_then(|index| doc.view_source_with_root(index, view).ok().flatten().map(|(_, source)| source.document))
+                        .or_else(|| doc.source().map(Path::to_path_buf));
+                    let message = self.i18n.f(
+                        "link-source-message",
+                        "The model source «{ $document }» of sheet «{ $sheet }» is unavailable",
+                        &[("document", &document.display().to_string()), ("sheet", &sheet)],
+                    );
+                    PartFromDrawing::Unavailable { document, old, message }
+                }
+                Err(error) => PartFromDrawing::Disabled(self.link_error_reason(&error)),
+            };
+        }
+        let doc = &self.docs[self.active];
+        let Some(model) = doc.model.as_ref() else {
+            return PartFromDrawing::Disabled(self.i18n.t("link-no-model", "No model open").to_string());
+        };
+        let Some(result) = model.drawing.as_deref() else {
+            return PartFromDrawing::Disabled(self.i18n.t("drawing-loading", "Loading drawing…").to_string());
+        };
+        let preview = match result {
+            Ok(preview) => preview,
+            Err(error) => {
+                return PartFromDrawing::Disabled(self.i18n.f("link-drawing-failed", "The drawing cannot be built: { $error }", &[("error", error)]));
+            }
+        };
+        if preview.pages.is_empty() {
+            return PartFromDrawing::Disabled(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets.").to_string());
+        }
+        let chosen = doc.drawing_view.selected_view();
+        let page_index = doc.drawing_view.selected_sheet().unwrap_or(0);
+        let Some(page) =
+            chosen.and_then(|(page, _)| preview.pages.get(page)).or_else(|| preview.pages.get(page_index)).or_else(|| preview.pages.first())
+        else {
+            return PartFromDrawing::Disabled(self.i18n.t("link-drawing-no-view", "The view is not placed on the sheet").to_string());
+        };
+        let Some(view) = chosen
+            .and_then(|(page, key)| preview.pages.get(page)?.views.iter().find(|view| view.key() == key))
+            .or_else(|| page.views.iter().find(|view| view.parent.is_none()))
+        else {
+            return PartFromDrawing::Disabled(self.i18n.t("link-drawing-no-view", "The view is not placed on the sheet").to_string());
+        };
+        let Some(body) = page.body_name.clone().or_else(|| page.unfold.as_ref().map(|(_, body)| body.clone())) else {
+            return PartFromDrawing::Disabled(self.i18n.t("link-embedded-no-body", "The sheet does not name a model body").to_string());
+        };
+        let document =
+            doc.path.as_deref().filter(|path| !path.as_os_str().is_empty()).and_then(|path| link::normalize_path(path).ok()).unwrap_or_default();
+        let level = model.inspect["level"].as_str().map(str::to_owned);
+        PartFromDrawing::Ready(link::PartTarget { model: ModelLink { document, level, body }, direction: view.direction })
+    }
+
+    /// Opens the drawing of `body` in the active model: picks or uses the preferred candidate,
+    /// or offers to create one when none matches.
+    fn start_part_drawing(&mut self, ctx: &egui::Context) {
+        match self.drawing_for_part_state() {
+            Ok(bodies) if bodies.len() > 1 => {
+                self.link_prompt = Some(LinkPrompt::Bodies { bodies });
+            }
+            Ok(bodies) => {
+                if let Some(body) = bodies.first() {
+                    self.open_part_drawing(ctx, body);
+                }
+            }
+            Err(reason) => self.link_prompt = Some(LinkPrompt::Notice(reason)),
+        }
+    }
+
+    fn open_part_drawing(&mut self, ctx: &egui::Context, body: &str) {
+        let model = match self.model_link_for_body(body) {
+            Ok(model) => model,
+            Err(reason) => {
+                self.link_prompt = Some(LinkPrompt::Notice(reason));
+                return;
+            }
+        };
+        let links = self.search_drawing_links(&model);
+        if links.is_empty() {
+            self.link_prompt = Some(LinkPrompt::NoDrawing { model });
+            return;
+        }
+        let preferred = self.preferred_links.get(&model).cloned();
+        let preferred_found = preferred.as_ref().is_some_and(|wanted| links.contains(wanted));
+        if links.len() > 1 && !preferred_found {
+            self.link_prompt = Some(LinkPrompt::Drawings { model, links });
+            return;
+        }
+        if let Some(link) = link::preferred_link(&links, preferred.as_ref()).cloned() {
+            self.open_drawing_link(ctx, &model, &link);
+        }
+    }
+
+    /// Shows the drawing tab of `link` (opening it when needed), selects its sheet and root view,
+    /// updates the isolated view, and remembers it for `model`.
+    fn open_drawing_link(&mut self, ctx: &egui::Context, model: &ModelLink, link: &DrawingLink) {
+        let index = match self.drawing_index_by_path(&link.drawing) {
+            Some(index) => index,
+            None => {
+                self.open_drawing(ctx, link.drawing.clone());
+                let Some(index) = self.drawing_index_by_path(&link.drawing) else { return };
+                index
+            }
+        };
+        self.activate_drawing(index);
+        if let Some(drawing) = self.drawings.get_mut(index) {
+            drawing.show_link(&link.sheet, link.view);
+        }
+        let isolation =
+            self.drawings.get(index).and_then(|drawing| drawing.target()).and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
+        if let Some(drawing) = self.drawings.get_mut(index) {
+            drawing.isolation = isolation;
+        }
+        self.drawn = None;
+        self.preferred_links.insert(model.clone(), link.clone());
+    }
+
+    /// Starts the Part transition from the drawing environment.
+    fn start_part_from_drawing(&mut self, ctx: &egui::Context) {
+        match self.part_from_drawing_state() {
+            PartFromDrawing::Ready(target) => {
+                if self.drawings.get(self.active_drawing).is_some() {
+                    if let Some(link) = self.current_drawing_link() {
+                        self.preferred_links.insert(target.model.clone(), link);
+                    }
+                    self.navigate_to_model(ctx, target);
+                } else {
+                    self.navigate_embedded_to_part(target);
+                }
+            }
+            PartFromDrawing::Unavailable { document, old, message } => {
+                self.link_prompt = Some(LinkPrompt::Locate { document, old, message });
+            }
+            PartFromDrawing::Disabled(reason) => self.link_prompt = Some(LinkPrompt::Notice(reason)),
+        }
+    }
+
+    /// The open model tab whose file is `path`, if any.
+    fn doc_index_for_document(&self, path: &Path) -> Option<usize> {
+        let target = link::normalize_path(path).unwrap_or_else(|_| path.to_path_buf());
+        self.docs
+            .iter()
+            .position(|doc| doc.path.as_deref().is_some_and(|path| link::normalize_path(path).unwrap_or_else(|_| path.to_path_buf()) == target))
+    }
+
+    /// Shows the model of `target` beside the drawing and applies the body, execution and
+    /// direction. An unopened model is opened; the target waits for its model in the document.
+    fn navigate_to_model(&mut self, ctx: &egui::Context, target: link::PartTarget) {
+        let (index, awaiting_model) = match self.doc_index_for_document(&target.model.document) {
+            Some(index) => (index, false),
+            None => {
+                self.open_path(ctx, target.model.document.clone());
+                match self.doc_index_for_document(&target.model.document) {
+                    Some(index) => (index, true),
+                    None => {
+                        let message = self.i18n.f(
+                            "link-model-unavailable",
+                            "Cannot open the model «{ $document }»",
+                            &[("document", &target.model.document.display().to_string())],
+                        );
+                        self.link_prompt = Some(LinkPrompt::Notice(message));
+                        return;
+                    }
+                }
+            }
+        };
+        self.workspace_mode = WorkspaceMode::Split;
+        self.restore_drawing_dock();
+        self.activate(index);
+        self.focus_model();
+        self.focus_dock_pane(crate::dock::Pane::Model);
+        if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
+            drawing.isolation = None;
+        }
+        self.drawn = None;
+        self.request_part(index, target, awaiting_model);
+    }
+
+    /// Shows the part of the embedded drawing beside it, in split, and applies the target.
+    fn navigate_embedded_to_part(&mut self, target: link::PartTarget) {
+        self.workspace_mode = WorkspaceMode::Split;
+        if !self.docs[self.active].drawing_open {
+            self.set_drawing_open(true);
+        }
+        self.restore_drawing_dock();
+        self.focus_model();
+        self.focus_dock_pane(crate::dock::Pane::Model);
+        self.drawn = None;
+        let index = self.active;
+        self.request_part(index, target, false);
+    }
+
+    fn request_part(&mut self, index: usize, target: link::PartTarget, awaiting_model: bool) {
+        let Some(doc) = self.docs.get_mut(index) else { return };
+        doc.pending_part = Some(PendingPart { target, activate_sent: false, awaiting_model });
+        self.try_apply_pending_part(index);
+    }
+
+    /// Applies a waiting part target once its model is loaded and its execution is active.
+    fn try_apply_pending_part(&mut self, index: usize) {
+        if self.docs.get(index).is_none_or(|doc| doc.busy) {
+            return;
+        }
+        let Some(pending) = self.docs.get(index).and_then(|doc| doc.pending_part.as_ref()) else { return };
+        let target = pending.target.clone();
+        let sent = pending.activate_sent;
+        let awaiting_model = pending.awaiting_model;
+        if awaiting_model {
+            let error = self.docs.get(index).and_then(|doc| doc.model.as_ref()).and_then(|model| model.error.clone());
+            if error.is_some() {
+                self.docs[index].pending_part = None;
+                let message = self.i18n.f(
+                    "link-model-unavailable",
+                    "Cannot open the model «{ $document }»",
+                    &[("document", &target.model.document.display().to_string())],
+                );
+                self.link_prompt = Some(LinkPrompt::Notice(message));
+                return;
+            }
+            if let Some(pending) = self.docs[index].pending_part.as_mut() {
+                pending.awaiting_model = false;
+            }
+        }
+        let Some(model) = self.docs.get(index).and_then(|doc| doc.model.as_ref()) else { return };
+        let level_ok = match &target.model.level {
+            None => true,
+            Some(name) => model.inspect["levels"].as_array().into_iter().flatten().any(|level| level["name"].as_str() == Some(name.as_str())),
+        };
+        let current_level = model.inspect["level"].as_str().map(str::to_owned);
+        let body_ok = model.bodies.iter().any(|body| body == &target.model.body);
+        let error = model.error.clone();
+        if !level_ok {
+            self.docs[index].pending_part = None;
+            let level = target.model.level.clone().unwrap_or_default();
+            let message = self.i18n.f("link-level-missing", "Execution «{ $level }» is not in the model", &[("level", &level)]);
+            self.link_prompt = Some(LinkPrompt::Notice(message));
+            return;
+        }
+        if current_level != target.model.level {
+            if !sent && let Some(doc) = self.docs.get_mut(index) {
+                if let Some(pending) = doc.pending_part.as_mut() {
+                    pending.activate_sent = true;
+                }
+                let level = target.model.level.clone();
+                self.send_to(index, Request::Command("activate", json!({"level": level})));
+            } else if let Some(error) = error {
+                self.docs[index].pending_part = None;
+                self.link_prompt = Some(LinkPrompt::Notice(error));
+            }
+            return;
+        }
+        if !body_ok {
+            self.docs[index].pending_part = None;
+            let body = target.model.body.clone();
+            let message = self.i18n.f("link-body-missing", "Body «{ $body }» is not in the model", &[("body", &body)]);
+            self.link_prompt = Some(LinkPrompt::Notice(message));
+            return;
+        }
+        self.docs[index].pending_part = None;
+        self.apply_part_target(index, &target);
+    }
+
+    /// Selects the target body and execution direction in model tab `index`; no model history
+    /// changes.
+    fn apply_part_target(&mut self, index: usize, target: &link::PartTarget) {
+        let (begun, part_active) = {
+            let Some(model) = self.docs.get(index).and_then(|doc| doc.model.as_ref()) else { return };
+            let begun = model.begun.iter().zip(&model.bodies).find(|(_, body)| *body == &target.model.body).map(|(begun, _)| begun.clone());
+            let part_active = begun
+                .as_deref()
+                .is_some_and(|part| model.inspect["parts"].as_array().into_iter().flatten().any(|row| row["part"].as_str() == Some(part)));
+            (begun, part_active)
+        };
+        let frame = target.direction.camera_frame();
+        let frame_error = frame.as_ref().err().cloned();
+        if let Some(doc) = self.docs.get_mut(index) {
+            doc.model_selection = vec![ModelSelection::Body(target.model.body.clone())];
+            doc.selection_mode = SelectionMode::Bodies;
+            doc.drawing_pick = None;
+            doc.part = if part_active { begun } else { None };
+            if let Ok([right, up]) = frame {
+                doc.camera.right = right;
+                doc.camera.up = up;
+                doc.turn = None;
+            }
+        }
+        if let Some(drawing) = self.drawings.get_mut(self.active_drawing) {
+            drawing.isolation = None;
+        }
+        self.drawn = None;
+        if let Some(error) = frame_error {
+            let message = self.i18n.f("link-camera-frame", "Cannot turn the view by the drawing direction: { $error }", &[("error", &error)]);
+            self.link_prompt = Some(LinkPrompt::Notice(message));
+        }
+    }
+
+    /// Starts the existing relink replacement from the lost-source dialog, then opens the
+    /// Document section so the engineer saves it.
+    fn locate_source(&mut self, ctx: &egui::Context, old: Option<PathBuf>, document: &Path) {
+        let Some(old) = old else { return };
+        let index = self.active_drawing;
+        let start = self.drawings.get(index).and_then(|drawing| {
+            document.parent().filter(|parent| parent.is_dir()).map(Path::to_path_buf).or_else(|| drawing.path().parent().map(Path::to_path_buf))
+        });
+        let Some(file) = Self::models_in(start).pick_file() else { return };
+        let sources = OpenModels::capture(&self.docs, self.active);
+        let Some(drawing) = self.drawings.get_mut(index) else { return };
+        if !drawing.begin_relink(old, file, ctx.clone(), sources) {
+            return;
+        }
+        self.activate_drawing(index);
+        self.side_bar.visible = true;
+        self.side_bar.container = crate::sidebar::Container::Drawing;
+        self.side_bar.folded.retain(|section| *section != crate::sidebar::Section::DrawingDocument);
+        self.focus_dock_pane(crate::dock::Pane::Drawing);
+    }
+
+    /// The link hint: the label, what it does, its name, and why it is off when disabled.
+    fn link_tile_hint(&self, ui: &egui::Ui, act: Act, reason: Option<&str>) -> String {
+        let label = self.i18n.label(act);
+        let about = self.i18n.about(act);
+        let base = match self.keys.get(act) {
+            Some(key) => format!("{label}\n{about} ({})\n{}", ui.ctx().format_shortcut(key), act.action().name),
+            None => format!("{label}\n{about}\n{}", act.action().name),
+        };
+        match reason {
+            Some(reason) if !reason.is_empty() => format!("{base}\n{reason}"),
+            _ => base,
+        }
+    }
+
+    /// The modal for the part/drawing link: body and drawing choices, creation, lost source, notices.
+    fn link_dialog(&mut self, ctx: &egui::Context) {
+        enum Choice {
+            Body(String),
+            Drawing(DrawingLink),
+            Create,
+            Locate,
+            Close,
+        }
+        let Some(prompt) = self.link_prompt.take() else { return };
+        let drawing_labels: Vec<(String, DrawingLink)> = match &prompt {
+            LinkPrompt::Drawings { links, .. } => links.iter().map(|link| (self.drawing_link_label(link), link.clone())).collect(),
+            _ => Vec::new(),
+        };
+        let mut choice: Option<Choice> = None;
+        let modal = {
+            let i18n = &self.i18n;
+            egui::Modal::new(egui::Id::new("datum_link_prompt")).show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                match &prompt {
+                    LinkPrompt::Bodies { bodies } => {
+                        ui.heading(i18n.t("link-choose-body", "Choose a body"));
+                        ui.label(i18n.t("link-choose-body-hint", "The model has several bodies: choose the one whose drawing to open"));
+                        for body in bodies {
+                            if ui.button(body.as_str()).clicked() {
+                                choice = Some(Choice::Body(body.clone()));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(i18n.t("cancel", "Cancel")).clicked() {
+                            choice = Some(Choice::Close);
+                        }
+                    }
+                    LinkPrompt::Drawings { .. } => {
+                        ui.heading(i18n.t("link-choose-drawing", "Choose a drawing"));
+                        ui.label(i18n.t("link-choose-drawing-hint", "Several drawings match this body; the last used opens next time"));
+                        for (label, link) in &drawing_labels {
+                            if ui.button(label.as_str()).clicked() {
+                                choice = Some(Choice::Drawing(link.clone()));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(i18n.t("cancel", "Cancel")).clicked() {
+                            choice = Some(Choice::Close);
+                        }
+                    }
+                    LinkPrompt::NoDrawing { model } => {
+                        ui.heading(i18n.t("link-no-drawing-title", "No drawing"));
+                        let level = model.level.clone().unwrap_or_else(|| i18n.t("link-level-root", "base").to_string());
+                        ui.label(i18n.f(
+                            "link-no-drawing",
+                            "No drawing found for body «{ $body }» in execution «{ $level }»",
+                            &[("body", &model.body), ("level", &level)],
+                        ));
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(i18n.t("link-create-drawing", "Create drawing…")).clicked() {
+                                choice = Some(Choice::Create);
+                            }
+                            if ui.button(i18n.t("cancel", "Cancel")).clicked() {
+                                choice = Some(Choice::Close);
+                            }
+                        });
+                    }
+                    LinkPrompt::Locate { document, old, message } => {
+                        ui.heading(i18n.t("link-source-unavailable", "Source unavailable"));
+                        ui.label(message);
+                        ui.weak(document.display().to_string());
+                        let locate = i18n.t("drawing-relink", "Locate file…");
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(old.is_some(), egui::Button::new(locate)).clicked() {
+                                choice = Some(Choice::Locate);
+                            }
+                            if ui.button(i18n.t("cancel", "Cancel")).clicked() {
+                                choice = Some(Choice::Close);
+                            }
+                        });
+                    }
+                    LinkPrompt::Notice(message) => {
+                        ui.heading(i18n.t("link-notice-title", "Cannot open"));
+                        ui.label(message);
+                        ui.separator();
+                        if ui.button(i18n.t("ok", "OK")).clicked() {
+                            choice = Some(Choice::Close);
+                        }
+                    }
+                }
+            })
+        };
+        let closed = modal.should_close();
+        if let Some(choice) = choice {
+            match choice {
+                Choice::Body(body) => self.open_part_drawing(ctx, &body),
+                Choice::Drawing(link) => {
+                    if let LinkPrompt::Drawings { model, .. } = &prompt {
+                        let model = model.clone();
+                        self.open_drawing_link(ctx, &model, &link);
+                    }
+                }
+                Choice::Create => self.new_drawing(true, ctx),
+                Choice::Locate => {
+                    if let LinkPrompt::Locate { document, old, .. } = &prompt {
+                        self.locate_source(ctx, old.clone(), document);
+                    }
+                }
+                Choice::Close => {}
+            }
+        } else if !closed {
+            self.link_prompt = Some(prompt);
+        }
     }
 
     fn reload_library_records(&mut self) {
@@ -4443,6 +5107,7 @@ impl Viewer {
     fn activate(&mut self, i: usize) {
         self.focus_model();
         if i != self.active {
+            self.link_prompt = None;
             self.cancel_stamp_placement();
             self.playing = None;
             self.clear_drawing_selection();
@@ -4547,6 +5212,7 @@ impl Viewer {
         if i >= self.docs.len() {
             return;
         }
+        self.link_prompt = None;
         self.cancel_stamp_placement();
         let was = self.active_tab();
         let closing_active = was == TabRef::Model(i);
@@ -4650,6 +5316,10 @@ impl Viewer {
             if drawing.is_modified() && drawing.save().is_err() {
                 saved = false;
             }
+        }
+        for index in 0..self.drawings.len() {
+            let path = self.drawings[index].path().to_path_buf();
+            self.invalidate_link_for(&path);
         }
         saved
     }
@@ -6394,6 +7064,11 @@ impl Viewer {
             if self.available(Act::DrawingSplitAxis.action()) {
                 self.drawing_split_axis_button(ui);
             }
+            if self.drawing_environment_active() {
+                self.drawing_to_part_button(ui);
+            } else if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
+                self.drawing_for_part_button(ui);
+            }
             ui.separator();
             if self.drawing_environment_active() {
                 self.drawing_sheet_fields(ui);
@@ -6402,6 +7077,69 @@ impl Viewer {
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
             self.open_path(ui.ctx(), p);
+        }
+    }
+
+    /// The top bar's part-drawing link tile, its reason on hover when off.
+    fn drawing_for_part_button(&mut self, ui: &mut egui::Ui) {
+        let act = Act::DrawingForPart;
+        let state = self.drawing_for_part_state();
+        let reason = state.as_ref().err().map(String::as_str);
+        let enabled = state.is_ok();
+        let label = self.i18n.label(act);
+        let hint = self.link_tile_hint(ui, act, reason);
+        let r = crate::icons::tile(ui, label, &hint, false, enabled, |p, c, colour| crate::icons::paint(p, c, Icon::PartDrawing, colour));
+        self.spots.insert(act.action().name, r.rect);
+        if r.clicked() && enabled {
+            self.run(ui, act);
+            return;
+        }
+        let Ok(bodies) = state else { return };
+        if bodies.len() != 1 {
+            return;
+        }
+        let Ok(model) = self.model_link_for_body(&bodies[0]) else { return };
+        let Some(links) = self.link_candidates.get(&model).filter(|links| links.len() > 1) else { return };
+        let items: Vec<(String, DrawingLink)> = links.iter().map(|link| (self.drawing_link_label(link), link.clone())).collect();
+        let label = self.i18n.t("link-other-drawings", "Other drawings");
+        let hint = format!("{label}\n{}", act.action().name);
+        let mut chosen = None;
+        let _ = crate::icons::menu_tile(
+            ui,
+            label,
+            &hint,
+            false,
+            true,
+            |p, c, colour| crate::icons::paint(p, c, Icon::More, colour),
+            |ui| {
+                for (text, link) in items {
+                    if ui.button(&text).clicked() {
+                        chosen = Some(link);
+                        ui.close();
+                    }
+                }
+            },
+        );
+        if let Some(link) = chosen {
+            self.open_drawing_link(ui.ctx(), &model, &link);
+        }
+    }
+
+    /// The top bar's Part tile in the drawing environment, its reason on hover when off.
+    fn drawing_to_part_button(&mut self, ui: &mut egui::Ui) {
+        let act = Act::DrawingToPart;
+        let state = self.part_from_drawing_state();
+        let reason = match &state {
+            PartFromDrawing::Disabled(reason) => Some(reason.as_str()),
+            _ => None,
+        };
+        let enabled = !matches!(state, PartFromDrawing::Disabled(_));
+        let label = self.i18n.label(act);
+        let hint = self.link_tile_hint(ui, act, reason);
+        let r = crate::icons::tile(ui, label, &hint, false, enabled, |p, c, colour| crate::icons::paint(p, c, Icon::Part, colour));
+        self.spots.insert(act.action().name, r.rect);
+        if r.clicked() && enabled {
+            self.run(ui, act);
         }
     }
 
@@ -6930,6 +7668,11 @@ impl Viewer {
         }
         self.docs[i].model = if m.closed { None } else { Some(m) };
         self.sync_sketch(i);
+        if self.docs[i].model.is_none() {
+            self.docs[i].pending_part = None;
+        } else {
+            self.try_apply_pending_part(i);
+        }
     }
 
     /// The base and its parts (D152, D169): the root makes every part; each part a list of the
@@ -7496,6 +8239,10 @@ impl Viewer {
                 let i18n = &self.i18n;
                 if let Some(drawing) = self.drawings.get_mut(index) {
                     drawing.document_section(ui, i18n, |folder| Self::models_in(folder).pick_file(), || OpenModels::capture(docs, active));
+                }
+                let relinked = self.drawings.get_mut(index).is_some_and(crate::drawing::Standalone::take_relinked);
+                if relinked && let Some(path) = self.drawings.get(index).map(|drawing| drawing.path().to_path_buf()) {
+                    self.invalidate_link_for(&path);
                 }
             }
             _ => {}
@@ -14008,6 +14755,8 @@ impl Viewer {
                 }
                 Act::DrawingSplit => return true,
                 Act::DrawingSplitAxis => return self.workspace_mode == WorkspaceMode::Split,
+                Act::DrawingForPart => return self.drawing_for_part_available(),
+                Act::DrawingToPart => return self.drawing_to_part_available(),
                 Act::Dimension => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
                 Act::New
                 | Act::Open
@@ -14054,6 +14803,8 @@ impl Viewer {
             Act::DrawingDimension => self.embedded_dimension_ready(),
             Act::DrawingSplit => self.drawing_present(),
             Act::DrawingSplitAxis => self.workspace_mode == WorkspaceMode::Split && self.drawing_present(),
+            Act::DrawingForPart => self.drawing_for_part_available(),
+            Act::DrawingToPart => self.drawing_to_part_available(),
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -14197,10 +14948,18 @@ impl Viewer {
             }
             Act::Save => {
                 if self.drawing_active() {
-                    if (!self.local_sketch_editing() || self.commit_local_sketch_edit())
-                        && let Some(drawing) = self.drawings.get_mut(self.active_drawing)
+                    let saved = if !self.local_sketch_editing() || self.commit_local_sketch_edit() {
+                        self.drawings.get_mut(self.active_drawing).map(|drawing| {
+                            let path = drawing.path().to_path_buf();
+                            (path, drawing.save())
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((path, result)) = saved
+                        && result.is_ok()
                     {
-                        let _ = drawing.save();
+                        self.invalidate_link_for(&path);
                     }
                 } else {
                     self.save(false);
@@ -14223,6 +14982,8 @@ impl Viewer {
             Act::Drawing => self.toggle_drawing(),
             Act::DrawingSplit => self.toggle_drawing_split(),
             Act::DrawingSplitAxis => self.toggle_drawing_split_axis(),
+            Act::DrawingForPart => self.start_part_drawing(ui.ctx()),
+            Act::DrawingToPart => self.start_part_from_drawing(ui.ctx()),
             Act::ExportPdf => {
                 let target = if self.drawing_active() {
                     self.active_drawing().map(|drawing| PdfExportTarget::Drawing(Self::drawing_document_key(drawing.path())))
@@ -14595,14 +15356,6 @@ impl Viewer {
             self.item(ui, Act::SmoothEdges, true);
             self.item(ui, Act::Touchpad, true);
             self.item(ui, Act::Perspective, true);
-            ui.separator();
-            for act in [Act::SideBar, Act::SideBarRight, Act::FlatPane, Act::Drawing, Act::DrawingSplit, Act::DrawingSplitAxis, Act::LibraryPane] {
-                self.item(ui, act, true);
-            }
-            self.item(ui, Act::ResetLayout, true);
-            ui.separator();
-            self.item(ui, Act::NextTab, true);
-            self.item(ui, Act::PreviousTab, true);
             ui.menu_button(self.i18n.t("menu-language", "Language").to_string(), |ui| {
                 for (code, name) in crate::i18n::languages() {
                     let name = name.unwrap_or_else(|| self.i18n.t("language-system", "System"));
@@ -14623,6 +15376,24 @@ impl Viewer {
                     }
                 }
             });
+            ui.separator();
+            for act in [
+                Act::SideBar,
+                Act::SideBarRight,
+                Act::FlatPane,
+                Act::Drawing,
+                Act::DrawingSplit,
+                Act::DrawingSplitAxis,
+                Act::DrawingForPart,
+                Act::DrawingToPart,
+                Act::LibraryPane,
+            ] {
+                self.item(ui, act, true);
+            }
+            self.item(ui, Act::ResetLayout, true);
+            ui.separator();
+            self.item(ui, Act::NextTab, true);
+            self.item(ui, Act::PreviousTab, true);
         });
         self.spots.insert("menu.view", r.response.rect);
         let r = ui.menu_button(self.i18n.t("menu-sketch", "Sketch").to_string(), |ui| {
@@ -15285,7 +16056,8 @@ impl Viewer {
     /// One frame of the whole window; no render state: all but the 3D picture.
     fn window(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
         self.apply_icon_scale(ui);
-        if self.shown_drawing().is_some_and(|drawing| drawing.selection().is_some())
+        if self.link_prompt.is_none()
+            && self.shown_drawing().is_some_and(|drawing| drawing.selection().is_some())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.clear_drawing_selection();
@@ -15362,7 +16134,8 @@ impl Viewer {
         self.native_windows.finish_frame();
         self.settings_said(ui.ctx());
         self.docs[self.active].edge_hover = None;
-        if self.shown_drawing().is_some_and(|drawing| drawing.picking_direction())
+        if self.link_prompt.is_none()
+            && self.shown_drawing().is_some_and(|drawing| drawing.picking_direction())
             && ui.input(|i| i.key_pressed(egui::Key::Escape))
             && let Some(drawing) = self.drawings.get_mut(self.active_drawing)
         {
@@ -15433,6 +16206,7 @@ impl Viewer {
             self.set_drawing_open(drawing_open);
             self.remember_drawing();
         }
+        self.link_dialog(ui.ctx());
         self.edge_finish_ui(ui.ctx());
         // The flat pattern pane closed on a sketch on the blank finishes the sketch, as Done does.
         if self.docs[self.active].sketch.as_ref().is_some_and(SketchEdit::on_blank) && !crate::dock::is_open(&self.dock, crate::dock::Pane::Flat) {
@@ -15554,6 +16328,7 @@ mod tests {
             part: None,
             next_rule: None,
             material: None,
+            pending_part: None,
             viewport: egui::Rect::ZERO,
             sketch_rect: egui::Rect::ZERO,
             blank_fitted: false,
@@ -15655,6 +16430,10 @@ mod tests {
             lesson_record: None,
             lesson_pick_place: false,
             lesson_test: None,
+            link_candidates: BTreeMap::new(),
+            preferred_links: BTreeMap::new(),
+            link_index: link::LinkIndex::default(),
+            link_prompt: None,
             own_records: Default::default(),
             spots: BTreeMap::new(),
         };
@@ -26262,5 +27041,655 @@ mod tests {
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
         assert_eq!(h.state().split_axis, SplitAxis::Vertical);
         assert!((h.state().split_fraction - 0.5).abs() < 1e-6);
+    }
+
+    /// A temp project with `part/a.json` from the variants drawing fixture.
+    fn link_project(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("mcadr-link-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("part")).unwrap();
+        std::fs::create_dir_all(root.join("drawing")).unwrap();
+        std::fs::write(root.join(mcadr_model::workspace::PROJECT_FILE), "{}").unwrap();
+        let model = root.join("part/a.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/a.json"), &model).unwrap();
+        let drawings = root.join("drawing");
+        (root, model, drawings)
+    }
+
+    fn link_source(level: Option<&str>, output: &str) -> Json {
+        json!({
+            "document": "../part/a.json",
+            "level": level,
+            "output": serde_json::to_value(mcadr_model::drawing::ViewReference::feature(output)).unwrap(),
+        })
+    }
+
+    fn link_view(direction: &str, origin: [f64; 2], scale: f64, source: Option<Json>) -> Json {
+        let mut view = json!({"direction": direction, "origin": origin, "scale": scale});
+        if let Some(source) = source {
+            view["source"] = source;
+        }
+        view
+    }
+
+    fn link_child(direction: &str, origin: [f64; 2], scale: f64, parent: &str) -> Json {
+        json!({"direction": direction, "origin": origin, "scale": scale, "parent": parent})
+    }
+
+    fn link_sheet(name: &str, views: Vec<Json>) -> Json {
+        let mut sheet = json!({"name": name, "op": "drawing_sheet", "standard": "ESKD", "format": "A4"});
+        if !views.is_empty() {
+            sheet["metadata"] = json!({ mcadr_model::drawing::VIEWS_KEY: views });
+        }
+        sheet
+    }
+
+    fn write_link_drawing(path: &Path, sheets: Vec<Json>) {
+        let doc = json!({"format": "datum-drawing/1", "sheets": sheets});
+        std::fs::write(path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    }
+
+    fn step_until(h: &mut egui_kittest::Harness<'_, Viewer>, what: &str, done: impl Fn(&Viewer) -> bool) {
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            if done(h.state()) {
+                return;
+            }
+            assert!(start.elapsed().as_secs() < 20, "{what} never happened");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A window on the real model at `model` in `root`, loaded by a worker (no update check).
+    fn link_harness(root: &Path, model: &Path) -> egui_kittest::Harness<'static, Viewer> {
+        let (mut v, _inbox) = viewer("drawing-flange.json");
+        v.project = Some(root.to_path_buf());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1400.0, 900.0])
+            .with_max_steps(200)
+            .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        let ctx = h.ctx.clone();
+        {
+            let v = h.state_mut();
+            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, &ctx);
+            v.set_path(Some(model.to_path_buf()));
+        }
+        step_until(&mut h, "model loads", |v| !v.docs[0].busy && v.docs[0].model.is_some());
+        for _ in 0..4 {
+            h.step();
+        }
+        h
+    }
+
+    fn settle(h: &mut egui_kittest::Harness<'_, Viewer>) {
+        for _ in 0..4 {
+            h.step();
+        }
+    }
+
+    /// Clicks a toolbar/modal control and waits for the drawing tab its action opens to render.
+    fn click_to_drawing(h: &mut egui_kittest::Harness<'static, Viewer>, label: &str) {
+        h.get_by_label(label).click();
+        h.step();
+        wait_drawing(h);
+    }
+
+    fn wait_drawing(h: &mut egui_kittest::Harness<'_, Viewer>) {
+        if h.state().drawings.last().is_some_and(|drawing| !drawing.preview_ready()) {
+            step_until(h, "drawing preview", |v| v.drawings.last().is_some_and(|drawing| drawing.preview_ready()));
+        }
+        settle(h);
+    }
+
+    #[test]
+    fn part_drawing_opens_linked_sheet_view_and_keeps_model_state() {
+        use mcadr_model::drawing::dimensions::DimensionView;
+        let (root, model, drawings) = link_project("open-link");
+        let path = drawings.join("d1.drawing.json");
+        write_link_drawing(
+            &path,
+            vec![
+                link_sheet("other", vec![]),
+                link_sheet(
+                    "main",
+                    vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3"))), link_child("top", [40.0, 100.0], 1.0, "front")],
+                ),
+            ],
+        );
+        let mut h = link_harness(&root, &model);
+        {
+            let v = h.state_mut();
+            v.docs[0].model_selection = vec![ModelSelection::Body("part3".into())];
+            let mut camera = v.docs[0].camera;
+            camera.orbit(0.3, 0.2);
+            camera.zoom(1.4);
+            v.docs[0].camera = camera;
+        }
+        h.run();
+        let camera = h.state().docs[0].camera;
+        let features = h.state().docs[0].model.as_ref().unwrap().inspect["features"].clone();
+        click_to_drawing(&mut h, "Part drawing");
+        assert!(h.state().drawing_active(), "the linked drawing opens in the drawing environment");
+        assert_eq!(h.state().drawings.len(), 1);
+        assert_eq!(link::normalize_path(h.state().drawings[0].path()).unwrap(), link::normalize_path(&path).unwrap());
+        let selected = h.state().drawings[0].selection();
+        assert_eq!(selected.map(|(page, _)| page), Some(1), "the linked sheet is selected: {selected:?}");
+        assert_eq!(selected.map(|(_, key)| key), Some(DimensionView::Front));
+        assert_eq!(h.state().docs[0].camera, camera, "the model camera stays");
+        assert_eq!(h.state().docs[0].model.as_ref().unwrap().inspect["features"], features);
+        assert_eq!(h.state().docs[0].model_selection, vec![ModelSelection::Body("part3".into())]);
+        assert!(h.state().drawings[0].isolation.is_some(), "the selected view isolates its body in 3D");
+
+        h.state_mut().activate(0);
+        h.run();
+        assert!(!h.state().drawing_active());
+        assert!(h.state().drawings[0].isolation.is_some());
+        h.get_by_label("Part drawing").click();
+        h.step();
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().drawings.len(), 1, "the open drawing tab is focused, not opened again");
+        assert_eq!(h.state().docs[0].camera, camera);
+        assert_eq!(h.state().docs[0].model_selection, vec![ModelSelection::Body("part3".into())]);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_drawing_chooses_body_and_execution_drawings() {
+        let (root, model, drawings) = link_project("choose-body");
+        write_link_drawing(
+            &drawings.join("p1.drawing.json"),
+            vec![link_sheet("p1", vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part1")))])],
+        );
+        write_link_drawing(
+            &drawings.join("p3-base.drawing.json"),
+            vec![link_sheet("p3", vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))])],
+        );
+        write_link_drawing(
+            &drawings.join("p3-l2.drawing.json"),
+            vec![link_sheet("p3l2", vec![link_view("top", [40.0, 180.0], 1.0, Some(link_source(Some("02"), "part3")))])],
+        );
+        write_link_drawing(
+            &drawings.join("p2-wrong.drawing.json"),
+            vec![link_sheet("p2", vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(Some("99"), "part2")))])],
+        );
+        let mut h = link_harness(&root, &model);
+        h.get_by_label("Part drawing").click();
+        h.step();
+        settle(&mut h);
+        assert!(h.query_by_label("Choose a body").is_some(), "several bodies ask which one");
+        h.get_all_by_label("part1").last().unwrap().click();
+        step_until(&mut h, "the body's drawing opens", |v| v.drawings.len() == 1 && v.drawings[0].preview_ready());
+        settle(&mut h);
+        assert_eq!(h.state().drawings.len(), 1);
+        assert_eq!(h.state().drawings[0].path().file_name().unwrap(), "p1.drawing.json");
+        assert!(h.state().drawing_active());
+
+        h.state_mut().activate(0);
+        h.step();
+        h.get_by_label("Part drawing").click();
+        h.step();
+        settle(&mut h);
+        h.get_all_by_label("part3").last().unwrap().click();
+        step_until(&mut h, "the part3 drawing opens", |v| v.drawings.len() == 2 && v.drawings[1].preview_ready());
+        settle(&mut h);
+        assert_eq!(h.state().drawings.len(), 2);
+        assert_eq!(h.state().drawings[1].path().file_name().unwrap(), "p3-base.drawing.json", "the base execution matches the base drawing");
+
+        h.state_mut().activate(0);
+        h.step();
+        h.state_mut().send(Request::Command("activate", json!({"level": "02"})));
+        step_until(&mut h, "execution 02", |v| !v.docs[0].busy && v.docs[0].model.as_ref().is_some_and(|m| m.inspect["level"] == "02"));
+        h.get_by_label("Part drawing").click();
+        step_until(&mut h, "the level 02 drawing opens", |v| v.drawings.len() == 3 && v.drawings[2].preview_ready());
+        settle(&mut h);
+        assert_eq!(h.state().drawings.len(), 3);
+        assert_eq!(h.state().drawings[2].path().file_name().unwrap(), "p3-l2.drawing.json", "another execution picks its drawing");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_drawing_prefers_last_choice_and_menu_switches_it() {
+        use mcadr_model::drawing::dimensions::DimensionView;
+        let (root, model, drawings) = link_project("preferred");
+        let d1 = drawings.join("d1.drawing.json");
+        let d2 = drawings.join("d2.drawing.json");
+        write_link_drawing(&d1, vec![link_sheet("s1", vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))])]);
+        write_link_drawing(&d2, vec![link_sheet("s2", vec![link_view("left", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))])]);
+        let mut h = link_harness(&root, &model);
+        h.state_mut().docs[0].model_selection = vec![ModelSelection::Body("part3".into())];
+        h.step();
+        h.get_by_label("Part drawing").click();
+        h.step();
+        settle(&mut h);
+        assert!(h.query_by_label("Choose a drawing").is_some(), "several drawings ask which one");
+        h.get_by_label_contains("d2.drawing.json · s2").click();
+        step_until(&mut h, "the chosen drawing opens", |v| v.drawings.len() == 1 && v.drawings[0].preview_ready());
+        settle(&mut h);
+        assert_eq!(h.state().drawings.len(), 1);
+        assert_eq!(h.state().active_drawing, 0);
+        assert_eq!(link::normalize_path(h.state().drawings[0].path()).unwrap(), link::normalize_path(&d2).unwrap());
+        assert_eq!(h.state().drawings[0].selection().map(|(_, key)| key), Some(DimensionView::Left));
+
+        h.state_mut().activate(0);
+        h.step();
+        h.get_by_label("Part drawing").click();
+        h.step();
+        assert!(h.query_by_label("Choose a drawing").is_none(), "the preferred drawing opens without asking");
+        assert_eq!(h.state().active_drawing, 0);
+        assert_eq!(h.state().drawings.len(), 1);
+
+        h.state_mut().activate(0);
+        h.step();
+        assert!(h.query_by_label("Other drawings").is_some(), "the arrow offers the other candidates");
+        h.get_by_label("Other drawings").click();
+        h.step();
+        settle(&mut h);
+        h.get_by_label_contains("d1.drawing.json · s1").click();
+        step_until(&mut h, "the other drawing opens", |v| v.drawings.len() == 2 && v.drawings[1].preview_ready());
+        settle(&mut h);
+        assert_eq!(h.state().drawings.len(), 2);
+        assert_eq!(h.state().active_drawing, 1);
+        assert_eq!(link::normalize_path(h.state().drawings[1].path()).unwrap(), link::normalize_path(&d1).unwrap());
+
+        h.state_mut().activate(0);
+        h.step();
+        h.get_by_label("Part drawing").click();
+        h.step();
+        assert!(h.query_by_label("Choose a drawing").is_none());
+        assert_eq!(h.state().active_drawing, 1, "the menu choice became the preferred drawing");
+        assert_eq!(h.state().drawings.len(), 2);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_drawing_without_match_offers_creation_and_esc_closes() {
+        let (root, model, drawings) = link_project("no-drawing");
+        write_link_drawing(
+            &drawings.join("p3.drawing.json"),
+            vec![link_sheet("p3", vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))])],
+        );
+        let mut h = link_harness(&root, &model);
+        h.state_mut().docs[0].model_selection = vec![ModelSelection::Body("part1".into())];
+        h.step();
+        h.get_by_label("Part drawing").click();
+        h.step();
+        assert!(h.query_by_label("No drawing").is_some());
+        assert!(h.query_by_label("Create drawing…").is_some());
+        assert!(h.query_by_label("Cancel").is_some());
+        assert!(h.state().drawings.is_empty(), "no random drawing opens");
+        assert!(!h.state().drawing_active());
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert!(h.query_by_label("No drawing").is_none(), "Esc closes the dialog");
+        assert!(h.state().drawings.is_empty());
+        assert!(h.state().link_prompt.is_none());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn open_link_tab(h: &mut egui_kittest::Harness<'static, Viewer>, path: &Path) {
+        let ctx = h.ctx.clone();
+        h.state_mut().open_path(&ctx, path.to_path_buf());
+        if let Some(drawing) = h.state_mut().drawings.last_mut() {
+            drawing.wait_preview();
+        }
+        settle(h);
+    }
+
+    #[test]
+    fn part_transition_from_drawing_uses_root_source_and_view_direction() {
+        use crate::dock::{Pane, is_open};
+        use crate::sidebar::Container;
+        use mcadr_model::drawing::dimensions::DimensionView;
+        let (root, model, drawings) = link_project("to-part");
+        let path = drawings.join("p3-l2.drawing.json");
+        let mut child = link_child("top", [40.0, 100.0], 1.0, "front");
+        child["id"] = json!(1);
+        write_link_drawing(
+            &path,
+            vec![link_sheet("main", vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(Some("02"), "part3"))), child])],
+        );
+        let mut h = link_harness(&root, &model);
+        open_link_tab(&mut h, &path);
+        h.state_mut().drawings[0].select_view(0, DimensionView::Instance(1));
+        settle(&mut h);
+        let before_camera = h.state().docs[0].camera;
+        let before_features: Vec<(String, String)> = h.state().docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default().to_owned(), f["op"].as_str().unwrap_or_default().to_owned()))
+            .collect();
+        h.get_by_label("Part").click();
+        h.step();
+        step_until(&mut h, "part transition", |v| {
+            !v.docs[0].busy && v.docs[0].pending_part.is_none() && v.docs[0].model.as_ref().is_some_and(|m| m.inspect["level"] == "02")
+        });
+        settle(&mut h);
+        let v = h.state();
+        assert_eq!(v.workspace_mode, WorkspaceMode::Split);
+        assert_eq!(v.dock_focused_pane(), Some(Pane::Model));
+        assert!(!v.drawing_active());
+        assert_eq!(v.docs.len(), 1, "the open model tab is focused, no duplicate");
+        assert_eq!(v.drawings.len(), 1);
+        assert!(is_open(&v.dock, Pane::Drawing), "the drawing stays beside the part");
+        assert_eq!(v.side_bar.container, Container::Part);
+        assert_eq!(v.docs[0].model_selection, vec![ModelSelection::Body("part3".into())]);
+        assert_eq!(v.docs[0].selection_mode, SelectionMode::Bodies);
+        assert_eq!(v.docs[0].drawing_pick, None);
+        assert_eq!(v.docs[0].part.as_deref(), Some("part3"));
+        let [right, up] = mcadr_model::drawing::ProjectionDirection::Top.camera_frame().unwrap();
+        assert_eq!((v.docs[0].camera.right, v.docs[0].camera.up), (right, up), "the camera turns to the selected view's direction");
+        assert_eq!(
+            (v.docs[0].camera.target, v.docs[0].camera.distance, v.docs[0].camera.fov, v.docs[0].camera.perspective),
+            (before_camera.target, before_camera.distance, before_camera.fov, before_camera.perspective),
+            "target, distance, field of view and projection stay"
+        );
+        assert_eq!(v.docs[0].model.as_ref().unwrap().inspect["modified"], json!(false));
+        let after_features: Vec<(String, String)> = v.docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default().to_owned(), f["op"].as_str().unwrap_or_default().to_owned()))
+            .collect();
+        assert_eq!(after_features, before_features, "the feature history is untouched");
+        assert!(v.drawings[0].isolation.is_none(), "the part view shows the model, not the isolated view");
+        assert!(v.docs[0].viewport.width() > 10.0 && v.docs[0].viewport.height() > 10.0);
+
+        // Without a selected view the root view's direction is used, and an active execution
+        // needs no further switch.
+        h.state_mut().activate_drawing(0);
+        settle(&mut h);
+        h.state_mut().drawings[0].clear_selection();
+        h.state_mut().docs[0].model_selection.clear();
+        settle(&mut h);
+        h.get_by_label("Part").click();
+        step_until(&mut h, "root view transition", |v| v.docs[0].model_selection == vec![ModelSelection::Body("part3".into())] && !v.docs[0].busy);
+        settle(&mut h);
+        assert_eq!(h.state().docs[0].model_selection, vec![ModelSelection::Body("part3".into())]);
+        let [right, up] = mcadr_model::drawing::ProjectionDirection::Front.camera_frame().unwrap();
+        assert_eq!((h.state().docs[0].camera.right, h.state().docs[0].camera.up), (right, up));
+        assert_eq!(h.state().docs[0].model.as_ref().unwrap().inspect["level"], json!("02"));
+        assert_eq!(h.state().docs.len(), 1);
+        assert_eq!(h.state().drawings.len(), 1);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lost_drawing_source_shows_diagnostics_and_local_fragment_is_disabled() {
+        let (root, model, drawings) = link_project("lost-source");
+        let lost = drawings.join("lost.drawing.json");
+        write_link_drawing(
+            &lost,
+            vec![link_sheet(
+                "lost",
+                vec![link_view(
+                    "front",
+                    [40.0, 180.0],
+                    1.0,
+                    Some(json!({
+                        "document": "../part/missing.json",
+                        "level": null,
+                        "output": serde_json::to_value(mcadr_model::drawing::ViewReference::feature("part3")).unwrap(),
+                    })),
+                )],
+            )],
+        );
+        let mut h = link_harness(&root, &model);
+        let before_camera = h.state().docs[0].camera;
+        open_link_tab(&mut h, &lost);
+        assert!(h.state().drawing_active());
+        assert!(h.state().available(Act::DrawingToPart.action()));
+        h.get_by_label("Part").click();
+        h.step();
+        settle(&mut h);
+        assert!(h.query_by_label("Source unavailable").is_some());
+        let missing = link::normalize_path(&root.join("part/missing.json")).unwrap().display().to_string();
+        assert!(h.query_all_by_label_contains(&missing).next().is_some(), "the unavailable source path is shown");
+        let locate = h.get_all_by_label("Locate file…").last().unwrap();
+        assert!(!locate.accesskit_node().is_disabled(), "locating a replacement is offered");
+        assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
+        assert_eq!(h.state().docs[0].camera, before_camera, "nothing was substituted or moved");
+        assert!(h.state().docs[0].model_selection.is_empty());
+        assert_eq!(h.state().drawings.len(), 1);
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        assert!(h.state().link_prompt.is_none());
+
+        let notes = drawings.join("notes.drawing.json");
+        let doc = json!({
+            "format": "datum-drawing/1",
+            "sketches": {"fragment1": {"points": {"a": [0, 0], "b": [10, 0]}, "lines": {"l": {"from": "a", "to": "b"}}}},
+            "sheets": [{"name": "notes", "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
+                "metadata": {"drawing.fragments": [{"sketch": "fragment1", "origin": [40, 40], "scale": 1}]}}],
+        });
+        std::fs::write(&notes, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        open_link_tab(&mut h, &notes);
+        assert!(h.state().drawing_active());
+        assert!(!h.state().available(Act::DrawingToPart.action()));
+        match h.state().part_from_drawing_state() {
+            PartFromDrawing::Disabled(reason) => assert!(reason.contains("notes"), "{reason}"),
+            _ => panic!("a local fragment sheet cannot link a model"),
+        }
+        let part = h.get_by_label("Part");
+        assert!(part.accesskit_node().is_disabled(), "the Part button is off for a local fragment");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embedded_drawing_part_switches_to_split_and_applies_view() {
+        use crate::dock::{Pane, is_open};
+        use crate::sidebar::Container;
+        let model_path = reference_model("drawing-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": model_path.display().to_string()})).unwrap();
+        let preview = Arc::new(crate::drawing::Preview::new(&session));
+        let (mut v, _inbox) = viewer("drawing-flange.json");
+        v.docs[0].path = None;
+        {
+            let m = v.docs[0].model.as_mut().unwrap();
+            m.drawing = Some(preview);
+            m.bodies = vec!["drill".into()];
+            m.begun = vec!["drill".into()];
+            m.scene.bodies = vec![Arc::new(BodyMesh::default())];
+            m.inspect["level"] = json!(null);
+            m.inspect["levels"] = json!([]);
+            m.inspect["parts"] = json!([{"part": "drill", "name": "drill", "rule": null, "chosen": null, "visible": true}]);
+        }
+        let mut camera = v.docs[0].camera;
+        camera.orbit(0.4, 0.2);
+        v.docs[0].camera = camera;
+        v.docs[0].drawing_open = true;
+        crate::dock::open(&mut v.dock, Pane::Drawing);
+        v.focus_dock_pane(Pane::Drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        settle(&mut h);
+        assert!(h.state().embedded_drawing_focused());
+        assert!(h.state().drawing_environment_active());
+        assert!(h.state().available(Act::DrawingToPart.action()), "the embedded drawing offers Part without a model path");
+        h.get_by_label("Part").click();
+        settle(&mut h);
+        let v = h.state();
+        assert_eq!(v.workspace_mode, WorkspaceMode::Split);
+        assert_eq!(v.dock_focused_pane(), Some(Pane::Model));
+        assert!(!v.drawing_environment_active());
+        assert_eq!(v.side_bar.container, Container::Part);
+        assert!(v.docs[0].drawing_open);
+        assert!(is_open(&v.dock, Pane::Drawing), "the embedded drawing stays beside the part");
+        assert_eq!(v.docs.len(), 1);
+        assert_eq!(v.docs[0].model_selection, vec![ModelSelection::Body("drill".into())]);
+        assert_eq!(v.docs[0].selection_mode, SelectionMode::Bodies);
+        assert_eq!(v.docs[0].part.as_deref(), Some("drill"));
+        let [right, up] = mcadr_model::drawing::ProjectionDirection::Front.camera_frame().unwrap();
+        assert_eq!((v.docs[0].camera.right, v.docs[0].camera.up), (right, up));
+        drop(h);
+    }
+
+    #[test]
+    fn link_actions_availability_and_toolbar_follow_the_environment() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].model.as_mut().unwrap().bodies = vec!["body".into()];
+        assert!(!v.available(Act::DrawingForPart.action()), "the model has no file yet");
+        assert_eq!(v.drawing_for_part_state().unwrap_err(), "Save the model to a file first");
+        assert!(!v.available(Act::DrawingToPart.action()), "no drawing environment for the Part action");
+        let path = std::env::temp_dir().join(format!("mcadr-link-model-{}.json", std::process::id()));
+        std::fs::write(&path, "{}").unwrap();
+        v.docs[0].path = Some(path.clone());
+        assert!(v.available(Act::DrawingForPart.action()));
+        let hint = {
+            let mut text = String::new();
+            let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                text = v.link_tile_hint(ui, Act::DrawingForPart, Some("the reason"));
+            });
+            out.textures_delta.clear();
+            text
+        };
+        for part in ["Part drawing", "Open the drawing", "drawing.for_part", "the reason"] {
+            assert!(hint.contains(part), "{part} missing from {hint}");
+        }
+
+        let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        top.run();
+        assert!(top.query_by_label("Part drawing").is_some());
+        assert!(top.query_by_label("Part").is_none(), "the drawing's Part button belongs to the drawing environment");
+        let drawing = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let ctx = egui::Context::default();
+        top.state_mut().open_path(&ctx, drawing);
+        top.state_mut().shown_drawing_mut().unwrap().wait_preview();
+        top.run();
+        assert!(top.state().drawing_environment_active());
+        assert!(!top.state().available(Act::DrawingForPart.action()));
+        assert!(!top.state().available(Act::DrawingToPart.action()), "a drawing without a model source cannot go to Part");
+        assert!(top.query_by_label("Part drawing").is_none());
+        let part = top.get_by_label("Part");
+        assert!(part.accesskit_node().is_disabled());
+        drop(top);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_flange_drawing_part_transition_uses_its_document_source() {
+        use crate::dock::{Pane, is_open};
+        use crate::sidebar::Container;
+        let root = std::env::temp_dir().join(format!("mcadr-link-legacy-flange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::create_dir_all(root.join("drawings")).unwrap();
+        std::fs::write(root.join(mcadr_model::workspace::PROJECT_FILE), "{}").unwrap();
+        let model = root.join("models/flange.json");
+        let drawing = root.join("drawings/flange.drawing.json");
+        std::fs::copy(reference_model("flange.json"), &model).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange.drawing.json"), &drawing).unwrap();
+        let mut h = link_harness(&root, &model);
+        open_link_tab(&mut h, &drawing);
+        assert!(h.state().drawing_active());
+        assert!(h.state().available(Act::DrawingToPart.action()), "the legacy drawing resolves its document source");
+        let before_camera = h.state().docs[0].camera;
+        let before_features: Vec<(String, String)> = h.state().docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default().to_owned(), f["op"].as_str().unwrap_or_default().to_owned()))
+            .collect();
+        let part = h.get_by_label("Part");
+        assert!(!part.accesskit_node().is_disabled(), "the Part button is enabled for the legacy source");
+        part.click();
+        h.step();
+        step_until(&mut h, "legacy part transition", |v| {
+            !v.docs[0].busy && v.docs[0].pending_part.is_none() && v.docs[0].model_selection == vec![ModelSelection::Body("flange".into())]
+        });
+        settle(&mut h);
+        let v = h.state();
+        assert_eq!(v.active, 0);
+        assert_eq!(v.docs[0].path.as_deref().map(|path| link::normalize_path(path).unwrap()), Some(link::normalize_path(&model).unwrap()));
+        assert_eq!(v.docs.len(), 1);
+        assert_eq!(v.drawings.len(), 1);
+        assert_eq!(v.workspace_mode, WorkspaceMode::Split);
+        assert_eq!(v.dock_focused_pane(), Some(Pane::Model));
+        assert!(!v.drawing_active());
+        assert!(is_open(&v.dock, Pane::Drawing));
+        assert_eq!(v.side_bar.container, Container::Part);
+        assert_eq!(v.docs[0].model_selection, vec![ModelSelection::Body("flange".into())]);
+        assert_eq!(v.docs[0].selection_mode, SelectionMode::Bodies);
+        let [right, up] = mcadr_model::drawing::ProjectionDirection::Front.camera_frame().unwrap();
+        assert_eq!((v.docs[0].camera.right, v.docs[0].camera.up), (right, up));
+        assert_eq!(
+            (v.docs[0].camera.target, v.docs[0].camera.distance, v.docs[0].camera.fov, v.docs[0].camera.perspective),
+            (before_camera.target, before_camera.distance, before_camera.fov, before_camera.perspective)
+        );
+        assert_eq!(v.docs[0].model.as_ref().unwrap().inspect["modified"], json!(false));
+        let after_features: Vec<(String, String)> = v.docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default().to_owned(), f["op"].as_str().unwrap_or_default().to_owned()))
+            .collect();
+        assert_eq!(after_features, before_features);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_transition_opens_a_model_not_yet_open_and_waits_for_it() {
+        use crate::dock::{Pane, is_open};
+        let (root, model, drawings) = link_project("open-model");
+        let other = root.join("part/b.json");
+        std::fs::copy(&model, &other).unwrap();
+        let path = drawings.join("d.drawing.json");
+        write_link_drawing(&path, vec![link_sheet("main", vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))])]);
+        let mut h = link_harness(&root, &other);
+        open_link_tab(&mut h, &path);
+        assert_eq!(h.state().docs.len(), 1);
+        h.get_by_label("Part").click();
+        step_until(&mut h, "the source model opens", |v| {
+            v.docs.len() == 2 && !v.docs[1].busy && v.docs[1].model.is_some() && v.docs[1].pending_part.is_none()
+        });
+        settle(&mut h);
+        let v = h.state();
+        assert_eq!(v.active, 1);
+        assert_eq!(v.docs[1].path.as_deref().map(|path| link::normalize_path(path).unwrap()), Some(link::normalize_path(&model).unwrap()));
+        assert_eq!(v.docs[1].model_selection, vec![ModelSelection::Body("part3".into())]);
+        let [right, up] = mcadr_model::drawing::ProjectionDirection::Front.camera_frame().unwrap();
+        assert_eq!((v.docs[1].camera.right, v.docs[1].camera.up), (right, up));
+        assert_eq!(v.workspace_mode, WorkspaceMode::Split);
+        assert_eq!(v.dock_focused_pane(), Some(Pane::Model));
+        assert!(is_open(&v.dock, Pane::Drawing));
+        assert_eq!(v.drawings.len(), 1);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_a_drawing_invalidates_its_link_index_entry() {
+        let (root, model, drawings) = link_project("invalidate-index");
+        let mut h = link_harness(&root, &model);
+        let mlink = ModelLink { document: link::normalize_path(&model).unwrap(), level: None, body: "part3".into() };
+        assert!(h.state_mut().search_drawing_links(&mlink).is_empty(), "no drawing yet");
+        let path = drawings.join("d.drawing.json");
+        let doc = |name: &str| json!({"format": "datum-drawing/1", "sheets": [link_sheet(name, vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))]) ]});
+        let first = serde_json::to_string_pretty(&doc("aaaa")).unwrap();
+        let second = serde_json::to_string_pretty(&doc("bbbb")).unwrap();
+        assert_eq!(first.len(), second.len(), "same byte length for the stamp cache test");
+        std::fs::write(&path, &first).unwrap();
+        assert_eq!(h.state_mut().search_drawing_links(&mlink).len(), 1, "a new file in the drawing folder is found");
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, &second).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(h.state_mut().search_drawing_links(&mlink)[0].sheet, "aaaa", "the stamp cache holds the old sheet until invalidated");
+
+        open_link_tab(&mut h, &path);
+        assert_eq!(h.state().drawings[0].doc().unwrap().sheets()[0]["name"], json!("bbbb"));
+        assert_eq!(h.state_mut().link_index.find_in_project(Some(&root), &mlink)[0].sheet, "aaaa", "opening alone does not invalidate the cache");
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| h.state_mut().run(ui, Act::Save));
+        output.textures_delta.clear();
+        assert_eq!(h.state_mut().link_index.find_in_project(Some(&root), &mlink)[0].sheet, "bbbb", "saving the drawing invalidates its cached links");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

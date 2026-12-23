@@ -19,6 +19,7 @@ mod i18n;
 mod icons;
 mod lesson_editor;
 pub mod lessons;
+pub mod link;
 pub mod log;
 mod measure;
 mod mirror;

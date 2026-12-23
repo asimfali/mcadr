@@ -53,6 +53,25 @@ pub struct ViewSource {
     pub occurrences: Vec<ViewReference>,
 }
 
+impl ViewSource {
+    /// The model document this source names, resolved beside `drawing` and lexically
+    /// normalized to an absolute path without reading the model.
+    pub fn resolved_document(&self, drawing: &Path) -> Result<PathBuf, String> {
+        absolute_path(&drawing.with_file_name(&self.document))
+    }
+}
+
+/// A sheet's root view and its explicit model source, listed without loading the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RootSource {
+    /// Sheet index in document order.
+    pub sheet: usize,
+    pub sheet_name: String,
+    /// Root view key on the sheet.
+    pub view: DimensionView,
+    pub source: ViewSource,
+}
+
 /// One linked model sketch placed on a sheet (D481): the relative model document, optional
 /// execution, the sketch feature ID, the sheet origin and the sketch model millimetres per paper
 /// millimetre, matching a local fragment's placement and scale.
@@ -551,16 +570,36 @@ impl DrawingDocument {
         Ok(())
     }
 
-    /// Explicit view source, following projection links without loading the model.
-    /// Legacy drawings use the document-wide source instead.
-    pub fn view_source(&self, sheet: usize, view: DimensionView) -> Result<Option<ViewSource>, String> {
+    /// Every root view and its explicit source on every sheet, in sheet order and root key
+    /// order. Lists the document without loading any model.
+    pub fn root_sources(&self) -> Result<Vec<RootSource>, String> {
+        let mut out = Vec::new();
+        for (sheet, fields) in self.file.sheets.iter().enumerate() {
+            let sheet_name = fields.get("name").and_then(Value::as_str).ok_or("missing sheet name")?.to_owned();
+            let mut fields = fields.clone();
+            for (view, source) in take_sources(&mut fields, &self.path)?.roots {
+                out.push(RootSource { sheet, sheet_name: sheet_name.clone(), view, source });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Root view key and explicit source of `view`, following projection links without loading
+    /// the model. Legacy drawings use the document-wide source instead.
+    pub fn view_source_with_root(&self, sheet: usize, view: DimensionView) -> Result<Option<(DimensionView, ViewSource)>, String> {
         let mut fields = self.sheets().get(sheet).ok_or("unknown sheet")?.clone();
         let mut sources = take_sources(&mut fields, &self.path)?;
         if sources.roots.is_empty() {
             return Ok(None);
         }
-        let view = sources.root(view);
-        sources.roots.remove(&view).map(Some).ok_or_else(|| format!("unknown view {view:?}"))
+        let root = sources.root(view);
+        sources.roots.remove(&root).map(|source| Some((root, source))).ok_or_else(|| format!("unknown view {root:?}"))
+    }
+
+    /// Explicit view source, following projection links without loading the model.
+    /// Legacy drawings use the document-wide source instead.
+    pub fn view_source(&self, sheet: usize, view: DimensionView) -> Result<Option<ViewSource>, String> {
+        Ok(self.view_source_with_root(sheet, view)?.map(|(_, source)| source))
     }
 
     /// Legacy document-wide source.
@@ -1716,7 +1755,11 @@ impl DrawingPreview {
     /// Validate the replacement against the same open models as the preview.
     pub fn relink_with(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path, lookup: &Lookup<'_>) -> Result<PreviewResult, String> {
         check_path(&doc.path, new)?;
+        let legacy = doc.source() == Some(old);
         let mut candidate = doc.clone();
+        if legacy {
+            candidate.file.source = Some(new.to_path_buf());
+        }
         let mut affected = BTreeSet::new();
         let mut affected_sketches = BTreeSet::new();
         for sheet in candidate.sheets_mut() {
@@ -1742,7 +1785,7 @@ impl DrawingPreview {
                 }
             }
         }
-        if affected.is_empty() && affected_sketches.is_empty() {
+        if !legacy && affected.is_empty() && affected_sketches.is_empty() {
             return Err(format!("no views reference {}", old.display()));
         }
         let result = self.render_with(&candidate, lookup)?;
@@ -2357,6 +2400,37 @@ mod tests {
         let evaluation = Evaluator::default().evaluate(&graph);
         let (pages, _) = super::super::document_pages(&graph, &evaluation, None).unwrap();
         assert_eq!(pages.iter().map(|page| page.body_name.as_deref()).collect::<Vec<_>>(), [Some("base"), Some("pin")]);
+    }
+
+    #[test]
+    fn relink_replaces_a_legacy_document_source_only_when_it_renders() {
+        let dir = temp_dir("legacy-relink");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model = include_str!("../../../../tests/models/flange.json");
+        fs::write(models.join("flange.json"), model).unwrap();
+        fs::write(models.join("moved.json"), model).unwrap();
+        let path = drawings.join("flange.drawing.json");
+        fs::write(&path, include_str!("../../../../tests/drawings/flange.drawing.json")).unwrap();
+        let old = Path::new("../models/flange.json");
+        let moved = Path::new("../models/moved.json");
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        let mut preview = DrawingPreview::default();
+        assert_eq!(preview.render(&doc).unwrap().pages.len(), 1);
+
+        let missing = Path::new("../models/missing.json");
+        let error = preview.relink(&mut doc, old, missing).err().expect("a missing model fails");
+        assert!(!error.is_empty());
+        assert_eq!(doc.source(), Some(old), "a failed relink leaves the source as it was");
+
+        let result = preview.relink(&mut doc, old, moved).unwrap();
+        assert_eq!(result.pages.len(), 1);
+        assert_eq!(doc.source(), Some(moved));
+        assert!(preview.relink(&mut doc, old, Path::new("../models/flange.json")).is_err(), "the old source is gone");
+        assert_eq!(doc.source(), Some(moved));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3229,6 +3303,55 @@ mod tests {
         assert!(error.contains("drawing_sheet"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn root_sources_list_every_sheet_root_and_inherit_to_children() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let doc = DrawingDocument::open(&path).unwrap();
+        let roots = doc.root_sources().unwrap();
+        let summary: Vec<_> = roots
+            .iter()
+            .map(|root| (root.sheet, root.sheet_name.as_str(), root.view, root.source.document.as_path(), root.source.level.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, "part", DimensionView::Front, Path::new("a.json"), Some("02")),
+                (1, "compare", DimensionView::Instance(1), Path::new("a.json"), Some("01")),
+                (1, "compare", DimensionView::Instance(2), Path::new("a.json"), Some("02")),
+                (1, "compare", DimensionView::Instance(5), Path::new("b.json"), None),
+            ]
+        );
+        let (root, source) = doc.view_source_with_root(0, DimensionView::Top).unwrap().unwrap();
+        assert_eq!(root, DimensionView::Front);
+        assert_eq!(source.level.as_deref(), Some("02"));
+        assert_eq!(doc.view_source(0, DimensionView::Top).unwrap(), Some(source));
+        let (root, source) = doc.view_source_with_root(1, DimensionView::Instance(3)).unwrap().unwrap();
+        assert_eq!(root, DimensionView::Instance(1));
+        assert_eq!(source.level.as_deref(), Some("01"));
+        let (root, source) = doc.view_source_with_root(1, DimensionView::Instance(4)).unwrap().unwrap();
+        assert_eq!(root, DimensionView::Instance(2));
+        assert_eq!(source.level.as_deref(), Some("02"));
+        let (root, source) = doc.view_source_with_root(1, DimensionView::Instance(5)).unwrap().unwrap();
+        assert_eq!(root, DimensionView::Instance(5));
+        assert_eq!(source.document.as_path(), Path::new("b.json"));
+        assert!(doc.view_source_with_root(1, DimensionView::Front).is_err(), "unknown view on a sourced sheet");
+    }
+
+    #[test]
+    fn view_source_resolved_document_is_absolute_and_normalized_without_the_file() {
+        let dir = temp_dir("resolved-document");
+        let source = ViewSource {
+            document: PathBuf::from("../models/./part.json"),
+            level: None,
+            output: ViewReference::feature("part"),
+            occurrences: Vec::new(),
+        };
+        let drawing = dir.join("drawings").join("sheet.drawing.json");
+        assert_eq!(source.resolved_document(&drawing).unwrap(), dir.join("models").join("part.json"));
+        assert!(!dir.join("models").join("part.json").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
