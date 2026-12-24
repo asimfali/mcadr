@@ -179,6 +179,12 @@ fn contrast(visuals: &mut egui::Visuals, dark: bool) {
     visuals.widgets.open.fg_stroke.color = if dark { Color32::from_gray(225) } else { Color32::from_gray(35) };
 }
 
+/// Overrides the interface's primary text colour in both themes (`None`: the theme's own).
+pub fn apply_text_color(ctx: &egui::Context, rgb: Option<[u8; 3]>) {
+    let color = rgb.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    ctx.all_styles_mut(|style| style.visuals.override_text_color = color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +234,26 @@ mod tests {
             let v = ctx.style_of(theme).visuals.clone();
             let after = ratio(v.weak_text_color(), v.panel_fill);
             assert!(after > before && after >= 4.5, "{theme:?}: weak text contrast {before:.2} -> {after:.2}");
+        }
+    }
+
+    /// A custom primary text colour applies to both themes, survives contrast and returns to
+    /// the theme's own when cleared.
+    #[test]
+    fn text_color_applies_survives_theme_and_contrast_and_resets() {
+        let ctx = egui::Context::default();
+        apply_contrast(&ctx);
+        apply_text_color(&ctx, Some([17, 34, 51]));
+        let custom = Some(Color32::from_rgb(17, 34, 51));
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, custom, "{theme:?}");
+        }
+        ctx.set_theme(egui::ThemePreference::Light);
+        apply_contrast(&ctx);
+        assert_eq!(ctx.style_of(egui::Theme::Light).visuals.override_text_color, custom);
+        apply_text_color(&ctx, None);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, None, "{theme:?}");
         }
     }
 }

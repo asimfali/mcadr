@@ -124,8 +124,8 @@ pub fn available_ui_fonts() -> Vec<String> {
     names
 }
 
-/// The interface face: the requested font file, else the first upright (regular) GOST face.
-fn resolve_ui_face(ui_font: Option<&str>) -> Option<&'static FontFace> {
+/// The interface face: the requested font file, else the first GOST face with `slant`.
+fn resolve_ui_face(ui_font: Option<&str>, slant: Slant) -> Option<&'static FontFace> {
     let store = store()?;
     let requested = ui_font.map(str::trim).filter(|s| !s.is_empty() && *s != "auto");
     if let Some(name) = requested
@@ -133,7 +133,7 @@ fn resolve_ui_face(ui_font: Option<&str>) -> Option<&'static FontFace> {
     {
         return Some(face);
     }
-    store.faces().iter().find(|face| face.slant() == Slant::Regular).or_else(|| store.faces().first()).map(|arc| arc.as_ref())
+    store.faces().iter().find(|face| face.slant() == slant).or_else(|| store.faces().first()).map(|arc| arc.as_ref())
 }
 
 fn base_definitions() -> FontDefinitions {
@@ -160,10 +160,11 @@ pub fn register(ctx: &egui::Context) {
 }
 
 /// Registers drawing fonts and configures `FontFamily::Proportional` + global text sizes
-/// using `ui_font` (or the first upright font in `fonts/` by default) and `ui_font_size`.
-pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size: f32) {
+/// using `ui_font` (or the first font of `ui_slant` in `fonts/` by default), `ui_font_size`
+/// and `ui_slant`.
+pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size: f32, ui_slant: Slant) {
     let mut definitions = base_definitions();
-    let ui_face = resolve_ui_face(ui_font);
+    let ui_face = resolve_ui_face(ui_font, ui_slant);
     if let Some(face) = ui_face {
         definitions.font_data.insert(UI_FONT_DATA.to_owned(), Arc::new(FontData::from_owned(face.bytes().to_vec())));
         if let Some(prop) = definitions.families.get_mut(&FontFamily::Proportional) {
@@ -565,21 +566,37 @@ mod tests {
         assert!((galley.size().x - natural.size().x * 0.8).abs() < 0.5);
     }
 
-    /// The interface's default face is upright, not the slanted drawing face; a chosen file wins.
+    /// The interface's default face is slanted, as the drawing face; the slant setting switches
+    /// it, and an explicitly chosen file still wins.
     #[test]
-    fn the_default_ui_face_is_upright() {
-        assert_eq!(resolve_ui_face(None).map(|face| face.slant()), Some(Slant::Regular));
-        assert_eq!(resolve_ui_face(Some("auto")).map(|face| face.slant()), Some(Slant::Regular));
+    fn the_default_ui_face_is_slanted_and_the_slant_switches() {
+        assert_eq!(resolve_ui_face(None, Slant::Slanted).map(|face| face.slant()), Some(Slant::Slanted));
+        assert_eq!(resolve_ui_face(Some("auto"), Slant::Slanted).map(|face| face.slant()), Some(Slant::Slanted));
+        assert_eq!(resolve_ui_face(None, Slant::Regular).map(|face| face.slant()), Some(Slant::Regular));
+        assert_eq!(resolve_ui_face(Some("auto"), Slant::Regular).map(|face| face.slant()), Some(Slant::Regular));
         let slanted = available_ui_fonts().into_iter().find(|name| name.to_lowercase().contains("slanted"));
         if let Some(name) = slanted {
-            assert_eq!(resolve_ui_face(Some(&name)).map(|face| face.slant()), Some(Slant::Slanted), "a chosen file stands");
+            assert_eq!(resolve_ui_face(Some(&name), Slant::Regular).map(|face| face.slant()), Some(Slant::Slanted), "a chosen file stands");
+        }
+    }
+
+    #[test]
+    fn register_with_ui_uses_the_chosen_slant() {
+        for slant in [Slant::Slanted, Slant::Regular] {
+            let ctx = egui::Context::default();
+            register_with_ui(&ctx, None, 14.0, slant);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+            let bytes = ctx.fonts(|fonts| fonts.definitions().font_data.get(UI_FONT_DATA).map(|data| data.font.to_vec()));
+            let expected = store().unwrap().faces().iter().find(|face| face.slant() == slant).unwrap();
+            assert_eq!(bytes.as_deref(), Some(expected.bytes()), "{slant:?}");
         }
     }
 
     #[test]
     fn ui_font_size_matches_across_light_and_dark_themes() {
         let ctx = egui::Context::default();
-        register_with_ui(&ctx, None, 15.0);
+        register_with_ui(&ctx, None, 15.0, Slant::Slanted);
         let dark = ctx.style_of(egui::Theme::Dark).text_styles.clone();
         let light = ctx.style_of(egui::Theme::Light).text_styles.clone();
         assert_eq!(dark, light);

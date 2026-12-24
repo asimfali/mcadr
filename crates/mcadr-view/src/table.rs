@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 
 use egui::{Align2, Button, Color32, Event, FontId, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextStyle, Vec2};
+use mcadr_drawing::font::Slant;
+use mcadr_drawing::sheet::{format_hex_color, parse_hex_color};
 use mcadr_table::{Line, Piece, Slot, Table, layout, parse_tsv, pieces, place, text_of};
 use serde_json::{Value as Json, json};
 
@@ -1337,6 +1339,8 @@ pub struct SettingsState<'a> {
     pub table_zoom: f32,
     pub ui_font: Option<&'a str>,
     pub ui_font_size: f32,
+    pub ui_slant: Slant,
+    pub text_color: Option<[u8; 3]>,
     pub icon_scale: f32,
     pub default_view_mm: f64,
     /// The settings file; none: there is none yet.
@@ -1406,7 +1410,7 @@ fn settings_keys(ctx: &egui::Context, keys: &Keys, i18n: &I18n) -> Table {
 
 /// A row for each of the interface's own settings, and the settings file.
 fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
-    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 9);
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 11);
     settings_header(&mut t, i18n);
     let rows = [
         (i18n.t("settings-language", "Language"), cur.language.to_string(), "language"),
@@ -1416,6 +1420,12 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         (i18n.t("settings-ui-font-size", "Interface font size"), crate::settings::point(f64::from(cur.ui_font_size)), "ui.font_size"),
         (i18n.t("settings-ui-icon-scale", "Icon scale"), crate::settings::point(f64::from(cur.icon_scale)), "ui.icon_scale"),
         (i18n.t("settings-default-view-mm", "Default view span, mm"), crate::settings::point(cur.default_view_mm), "ui.default_view_mm"),
+        (i18n.t("settings-ui-slant", "Font slant"), crate::settings::slant_word(cur.ui_slant).to_string(), "ui.slant"),
+        (
+            i18n.t("settings-ui-text-color", "Primary text color"),
+            cur.text_color.map_or_else(|| "theme".to_string(), format_hex_color),
+            "ui.text_color",
+        ),
     ];
     for (k, (label, value, name)) in rows.into_iter().enumerate() {
         let r = 1 + k;
@@ -1423,7 +1433,7 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         t.set(r, 1, value);
         t.set(r, 3, name);
     }
-    let file = 8;
+    let file = 10;
     t.set(file, 0, i18n.t("settings-file", "File"));
     t.set(
         file,
@@ -1439,7 +1449,7 @@ pub fn editable_settings(section: SettingsSection, row: usize, column: usize) ->
     column == 1
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
-            SettingsSection::Interface => (1..=7).contains(&row),
+            SettingsSection::Interface => (1..=9).contains(&row),
             SettingsSection::Part | SettingsSection::Drawings => false,
         }
 }
@@ -1453,6 +1463,8 @@ pub enum Change {
     Zoom(f32),
     UiFont(Option<String>),
     UiFontSize(f32),
+    FontSlant(Slant),
+    TextColor(Option<[u8; 3]>),
     IconScale(f32),
     DefaultViewMm(f64),
 }
@@ -1462,7 +1474,9 @@ pub enum Change {
 /// nothing; only the value column of the section's table is read. The edits come in that table's
 /// rows.
 pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &I18n) -> (Vec<Change>, Option<String>) {
-    use crate::settings::{DEFAULT_VIEW_PROBLEM, ICON_SCALE_PROBLEM, THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM};
+    use crate::settings::{
+        DEFAULT_VIEW_PROBLEM, ICON_SCALE_PROBLEM, THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, UI_SLANT_PROBLEM, UI_TEXT_COLOR_PROBLEM, ZOOM_PROBLEM,
+    };
     let mut changes = Vec::new();
     let mut error = None;
     for (row, column, text) in edits {
@@ -1555,6 +1569,23 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
+                8 => match crate::settings::slant(text) {
+                    Some(slant) => (slant != cur.ui_slant).then_some(Change::FontSlant(slant)),
+                    None => {
+                        error = Some(UI_SLANT_PROBLEM.to_string());
+                        None
+                    }
+                },
+                9 => {
+                    let color = if text.is_empty() || text == "theme" { Some(None) } else { parse_hex_color(text).map(Some) };
+                    match color {
+                        Some(color) => (color != cur.text_color).then_some(Change::TextColor(color)),
+                        None => {
+                            error = Some(UI_TEXT_COLOR_PROBLEM.to_string());
+                            None
+                        }
+                    }
+                }
                 _ => continue,
             },
         };
@@ -1587,6 +1618,8 @@ mod tests {
             table_zoom: 1.5,
             ui_font: None,
             ui_font_size: 14.0,
+            ui_slant: Slant::Slanted,
+            text_color: None,
             icon_scale: 1.0,
             default_view_mm: 100.0,
             file: None,
@@ -1655,6 +1688,8 @@ mod tests {
             table_zoom: 1.5,
             ui_font: None,
             ui_font_size: 14.0,
+            ui_slant: Slant::Slanted,
+            text_color: None,
             icon_scale: 1.0,
             default_view_mm: 100.0,
             file: None,
@@ -1671,7 +1706,7 @@ mod tests {
         assert!(editable_settings(SettingsSection::Keys, 1, 1) && editable_settings(SettingsSection::Keys, ACTIONS.len(), 1));
         assert!(!editable_settings(SettingsSection::Keys, 0, 1) && !editable_settings(SettingsSection::Keys, save, 0));
         let interface = settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default());
-        assert_eq!(interface.rows().len(), 9);
+        assert_eq!(interface.rows().len(), 11);
         assert_eq!(row(&interface, 0), ["Action", "Key", "Where", "Name in file"]);
         assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
         assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
@@ -1680,12 +1715,14 @@ mod tests {
         assert_eq!(row(&interface, 5), ["Interface font size", "14", "", "ui.font_size"]);
         assert_eq!(row(&interface, 6), ["Icon scale", "1", "", "ui.icon_scale"]);
         assert_eq!(row(&interface, 7), ["Default view span, mm", "100", "", "ui.default_view_mm"]);
-        assert_eq!(row(&interface, 8), ["File", "no file yet, one is made at the first edit", "", ""]);
-        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 7, 1));
-        assert!(!editable_settings(SettingsSection::Interface, 8, 1), "the file's row is not edited");
+        assert_eq!(row(&interface, 8), ["Font slant", "slanted", "", "ui.slant"]);
+        assert_eq!(row(&interface, 9), ["Primary text color", "theme", "", "ui.text_color"]);
+        assert_eq!(row(&interface, 10), ["File", "no file yet, one is made at the first edit", "", ""]);
+        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 9, 1));
+        assert!(!editable_settings(SettingsSection::Interface, 10, 1), "the file's row is not edited");
         let file = std::path::Path::new("/tmp/settings.json");
         let state = SettingsState { file: Some(file), ..state };
-        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(8, 1), "/tmp/settings.json");
+        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(10, 1), "/tmp/settings.json");
         assert!(!editable_settings(SettingsSection::Part, 1, 1));
     }
 
@@ -1722,7 +1759,7 @@ mod tests {
         let (changes, error) = run(SettingsSection::Keys, &[(save, 1, "Hyper+Q")]);
         assert!(changes.is_empty() && error.unwrap().contains("is not a key"));
         assert_eq!(run(SettingsSection::Keys, &[(save, 0, "x"), (0, 1, "x")]).0, [], "only the value column of the action rows");
-        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "x")]).0, [], "the file's row is not edited");
+        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "x")]).0, [], "the file's row is not edited");
         assert_eq!(run(SettingsSection::Interface, &[(5, 1, "16")]).0, [Change::UiFontSize(16.0)]);
         assert!(run(SettingsSection::Interface, &[(5, 1, "50")]).1.unwrap().contains("10 to 28"));
         assert_eq!(run(SettingsSection::Interface, &[(6, 1, "2.5")]).0, [Change::IconScale(2.5)]);
@@ -1730,6 +1767,12 @@ mod tests {
         assert!(run(SettingsSection::Interface, &[(6, 1, "4")]).1.unwrap().contains("0.5 to 3"));
         assert_eq!(run(SettingsSection::Interface, &[(7, 1, "5000")]).0, [Change::DefaultViewMm(5000.0)]);
         assert!(run(SettingsSection::Interface, &[(7, 1, "0")]).1.unwrap().contains("1 to 1000000"));
+        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "upright")]).0, [Change::FontSlant(Slant::Regular)]);
+        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "slanted")]).0, [], "the slant it has changes nothing");
+        assert!(run(SettingsSection::Interface, &[(8, 1, "italic")]).1.unwrap().contains("`ui`: `slant` is slanted or upright (slanted stands)"));
+        assert_eq!(run(SettingsSection::Interface, &[(9, 1, "#112233")]).0, [Change::TextColor(Some([17, 34, 51]))]);
+        assert_eq!(run(SettingsSection::Interface, &[(9, 1, "theme")]).0, [], "the theme color it has changes nothing");
+        assert!(run(SettingsSection::Interface, &[(9, 1, "red")]).1.unwrap().contains("`ui`: `text_color` is #RRGGBB or theme"));
         let interface = SettingsSection::Interface;
         assert_eq!(run(interface, &[(1, 1, "en")]).0, [Change::Language("en".into())]);
         assert!(run(interface, &[(1, 1, "klingon")]).1.unwrap().contains("`language`: one of"));

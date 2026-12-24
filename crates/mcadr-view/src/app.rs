@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::SystemTime;
 
 use egui_wgpu::wgpu;
+use mcadr_drawing::font::Slant;
 use mcadr_math::{Sign, Vec2, orient2d};
 use mcadr_model::Session;
 use serde_json::{Value as Json, json};
@@ -81,7 +82,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             let kept = |key| cc.storage.and_then(|s| s.get_string(key)).unwrap_or_default();
             let project = serde_json::from_str::<Option<PathBuf>>(&kept(PROJECT)).ok().flatten().filter(|p| is_project(p));
             let mut viewer = Viewer::new(path, project, cc.egui_ctx.clone());
-            crate::fonts::register_with_ui(&cc.egui_ctx, viewer.ui_font.as_deref(), viewer.ui_font_size);
+            crate::fonts::register_with_ui(&cc.egui_ctx, viewer.ui_font.as_deref(), viewer.ui_font_size, viewer.ui_slant);
             viewer.maximized = maximized;
             viewer.native_windows = NativeWindows::load(cc.storage);
             viewer.recent = serde_json::from_str(&kept(RECENT)).unwrap_or_default();
@@ -2038,6 +2039,8 @@ struct Viewer {
     settings_tab: crate::table::SettingsSection,
     ui_font: Option<String>,
     ui_font_size: f32,
+    ui_slant: Slant,
+    ui_text_color: Option<[u8; 3]>,
     icon_scale: f32,
     default_view_mm: f64,
     /// The sketch grid: step, snap and whether its mode is on (F5).
@@ -2054,6 +2057,9 @@ struct Viewer {
     /// The tab-colour controls changed since the last write; written once the pointer is released.
     tab_colors_dirty: bool,
     tab_colors_error: Option<String>,
+    /// The primary text-color picker changed since the last write; written once released.
+    text_color_dirty: bool,
+    text_color_error: Option<String>,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     part_settings: Option<part_settings::PartSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
@@ -3288,6 +3294,8 @@ impl Viewer {
             table_zoom,
             ui_font,
             ui_font_size,
+            ui_slant,
+            ui_text_color,
             icon_scale,
             default_view_mm,
             side_width,
@@ -3300,6 +3308,7 @@ impl Viewer {
             problems: settings_problems,
         } = loaded;
         crate::palette::apply_contrast(&ctx);
+        crate::palette::apply_text_color(&ctx, ui_text_color);
         let scene_dark = Arc::new(AtomicBool::new(ctx.theme() == egui::Theme::Dark));
         let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx, scene_dark.clone());
         if path.is_none() {
@@ -3383,6 +3392,8 @@ impl Viewer {
             settings_tab: Default::default(),
             ui_font,
             ui_font_size,
+            ui_slant,
+            ui_text_color,
             icon_scale,
             default_view_mm,
             grid: part_grid,
@@ -3393,6 +3404,8 @@ impl Viewer {
             tab_colors,
             tab_colors_dirty: false,
             tab_colors_error: None,
+            text_color_dirty: false,
+            text_color_error: None,
             drawing_settings: None,
             part_settings: None,
             shown: 0,
@@ -11227,6 +11240,45 @@ impl Viewer {
         }
     }
 
+    /// The primary text-color picker under the interface settings table: a compact colour button
+    /// and "Match theme". Changes apply live; the `ui` key is written once the pointer is released.
+    fn text_color_controls(
+        ui: &mut egui::Ui,
+        i18n: &crate::i18n::I18n,
+        color: &mut Option<[u8; 3]>,
+        dirty: &mut bool,
+        error: &mut Option<String>,
+        path: Option<&Path>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(i18n.t("settings-text-color-pick", "Primary text color"));
+            let mut rgb = color.unwrap_or_else(|| {
+                let theme = ui.visuals().text_color();
+                [theme.r(), theme.g(), theme.b()]
+            });
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                *color = Some(rgb);
+                crate::palette::apply_text_color(ui.ctx(), *color);
+                *dirty = true;
+            }
+            if ui.add_enabled(color.is_some(), egui::Button::new(i18n.t("settings-text-color-theme", "Match theme"))).clicked() {
+                *color = None;
+                crate::palette::apply_text_color(ui.ctx(), None);
+                *dirty = true;
+            }
+        });
+        if *dirty && !ui.input(|input| input.pointer.any_down()) {
+            *dirty = false;
+            *error = match path {
+                Some(path) => crate::settings::save_text_color(path, *color).err(),
+                None => Some(i18n.t("presets-no-file", "The settings file is not found").to_owned()),
+            };
+        }
+        if let Some(error) = error.as_ref() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
     /// The settings window (D376): every action with its key in force, the interface's settings
     /// and the settings file, as an editable table of its own. An edit applies at once — as the
     /// menu does — and the sections it touched are written into `settings.json`; what the file
@@ -11265,6 +11317,9 @@ impl Viewer {
         let tab_colors = &mut self.tab_colors;
         let tab_colors_dirty = &mut self.tab_colors_dirty;
         let tab_colors_error = &mut self.tab_colors_error;
+        let ui_text_color = &mut self.ui_text_color;
+        let text_color_dirty = &mut self.text_color_dirty;
+        let text_color_error = &mut self.text_color_error;
         let mut drawing_saved = false;
         let mut part_result = part_settings::PartSettingsResult::default();
         let (keys, i18n) = (&self.keys, &self.i18n);
@@ -11292,6 +11347,7 @@ impl Viewer {
                 (SettingsSection::Interface, 1, 5) => ["12", "13", "14", "15", "16", "18", "20"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 6) => ["0.5", "1", "1.5", "2", "2.5", "3"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 7) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Interface, 1, 8) => ["slanted", "upright"].into_iter().map(str::to_string).collect(),
                 _ => Vec::new(),
             }
         };
@@ -11324,6 +11380,8 @@ impl Viewer {
                         egui::Panel::bottom("datum_settings_tab_colors").frame(egui::Frame::NONE).show(ui, |ui| {
                             ui.separator();
                             Self::tab_colors_controls(ui, i18n, tab_colors, tab_colors_dirty, tab_colors_error, path);
+                            ui.separator();
+                            Self::text_color_controls(ui, i18n, ui_text_color, text_color_dirty, text_color_error, path);
                         });
                     }
                     ui.horizontal(|ui| {
@@ -11446,6 +11504,8 @@ impl Viewer {
             table_zoom: self.table_zoom,
             ui_font: self.ui_font.as_deref(),
             ui_font_size: self.ui_font_size,
+            ui_slant: self.ui_slant,
+            text_color: self.ui_text_color,
             icon_scale: self.icon_scale,
             default_view_mm: self.default_view_mm,
             file,
@@ -11526,12 +11586,22 @@ impl Viewer {
                 }
                 Change::UiFont(font) => {
                     self.ui_font = font;
-                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size, self.ui_slant);
                     touched.insert("ui");
                 }
                 Change::UiFontSize(size) => {
                     self.ui_font_size = size;
-                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size, self.ui_slant);
+                    touched.insert("ui");
+                }
+                Change::FontSlant(slant) => {
+                    self.ui_slant = slant;
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size, self.ui_slant);
+                    touched.insert("ui");
+                }
+                Change::TextColor(color) => {
+                    self.ui_text_color = color;
+                    crate::palette::apply_text_color(ctx, color);
                     touched.insert("ui");
                 }
                 Change::IconScale(scale) => {
@@ -11573,13 +11643,15 @@ impl Viewer {
             "language" => json!(self.language),
             "theme" => json!(crate::settings::word(self.theme)),
             "table" => json!({"zoom": self.table_zoom}),
-            "ui" => json!({
-                "font": self.ui_font.as_deref().unwrap_or("auto"),
-                "font_size": self.ui_font_size,
-                "icon_scale": self.icon_scale,
-                "default_view_mm": self.default_view_mm,
-                "side_width": self.side_width,
-            }),
+            "ui" => crate::settings::ui_json(
+                self.ui_font.as_deref(),
+                self.ui_font_size,
+                self.ui_slant,
+                self.ui_text_color,
+                self.icon_scale,
+                self.default_view_mm,
+                self.side_width,
+            ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
             "nesting" => crate::settings::nesting_json(&self.nesting),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
@@ -15952,6 +16024,7 @@ impl Viewer {
         self.theme = pref;
         self.theme_chosen = true;
         ctx.set_theme(pref);
+        crate::palette::apply_text_color(ctx, self.ui_text_color);
     }
 
     /// The menu (D131): every action, grouped as in other programs.
@@ -17131,6 +17204,8 @@ mod tests {
             settings_tab: Default::default(),
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
+            ui_slant: Slant::Slanted,
+            ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
             grid: crate::settings::PartGrid::default(),
@@ -17141,6 +17216,8 @@ mod tests {
             tab_colors: BTreeMap::new(),
             tab_colors_dirty: false,
             tab_colors_error: None,
+            text_color_dirty: false,
+            text_color_error: None,
             drawing_settings: None,
             part_settings: None,
             shown: 0,
@@ -25210,7 +25287,7 @@ mod tests {
         let v = h.state();
         let table = crate::table::settings(&h.ctx, &v.keys, &v.settings_state(Some(path)), section, &v.i18n);
         let lay = mcadr_table::layout(&table);
-        let button = h.get_by_label("Fraction").rect();
+        let button = h.get_by_label(v.i18n.t("table-fraction", "Fraction")).rect();
         let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
         let cell = lay.cell(row, 1).unwrap();
         origin + egui::vec2((cell.x + cell.w / 2.0) as f32, (cell.y + cell.h / 2.0) as f32) * crate::table::SCALE
@@ -28746,6 +28823,139 @@ mod tests {
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// `ui.slant` and `ui.text_color` load at startup, apply to the context and are written back
+    /// with the rest of `ui`; a custom colour survives a theme switch and contrast, and `theme`
+    /// restores the theme's own colour.
+    #[test]
+    fn font_slant_and_primary_text_color_load_apply_and_save() {
+        use crate::table::SettingsSection;
+        let dir = std::env::temp_dir().join(format!("datum-ui-slant-color-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r##"{"theme":"dark","ui":{"font_size":16,"side_width":420,"slant":"upright","text_color":"#445566"}}"##).unwrap();
+        let loaded = crate::settings::load(Some(&path));
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let ctx = egui::Context::default();
+        let mut v = Viewer::with_settings(None, None, ctx.clone(), Some(path.clone()), loaded);
+        assert_eq!(v.ui_slant, Slant::Regular, "the saved slant loads");
+        assert_eq!(v.ui_text_color, Some([68, 85, 102]), "the saved color loads");
+        let custom = Some(egui::Color32::from_rgb(68, 85, 102));
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, custom, "{theme:?}");
+        }
+        assert_eq!(v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(8, 1, "slanted".into())]), None);
+        assert_eq!(v.ui_slant, Slant::Slanted, "the table slant edit applies");
+        let read = crate::settings::load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.ui_slant, Slant::Slanted);
+        assert_eq!(read.ui_text_color, Some([68, 85, 102]), "the color is kept");
+        assert_eq!(read.ui_font_size, 16.0, "other ui keys kept");
+        assert_eq!(read.side_width, 420.0, "the side bar width is kept");
+        let error = v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(8, 1, "italic".into())]).unwrap();
+        assert!(error.contains("`ui`: `slant` is slanted or upright (slanted stands)"), "{error}");
+        assert_eq!(v.ui_slant, Slant::Slanted, "an invalid slant changes nothing");
+
+        v.set_theme(&ctx, egui::ThemePreference::Light);
+        crate::palette::apply_contrast(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, custom, "theme switch and contrast keep {theme:?}");
+        }
+        let error = v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(9, 1, "red".into())]).unwrap();
+        assert!(error.contains("`ui`: `text_color` is #RRGGBB or theme"), "{error}");
+        assert_eq!(v.ui_text_color, Some([68, 85, 102]), "an invalid color changes nothing");
+        assert_eq!(v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(9, 1, "theme".into())]), None);
+        assert_eq!(v.ui_text_color, None, "theme resets the custom color");
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, None, "{theme:?}");
+        }
+        let read = crate::settings::load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.ui_text_color, None);
+        assert_eq!(read.ui_slant, Slant::Slanted);
+        assert_eq!(read.ui_font_size, 16.0);
+        assert_eq!(read.side_width, 420.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Interface tab shows the font slant and primary text color rows, offers the slant
+    /// choices, and the compact picker's "Match theme" resets the same value and writes it while
+    /// keeping the rest of `ui`.
+    #[test]
+    fn settings_interface_slant_and_text_color_controls() {
+        use crate::table::SettingsSection;
+        let dir = std::env::temp_dir().join(format!("datum-settings-slant-color-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark","ui":{"font_size":16,"side_width":420}}"#).unwrap();
+        let loaded = crate::settings::load(Some(&path));
+        let (mut v, _inbox) = viewer("parametric.json");
+        v.settings = Some(path.clone());
+        v.ui_font_size = loaded.ui_font_size;
+        v.side_width = loaded.side_width;
+        v.ui_slant = loaded.ui_slant;
+        v.ui_text_color = loaded.ui_text_color;
+        v.i18n = crate::i18n::I18n::of("ru");
+        v.settings_editor = Some(Default::default());
+        v.settings_tab = SettingsSection::Interface;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 900.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        assert!(h.query_by_label("Цвет основного текста").is_some(), "the primary text color picker is shown");
+        assert!(h.get_by_label("Как в теме").accesskit_node().is_disabled(), "no custom color yet");
+        // Row 8, the slant: move to its cell, Enter offers slanted/upright, click upright.
+        for _ in 0..8 {
+            h.key_press(egui::Key::ArrowDown);
+            h.run();
+        }
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(h.query_by_label("slanted").is_some() && h.query_by_label("upright").is_some(), "the slants are offered");
+        h.get_by_label("upright").click();
+        h.run();
+        assert_eq!(h.state().ui_slant, Slant::Regular);
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.ui_slant, Slant::Regular, "the slant is written");
+        assert_eq!(read.side_width, 420.0, "the side bar width is kept");
+        assert_eq!(read.ui_font_size, 16.0, "the font size is kept");
+        // Table edit of the primary text color applies to the window context and writes ui.
+        let edits = [(9, 1, "#112233".to_string())];
+        let ctx = h.ctx.clone();
+        assert_eq!(h.state_mut().settings_apply(&ctx, Some(&path), SettingsSection::Interface, &edits), None);
+        h.run();
+        assert_eq!(h.state().ui_text_color, Some([17, 34, 51]));
+        let custom = Some(egui::Color32::from_rgb(17, 34, 51));
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(h.ctx.style_of(theme).visuals.override_text_color, custom, "{theme:?}");
+        }
+        let saved = crate::settings::load(Some(&path));
+        assert_eq!(saved.ui_text_color, Some([17, 34, 51]));
+        assert_eq!(saved.ui_slant, Slant::Regular, "the slant is kept");
+        assert_eq!(saved.side_width, 420.0, "the side bar width is kept");
+        assert!(!h.get_by_label("Как в теме").accesskit_node().is_disabled(), "the picker has a custom color now");
+        // The picker's reset clears the same value, restores the theme and writes ui.text_color.
+        h.get_by_label("Как в теме").click();
+        h.run();
+        assert_eq!(h.state().ui_text_color, None);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(h.ctx.style_of(theme).visuals.override_text_color, None, "{theme:?}");
+        }
+        let cleared = crate::settings::load(Some(&path));
+        assert!(cleared.problems.is_empty(), "{:?}", cleared.problems);
+        assert_eq!(cleared.ui_text_color, None);
+        assert_eq!(cleared.ui_slant, Slant::Regular);
+        assert_eq!(cleared.ui_font_size, 16.0);
+        assert_eq!(cleared.side_width, 420.0);
+        assert!(h.get_by_label("Как в теме").accesskit_node().is_disabled(), "reset leaves no custom color");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A theme switch recolours an open drawing's isolated view too: its geometry follows the
     /// palette and its background flag follows the theme.
     #[test]

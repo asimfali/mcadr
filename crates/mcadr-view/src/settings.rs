@@ -22,12 +22,14 @@
 //! and chamfers (one length, two lengths, or a length and an angle). Section `drawing_screen_colors`
 //! holds personal screen colours of drawing elements; section `ui_tab_colors` holds background
 //! colours of document tabs by kind: `part`, `drawing`, `assembly`, each `#RRGGBB`. Section
-//! `part_grid` holds the sketch grid's step, snap and mode; section `ui` also keeps the side
-//! bar's width (`side_width`).
+//! `part_grid` holds the sketch grid's step, snap and mode; section `ui` keeps the interface
+//! font (`font`, `font_size`, `slant`), its primary text color (`text_color`, `#RRGGBB` or
+//! `theme`), `icon_scale`, `default_view_mm` and the side bar's width (`side_width`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use mcadr_drawing::font::Slant;
 use mcadr_drawing::sheet::{LayerAssignments, format_hex_color, parse_hex_color};
 use mcadr_nest::{NestProfile, SheetProfile};
 
@@ -55,6 +57,23 @@ pub fn word(pref: egui::ThemePreference) -> &'static str {
     THEMES.iter().find(|(_, p)| *p == pref).map_or("system", |(w, _)| *w)
 }
 
+/// The interface font slant `word` names: `slanted` or `upright`.
+pub fn slant(word: &str) -> Option<Slant> {
+    match word {
+        "slanted" => Some(Slant::Slanted),
+        "upright" => Some(Slant::Regular),
+        _ => None,
+    }
+}
+
+/// The word an interface font slant is written with: the reverse of [`slant`].
+pub fn slant_word(slant: Slant) -> &'static str {
+    match slant {
+        Slant::Regular => "upright",
+        Slant::Slanted => "slanted",
+    }
+}
+
 /// Why `text` is not a key, as the settings file says it.
 pub(crate) fn key_problem(text: &str) -> String {
     format!("`{text}` is not a key; keys are written as the menu shows them, e.g. Ctrl+Shift+S, F2, Delete")
@@ -68,6 +87,8 @@ pub(crate) fn language_problem() -> String {
 pub(crate) const THEME_PROBLEM: &str = "`theme`: system, light or dark (the system's stands)";
 pub(crate) const ZOOM_PROBLEM: &str = "`table`: `zoom` from 0.5 to 4 (1 stands)";
 pub(crate) const UI_FONT_SIZE_PROBLEM: &str = "`ui`: `font_size` from 10 to 28 (14 stands)";
+pub(crate) const UI_SLANT_PROBLEM: &str = "`ui`: `slant` is slanted or upright (slanted stands)";
+pub(crate) const UI_TEXT_COLOR_PROBLEM: &str = "`ui`: `text_color` is #RRGGBB or theme (the theme's stands)";
 pub(crate) const ICON_SCALE_PROBLEM: &str = "`ui`: `icon_scale` from 0.5 to 3 (1 stands)";
 pub const DEFAULT_VIEW_MM: f64 = 100.0;
 pub(crate) const DEFAULT_VIEW_PROBLEM: &str = "`ui`: `default_view_mm` from 1 to 1000000 (100 stands)";
@@ -197,10 +218,14 @@ pub struct Settings {
     pub theme: Option<egui::ThemePreference>,
     /// The table editor's zoom.
     pub table_zoom: f32,
-    /// Optional UI font file name in `fonts/` (`None` = first slanted font).
+    /// Optional UI font file name in `fonts/` (`None` = first font of `ui_slant`).
     pub ui_font: Option<String>,
     /// Interface text height (capital height in points/pixels).
     pub ui_font_size: f32,
+    /// UI font slant when `ui_font` is automatic.
+    pub ui_slant: Slant,
+    /// Optional UI primary text color (`None` follows the theme).
+    pub ui_text_color: Option<[u8; 3]>,
     /// Scale of the interface icons and their tiles.
     pub icon_scale: f32,
     /// Default empty-document / sketch view span in millimetres.
@@ -232,6 +257,8 @@ impl Default for Settings {
             table_zoom: 1.0,
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
+            ui_slant: Slant::Slanted,
+            ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: DEFAULT_VIEW_MM,
             side_width: DEFAULT_SIDE_WIDTH,
@@ -343,6 +370,26 @@ pub(crate) fn parse(text: &str) -> Settings {
             match size_val.as_f64().filter(|s| s.is_finite() && (10.0..=28.0).contains(s)) {
                 Some(size) => settings.ui_font_size = size as f32,
                 None => settings.problems.push(UI_FONT_SIZE_PROBLEM.into()),
+            }
+        }
+        if let Some(slant_val) = ui_sec.get("slant")
+            && !slant_val.is_null()
+        {
+            match slant_val.as_str().map(str::trim).and_then(slant) {
+                Some(s) => settings.ui_slant = s,
+                None => settings.problems.push(UI_SLANT_PROBLEM.into()),
+            }
+        }
+        if let Some(color_val) = ui_sec.get("text_color")
+            && !color_val.is_null()
+        {
+            match color_val.as_str().map(str::trim) {
+                Some("theme") => settings.ui_text_color = None,
+                Some(hex) => match parse_hex_color(hex) {
+                    Some(rgb) => settings.ui_text_color = Some(rgb),
+                    None => settings.problems.push(UI_TEXT_COLOR_PROBLEM.into()),
+                },
+                None => settings.problems.push(UI_TEXT_COLOR_PROBLEM.into()),
             }
         }
         if let Some(scale_val) = ui_sec.get("icon_scale")
@@ -595,11 +642,58 @@ pub fn save(path: &std::path::Path, sections: &[(String, Json)]) -> Result<(), S
     for (name, value) in sections {
         object.insert(name.clone(), value.clone());
     }
-    let text = format!("{}\n", serde_json::to_string_pretty(&json).unwrap_or_default());
+    write_json(path, &json)
+}
+
+/// Writes `json` to `path`, creating the folder when it does not exist.
+fn write_json(path: &std::path::Path, json: &Json) -> Result<(), String> {
+    let text = format!("{}\n", serde_json::to_string_pretty(json).unwrap_or_default());
     if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
         std::fs::create_dir_all(folder).map_err(|e| format!("not written: {e}"))?;
     }
     std::fs::write(path, text).map_err(|e| format!("not written: {e}"))
+}
+
+/// Writes only `ui.text_color`, keeping the section's other keys.
+pub(crate) fn save_text_color(path: &std::path::Path, color: Option<[u8; 3]>) -> Result<(), String> {
+    let mut json: Json = match std::fs::read_to_string(path).map(|t| serde_json::from_str(&t)) {
+        Ok(Ok(json)) => json,
+        Ok(Err(e)) => return Err(format!("the file is not read, nothing written: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Some(object) = json.as_object_mut() else {
+        return Err("the file is not a JSON object, nothing written".into());
+    };
+    let value = color.map_or(Json::Null, |rgb| Json::String(format_hex_color(rgb)));
+    match object.entry("ui").or_insert_with(|| json!({})) {
+        Json::Object(ui) => {
+            ui.insert("text_color".into(), value);
+        }
+        other => *other = json!({"text_color": value}),
+    }
+    write_json(path, &json)
+}
+
+/// The `ui` section as the file writes it.
+pub(crate) fn ui_json(
+    font: Option<&str>,
+    font_size: f32,
+    slant: Slant,
+    text_color: Option<[u8; 3]>,
+    icon_scale: f32,
+    default_view_mm: f64,
+    side_width: f32,
+) -> Json {
+    json!({
+        "font": font.unwrap_or("auto"),
+        "font_size": font_size,
+        "slant": slant_word(slant),
+        "text_color": text_color.map(format_hex_color),
+        "icon_scale": icon_scale,
+        "default_view_mm": default_view_mm,
+        "side_width": side_width,
+    })
 }
 
 /// Opens the file at `path` in the system's own program for it: the settings file, as the
@@ -893,6 +987,72 @@ mod tests {
         assert_eq!(bad.default_view_mm, DEFAULT_VIEW_MM);
         assert!(bad.problems.join("\n").contains("`ui`: `font_size` from 10 to 28"));
         assert!(bad.problems.join("\n").contains("`ui`: `default_view_mm` from 1 to 1000000"));
+    }
+
+    #[test]
+    fn ui_slant_and_text_color_are_parsed_and_validated() {
+        let def = parse("{}");
+        assert_eq!(def.ui_slant, Slant::Slanted);
+        assert_eq!(def.ui_text_color, None);
+        assert!(def.problems.is_empty(), "{:?}", def.problems);
+        let custom = parse(r##"{"ui":{"slant":"upright","text_color":"#01abFF"}}"##);
+        assert_eq!(custom.ui_slant, Slant::Regular);
+        assert_eq!(custom.ui_text_color, Some([1, 171, 255]));
+        assert!(custom.problems.is_empty(), "{:?}", custom.problems);
+        let theme = parse(r#"{"ui":{"slant":"slanted","text_color":"theme"}}"#);
+        assert_eq!(theme.ui_slant, Slant::Slanted);
+        assert_eq!(theme.ui_text_color, None);
+        assert!(theme.problems.is_empty(), "{:?}", theme.problems);
+        let null = parse(r#"{"ui":{"slant":null,"text_color":null}}"#);
+        assert_eq!(null.ui_slant, Slant::Slanted);
+        assert_eq!(null.ui_text_color, None);
+        assert!(null.problems.is_empty(), "{:?}", null.problems);
+        for bad in [json!("italic"), json!("regular"), json!(1)] {
+            let s = parse(&json!({"ui": {"slant": bad}}).to_string());
+            assert_eq!(s.ui_slant, Slant::Slanted, "{bad}");
+            assert!(s.problems.join("\n").contains("`ui`: `slant` is slanted or upright (slanted stands)"), "{bad}: {:?}", s.problems);
+        }
+        for bad in [json!("red"), json!("#12345"), json!("#gggggg"), json!(12)] {
+            let s = parse(&json!({"ui": {"text_color": bad}}).to_string());
+            assert_eq!(s.ui_text_color, None, "{bad}");
+            assert!(s.problems.join("\n").contains("`ui`: `text_color` is #RRGGBB or theme"), "{bad}: {:?}", s.problems);
+        }
+    }
+
+    #[test]
+    fn ui_section_round_trips_slant_and_text_color_keeping_other_ui_fields() {
+        let dir = std::env::temp_dir().join(format!("datum-ui-slant-color-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        let section = ui_json(Some("GOST2.304-81TypeB-Regular.ttf"), 16.0, Slant::Regular, Some([17, 34, 51]), 1.5, 500.0, 420.0);
+        save(&path, &[("ui".into(), section)]).unwrap();
+        let read = load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.ui_font.as_deref(), Some("GOST2.304-81TypeB-Regular.ttf"));
+        assert_eq!(read.ui_font_size, 16.0);
+        assert_eq!(read.ui_slant, Slant::Regular);
+        assert_eq!(read.ui_text_color, Some([17, 34, 51]));
+        assert_eq!(read.icon_scale, 1.5);
+        assert_eq!(read.default_view_mm, 500.0);
+        assert_eq!(read.side_width, 420.0);
+        assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");
+        save_text_color(&path, None).unwrap();
+        let read = load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.ui_text_color, None, "the color is cleared");
+        assert_eq!(read.ui_slant, Slant::Regular, "other ui keys kept");
+        assert_eq!(read.ui_font.as_deref(), Some("GOST2.304-81TypeB-Regular.ttf"));
+        assert_eq!(read.ui_font_size, 16.0);
+        assert_eq!(read.icon_scale, 1.5);
+        assert_eq!(read.default_view_mm, 500.0);
+        assert_eq!(read.side_width, 420.0);
+        let raw: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["ui"]["text_color"], Json::Null);
+        assert_eq!(raw["ui"]["slant"], json!("upright"));
+        assert_eq!(raw["ui"]["side_width"], json!(420.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
