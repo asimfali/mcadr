@@ -71,9 +71,14 @@ impl SketchEdit {
         probe.placed.ok()?.solved.measures.get("__probe").copied()
     }
 
-    /// A copy to solve variations on, without touching what the window shows.
+    /// A copy to solve variations on, without touching what the window shows. The underlay
+    /// picture is not decoded for a probe: it is no geometry.
     fn clone_for_probe(&self) -> SketchEdit {
-        SketchEdit::new(self.feature.clone(), self.context.clone(), self.json.clone(), self.params.clone(), None)
+        let mut json = self.json.clone();
+        if let Some(metadata) = json.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+            metadata.remove(crate::underlay::KEY);
+        }
+        SketchEdit::new(self.feature.clone(), self.context.clone(), json, self.params.clone(), None)
     }
 
     /// The dimension the picked elements make, its value key, and what it measures now. One

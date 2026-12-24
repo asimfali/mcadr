@@ -8,6 +8,7 @@
 //! measurer either), as the test at the end of this module asserts.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
@@ -25,6 +26,43 @@ const UI_FONT_DATA: &str = "UI Font";
 
 /// Default interface text height (capital height in points/pixels).
 pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
+
+/// Generation of the fonts registered in egui contexts. Every font change advances it so our
+/// galley caches drop galleys whose glyphs point into an atlas that no longer exists.
+static FONTS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+const FONTS_EPOCH_INSTALLED: &str = "datum_fonts_epoch_installed";
+const FONTS_EPOCH_PENDING: &str = "datum_fonts_epoch_pending";
+
+/// The current generation of the registered fonts.
+pub(crate) fn epoch() -> u64 {
+    FONTS_EPOCH.load(Ordering::Acquire)
+}
+
+fn bump_epoch() {
+    FONTS_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Notes that `ctx`'s fonts are about to change. egui applies `set_fonts`/`add_font` only at the
+/// start of the next pass, so the epoch also advances at the end of this pass: a cache that
+/// re-shaped text during the rest of this pass would otherwise keep galleys of the old atlas.
+fn fonts_changed(ctx: &egui::Context) {
+    bump_epoch();
+    let installed = ctx.data(|data| data.get_temp::<bool>(egui::Id::new(FONTS_EPOCH_INSTALLED)).unwrap_or(false));
+    if !installed {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(FONTS_EPOCH_INSTALLED), true));
+        ctx.on_end_pass(
+            "datum_fonts_epoch",
+            Arc::new(|ui| {
+                let pending = ui.ctx().data_mut(|data| data.remove_temp::<bool>(egui::Id::new(FONTS_EPOCH_PENDING)));
+                if pending.unwrap_or(false) {
+                    bump_epoch();
+                }
+            }),
+        );
+    }
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(FONTS_EPOCH_PENDING), true));
+}
 
 /// The bundled fonts, loaded once; `None` when `fonts/` is missing or broken: the window then
 /// keeps its ordinary font (one warning is written to the log).
@@ -124,8 +162,8 @@ pub fn available_ui_fonts() -> Vec<String> {
     names
 }
 
-/// The interface face: the requested font file, else the first upright (regular) GOST face.
-fn resolve_ui_face(ui_font: Option<&str>) -> Option<&'static FontFace> {
+/// The interface face: the requested font file, else the first GOST face with `slant`.
+fn resolve_ui_face(ui_font: Option<&str>, slant: Slant) -> Option<&'static FontFace> {
     let store = store()?;
     let requested = ui_font.map(str::trim).filter(|s| !s.is_empty() && *s != "auto");
     if let Some(name) = requested
@@ -133,7 +171,7 @@ fn resolve_ui_face(ui_font: Option<&str>) -> Option<&'static FontFace> {
     {
         return Some(face);
     }
-    store.faces().iter().find(|face| face.slant() == Slant::Regular).or_else(|| store.faces().first()).map(|arc| arc.as_ref())
+    store.faces().iter().find(|face| face.slant() == slant).or_else(|| store.faces().first()).map(|arc| arc.as_ref())
 }
 
 fn base_definitions() -> FontDefinitions {
@@ -157,13 +195,15 @@ fn base_definitions() -> FontDefinitions {
 #[cfg(test)]
 pub fn register(ctx: &egui::Context) {
     ctx.set_fonts(base_definitions());
+    fonts_changed(ctx);
 }
 
 /// Registers drawing fonts and configures `FontFamily::Proportional` + global text sizes
-/// using `ui_font` (or the first upright font in `fonts/` by default) and `ui_font_size`.
-pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size: f32) {
+/// using `ui_font` (or the first font of `ui_slant` in `fonts/` by default), `ui_font_size`
+/// and `ui_slant`.
+pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size: f32, ui_slant: Slant) {
     let mut definitions = base_definitions();
-    let ui_face = resolve_ui_face(ui_font);
+    let ui_face = resolve_ui_face(ui_font, ui_slant);
     if let Some(face) = ui_face {
         definitions.font_data.insert(UI_FONT_DATA.to_owned(), Arc::new(FontData::from_owned(face.bytes().to_vec())));
         if let Some(prop) = definitions.families.get_mut(&FontFamily::Proportional) {
@@ -171,6 +211,7 @@ pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size
         }
     }
     ctx.set_fonts(definitions);
+    fonts_changed(ctx);
 
     let base_styles = egui::Style::default().text_styles;
     let size = if ui_font_size.is_finite() { ui_font_size.clamp(10.0, 28.0) } else { DEFAULT_UI_FONT_SIZE };
@@ -270,6 +311,7 @@ pub fn project_family(ctx: &egui::Context, face: &FontFace) -> Option<FontFamily
         FontData::from_owned(face.bytes().to_vec()),
         vec![InsertFontFamily { family, priority: FontPriority::Highest }],
     ));
+    fonts_changed(ctx);
     ctx.request_repaint();
     None
 }
@@ -383,12 +425,23 @@ struct CachedGalley {
 pub(crate) struct GalleyCache {
     galleys: BTreeMap<Box<str>, BTreeMap<GalleyStyleKey, CachedGalley>>,
     count: usize,
+    epoch: u64,
 }
 
 impl GalleyCache {
     /// The most distinct galleys a cache holds; past it, the whole cache resets (a zoom change
     /// starts new sizes anyway, and the editor's texts are bounded).
     const LIMIT: usize = 4096;
+
+    /// Drops the galleys when the fonts changed: their glyph meshes point into the old atlas.
+    fn sync_epoch(&mut self) {
+        let epoch = epoch();
+        if self.epoch != epoch {
+            self.galleys.clear();
+            self.count = 0;
+            self.epoch = epoch;
+        }
+    }
 
     fn clear_if_full(&mut self) {
         if self.count > Self::LIMIT {
@@ -408,6 +461,7 @@ impl GalleyCache {
         width_factor: f64,
         scaling: f32,
     ) -> Option<CachedGalley> {
+        self.sync_epoch();
         if text.is_empty() {
             return None;
         }
@@ -448,6 +502,11 @@ impl TextPainter {
         let galley =
             self.galleys.get_or_shape(painter, face, egui_family(Slant::Slanted), text, em_px, drawing_style(height_mm).width_factor, 1.0)?;
         Some(draw(painter, box_rect, px_per_mm, height_mm, 0.0, &galley.galley, color))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_epoch(&self) -> u64 {
+        self.galleys.epoch
     }
 }
 
@@ -565,23 +624,71 @@ mod tests {
         assert!((galley.size().x - natural.size().x * 0.8).abs() < 0.5);
     }
 
-    /// The interface's default face is upright, not the slanted drawing face; a chosen file wins.
+    /// The interface's default face is slanted, as the drawing face; the slant setting switches
+    /// it, and an explicitly chosen file still wins.
     #[test]
-    fn the_default_ui_face_is_upright() {
-        assert_eq!(resolve_ui_face(None).map(|face| face.slant()), Some(Slant::Regular));
-        assert_eq!(resolve_ui_face(Some("auto")).map(|face| face.slant()), Some(Slant::Regular));
+    fn the_default_ui_face_is_slanted_and_the_slant_switches() {
+        assert_eq!(resolve_ui_face(None, Slant::Slanted).map(|face| face.slant()), Some(Slant::Slanted));
+        assert_eq!(resolve_ui_face(Some("auto"), Slant::Slanted).map(|face| face.slant()), Some(Slant::Slanted));
+        assert_eq!(resolve_ui_face(None, Slant::Regular).map(|face| face.slant()), Some(Slant::Regular));
+        assert_eq!(resolve_ui_face(Some("auto"), Slant::Regular).map(|face| face.slant()), Some(Slant::Regular));
         let slanted = available_ui_fonts().into_iter().find(|name| name.to_lowercase().contains("slanted"));
         if let Some(name) = slanted {
-            assert_eq!(resolve_ui_face(Some(&name)).map(|face| face.slant()), Some(Slant::Slanted), "a chosen file stands");
+            assert_eq!(resolve_ui_face(Some(&name), Slant::Regular).map(|face| face.slant()), Some(Slant::Slanted), "a chosen file stands");
+        }
+    }
+
+    #[test]
+    fn register_with_ui_uses_the_chosen_slant() {
+        for slant in [Slant::Slanted, Slant::Regular] {
+            let ctx = egui::Context::default();
+            register_with_ui(&ctx, None, 14.0, slant);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+            assert_eq!(
+                ctx.data(|data| data.get_temp::<bool>(egui::Id::new(FONTS_EPOCH_PENDING))),
+                None,
+                "the deferred font epoch bump ran at the end of the pass"
+            );
+            let bytes = ctx.fonts(|fonts| fonts.definitions().font_data.get(UI_FONT_DATA).map(|data| data.font.to_vec()));
+            let expected = store().unwrap().faces().iter().find(|face| face.slant() == slant).unwrap();
+            assert_eq!(bytes.as_deref(), Some(expected.bytes()), "{slant:?}");
         }
     }
 
     #[test]
     fn ui_font_size_matches_across_light_and_dark_themes() {
         let ctx = egui::Context::default();
-        register_with_ui(&ctx, None, 15.0);
+        register_with_ui(&ctx, None, 15.0, Slant::Slanted);
         let dark = ctx.style_of(egui::Theme::Dark).text_styles.clone();
         let light = ctx.style_of(egui::Theme::Light).text_styles.clone();
         assert_eq!(dark, light);
+    }
+
+    /// A galley cached before a font change points into the old atlas; the cache drops it and
+    /// shapes the text again instead of drawing the stale mesh.
+    #[test]
+    fn galleys_of_the_old_font_atlas_are_not_reused_after_register() {
+        let ctx = context();
+        let face = face(Slant::Slanted);
+        let em_px = (face.metrics().em_size_mm(3.5) * f64::from(SCALE)) as f32;
+        let family = egui_family(Slant::Slanted);
+        let mut cache = GalleyCache::default();
+        let ctx_painter = ctx.layer_painter(egui::LayerId::background());
+        let first = cache.get_or_shape(&ctx_painter, face, family.clone(), "Ст3", em_px, 1.0, 1.0).unwrap();
+        assert_eq!(cache.count, 1);
+        let old_epoch = cache.epoch;
+
+        let other = available_ui_fonts().into_iter().next().expect("a bundled font");
+        register_with_ui(&ctx, Some(&other), 16.0, Slant::Regular);
+        assert_ne!(epoch(), old_epoch, "registering fonts advances the epoch");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let second = cache.get_or_shape(&painter, face, family, "Ст3", em_px, 1.0, 1.0).unwrap();
+        assert_eq!(cache.count, 1, "the old galley is dropped before the new one is built");
+        assert_ne!(cache.epoch, old_epoch, "the cache records the new font generation");
+        assert!(!Arc::ptr_eq(&first.galley, &second.galley), "the galley of the old atlas is not reused");
     }
 }

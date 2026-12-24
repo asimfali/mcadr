@@ -1777,6 +1777,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sys-locale",
+ "zune-jpeg",
 ]
 
 [[package]]

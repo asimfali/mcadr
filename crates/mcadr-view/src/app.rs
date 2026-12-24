@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::SystemTime;
 
 use egui_wgpu::wgpu;
+use mcadr_drawing::font::Slant;
 use mcadr_math::{Sign, Vec2, orient2d};
 use mcadr_model::Session;
 use serde_json::{Value as Json, json};
@@ -81,7 +82,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             let kept = |key| cc.storage.and_then(|s| s.get_string(key)).unwrap_or_default();
             let project = serde_json::from_str::<Option<PathBuf>>(&kept(PROJECT)).ok().flatten().filter(|p| is_project(p));
             let mut viewer = Viewer::new(path, project, cc.egui_ctx.clone());
-            crate::fonts::register_with_ui(&cc.egui_ctx, viewer.ui_font.as_deref(), viewer.ui_font_size);
+            crate::fonts::register_with_ui(&cc.egui_ctx, viewer.ui_font.as_deref(), viewer.ui_font_size, viewer.ui_slant);
             viewer.maximized = maximized;
             viewer.native_windows = NativeWindows::load(cc.storage);
             viewer.recent = serde_json::from_str(&kept(RECENT)).unwrap_or_default();
@@ -425,6 +426,8 @@ struct Model {
     geometry: Arc<Geometry>,
     /// The last command's error, if it was refused.
     error: Option<String>,
+    /// The outcome of the last sketch DXF import in this rebuild, for the sketch's notice.
+    sketch_import: Option<Result<Json, String>>,
     /// What the commands of this rebuild changed beyond what they were asked: a body's shape.
     notes: Vec<String>,
     /// A model was opened in this rebuild: the view fits it.
@@ -841,6 +844,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         let mut stamp = None;
         let mut edge_applied = None;
         let mut notes = Vec::new();
+        let mut sketch_import = None;
         // A body whose shape an edit changed (pieces, through holes): worth a word.
         let mut note = |reply: &Json| {
             for c in reply["shape_changed"].as_array().into_iter().flatten() {
@@ -920,6 +924,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 Request::Command(command, params) => match journaled(&mut session, command, &params) {
                     Ok(reply) => {
                         note(&reply);
+                        if command == "import_sketch_dxf" {
+                            sketch_import = Some(Ok(reply.clone()));
+                        }
                         if command == "save" {
                             wrote = params["path"].as_str().map(PathBuf::from);
                         }
@@ -927,6 +934,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     }
                     Err(e) => {
                         crate::log::write(&format!("{command} refused: {e}"));
+                        if command == "import_sketch_dxf" {
+                            sketch_import = Some(Err(e.clone()));
+                        }
                         error = Some(e);
                     }
                 },
@@ -1083,6 +1093,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 scene,
                 geometry,
                 error,
+                sketch_import,
                 notes,
                 opened,
                 closed,
@@ -2028,6 +2039,8 @@ struct Viewer {
     settings_tab: crate::table::SettingsSection,
     ui_font: Option<String>,
     ui_font_size: f32,
+    ui_slant: Slant,
+    ui_text_color: Option<[u8; 3]>,
     icon_scale: f32,
     default_view_mm: f64,
     /// The sketch grid: step, snap and whether its mode is on (F5).
@@ -2044,6 +2057,9 @@ struct Viewer {
     /// The tab-colour controls changed since the last write; written once the pointer is released.
     tab_colors_dirty: bool,
     tab_colors_error: Option<String>,
+    /// The primary text-color picker changed since the last write; written once released.
+    text_color_dirty: bool,
+    text_color_error: Option<String>,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     part_settings: Option<part_settings::PartSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
@@ -3278,6 +3294,8 @@ impl Viewer {
             table_zoom,
             ui_font,
             ui_font_size,
+            ui_slant,
+            ui_text_color,
             icon_scale,
             default_view_mm,
             side_width,
@@ -3290,6 +3308,7 @@ impl Viewer {
             problems: settings_problems,
         } = loaded;
         crate::palette::apply_contrast(&ctx);
+        crate::palette::apply_text_color(&ctx, ui_text_color);
         let scene_dark = Arc::new(AtomicBool::new(ctx.theme() == egui::Theme::Dark));
         let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx, scene_dark.clone());
         if path.is_none() {
@@ -3373,6 +3392,8 @@ impl Viewer {
             settings_tab: Default::default(),
             ui_font,
             ui_font_size,
+            ui_slant,
+            ui_text_color,
             icon_scale,
             default_view_mm,
             grid: part_grid,
@@ -3383,6 +3404,8 @@ impl Viewer {
             tab_colors,
             tab_colors_dirty: false,
             tab_colors_error: None,
+            text_color_dirty: false,
+            text_color_error: None,
             drawing_settings: None,
             part_settings: None,
             shown: 0,
@@ -4911,6 +4934,82 @@ impl Viewer {
         match self.export_folder(kind, source) {
             Some(d) => dialog.set_directory(d),
             None => dialog,
+        }
+    }
+
+    /// The dialog to import a `.dxf` into the sketch being edited, in the working folder.
+    fn import_dxf_dialog(&self) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new().add_filter("DXF", &["dxf"]);
+        match self.working_folder().or_else(|| self.current_project()) {
+            Some(d) => dialog.set_directory(d),
+            None => dialog,
+        }
+    }
+
+    /// Sends `import_sketch_dxf` for sketch `name` from `path`.
+    fn send_import_sketch_dxf(&mut self, name: &str, path: &Path) {
+        self.send(Request::Command("import_sketch_dxf", json!({"name": name, "path": path.display().to_string()})));
+    }
+
+    /// The dialog to insert a PNG or JPEG underlay into the sketch being edited, in the working
+    /// folder.
+    fn underlay_file_dialog(&self) -> rfd::FileDialog {
+        let dialog =
+            rfd::FileDialog::new().add_filter("PNG/JPEG", &["png", "jpg", "jpeg"]).add_filter("PNG", &["png"]).add_filter("JPEG", &["jpg", "jpeg"]);
+        match self.working_folder().or_else(|| self.current_project()) {
+            Some(d) => dialog.set_directory(d),
+            None => dialog,
+        }
+    }
+
+    /// Opens the picture chooser and inserts the chosen underlay into the sketch being edited.
+    fn insert_underlay_dialog(&mut self) {
+        if let Some(path) = self.underlay_file_dialog().pick_file() {
+            self.insert_underlay_file(&path);
+        }
+    }
+
+    /// Decodes picture `path` and writes it into the sketch's `metadata.underlay` (one
+    /// `edit_metadata`). A broken or unsupported picture leaves a message in the underlay block,
+    /// not an error of the model.
+    fn insert_underlay_file(&mut self, path: &Path) {
+        let (feature, camera, model_path, aspect) = {
+            let d = &self.docs[self.active];
+            if d.local_sketch.is_some() || d.forming_owner.is_some() {
+                return;
+            }
+            let Some(sk) = &d.sketch else { return };
+            let rect = d.sketch_rect;
+            let aspect = if rect.height() > 1.0 { f64::from(rect.width()) / f64::from(rect.height()) } else { 1.0 };
+            (sk.feature.clone(), sk.camera, d.path.clone(), aspect)
+        };
+        match crate::underlay::decode_file(path) {
+            Ok(image) => {
+                let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+                let stored = crate::underlay::store_file_path(&absolute, model_path.as_deref());
+                let resolved = crate::underlay::resolve_path(&stored, model_path.as_deref()).unwrap_or(absolute);
+                let cfg = crate::underlay::Underlay {
+                    file: stored,
+                    width_px: image.size[0],
+                    height_px: image.size[1],
+                    scale: crate::underlay::initial_scale(image.size, &camera, aspect),
+                    center: camera.center,
+                    rotation_deg: 0.0,
+                    opacity: crate::underlay::DEFAULT_OPACITY,
+                    visible: true,
+                    locked: false,
+                };
+                let params = crate::underlay::edit_metadata_params(&feature, Some(&cfg));
+                if let Some(sk) = self.docs[self.active].sketch.as_mut() {
+                    sk.underlay.set_loaded(cfg, resolved, image);
+                }
+                self.send(Request::Command("edit_metadata", params));
+            }
+            Err(e) => {
+                if let Some(sk) = self.docs[self.active].sketch.as_mut() {
+                    sk.underlay.message = Some(crate::underlay::UnderlayError::Broken(e));
+                }
+            }
         }
     }
 
@@ -7085,6 +7184,7 @@ impl Viewer {
             return;
         }
         let Some(m) = &d.model else { return };
+        let model_path = d.path.clone();
         let features = m.inspect["features"].as_array().map_or(&[][..], Vec::as_slice);
         let feature = |name: &str| features.iter().find(|f| f["name"] == name);
         let wanted = d.sketch.as_ref().map(|s| s.feature.clone()).or_else(|| d.entering.clone());
@@ -7115,6 +7215,7 @@ impl Viewer {
         match context {
             Some((context, json, params)) => match &mut d.sketch {
                 Some(s) => {
+                    s.model_path = model_path.clone();
                     s.refresh(context, json, params);
                     s.grid = self.grid;
                     s.draft.fillet_presets = self.fillet_presets.clone();
@@ -7124,6 +7225,7 @@ impl Viewer {
                     let scene =
                         m.scene.bounds.filter(|_| d.forming_owner.is_none()).map(|(lo, hi)| (m.scene.anchor(), (hi - lo).dot(hi - lo).sqrt() * 0.5));
                     let mut sk = SketchEdit::new(name, context, json, params, scene);
+                    sk.set_model_path(model_path.as_deref());
                     sk.modes = self.modes;
                     sk.grid = self.grid;
                     // On the blank: in the flat pattern pane, framing the blank (there).
@@ -7175,38 +7277,108 @@ impl Viewer {
     /// The toolbar beside the menu; a `.json` dropped on the window opens.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         self.apply_icon_scale(ui);
-        ui.horizontal(|ui| {
-            if let Ok(n) = self.update.try_recv() {
-                self.newer = Some(n);
-            }
-            if let Some((version, url)) = &self.newer {
-                ui.hyperlink_to(self.i18n.f("update-out", "MCADR { $version } is out", &[("version", version)]), url)
-                    .on_hover_text(self.i18n.t("update-hint", "Its page: what is new, and the download"));
-                ui.separator();
-            }
-            use crate::icons::button;
-            for (act, icon) in [(Act::Undo, Icon::Undo), (Act::Redo, Icon::Redo)] {
-                let a = act.action();
-                if button(ui, icon, self.i18n.label(act), &self.keys.hint(ui.ctx(), &self.i18n, act), self.available(a)).clicked() {
-                    self.run(ui, act);
+        let split_drawing = self.workspace_mode == WorkspaceMode::Split && self.drawing_present();
+        let has_model = self.docs.get(self.active).is_some_and(|doc| doc.model.is_some());
+        let show_part = has_model && (!self.drawing_environment_active() || split_drawing);
+        let show_drawing = self.drawing_environment_active() || split_drawing;
+        let remaining = (ui.max_rect().right() - ui.cursor().left()).max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(remaining, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                if let Ok(n) = self.update.try_recv() {
+                    self.newer = Some(n);
                 }
-            }
-            if self.available(Act::DrawingSplit.action()) {
-                self.drawing_split_button(ui);
-            }
-            if self.available(Act::DrawingSplitAxis.action()) {
-                self.drawing_split_axis_button(ui);
-            }
-            if self.drawing_environment_active() {
-                self.drawing_to_part_button(ui);
-            } else if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
-                self.drawing_for_part_button(ui);
-            }
-            ui.separator();
-            if self.drawing_environment_active() {
-                self.drawing_sheet_fields(ui);
-            }
-        });
+                if let Some((version, url)) = &self.newer {
+                    ui.hyperlink_to(self.i18n.f("update-out", "MCADR { $version } is out", &[("version", version)]), url)
+                        .on_hover_text(self.i18n.t("update-hint", "Its page: what is new, and the download"));
+                    ui.separator();
+                }
+                use crate::icons::button;
+                for (act, icon) in [(Act::Undo, Icon::Undo), (Act::Redo, Icon::Redo)] {
+                    let a = act.action();
+                    if button(ui, icon, self.i18n.label(act), &self.keys.hint(ui.ctx(), &self.i18n, act), self.available(a)).clicked() {
+                        self.run(ui, act);
+                    }
+                }
+                if self.available(Act::DrawingSplit.action()) {
+                    self.drawing_split_button(ui);
+                }
+                if self.available(Act::DrawingSplitAxis.action()) {
+                    self.drawing_split_axis_button(ui);
+                }
+                if self.drawing_environment_active() {
+                    self.drawing_to_part_button(ui);
+                } else if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
+                    self.drawing_for_part_button(ui);
+                }
+                if show_part {
+                    ui.separator();
+                    // Global commands of the part environment, as undo and redo: the name and what
+                    // it does on hover. The part's own four (loft, edge finish, group, mirror) stay
+                    // in the side bar.
+                    for (act, icon) in [
+                        (Act::NewSketch, Icon::NewSketch),
+                        (Act::Extrude, Icon::Extrude),
+                        (Act::Revolve, Icon::Revolve),
+                        (Act::Pattern, Icon::Pattern),
+                        (Act::FlatPane, Icon::Flat),
+                        (Act::WorkPlane, Icon::WorkPlane),
+                        (Act::WorkAxis, Icon::WorkAxis),
+                        (Act::LookAt, Icon::LookAt),
+                        (Act::Measure, Icon::Measure),
+                    ] {
+                        if act == Act::Measure {
+                            ui.separator();
+                        }
+                        let hint = if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
+                            format!(
+                                "{}\n{}",
+                                self.keys.labelled(ui.ctx(), &self.i18n, act),
+                                self.i18n.t(
+                                    "part-pattern-about",
+                                    "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
+                                ),
+                            )
+                        } else {
+                            format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
+                        };
+                        let (on, enabled) = (self.checked(act), self.available(act.action()));
+                        let r =
+                            crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
+                        self.spots.insert(act.action().name, r.rect);
+                        if r.clicked() {
+                            self.run(ui, act);
+                        }
+                    }
+                    let combo = ui.spacing().combo_width;
+                    let gap = ui.spacing().item_spacing.x;
+                    let material_width = body_text_width(ui, self.i18n.t("toolbar-material", "Material"))
+                        + body_text_width(ui, self.i18n.t("toolbar-rule", "Rule"))
+                        + combo * 2.0
+                        + gap * 3.0;
+                    wrap_before(ui, material_width + 8.0);
+                    ui.separator();
+                    self.material_and_rule(ui);
+                    let selection_width = body_text_width(ui, self.i18n.t("selection-mode-label", "Selection mode")) + combo + gap;
+                    wrap_before(ui, selection_width);
+                    self.selection_mode_menu(ui);
+                }
+                if show_drawing {
+                    let combo = ui.spacing().combo_width;
+                    let gap = ui.spacing().item_spacing.x;
+                    let tile = ui.spacing().interact_size.y.max(20.0) * crate::icons::scale(ui.ctx());
+                    let drawing_width = body_text_width(ui, self.i18n.t("drawing-scale", "Scale"))
+                        + body_text_width(ui, self.i18n.t("drawing-format", "Format"))
+                        + combo * 2.0
+                        + tile * 2.0
+                        + gap * 6.0
+                        + 12.0;
+                    wrap_before(ui, drawing_width);
+                    self.drawing_sheet_fields(ui);
+                }
+            },
+        );
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
             self.open_path(ui.ctx(), p);
@@ -7387,19 +7559,17 @@ impl Viewer {
         };
         let before = d.selection_mode;
         ui.add_enabled_ui(d.model.is_some() && d.sketch.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let label_text = self.i18n.t("selection-mode-label", "Selection mode");
-                ui.label(label_text);
-                egui::ComboBox::from_id_salt("model-selection-mode")
-                    .selected_text(label(before))
-                    .show_ui(ui, |ui| {
-                        for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
-                            ui.selectable_value(&mut d.selection_mode, mode, label(mode));
-                        }
-                    })
-                    .response
-                    .on_hover_text(label_text);
-            });
+            let label_text = self.i18n.t("selection-mode-label", "Selection mode");
+            ui.label(label_text);
+            egui::ComboBox::from_id_salt("model-selection-mode")
+                .selected_text(label(before))
+                .show_ui(ui, |ui| {
+                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
+                        ui.selectable_value(&mut d.selection_mode, mode, label(mode));
+                    }
+                })
+                .response
+                .on_hover_text(label_text);
         });
         if d.selection_mode != before {
             d.model_selection.clear();
@@ -7416,7 +7586,7 @@ impl Viewer {
     /// The top toolbar's drawing fields: the scale of a new or picked view, the format and the
     /// orientation of the active sheet. Greyed out while the document has no drawing sheets.
     fn drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
-        if self.drawing_active() {
+        if self.drawings.get(self.active_drawing).is_some() {
             self.standalone_drawing_sheet_fields(ui);
             return;
         }
@@ -7642,56 +7812,54 @@ impl Viewer {
         let mut apply: Option<Option<String>> = None;
         let mut pick_material: Option<Option<String>> = None;
         ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(self.i18n.t("toolbar-material", "Material"));
-                let material_box = egui::ComboBox::from_id_salt("datum_toolbar_material")
-                    .selected_text(material.as_deref().unwrap_or("—"))
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(material.is_none(), "—").clicked() {
-                            pick_material = Some(None);
-                        }
-                        let mut sheet_material = false;
-                        for name in self.materials.iter().filter_map(|e| e["name"].as_str()) {
-                            let mut r = ui.selectable_label(material.as_deref() == Some(name), name);
-                            if !sheet_material && !rules_of(&self.rules, Some(name), Some("sheet")).is_empty() {
-                                sheet_material = true;
-                                self.spots.insert("toolbar.material.sheet", r.rect);
-                            }
-                            if rules_of(&self.rules, Some(name), kind).is_empty() {
-                                r = r.on_hover_text(self.i18n.t("toolbar-no-rules", "No rules of this material: add one in the View menu, Rules"));
-                            }
-                            if r.clicked() {
-                                pick_material = Some(Some(name.to_string()));
-                            }
-                        }
-                    })
-                    .response;
-                self.spots.insert("toolbar.material", material_box.rect);
-                material_box.on_hover_text(self.i18n.t("toolbar-material-hint", "The active part's material; with no part, for the next new one"));
-                ui.label(self.i18n.t("toolbar-rule", "Rule"));
-                let rules = material.as_deref().map_or_else(Vec::new, |m| rules_of(&self.rules, Some(m), kind));
-                let r = egui::ComboBox::from_id_salt("datum_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
-                    if ui.selectable_label(rule.is_none(), "—").clicked() {
-                        apply = Some(None);
+            ui.label(self.i18n.t("toolbar-material", "Material"));
+            let material_box = egui::ComboBox::from_id_salt("datum_toolbar_material")
+                .selected_text(material.as_deref().unwrap_or("—"))
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(material.is_none(), "—").clicked() {
+                        pick_material = Some(None);
                     }
-                    let mut sheet_rule = false;
-                    for name in &rules {
-                        let r = ui.selectable_label(rule.as_deref() == Some(name), *name);
-                        if !sheet_rule && self.rules.iter().any(|e| e["name"] == *name && e["kind"] == "sheet") {
-                            sheet_rule = true;
-                            self.spots.insert("toolbar.rule.sheet", r.rect);
+                    let mut sheet_material = false;
+                    for name in self.materials.iter().filter_map(|e| e["name"].as_str()) {
+                        let mut r = ui.selectable_label(material.as_deref() == Some(name), name);
+                        if !sheet_material && !rules_of(&self.rules, Some(name), Some("sheet")).is_empty() {
+                            sheet_material = true;
+                            self.spots.insert("toolbar.material.sheet", r.rect);
+                        }
+                        if rules_of(&self.rules, Some(name), kind).is_empty() {
+                            r = r.on_hover_text(self.i18n.t("toolbar-no-rules", "No rules of this material: add one in the View menu, Rules"));
                         }
                         if r.clicked() {
-                            apply = Some(Some(name.to_string()));
+                            pick_material = Some(Some(name.to_string()));
                         }
                     }
-                });
-                self.spots.insert("toolbar.rule", r.response.rect);
-                r.response.on_hover_text(self.i18n.t(
-                    "toolbar-rule-hint",
-                    "The active part's rule: material, and for a sheet its thickness and bend radius; with no part, for the next new one (E)",
-                ));
+                })
+                .response;
+            self.spots.insert("toolbar.material", material_box.rect);
+            material_box.on_hover_text(self.i18n.t("toolbar-material-hint", "The active part's material; with no part, for the next new one"));
+            ui.label(self.i18n.t("toolbar-rule", "Rule"));
+            let rules = material.as_deref().map_or_else(Vec::new, |m| rules_of(&self.rules, Some(m), kind));
+            let r = egui::ComboBox::from_id_salt("datum_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
+                if ui.selectable_label(rule.is_none(), "—").clicked() {
+                    apply = Some(None);
+                }
+                let mut sheet_rule = false;
+                for name in &rules {
+                    let r = ui.selectable_label(rule.as_deref() == Some(name), *name);
+                    if !sheet_rule && self.rules.iter().any(|e| e["name"] == *name && e["kind"] == "sheet") {
+                        sheet_rule = true;
+                        self.spots.insert("toolbar.rule.sheet", r.rect);
+                    }
+                    if r.clicked() {
+                        apply = Some(Some(name.to_string()));
+                    }
+                }
             });
+            self.spots.insert("toolbar.rule", r.response.rect);
+            r.response.on_hover_text(self.i18n.t(
+                "toolbar-rule-hint",
+                "The active part's rule: material, and for a sheet its thickness and bend radius; with no part, for the next new one (E)",
+            ));
         });
         if let Some(chosen) = pick_material {
             // The first rule of the material; none: the material alone is shown.
@@ -7719,6 +7887,7 @@ impl Viewer {
     /// Applies model `m` sent by the worker of document `i`.
     fn took(&mut self, i: usize, mut m: Model) {
         let active = i == self.active;
+        let sketch_import = m.sketch_import.take();
         if active && let Some((stamp, preview)) = m.stamp.take() {
             self.keeping = Some(Keep { preview, ..Keep::new(stamp) });
         }
@@ -7801,6 +7970,28 @@ impl Viewer {
         }
         self.docs[i].model = if m.closed { None } else { Some(m) };
         self.sync_sketch(i);
+        if let Some(result) = sketch_import {
+            let message = match result {
+                Ok(reply) => {
+                    let n = |k: &str| reply[k].as_u64().unwrap_or(0).to_string();
+                    self.i18n.f(
+                        "sketch-import-dxf-done",
+                        "DXF imported: { $points } points, { $lines } lines, { $arcs } arcs, { $circles } circles, skipped { $skipped }",
+                        &[
+                            ("points", &n("points")),
+                            ("lines", &n("lines")),
+                            ("arcs", &n("arcs")),
+                            ("circles", &n("circles")),
+                            ("skipped", &n("skipped")),
+                        ],
+                    )
+                }
+                Err(error) => self.i18n.f("sketch-import-dxf-failed", "DXF import failed: { $error }", &[("error", &error)]),
+            };
+            if let Some(sk) = self.docs[i].sketch.as_mut() {
+                sk.notice = Some(message);
+            }
+        }
         if self.docs[i].model.is_none() {
             self.docs[i].pending_part = None;
         } else {
@@ -8140,25 +8331,12 @@ impl Viewer {
         }
     }
 
-    /// The part's commands, material and rule, and the selection mode, in the side bar.
+    /// The part's own commands, and DXF nesting, in the side bar.
     fn part_commands_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             // Icons, as undo and redo: the name and what it does on hover.
-            for (act, icon) in [
-                (Act::NewSketch, Icon::NewSketch),
-                (Act::Extrude, Icon::Extrude),
-                (Act::Revolve, Icon::Revolve),
-                (Act::Loft, Icon::Loft),
-                (Act::EdgeFinish, Icon::Fillet),
-                (Act::Group, Icon::Group),
-                (Act::MirrorPart, Icon::Mirror),
-                (Act::Pattern, Icon::Pattern),
-                (Act::FlatPane, Icon::Flat),
-                (Act::WorkPlane, Icon::WorkPlane),
-                (Act::WorkAxis, Icon::WorkAxis),
-                (Act::LookAt, Icon::LookAt),
-                (Act::Measure, Icon::Measure),
-            ] {
+            for (act, icon) in [(Act::Loft, Icon::Loft), (Act::EdgeFinish, Icon::Fillet), (Act::Group, Icon::Group), (Act::MirrorPart, Icon::Mirror)]
+            {
                 if act == Act::Group && self.docs[self.active].sketch.is_some() {
                     continue;
                 }
@@ -8167,15 +8345,6 @@ impl Viewer {
                         "{}\n{}",
                         self.keys.labelled(ui.ctx(), &self.i18n, act),
                         self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
-                    )
-                } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
-                    format!(
-                        "{}\n{}",
-                        self.keys.labelled(ui.ctx(), &self.i18n, act),
-                        self.i18n.t(
-                            "part-pattern-about",
-                            "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
-                        ),
                     )
                 } else {
                     format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
@@ -8189,8 +8358,6 @@ impl Viewer {
             }
         });
         ui.separator();
-        self.material_and_rule(ui);
-        self.selection_mode_menu(ui);
         let label = self.i18n.t("nest-dialog-open", "DXF nesting…");
         let hint = self.i18n.t("nest-dialog-open-about", "Automatically nest sheet-metal bodies onto sheets with common cuts and cassettes");
         if ui.button(label).on_hover_text(hint).clicked() {
@@ -8541,6 +8708,7 @@ impl Viewer {
     fn sketch_section(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.docs[self.active];
         let local = d.local_sketch.is_some();
+        let forming = d.forming_owner.is_some();
         if !local && d.model.is_none() {
             return;
         }
@@ -8555,16 +8723,10 @@ impl Viewer {
                 .filter_map(|feature| Some((feature["name"].as_str()?.to_owned(), feature["error"].as_str()?.to_owned())))
                 .collect()
         };
-        let (mut done, mut cancel_local, mut pattern, mut toggle_grid) = (false, false, false, false);
+        let (mut done, mut cancel_local, mut pattern, mut toggle_grid, mut insert_underlay) = (false, false, false, false, false);
         let mut sent = Vec::new();
         if let Some(sk) = &mut d.sketch {
             ui.heading(self.i18n.f("sketch-heading", "Sketch { $name }", &[("name", &sk.feature)]));
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.i18n.t("sketch-dimension-tip", "Dimension — D; the value can be set by a parameter formula")).small(),
-                )
-                .wrap(),
-            );
             match &sk.placed {
                 Ok(p) if p.solved.dof == 0 => ui.label(self.i18n.t("fully-defined", "Fully defined")),
                 Ok(p) => ui.colored_label(
@@ -8615,6 +8777,7 @@ impl Viewer {
                     });
                     self.spots.insert(act.action().name, r.rect);
                     if r.clicked() {
+                        sk.underlay_cancel_mode();
                         if act == Act::Mirror && sk.draft.tool != Tool::Mirror {
                             sk.start_mirror();
                         } else {
@@ -8815,6 +8978,7 @@ impl Viewer {
             mcadr_sketch::text::set_extra_font_dirs(extra_fonts);
             // Text blocks in the sketch (with optional stencil bridges for DXF cutting).
             let mut export_sketch_dxf = None;
+            let mut import_sketch_dxf: Option<String> = None;
             ui.collapsing(self.i18n.t("sketch-text", "Text"), |ui| {
                 if ui.button(self.i18n.t("sketch-text-add", "+ Add text")).clicked() {
                     sent.push(Request::Command("edit_sketch", sk.add_text()));
@@ -8898,6 +9062,156 @@ impl Viewer {
                     ui.colored_label(ui.visuals().warn_fg_color, w);
                 }
             });
+            if !local && !forming {
+                ui.collapsing(self.i18n.t("sketch-underlay", "Underlay"), |ui| {
+                    if ui
+                        .button(self.i18n.t("sketch-underlay-insert", "Underlay PNG/JPEG…"))
+                        .on_hover_text(self.i18n.t("sketch-underlay-insert-hint", "Insert a raster underlay (PNG or JPEG) into the sketch plane"))
+                        .clicked()
+                    {
+                        insert_underlay = true;
+                    }
+                    let cfg = sk.underlay.config.clone();
+                    if let Some(diag) = &sk.underlay.diagnostic {
+                        ui.colored_label(ui.visuals().error_fg_color, diag.text(&self.i18n));
+                    }
+                    if let Some(msg) = &sk.underlay.message {
+                        ui.colored_label(ui.visuals().warn_fg_color, msg.text(&self.i18n));
+                    }
+                    let Some(cfg) = cfg else {
+                        if sk.underlay.present && ui.button(self.i18n.t("sketch-underlay-remove", "Remove")).clicked() {
+                            let p = sk.underlay_remove();
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                        return;
+                    };
+                    let name =
+                        std::path::Path::new(&cfg.file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| cfg.file.clone());
+                    ui.weak(self.i18n.f("sketch-underlay-file", "File: { $name }", &[("name", &name)])).on_hover_text(&cfg.file);
+                    let mut visible = cfg.visible;
+                    if ui.checkbox(&mut visible, self.i18n.t("sketch-underlay-show", "Show")).changed()
+                        && let Ok(p) = sk.underlay_set_visible(visible)
+                    {
+                        sent.push(Request::Command("edit_metadata", p));
+                    }
+                    let mut locked = cfg.locked;
+                    if ui.checkbox(&mut locked, self.i18n.t("sketch-underlay-lock", "Lock")).changed()
+                        && let Ok(p) = sk.underlay_set_locked(locked)
+                    {
+                        sent.push(Request::Command("edit_metadata", p));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-width", "Width, mm"));
+                        let mut value = sk.underlay.draft_width.unwrap_or_else(|| cfg.width_mm());
+                        let r = ui.add(crate::number::drag(&mut value).speed(0.5).range(0.01..=1_000_000.0).max_decimals(3));
+                        if r.changed() {
+                            sk.underlay.draft_width = Some(value);
+                        }
+                        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (r.drag_stopped() || r.lost_focus() || enter)
+                            && let Some(v) = sk.underlay.draft_width.take()
+                            && v != cfg.width_mm()
+                            && let Ok(p) = sk.underlay_set_width(v)
+                        {
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-rotation", "Rotation, °"));
+                        let mut value = sk.underlay.draft_rotation.unwrap_or(cfg.rotation_deg);
+                        let r = ui.add(crate::number::drag(&mut value).speed(1.0).range(-360.0..=360.0).max_decimals(2));
+                        if r.changed() {
+                            sk.underlay.draft_rotation = Some(value);
+                        }
+                        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (r.drag_stopped() || r.lost_focus() || enter)
+                            && let Some(v) = sk.underlay.draft_rotation.take()
+                            && v != cfg.rotation_deg
+                            && let Ok(p) = sk.underlay_set_rotation(v)
+                        {
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-opacity", "Opacity, %"));
+                        let mut value = sk.underlay.draft_opacity.unwrap_or(cfg.opacity * 100.0);
+                        let r = ui.add(crate::number::drag(&mut value).speed(1.0).range(0.0..=100.0).max_decimals(0));
+                        if r.changed() {
+                            sk.underlay.draft_opacity = Some(value);
+                        }
+                        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (r.drag_stopped() || r.lost_focus() || enter)
+                            && let Some(v) = sk.underlay.draft_opacity.take()
+                            && v != cfg.opacity * 100.0
+                            && let Ok(p) = sk.underlay_set_opacity_percent(v)
+                        {
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let two = matches!(sk.underlay.mode, crate::underlay::Mode::TwoPoint { .. });
+                        let attach = matches!(sk.underlay.mode, crate::underlay::Mode::AttachPoint { .. });
+                        if ui
+                            .selectable_label(two, self.i18n.t("sketch-underlay-scale-two", "Scale by two points"))
+                            .on_hover_text(
+                                self.i18n.t(
+                                    "sketch-underlay-scale-two-hint",
+                                    "Click two points on the underlay, then enter the known distance between them",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            if two {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_two_point();
+                            }
+                        }
+                        if ui
+                            .selectable_label(attach, self.i18n.t("sketch-underlay-attach", "Attach point to point"))
+                            .on_hover_text(self.i18n.t(
+                                "sketch-underlay-attach-hint",
+                                "Click a corner, side midpoint or centre of the underlay, then a sketch snap: the point lands exactly on it",
+                            ))
+                            .clicked()
+                        {
+                            if attach {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_attach();
+                            }
+                        }
+                        if ui.button(self.i18n.t("sketch-underlay-remove", "Remove")).clicked() {
+                            let p = sk.underlay_remove();
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    if let crate::underlay::Mode::TwoPoint { first, second, error, .. } = &sk.underlay.mode {
+                        let hint = if first.is_none() {
+                            self.i18n.t("sketch-underlay-two-first", "Click the first point on the underlay")
+                        } else if second.is_none() {
+                            self.i18n.t("sketch-underlay-two-second", "Click the second point on the underlay")
+                        } else {
+                            self.i18n.t("sketch-underlay-two-distance", "Enter the known distance in the dialog")
+                        };
+                        ui.weak(hint);
+                        if let Some(e) = error {
+                            ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                        }
+                    }
+                    if let crate::underlay::Mode::AttachPoint { anchor, error } = &sk.underlay.mode {
+                        let hint = if anchor.is_none() {
+                            self.i18n.t("sketch-underlay-attach-corner", "Click a corner, side midpoint or centre of the underlay")
+                        } else {
+                            self.i18n.t("sketch-underlay-attach-target", "Click a sketch point or snap")
+                        };
+                        ui.weak(hint);
+                        if let Some(e) = error {
+                            ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                        }
+                    }
+                });
+            }
             ui.collapsing(self.i18n.t("sketch-dxf-options", "DXF Export"), |ui| {
                 ui.checkbox(&mut sk.dxf_opts.with_bridges, self.i18n.t("sketch-dxf-bridges", "With bridges (cut, layer 0)"));
                 ui.checkbox(&mut sk.dxf_opts.engrave_hatch, self.i18n.t("sketch-dxf-engrave", "Engrave without bridges + hatch (ENGRAVE)"));
@@ -8929,12 +9243,19 @@ impl Viewer {
                     });
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let r = ui.button(self.i18n.t("done", "Done"));
                 self.spots.insert("sketch.done", r.rect);
                 done = r.clicked();
                 if local && ui.button(self.i18n.t("cancel", "Cancel")).clicked() {
                     cancel_local = true;
+                }
+                if !local && !forming {
+                    let r = ui.button(self.i18n.label(Act::ImportDxf)).on_hover_text(self.keys.hint(ui.ctx(), &self.i18n, Act::ImportDxf));
+                    self.spots.insert(Act::ImportDxf.action().name, r.rect);
+                    if r.clicked() {
+                        import_sketch_dxf = Some(sk.feature.clone());
+                    }
                 }
                 if !local
                     && ui
@@ -8951,6 +9272,12 @@ impl Viewer {
                 // Handled below outside the `sk` borrow.
                 sent.push(Request::Command("__export_sketch_dxf_dialog", json!({"name": sname, "opts": opts})));
             }
+            if let Some(sname) = import_sketch_dxf {
+                sent.push(Request::Command("__import_sketch_dxf_dialog", json!({"name": sname})));
+            }
+        }
+        if insert_underlay {
+            self.insert_underlay_dialog();
         }
         if cancel_local {
             self.cancel_local_sketch_edit();
@@ -8964,19 +9291,33 @@ impl Viewer {
             self.run(ui, Act::Pattern);
         }
         for r in sent {
-            if let Request::Command("__export_sketch_dxf_dialog", ref p) = r
-                && let Some(sname) = p["name"].as_str()
-            {
-                if let Some(path) = self.exported("dxf", self.docs[self.active].path.as_deref(), sname).save_file() {
-                    let mut cmd = p["opts"].as_object().cloned().unwrap_or_default();
-                    cmd.insert("name".into(), json!(sname));
-                    cmd.insert("path".into(), json!(path.display().to_string()));
-                    self.send(Request::Command("export_sketch_dxf", Json::Object(cmd)));
-                }
-                continue;
-            }
-            self.send(r);
+            self.send_sketch_request(r);
         }
+    }
+
+    /// Delivers a request from the sketch section, answering its dialog hooks.
+    fn send_sketch_request(&mut self, r: Request) {
+        if let Request::Command("__export_sketch_dxf_dialog", ref p) = r
+            && let Some(sname) = p["name"].as_str()
+        {
+            if let Some(path) = self.exported("dxf", self.docs[self.active].path.as_deref(), sname).save_file() {
+                let mut cmd = p["opts"].as_object().cloned().unwrap_or_default();
+                cmd.insert("name".into(), json!(sname));
+                cmd.insert("path".into(), json!(path.display().to_string()));
+                self.send(Request::Command("export_sketch_dxf", Json::Object(cmd)));
+            }
+            return;
+        }
+        if let Request::Command("__import_sketch_dxf_dialog", ref p) = r
+            && let Some(sname) = p["name"].as_str()
+        {
+            let chosen = p["path"].as_str().map(PathBuf::from).or_else(|| self.import_dxf_dialog().pick_file());
+            if let Some(path) = chosen {
+                self.send_import_sketch_dxf(sname, &path);
+            }
+            return;
+        }
+        self.send(r);
     }
 
     /// The parameters of the level worked in: changed in place, added, removed or back as the
@@ -10935,6 +11276,45 @@ impl Viewer {
         }
     }
 
+    /// The primary text-color picker under the interface settings table: a compact colour button
+    /// and "Match theme". Changes apply live; the `ui` key is written once the pointer is released.
+    fn text_color_controls(
+        ui: &mut egui::Ui,
+        i18n: &crate::i18n::I18n,
+        color: &mut Option<[u8; 3]>,
+        dirty: &mut bool,
+        error: &mut Option<String>,
+        path: Option<&Path>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(i18n.t("settings-text-color-pick", "Primary text color"));
+            let mut rgb = color.unwrap_or_else(|| {
+                let theme = ui.visuals().text_color();
+                [theme.r(), theme.g(), theme.b()]
+            });
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                *color = Some(rgb);
+                crate::palette::apply_text_color(ui.ctx(), *color);
+                *dirty = true;
+            }
+            if ui.add_enabled(color.is_some(), egui::Button::new(i18n.t("settings-text-color-theme", "Match theme"))).clicked() {
+                *color = None;
+                crate::palette::apply_text_color(ui.ctx(), None);
+                *dirty = true;
+            }
+        });
+        if *dirty && !ui.input(|input| input.pointer.any_down()) {
+            *dirty = false;
+            *error = match path {
+                Some(path) => crate::settings::save_text_color(path, *color).err(),
+                None => Some(i18n.t("presets-no-file", "The settings file is not found").to_owned()),
+            };
+        }
+        if let Some(error) = error.as_ref() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
     /// The settings window (D376): every action with its key in force, the interface's settings
     /// and the settings file, as an editable table of its own. An edit applies at once — as the
     /// menu does — and the sections it touched are written into `settings.json`; what the file
@@ -10973,6 +11353,9 @@ impl Viewer {
         let tab_colors = &mut self.tab_colors;
         let tab_colors_dirty = &mut self.tab_colors_dirty;
         let tab_colors_error = &mut self.tab_colors_error;
+        let ui_text_color = &mut self.ui_text_color;
+        let text_color_dirty = &mut self.text_color_dirty;
+        let text_color_error = &mut self.text_color_error;
         let mut drawing_saved = false;
         let mut part_result = part_settings::PartSettingsResult::default();
         let (keys, i18n) = (&self.keys, &self.i18n);
@@ -11000,6 +11383,7 @@ impl Viewer {
                 (SettingsSection::Interface, 1, 5) => ["12", "13", "14", "15", "16", "18", "20"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 6) => ["0.5", "1", "1.5", "2", "2.5", "3"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 7) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Interface, 1, 8) => ["slanted", "upright"].into_iter().map(str::to_string).collect(),
                 _ => Vec::new(),
             }
         };
@@ -11032,6 +11416,8 @@ impl Viewer {
                         egui::Panel::bottom("datum_settings_tab_colors").frame(egui::Frame::NONE).show(ui, |ui| {
                             ui.separator();
                             Self::tab_colors_controls(ui, i18n, tab_colors, tab_colors_dirty, tab_colors_error, path);
+                            ui.separator();
+                            Self::text_color_controls(ui, i18n, ui_text_color, text_color_dirty, text_color_error, path);
                         });
                     }
                     ui.horizontal(|ui| {
@@ -11154,6 +11540,8 @@ impl Viewer {
             table_zoom: self.table_zoom,
             ui_font: self.ui_font.as_deref(),
             ui_font_size: self.ui_font_size,
+            ui_slant: self.ui_slant,
+            text_color: self.ui_text_color,
             icon_scale: self.icon_scale,
             default_view_mm: self.default_view_mm,
             file,
@@ -11234,12 +11622,22 @@ impl Viewer {
                 }
                 Change::UiFont(font) => {
                     self.ui_font = font;
-                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size, self.ui_slant);
                     touched.insert("ui");
                 }
                 Change::UiFontSize(size) => {
                     self.ui_font_size = size;
-                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size, self.ui_slant);
+                    touched.insert("ui");
+                }
+                Change::FontSlant(slant) => {
+                    self.ui_slant = slant;
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size, self.ui_slant);
+                    touched.insert("ui");
+                }
+                Change::TextColor(color) => {
+                    self.ui_text_color = color;
+                    crate::palette::apply_text_color(ctx, color);
                     touched.insert("ui");
                 }
                 Change::IconScale(scale) => {
@@ -11281,13 +11679,15 @@ impl Viewer {
             "language" => json!(self.language),
             "theme" => json!(crate::settings::word(self.theme)),
             "table" => json!({"zoom": self.table_zoom}),
-            "ui" => json!({
-                "font": self.ui_font.as_deref().unwrap_or("auto"),
-                "font_size": self.ui_font_size,
-                "icon_scale": self.icon_scale,
-                "default_view_mm": self.default_view_mm,
-                "side_width": self.side_width,
-            }),
+            "ui" => crate::settings::ui_json(
+                self.ui_font.as_deref(),
+                self.ui_font_size,
+                self.ui_slant,
+                self.ui_text_color,
+                self.icon_scale,
+                self.default_view_mm,
+                self.side_width,
+            ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
             "nesting" => crate::settings::nesting_json(&self.nesting),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
@@ -13860,6 +14260,65 @@ impl Viewer {
         }
     }
 
+    /// The modal dialog asking the known distance between the two points marked for an
+    /// underlay's two-point scale. Enter applies it, Esc cancels the mode.
+    fn underlay_window(&mut self, ctx: &egui::Context) {
+        let i18n = &self.i18n;
+        let Some(sk) = self.docs[self.active].sketch.as_mut() else { return };
+        let mut text = match &sk.underlay.mode {
+            crate::underlay::Mode::TwoPoint { first: Some(_), second: Some(_), text, .. } => text.clone(),
+            _ => return,
+        };
+        let error = match &sk.underlay.mode {
+            crate::underlay::Mode::TwoPoint { error, .. } => error.as_ref().map(|e| e.text(i18n)),
+            _ => None,
+        };
+        let (mut apply, mut cancel) = (false, false);
+        egui::Window::new(i18n.t("sketch-underlay-two-point-title", "Distance between the points"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(i18n.t("sketch-underlay-two-point-ask", "Known distance between the marked points, mm"));
+                let id = egui::Id::new("datum_underlay_distance");
+                let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(140.0).hint_text("—"));
+                if !ui.memory(|m| m.has_focus(id)) {
+                    r.request_focus();
+                }
+                if let Some(e) = &error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                ui.horizontal(|ui| {
+                    if ui.button(i18n.t("ok", "OK")).clicked() || enter {
+                        apply = true;
+                    }
+                    if ui.button(i18n.t("cancel", "Cancel")).clicked() || esc {
+                        cancel = true;
+                    }
+                });
+            });
+        let mut to_send = None;
+        if cancel {
+            sk.underlay_cancel_mode();
+        } else if apply {
+            match sk.underlay_apply_two_point(&text) {
+                Ok(params) => to_send = Some(params),
+                Err(_) => {
+                    if let crate::underlay::Mode::TwoPoint { text: t, .. } = &mut sk.underlay.mode {
+                        *t = text;
+                    }
+                }
+            }
+        } else if let crate::underlay::Mode::TwoPoint { text: t, .. } = &mut sk.underlay.mode {
+            *t = text;
+        }
+        if let Some(params) = to_send {
+            self.send(Request::Command("edit_metadata", params));
+        }
+    }
+
     fn sketch_input(&mut self, ui: &egui::Ui, rect: egui::Rect, r: &egui::Response, offset: Option<(f64, f64)>) {
         let d = &mut self.docs[self.active];
         let Some(sk) = &mut d.sketch else { return };
@@ -13867,6 +14326,10 @@ impl Viewer {
             sk.draft.press(Tool::Select);
         }
         let h = f64::from(rect.height());
+        // The two-point distance dialog is modal: the canvas takes no input while it is open.
+        if sk.underlay_asking() {
+            return;
+        }
         let nav = navigation(ui, r, self.touchpad);
         // The tool over: the view is the sketch's again (D248).
         if sk.turned.is_some() && sk.draft.tool != Tool::Project {
@@ -14247,6 +14710,32 @@ impl Viewer {
                 sk.field = Some(Field { entry: Entry::Draw, text: t, at: spot.at });
             }
         }
+        // Underlay modes (two-point scale, attach corner): the mouse marks points on the
+        // underlay or the sketch's snaps; Esc cancels. A drawing tool chosen meanwhile ends the
+        // mode, so drawing is never intercepted.
+        if sk.draft.tool != Tool::Select && sk.underlay_mode_active() {
+            sk.underlay_cancel_mode();
+        }
+        if sk.underlay_mode_active() && !typing {
+            let esc = !typing_field && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                sk.underlay_cancel_mode();
+            } else {
+                if let Some((x, y)) = offset {
+                    sk.underlay_mode_hover(x, y, h);
+                }
+                if r.clicked()
+                    && let Some((x, y)) = offset
+                    && let Ok(Some(p)) = sk.underlay_mode_click(x, y, h)
+                {
+                    sent.push(Request::Command("edit_metadata", p));
+                }
+            }
+            for r in sent {
+                self.send(r);
+            }
+            return;
+        }
         if sk.draft.tool != Tool::Select {
             let free = ui.input(|i| i.modifiers.shift);
             let mut draft = std::mem::take(&mut sk.draft);
@@ -14435,18 +14924,42 @@ impl Viewer {
             }
             return;
         }
+        // Dragging the underlay (Select tool, shown and unlocked): its edge points snap to the
+        // sketch's snaps; the preview is live and one edit_metadata goes on release.
+        if sk.underlay_dragging() {
+            if let Some((x, y)) = offset {
+                sk.underlay_drag_to(sk.camera.at(x, y, h), h);
+            }
+            if r.drag_stopped()
+                && let Some(p) = sk.underlay_end_drag()
+            {
+                sent.push(Request::Command("edit_metadata", p));
+            }
+            for r in sent {
+                self.send(r);
+            }
+            return;
+        }
         if sk.drag.is_none() {
             let painter = ui.painter();
             sk.hover = offset.and_then(|(x, y)| sk.hit(x, y, h, |t| crate::sketch::label_size(painter, t)));
         }
         // A drag starts a few pixels from where the button went down: what is there is dragged;
-        // from an empty place, a selection frame.
+        // from an empty place, a selection frame. Over an unlocked underlay, off its own sketch
+        // geometry, it drags the underlay.
         if r.drag_started_by(egui::PointerButton::Primary)
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
         {
             let (x, y) = (f64::from(o.x - rect.center().x), f64::from(o.y - rect.center().y));
             sk.hover = sk.hit(x, y, h, |t| crate::sketch::label_size(ui.painter(), t));
-            if !sk.start_drag(sk.camera.at(x, y, h)) && sk.hover.is_none() {
+            let at = sk.camera.at(x, y, h);
+            if sk.hover.is_none() && sk.underlay_start_drag(at, h) {
+                for r in sent {
+                    self.send(r);
+                }
+                return;
+            }
+            if !sk.start_drag(at) && sk.hover.is_none() {
                 sk.frame = Some(SelectFrame { ends: [(x, y); 2], touching: false });
             }
         }
@@ -15077,6 +15590,7 @@ impl Viewer {
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
             Act::Rectangle => !self.library.is_empty(),
+            Act::ImportDxf => self.docs[self.active].forming_owner.is_none() && !self.local_sketch_editing(),
             Act::Group => self.docs[self.active]
                 .sketch
                 .as_ref()
@@ -15395,12 +15909,14 @@ impl Viewer {
             | Act::Offset
             | Act::Dimension => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.draft.take_up(tool(act));
                 }
             }
             // F3 again ends measuring, as Esc does (D177).
             Act::Measure => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.draft.press(Tool::Measure);
                 }
             }
@@ -15415,13 +15931,22 @@ impl Viewer {
                 self.sync_grid();
                 self.persist_section("part_grid");
             }
+            Act::ImportDxf => {
+                let Some(name) = self.docs[self.active].sketch.as_ref().map(|sk| sk.feature.clone()) else { return };
+                let chosen = self.import_dxf_dialog().pick_file();
+                if let Some(path) = chosen {
+                    self.send_import_sketch_dxf(&name, &path);
+                }
+            }
             Act::Mirror => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.start_mirror();
                 }
             }
             Act::Polygon => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.draft.press(Tool::Polygon);
                 }
             }
@@ -15535,6 +16060,7 @@ impl Viewer {
         self.theme = pref;
         self.theme_chosen = true;
         ctx.set_theme(pref);
+        crate::palette::apply_text_color(ctx, self.ui_text_color);
     }
 
     /// The menu (D131): every action, grouped as in other programs.
@@ -15774,6 +16300,20 @@ fn scale_name(scale: f64) -> &'static str {
 }
 
 /// An orientation tile for the top bar: a sheet outline with its title block, upright or flat.
+/// Width of `text` in the UI's body font.
+fn body_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    ui.ctx().fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, color).size().x)
+}
+
+/// Ends a wrapping row before a group that no longer fits, keeping it together.
+fn wrap_before(ui: &mut egui::Ui, width: f32) {
+    if ui.cursor().left() > ui.max_rect().left() + 1.0 && ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
+}
+
 fn orientation_tile(ui: &mut egui::Ui, label: &str, hint: &str, portrait: bool, selected: bool, enabled: bool) -> egui::Response {
     crate::icons::tile(ui, label, hint, selected, enabled, |p, c, colour| {
         let s = crate::icons::scale(p.ctx());
@@ -16391,11 +16931,18 @@ impl Viewer {
                 .max_size(crate::settings::MAX_SIDE_WIDTH)
                 .show(ui, |ui| self.side(ui));
             let width = shown.response.rect.width();
-            let (down, pointer) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos()));
-            let edge = if self.side_bar.right { shown.response.rect.left() } else { shown.response.rect.right() };
+            let (down, pointer, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
+            let rect = shown.response.rect;
+            let edge = if self.side_bar.right { rect.left() } else { rect.right() };
+            let old_edge = if self.side_bar.right { rect.right() - self.side_width } else { rect.left() + self.side_width };
             // Only the dragged edge changes the kept width: content wider than a narrow panel
-            // must not overwrite what the engineer chose.
-            if down && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0) && (width - self.side_width).abs() > 0.5 {
+            // must not overwrite what the engineer chose. The press must have begun at the
+            // side bar's edge so dragging a dock separator near it cannot move the side bar.
+            if down
+                && origin.is_some_and(|p| (p.x - old_edge).abs() <= 12.0)
+                && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0)
+                && (width - self.side_width).abs() > 0.5
+            {
                 self.side_width = width.clamp(crate::settings::MIN_SIDE_WIDTH, crate::settings::MAX_SIDE_WIDTH);
                 self.side_width_dragging = true;
             }
@@ -16456,7 +17003,7 @@ impl Viewer {
                 crate::dock::close(&mut self.dock, crate::dock::Pane::Drawing);
             }
             let mut dock = std::mem::replace(&mut self.dock, egui_dock::DockState::new(Vec::new()));
-            let style = egui_dock::Style::from_egui(ui.style());
+            let style = crate::dock::style(ui.style());
             let rs = frame.and_then(eframe::Frame::wgpu_render_state);
             egui_dock::DockArea::new(&mut dock).style(style).show_add_buttons(false).show_inside(ui, &mut Tabs { v: self, rs });
             self.stamp_after_dock(ui);
@@ -16502,6 +17049,7 @@ impl Viewer {
             self.remember_drawing();
         }
         self.link_dialog(ui.ctx());
+        self.underlay_window(ui.ctx());
         self.edge_finish_ui(ui.ctx());
         // The flat pattern pane closed on a sketch on the blank finishes the sketch, as Done does.
         if self.docs[self.active].sketch.as_ref().is_some_and(SketchEdit::on_blank) && !crate::dock::is_open(&self.dock, crate::dock::Pane::Flat) {
@@ -16538,6 +17086,7 @@ mod tests {
                 scene: Scene::default(),
                 geometry: Arc::new(Geometry::new(&Scene::default(), mcadr_math::Vec3::ZERO)),
                 error: None,
+                sketch_import: None,
                 notes: Vec::new(),
                 opened: false,
                 closed: false,
@@ -16712,6 +17261,8 @@ mod tests {
             settings_tab: Default::default(),
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
+            ui_slant: Slant::Slanted,
+            ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
             grid: crate::settings::PartGrid::default(),
@@ -16722,6 +17273,8 @@ mod tests {
             tab_colors: BTreeMap::new(),
             tab_colors_dirty: false,
             tab_colors_error: None,
+            text_color_dirty: false,
+            text_color_error: None,
             drawing_settings: None,
             part_settings: None,
             shown: 0,
@@ -21737,7 +22290,9 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Scale").is_none(), "the part environment has no sheet fields");
         assert!(h.query_by_label("Format").is_none());
-        assert!(h.query_by_label("New sketch").is_none(), "and no command ribbon");
+        assert!(h.query_by_label("New sketch").is_some(), "the part's global commands are in the top bar");
+        assert!(h.query_by_label("Extrude").is_some());
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3, "material, rule and selection mode");
         let mut v = h.into_state();
         assert!(v.apply_drawing_close(DrawingClose::Discard));
         crate::dock::open(&mut v.dock, crate::dock::Pane::Drawing);
@@ -23738,7 +24293,7 @@ mod tests {
         v.materials = vec![json!({"name": "steel"})];
         v.rules =
             vec![json!({"name": "body", "kind": "part", "material": "steel"}), json!({"name": "plate_s", "kind": "sheet", "material": "steel"})];
-        let h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.part_commands_section(ui), v);
+        let h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.toolbar(ui), v);
         (h, inbox)
     }
 
@@ -24791,7 +25346,7 @@ mod tests {
         let v = h.state();
         let table = crate::table::settings(&h.ctx, &v.keys, &v.settings_state(Some(path)), section, &v.i18n);
         let lay = mcadr_table::layout(&table);
-        let button = h.get_by_label("Fraction").rect();
+        let button = h.get_by_label(v.i18n.t("table-fraction", "Fraction")).rect();
         let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
         let cell = lay.cell(row, 1).unwrap();
         origin + egui::vec2((cell.x + cell.w / 2.0) as f32, (cell.y + cell.h / 2.0) as f32) * crate::table::SCALE
@@ -25250,8 +25805,11 @@ mod tests {
         top.state_mut().activate(0);
         top.run();
         assert!(!top.state().drawing_active());
-        assert!(top.query_by_label("New sketch").is_none(), "the part's commands live in the side bar");
-        assert!(top.query_by_label("Extrude").is_none());
+        assert!(top.query_by_label("New sketch").is_some(), "the part's global commands are in the top bar");
+        assert!(top.query_by_label("Extrude").is_some());
+        assert!(top.query_by_label("Material").is_some());
+        assert!(top.query_by_label("Rule").is_some());
+        assert!(top.query_by_label("Selection mode").is_some());
         assert!(top.query_by_label("Add sheet").is_none());
         assert!(top.query_by_label("Remove sheet").is_none());
         assert!(top.query_by_label("Refresh drawing").is_none());
@@ -25259,7 +25817,7 @@ mod tests {
         assert!(top.query_by_label("Format").is_none());
         assert!(top.query_by_label("Portrait").is_none());
         assert!(top.query_by_label("Landscape").is_none());
-        assert!(top.query_by_role(egui::accesskit::Role::ComboBox).is_none());
+        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3, "material, rule and selection mode");
         let mut v = top.into_state();
 
         v.drawing_focus = true;
@@ -25744,6 +26302,47 @@ mod tests {
         let dimensions = [top("Horizontal dimension"), top("Vertical dimension"), top("Rectangle")];
         assert!(same_row(dimensions[0], dimensions[1]), "linear modes share a row: {dimensions:?}");
         assert!(dimensions[2].top() > dimensions[0].top() + 4.0, "the dimension modes wrap by the panel width: {dimensions:?}");
+    }
+
+    /// A drawing open in the window keeps the side bar at its narrow width even with a long
+    /// drawing file name and sheet name: the names wrap inside the panel instead of widening it.
+    #[test]
+    fn drawing_window_side_bar_shrinks_with_long_names() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-narrow-side-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let long_drawing = "very_long_drawing_file_name_for_narrow_side_bar_0123456789.drawing.json";
+        let long_sheet = "Очень длинное имя листа для проверки узкой боковой панели 0123456789";
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let mut doc: Json = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+        doc["sheets"][0]["name"] = json!(long_sheet);
+        let path = dir.join(long_drawing);
+        fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.side_width = crate::settings::MIN_SIDE_WIDTH;
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 25.0, "the drawing side bar stays narrow: {panel:?}");
+        let title = format!("{long_sheet} — ESKD A4");
+        let node = h.query_by_label(&title).unwrap_or_else(|| panic!("`{title}` is shown"));
+        let rect = node.rect();
+        assert!(rect.min.x >= panel.min.x - 0.5 && rect.max.x <= panel.max.x + 0.5, "`{title}` overflows the narrow side bar {panel:?}: {rect:?}");
+        let file = h
+            .query_all_by_label(long_drawing)
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Label)
+            .expect("the drawing file name is shown in the Document section");
+        let rect = file.rect();
+        assert!(
+            rect.min.x >= panel.min.x - 0.5 && rect.max.x <= panel.max.x + 0.5,
+            "the drawing file name overflows the narrow side bar {panel:?}: {rect:?}"
+        );
+        drop(h);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -26432,42 +27031,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The part's commands live in their own folding side bar section; the top bar carries none.
+    /// The part's global commands, material, rule and selection mode are in the top bar; the
+    /// side bar's commands section keeps only the part's own four and DXF nesting.
     #[test]
-    fn part_top_bar_has_no_command_ribbon_and_side_commands_work() {
+    fn part_top_bar_has_global_commands_and_side_commands_work() {
         use crate::sidebar::Section;
-        let (v, inbox) = viewer("symmetric_plate.json");
-        let labels: Vec<String> = [
-            Act::NewSketch,
-            Act::Extrude,
-            Act::Revolve,
-            Act::Loft,
-            Act::EdgeFinish,
-            Act::Group,
-            Act::MirrorPart,
-            Act::Pattern,
-            Act::FlatPane,
-            Act::WorkPlane,
-            Act::WorkAxis,
-            Act::LookAt,
-            Act::Measure,
-        ]
-        .into_iter()
-        .map(|act| v.i18n.label(act).to_owned())
-        .collect();
-        let mut top = egui_kittest::Harness::builder().with_size([1400.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
-        top.run();
-        assert!(top.query_by_label("Undo").is_some());
-        for label in labels.iter().map(String::as_str).chain(["Material", "Rule", "Selection mode", "Scale", "Format"]) {
-            assert!(top.query_by_label(label).is_none(), "{label} stays off the top bar");
-        }
-        let mut v = top.into_state();
+        let (mut v, inbox) = viewer("symmetric_plate.json");
         v.docs[0].model.as_mut().unwrap().inspect["parts"] = json!([{"part": "plate", "rule": null}]);
         v.materials = vec![json!({"name": "steel"})];
         v.rules =
             vec![json!({"name": "body", "kind": "part", "material": "steel"}), json!({"name": "plate_s", "kind": "sheet", "material": "steel"})];
         v.docs[0].part = Some("plate".into());
         v.docs[0].material = Some((Some("plate".into()), "steel".into()));
+        let label = |act| v.i18n.label(act).to_owned();
+        let global: Vec<String> =
+            [Act::NewSketch, Act::Extrude, Act::Revolve, Act::Pattern, Act::FlatPane, Act::WorkPlane, Act::WorkAxis, Act::LookAt, Act::Measure]
+                .into_iter()
+                .map(label)
+                .collect();
+        let part: Vec<String> = [Act::Loft, Act::EdgeFinish, Act::Group, Act::MirrorPart].into_iter().map(label).collect();
+        let nesting = v.i18n.t("nest-dialog-open", "DXF nesting…").to_owned();
+
+        let mut top = egui_kittest::Harness::builder().with_size([1400.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        top.run();
+        assert!(top.query_by_label("Undo").is_some());
+        for label in &global {
+            assert!(top.query_by_label(label).is_some(), "{label} is in the top bar");
+        }
+        for label in ["Material", "Rule", "Selection mode"] {
+            assert!(top.query_by_label(label).is_some(), "{label} field in the top bar");
+        }
+        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3, "material, rule and selection mode");
+        for label in part.iter().chain([&nesting]) {
+            assert!(top.query_by_label(label).is_none(), "{label} stays off the top bar");
+        }
+        for label in ["Scale", "Format", "Portrait", "Landscape"] {
+            assert!(top.query_by_label(label).is_none(), "{label} is a drawing field");
+        }
+
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+        top.run();
+        top.get_by_label("body").click();
+        top.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("set_part", params) if *params == json!({"body": "plate", "rule": "body"}))),
+            "{sent:?}"
+        );
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).unwrap().click();
+        top.run();
+        top.get_by_label("Bodies").click();
+        top.run();
+        assert!(matches!(top.state().docs[0].selection_mode, SelectionMode::Bodies));
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+        top.run();
+        top.get_by_label("—").click();
+        top.run();
+        assert!(top.state().docs[0].material.is_none());
+        let work_plane = top.state().i18n.label(Act::WorkPlane).to_owned();
+        top.get_by_label(&work_plane).click();
+        top.run();
+        assert_eq!(top.state().docs[0].picking, Some(Purpose::Plane));
+
+        let mut v = top.into_state();
         v.side_bar.folded = vec![Section::Parts, Section::Parameters, Section::Features];
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
@@ -26477,44 +27103,27 @@ mod tests {
         );
         side.run();
         assert!(side.query_by_label("COMMANDS").is_some());
-        for label in &labels {
+        for label in &part {
             assert!(side.query_by_label(label).is_some(), "{label} is in the commands section");
         }
-        for label in ["Material", "Rule", "Selection mode"] {
-            assert!(side.query_by_label(label).is_some(), "{label} field in the section");
+        assert!(side.query_by_label(&nesting).is_some(), "DXF nesting stays in the commands section");
+        for label in global.iter().map(String::as_str).chain(["Material", "Rule", "Selection mode", "Scale", "Format"]) {
+            assert!(side.query_by_label(label).is_none(), "{label} stays off the side bar");
         }
-        side.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+        let loft = side.state().i18n.label(Act::Loft).to_owned();
+        side.get_by_label(&loft).click();
         side.run();
-        side.get_by_label("body").click();
-        side.run();
-        let sent: Vec<Request> = inbox.try_iter().collect();
-        assert!(
-            sent.iter().any(|request| matches!(request, Request::Command("set_part", params) if *params == json!({"body": "plate", "rule": "body"}))),
-            "{sent:?}"
-        );
-        side.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).unwrap().click();
-        side.run();
-        side.get_by_label("Bodies").click();
-        side.run();
-        assert!(matches!(side.state().docs[0].selection_mode, SelectionMode::Bodies));
-        side.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
-        side.run();
-        side.get_by_label("—").click();
-        side.run();
-        assert!(side.state().docs[0].material.is_none());
-        let work_plane = side.state().i18n.label(Act::WorkPlane).to_owned();
-        side.get_by_label(&work_plane).click();
-        side.run();
-        assert_eq!(side.state().docs[0].picking, Some(Purpose::Plane));
+        assert!(side.state().docs[0].contour_hint.is_some_and(|(_, _, act)| act == Act::Loft), "the side Loft command runs");
 
         let v = side.into_state();
         let mut narrow = egui_kittest::Harness::builder().with_size([200.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
         narrow.run();
-        let first = narrow.get_by_label(&labels[0]).rect();
-        let second = narrow.get_by_label(&labels[1]).rect();
-        let last = narrow.get_by_label(labels.last().unwrap()).rect();
-        assert!((first.top() - second.top()).abs() < 1.0, "the tiles flow in a row");
-        assert!(last.top() > first.top() + 4.0, "the row wraps by the panel width");
+        let first = narrow.get_by_label(&part[0]).rect();
+        for label in &part[1..] {
+            assert!((narrow.get_by_label(label).rect().top() - first.top()).abs() < 1.0, "{label} fits the side row");
+        }
+        let dxf = narrow.get_by_label(&nesting).rect();
+        assert!(dxf.top() > first.top() + 4.0, "the nesting button is below the command tiles");
 
         let mut v = narrow.into_state();
         v.i18n = crate::i18n::I18n::of("ru");
@@ -26543,7 +27152,8 @@ mod tests {
         h.get_by_label("COMMANDS").click();
         h.run();
         assert!(!h.state().side_bar.is_open(Section::PartCommands));
-        assert!(h.query_by_label("New sketch").is_none(), "the folded commands are hidden");
+        let loft = h.state().i18n.label(Act::Loft).to_owned();
+        assert!(h.query_by_label(&loft).is_none(), "the folded commands are hidden");
         let folded = h.state().side_bar.folded.clone();
         let ctx = egui::Context::default();
         h.state_mut().open_path(&ctx, path);
@@ -26588,6 +27198,8 @@ mod tests {
         for field in ["Scale", "Format", "Portrait", "Landscape"] {
             assert!(h.query_by_label(field).is_some(), "{field} in the drawing's top bar");
         }
+        assert!(h.query_by_label("New sketch").is_some(), "the split top bar keeps the part's global commands");
+        assert!(h.query_by_label("Material").is_some());
         assert!(h.state().available(Act::DrawingDimension.action()), "D is available for the embedded drawing");
         assert!(h.query_by_label("Dimension").is_some(), "and the smart tile is in the dimensions section");
 
@@ -26599,7 +27211,11 @@ mod tests {
         assert!(h.query_by_label("PARTS").is_some());
         assert!(h.query_by_label("SHEET").is_none());
         for field in ["Scale", "Format", "Portrait", "Landscape"] {
-            assert!(h.query_by_label(field).is_none(), "{field} leaves the part's top bar");
+            assert!(h.query_by_label(field).is_some(), "{field} stays in the split top bar");
+        }
+        assert!(h.query_by_label("New sketch").is_some(), "the part's top bar has its global commands");
+        for field in ["Material", "Rule", "Selection mode"] {
+            assert!(h.query_by_label(field).is_some(), "{field} in the part's top bar");
         }
         assert!(!h.state().available(Act::DrawingDimension.action()), "D does not belong to the part environment");
         h.key_press(egui::Key::D);
@@ -26612,6 +27228,8 @@ mod tests {
         assert!(h.state().drawing_environment_active());
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some(), "the split top bar keeps the part's global commands");
+        assert!(h.query_by_label("Material").is_some());
 
         // A click in the Drawing pane's body focuses it for the next frame too.
         h.get_by_label(&part_label).click();
@@ -26949,7 +27567,7 @@ mod tests {
     #[test]
     fn drawing_split_mode_shows_part_and_drawing_with_focus_and_keeps_layout() {
         use crate::dock::{Pane, is_open, split_fraction};
-        use crate::sidebar::Container;
+        use crate::sidebar::{Container, Section};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         v.docs[0].path = Some(reference_model("symmetric_plate.json"));
@@ -26959,11 +27577,27 @@ mod tests {
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
         v.shown_drawing_mut().unwrap().wait_preview();
-        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        v.side_bar.folded = vec![
+            Section::Parts,
+            Section::Parameters,
+            Section::Features,
+            Section::PartCommands,
+            Section::Sketch,
+            Section::DrawingSheet,
+            Section::DrawingViews,
+            Section::DrawingDimensions,
+            Section::DrawingDecoration,
+            Section::DrawingDocument,
+        ];
+        let mut h =
+            egui_kittest::Harness::builder().with_size([1400.0, 900.0]).with_max_steps(32).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
         assert!(h.query_by_label("Show part beside").is_some());
         assert!(h.query_by_label("Expand drawing").is_none());
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none(), "the drawing's top bar has no part commands");
+        assert!(h.query_by_label("Material").is_none());
         h.state_mut().docs[0].viewport = egui::Rect::NOTHING;
         h.run();
         assert_eq!(h.state().docs[0].viewport, egui::Rect::NOTHING, "one screen hides the 3D view");
@@ -26980,6 +27614,8 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Drawing);
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some(), "the split top bar also has the part's global commands");
+        assert!(h.query_by_label("Material").is_some());
 
         click_with(&mut h, rect.center(), egui::Modifiers::NONE);
         h.run();
@@ -26989,7 +27625,28 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Part);
         assert!(h.query_by_label("PARTS").is_some());
         assert!(h.query_by_label("SHEET").is_none());
-        assert!(h.query_by_label("Scale").is_none(), "the part's top bar has no sheet fields");
+        for field in ["Scale", "Format", "Portrait", "Landscape"] {
+            assert!(h.query_by_label(field).is_some(), "{field} stays in the split top bar");
+        }
+        assert!(h.query_by_label("New sketch").is_some());
+        for field in ["Material", "Rule", "Selection mode"] {
+            assert!(h.query_by_label(field).is_some(), "{field} in the split top bar");
+        }
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 5, "part selects and drawing fields");
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
+        h.run();
+        h.get_by_label("A3").click();
+        h.run();
+        h.get_by_label("Landscape").click();
+        h.run();
+        let sheet = &h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0];
+        assert_eq!(sheet["format"], json!("A3"), "the split top bar drives the drawing's format");
+        assert_eq!(sheet["orientation"], json!("landscape"), "and its orientation");
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        h.run_steps(2);
+        h.get_by_label("1:1").click();
+        h.run_steps(2);
+        assert_eq!(h.state().shown_drawing().unwrap().view_scale(), Some(1.0), "and its scale");
         assert_eq!(h.state().drawings.len(), 1);
         assert!(is_open(&h.state().dock, Pane::Drawing), "the drawing half stays open");
         assert_eq!(h.state().docs[0].camera, camera);
@@ -27071,6 +27728,8 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Drawing);
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none(), "single drawing hides the part's commands");
+        assert!(h.query_by_label("Material").is_none());
         assert_eq!(h.state().docs[0].viewport, egui::Rect::NOTHING, "the drawing alone takes one screen");
         assert!(h.state().available(Act::DrawingSplit.action()));
 
@@ -27081,6 +27740,8 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Part);
         assert!(h.query_by_label("PARTS").is_some());
         assert!(h.query_by_label("Scale").is_none());
+        assert!(h.query_by_label("New sketch").is_some(), "the part's top bar has its global commands");
+        assert!(h.query_by_label("Material").is_some());
         assert!(h.state().docs[0].drawing_open, "the drawing stays open when its pane is hidden");
         assert!(is_open(&h.state().dock, Pane::Drawing));
         let single_width = h.state().docs[0].viewport.width();
@@ -27092,6 +27753,8 @@ mod tests {
         assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
         assert!(h.state().embedded_drawing_focused());
         assert!(h.query_by_label("SHEET").is_some());
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none());
         h.state_mut().docs[0].viewport = egui::Rect::NOTHING;
         h.run();
         assert_eq!(h.state().docs[0].viewport, egui::Rect::NOTHING, "the drawing half is the whole screen");
@@ -27105,6 +27768,9 @@ mod tests {
         let rect = h.state().docs[0].viewport;
         assert!(rect.width() > 10.0 && rect.width() < single_width - 100.0, "both panes are shown in split: {rect:?} from {single_width}");
         assert!(h.query_by_label("SHEET").is_some());
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some(), "split keeps both the part's commands and the sheet fields");
+        assert!(h.query_by_label("Material").is_some());
 
         click_with(&mut h, rect.center(), egui::Modifiers::NONE);
         h.run();
@@ -27112,7 +27778,8 @@ mod tests {
         assert!(!h.state().drawing_environment_active());
         assert_eq!(h.state().side_bar.container, Container::Part);
         assert!(h.query_by_label("PARTS").is_some());
-        assert!(h.query_by_label("Scale").is_none());
+        assert!(h.query_by_label("Scale").is_some(), "the split top bar keeps the sheet fields");
+        assert!(h.query_by_label("New sketch").is_some());
         assert!(is_open(&h.state().dock, Pane::Drawing), "the drawing half is kept in split");
         assert!(h.state().docs[0].drawing_open);
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Split);
@@ -27125,12 +27792,15 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Drawing);
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some());
 
         h.get_by_label("Expand drawing").click();
         h.run();
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
         assert!(h.state().docs[0].drawing_open);
         assert!(is_open(&h.state().dock, Pane::Drawing), "the pane and its state are kept");
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none(), "single drawing hides the part's commands again");
         assert_eq!(h.state().side_bar.folded, folded);
         h.key_press(egui::Key::F11);
         h.run();
@@ -28116,10 +28786,10 @@ mod tests {
         assert_eq!(h.state().settings_tab, crate::table::SettingsSection::Part);
     }
 
-    /// F5 turns the grid mode on and off in the window, the open sketch follows it, the mode is
-    /// written to `settings.json`, and the sketch's dimension hint is in the side bar.
+    /// F5 turns the grid mode on and off in the window and the open sketch follows it; the mode
+    /// is written to `settings.json`.
     #[test]
-    fn f5_toggles_the_grid_mode_and_the_sketch_hint_is_shown() {
+    fn f5_toggles_the_grid_mode_in_the_window() {
         let (mut v, _inbox) = viewer_in_sketch();
         v.i18n = crate::i18n::I18n::of("ru");
         let dir = std::env::temp_dir().join(format!("datum-grid-f5-{}", std::process::id()));
@@ -28133,7 +28803,6 @@ mod tests {
             .with_step_dt(1.0 / 60.0)
             .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
-        assert!(h.query_by_label_contains("Размер — D").is_some(), "the dimension hint is in the sketch's side section");
         assert!(!h.state().grid.enabled);
         h.key_press(egui::Key::F5);
         h.run();
@@ -28152,7 +28821,7 @@ mod tests {
     }
 
     /// The sketch section stays whole and readable in a narrow side bar: every tool and mode is
-    /// an icon tile inside the panel, and the dimension hint wraps under the heading.
+    /// an icon tile inside the panel.
     #[test]
     fn the_compact_sketch_section_fits_a_narrow_side_bar() {
         let (v, _inbox) = viewer_in_sketch();
@@ -28161,14 +28830,78 @@ mod tests {
             .with_step_dt(1.0 / 60.0)
             .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
         h.run();
-        assert!(h.query_by_label_contains("Dimension — D").is_some(), "the hint is shown");
-        for label in
-            ["Grid", "Construction", "Infer constraints", "By presets", "Badges", "Names", "Dimensions", "Line", "Arc", "Circle", "Dimension"]
-        {
+        for label in [
+            "Grid",
+            "Construction",
+            "Infer constraints",
+            "By presets",
+            "Badges",
+            "Names",
+            "Dimensions",
+            "Line",
+            "Arc",
+            "Circle",
+            "Dimension",
+            "Import DXF…",
+        ] {
             let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
             let r = node.rect();
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
         }
+    }
+
+    /// The import DXF action is listed in the sketch context, its button is in the sketch
+    /// section, and the dialog hook sends the model command with the chosen path.
+    #[test]
+    fn import_dxf_action_and_dialog_hook() {
+        let (v, inbox) = viewer_in_sketch();
+        assert_eq!(Act::ImportDxf.action().name, "sketch.import_dxf");
+        assert_eq!(Act::ImportDxf.action().context, crate::actions::Context::Sketch);
+        assert!(v.available(Act::ImportDxf.action()), "available in a sketch");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([360.0, 900.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        assert!(h.query_by_label("Import DXF…").is_some(), "the button is in the sketch section");
+
+        let path = std::env::temp_dir().join(format!("datum-import-dxf-view-{}.dxf", std::process::id()));
+        h.state_mut()
+            .send_sketch_request(Request::Command("__import_sketch_dxf_dialog", json!({"name": "outline", "path": path.display().to_string()})));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, Request::Command("import_sketch_dxf", p) if p["name"] == "outline" && p["path"] == path.display().to_string())),
+            "the command carries the chosen file: {sent:?}"
+        );
+        h.state_mut().leave();
+        assert!(!h.state().available(Act::ImportDxf.action()), "no sketch: no import");
+    }
+
+    /// A refused or completed import says so in the sketch's notice, where it stays readable.
+    #[test]
+    fn import_dxf_result_is_shown_as_a_sketch_notice() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let mut m = v.docs[v.active].model.take().unwrap();
+        m.error = Some("bad DXF".into());
+        m.sketch_import = Some(Err("bad DXF".into()));
+        v.took(v.active, m);
+        let notice = v.docs[v.active].sketch.as_ref().unwrap().notice.clone().expect("an error notice");
+        assert!(notice.contains("DXF import failed: bad DXF"), "{notice}");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([360.0, 900.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        assert!(h.query_by_label_contains("DXF import failed: bad DXF").is_some());
+
+        let active = h.state().active;
+        let mut m = h.state_mut().docs[active].model.take().unwrap();
+        m.error = None;
+        m.sketch_import = Some(Ok(json!({"points": 5, "lines": 4, "arcs": 1, "circles": 0, "skipped": 2})));
+        h.state_mut().took(active, m);
+        h.run();
+        assert!(h.query_by_label_contains("DXF imported: 5 points, 4 lines, 1 arcs, 0 circles, skipped 2").is_some(), "the success counts are shown");
     }
 
     /// `ui.side_width` is read at startup, written after a change, and kept when another `ui`
@@ -28201,22 +28934,104 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
         assert_eq!(h.state().side_width, 300.0, "content does not overwrite the kept width");
-        let panel_width =
-            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side panel was shown").outer_rect.width();
-        let start = egui::pos2(44.0 + panel_width, 300.0);
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side panel was shown").outer_rect;
+        let (panel_width, start) = (panel.width(), egui::pos2(panel.right(), 300.0));
         h.hover_at(start);
-        h.run();
+        h.run_steps(2);
         h.drag_at(start);
-        h.run();
+        h.run_steps(2);
         h.hover_at(start + egui::vec2(50.0, 0.0));
-        h.run();
+        h.run_steps(3);
         h.drop_at(start + egui::vec2(50.0, 0.0));
-        h.run();
+        h.run_steps(2);
         let dragged = h.state().side_width;
         assert!(dragged > panel_width + 20.0 && dragged < 420.0, "dragged width: {dragged} from {panel_width}");
         assert!((crate::settings::load(Some(&path)).side_width - dragged).abs() < 0.5, "the dragged width is written");
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drags the side bar's edge, then the dock separator of the Library pane: the side width and
+    /// the dock share are independent and the Library pane can shrink and grow again.
+    fn drag_sidebar_then_dock_separator(mut v: Viewer) {
+        use crate::dock::{Pane, is_open, split_fraction};
+        crate::dock::open(&mut v.dock, Pane::Library);
+        assert!(is_open(&v.dock, Pane::Library));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1200.0, 800.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        // Resize the side bar first.
+        let initial_side_width = h.state().side_width;
+        let side_before =
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        let start = egui::pos2(side_before.right(), 300.0);
+        h.hover_at(start);
+        h.run_steps(2);
+        h.drag_at(start);
+        h.run_steps(2);
+        h.hover_at(start + egui::vec2(40.0, 0.0));
+        h.run_steps(3);
+        h.drop_at(start + egui::vec2(40.0, 0.0));
+        h.run_steps(2);
+        let side_width = h.state().side_width;
+        assert!(side_width > initial_side_width + 10.0, "the side bar drag is recorded: {initial_side_width} -> {side_width}");
+        let side_panel =
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        assert!(side_panel.width() > side_before.width() + 10.0, "the side bar was resized: {side_before:?} -> {side_panel:?}");
+        let pane_rect = |state: &Viewer, pane: Pane| {
+            let path = state.dock.find_tab(&pane).unwrap();
+            state.dock[path.surface][path.node].rect().expect("laid out")
+        };
+        let separator_x = |state: &Viewer| {
+            let model = pane_rect(state, Pane::Model);
+            let library = pane_rect(state, Pane::Library);
+            ((model.max.x + library.min.x) * 0.5, model.center().y)
+        };
+        let drag_separator = |h: &mut egui_kittest::Harness<'_, Viewer>, dx: f32| {
+            let (x, y) = separator_x(h.state());
+            let from = egui::pos2(x, y);
+            let to = from + egui::vec2(dx, 0.0);
+            h.hover_at(from);
+            h.run_steps(2);
+            h.drag_at(from);
+            h.run_steps(2);
+            h.hover_at(to);
+            h.run_steps(3);
+            h.drop_at(to);
+            h.run_steps(2);
+        };
+        let fraction0 = split_fraction(&h.state().dock).expect("the main split");
+        let library0 = pane_rect(h.state(), Pane::Library).width();
+        // Right: the model takes more, the Library pane shrinks.
+        drag_separator(&mut h, 90.0);
+        let fraction1 = split_fraction(&h.state().dock).expect("the main split");
+        let library1 = pane_rect(h.state(), Pane::Library).width();
+        assert!(fraction1 > fraction0 + 0.03, "the dock separator drag changed the share: {fraction0} -> {fraction1}");
+        assert!(library1 + 20.0 < library0, "the Library pane shrank: {library0} -> {library1}");
+        // Left: the Library pane grows again.
+        drag_separator(&mut h, -160.0);
+        let fraction2 = split_fraction(&h.state().dock).expect("the main split");
+        let library2 = pane_rect(h.state(), Pane::Library).width();
+        assert!(fraction2 < fraction1 - 0.05, "the dock separator drag changed the share back: {fraction1} -> {fraction2}");
+        assert!(library2 > library1 + 20.0, "the Library pane grew: {library1} -> {library2}");
+        assert_eq!(h.state().side_width, side_width, "dragging the dock separator leaves the side width alone");
+        let side_after =
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        assert!(
+            (side_after.width() - side_panel.width()).abs() < 1.0,
+            "the side bar kept its width across dock drags: {side_panel:?} -> {side_after:?}"
+        );
+        drop(h);
+    }
+
+    #[test]
+    fn dock_separator_drags_library_in_part_and_sketch_views() {
+        let (v, _inbox) = viewer("symmetric_plate.json");
+        drag_sidebar_then_dock_separator(v);
+        let (v, _inbox) = viewer_in_sketch();
+        drag_sidebar_then_dock_separator(v);
     }
 
     /// The settings window's Interface tab chooses the UI font and its size; both apply and are
@@ -28236,6 +29051,7 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
         let before_size = h.ctx.style_of(egui::Theme::Dark).text_styles.get(&egui::TextStyle::Body).map_or(0.0, |f| f.size);
+        let stale_cache_epoch = h.state().settings_editor.as_ref().expect("the settings editor is open").text_cache_epoch();
         // Row 4, the font: a double click offers the fonts, click one.
         let at = settings_cell(&h, &path, SettingsSection::Interface, 4);
         settings_double_click(&mut h, at);
@@ -28243,7 +29059,11 @@ mod tests {
         let font = "GOST2.304-81TypeB-Bold.ttf";
         h.get_by_label(font).click();
         h.run();
+        h.run();
         assert_eq!(h.state().ui_font.as_deref(), Some(font));
+        let fresh_cache_epoch = h.state().settings_editor.as_ref().expect("the settings editor is open").text_cache_epoch();
+        assert_ne!(fresh_cache_epoch, stale_cache_epoch, "changing the font drops the table's cached galleys");
+        assert!(h.query_by_label("Fraction").is_some(), "the table still draws after the font change");
         // Row 7, the size: down to it, Enter offers the sizes, click 16.
         h.key_press(egui::Key::ArrowDown);
         h.run();
@@ -28262,6 +29082,139 @@ mod tests {
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// `ui.slant` and `ui.text_color` load at startup, apply to the context and are written back
+    /// with the rest of `ui`; a custom colour survives a theme switch and contrast, and `theme`
+    /// restores the theme's own colour.
+    #[test]
+    fn font_slant_and_primary_text_color_load_apply_and_save() {
+        use crate::table::SettingsSection;
+        let dir = std::env::temp_dir().join(format!("datum-ui-slant-color-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r##"{"theme":"dark","ui":{"font_size":16,"side_width":420,"slant":"upright","text_color":"#445566"}}"##).unwrap();
+        let loaded = crate::settings::load(Some(&path));
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let ctx = egui::Context::default();
+        let mut v = Viewer::with_settings(None, None, ctx.clone(), Some(path.clone()), loaded);
+        assert_eq!(v.ui_slant, Slant::Regular, "the saved slant loads");
+        assert_eq!(v.ui_text_color, Some([68, 85, 102]), "the saved color loads");
+        let custom = Some(egui::Color32::from_rgb(68, 85, 102));
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, custom, "{theme:?}");
+        }
+        assert_eq!(v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(8, 1, "slanted".into())]), None);
+        assert_eq!(v.ui_slant, Slant::Slanted, "the table slant edit applies");
+        let read = crate::settings::load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.ui_slant, Slant::Slanted);
+        assert_eq!(read.ui_text_color, Some([68, 85, 102]), "the color is kept");
+        assert_eq!(read.ui_font_size, 16.0, "other ui keys kept");
+        assert_eq!(read.side_width, 420.0, "the side bar width is kept");
+        let error = v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(8, 1, "italic".into())]).unwrap();
+        assert!(error.contains("`ui`: `slant` is slanted or upright (slanted stands)"), "{error}");
+        assert_eq!(v.ui_slant, Slant::Slanted, "an invalid slant changes nothing");
+
+        v.set_theme(&ctx, egui::ThemePreference::Light);
+        crate::palette::apply_contrast(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, custom, "theme switch and contrast keep {theme:?}");
+        }
+        let error = v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(9, 1, "red".into())]).unwrap();
+        assert!(error.contains("`ui`: `text_color` is #RRGGBB or theme"), "{error}");
+        assert_eq!(v.ui_text_color, Some([68, 85, 102]), "an invalid color changes nothing");
+        assert_eq!(v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(9, 1, "theme".into())]), None);
+        assert_eq!(v.ui_text_color, None, "theme resets the custom color");
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(ctx.style_of(theme).visuals.override_text_color, None, "{theme:?}");
+        }
+        let read = crate::settings::load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.ui_text_color, None);
+        assert_eq!(read.ui_slant, Slant::Slanted);
+        assert_eq!(read.ui_font_size, 16.0);
+        assert_eq!(read.side_width, 420.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Interface tab shows the font slant and primary text color rows, offers the slant
+    /// choices, and the compact picker's "Match theme" resets the same value and writes it while
+    /// keeping the rest of `ui`.
+    #[test]
+    fn settings_interface_slant_and_text_color_controls() {
+        use crate::table::SettingsSection;
+        let dir = std::env::temp_dir().join(format!("datum-settings-slant-color-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark","ui":{"font_size":16,"side_width":420}}"#).unwrap();
+        let loaded = crate::settings::load(Some(&path));
+        let (mut v, _inbox) = viewer("parametric.json");
+        v.settings = Some(path.clone());
+        v.ui_font_size = loaded.ui_font_size;
+        v.side_width = loaded.side_width;
+        v.ui_slant = loaded.ui_slant;
+        v.ui_text_color = loaded.ui_text_color;
+        v.i18n = crate::i18n::I18n::of("ru");
+        v.settings_editor = Some(Default::default());
+        v.settings_tab = SettingsSection::Interface;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 900.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        assert!(h.query_by_label("Цвет основного текста").is_some(), "the primary text color picker is shown");
+        assert!(h.get_by_label("Как в теме").accesskit_node().is_disabled(), "no custom color yet");
+        // Row 8, the slant: move to its cell, Enter offers slanted/upright, click upright.
+        for _ in 0..8 {
+            h.key_press(egui::Key::ArrowDown);
+            h.run();
+        }
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(h.query_by_label("slanted").is_some() && h.query_by_label("upright").is_some(), "the slants are offered");
+        h.get_by_label("upright").click();
+        h.run();
+        assert_eq!(h.state().ui_slant, Slant::Regular);
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.ui_slant, Slant::Regular, "the slant is written");
+        assert_eq!(read.side_width, 420.0, "the side bar width is kept");
+        assert_eq!(read.ui_font_size, 16.0, "the font size is kept");
+        // Table edit of the primary text color applies to the window context and writes ui.
+        let edits = [(9, 1, "#112233".to_string())];
+        let ctx = h.ctx.clone();
+        assert_eq!(h.state_mut().settings_apply(&ctx, Some(&path), SettingsSection::Interface, &edits), None);
+        h.run();
+        assert_eq!(h.state().ui_text_color, Some([17, 34, 51]));
+        let custom = Some(egui::Color32::from_rgb(17, 34, 51));
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(h.ctx.style_of(theme).visuals.override_text_color, custom, "{theme:?}");
+        }
+        let saved = crate::settings::load(Some(&path));
+        assert_eq!(saved.ui_text_color, Some([17, 34, 51]));
+        assert_eq!(saved.ui_slant, Slant::Regular, "the slant is kept");
+        assert_eq!(saved.side_width, 420.0, "the side bar width is kept");
+        assert!(!h.get_by_label("Как в теме").accesskit_node().is_disabled(), "the picker has a custom color now");
+        // The picker's reset clears the same value, restores the theme and writes ui.text_color.
+        h.get_by_label("Как в теме").click();
+        h.run();
+        assert_eq!(h.state().ui_text_color, None);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(h.ctx.style_of(theme).visuals.override_text_color, None, "{theme:?}");
+        }
+        let cleared = crate::settings::load(Some(&path));
+        assert!(cleared.problems.is_empty(), "{:?}", cleared.problems);
+        assert_eq!(cleared.ui_text_color, None);
+        assert_eq!(cleared.ui_slant, Slant::Regular);
+        assert_eq!(cleared.ui_font_size, 16.0);
+        assert_eq!(cleared.side_width, 420.0);
+        assert!(h.get_by_label("Как в теме").accesskit_node().is_disabled(), "reset leaves no custom color");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A theme switch recolours an open drawing's isolated view too: its geometry follows the
     /// palette and its background flag follows the theme.
     #[test]
@@ -28297,5 +29250,576 @@ mod tests {
         let isolation = v.drawings[0].isolation.as_ref().unwrap();
         assert!(!isolation.dark);
         assert_eq!(edge(isolation), Some(crate::palette::Palette::light().scene_edge));
+    }
+
+    /// A temporary folder with `scan.png` (4 × 3, opaque) and the model path beside it.
+    fn underlay_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("datum-underlay-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("scan.png");
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 4, 3);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[200u8; 4 * 3 * 4]).unwrap();
+        }
+        std::fs::write(&png, out).unwrap();
+        let model = dir.join("part.json");
+        std::fs::write(&model, "{}").unwrap();
+        (dir, png, model)
+    }
+
+    fn underlay_metadata_params(sent: &[Request]) -> Vec<Json> {
+        sent.iter().filter_map(|r| if let Request::Command("edit_metadata", p) = r { Some(p.clone()) } else { None }).collect()
+    }
+
+    /// Inserting a PNG sets `metadata.underlay` through one `edit_metadata` with a relative path,
+    /// a scale that makes it visible at the view's centre; width, rotation, opacity, lock and
+    /// removal each send their own command.
+    #[test]
+    fn underlay_insert_edit_and_remove_send_metadata_commands() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("insert");
+        v.docs[v.active].path = Some(model.clone());
+        v.insert_underlay_file(&png);
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["target"], "feature");
+        assert_eq!(edits[0]["name"], "outline");
+        let u = &edits[0]["set"]["underlay"];
+        assert_eq!(u["file"], "scan.png");
+        assert_eq!((u["width_px"].as_u64(), u["height_px"].as_u64()), (Some(4), Some(3)));
+        assert!(u["scale"].as_f64().is_some_and(|s| s > 0.0));
+        assert_eq!(u["opacity"], json!(crate::underlay::DEFAULT_OPACITY));
+        let sk = v.docs[v.active].sketch.as_ref().unwrap();
+        let cfg = sk.underlay.config.as_ref().expect("the underlay is installed at once");
+        assert_eq!(cfg.file, "scan.png");
+        assert_eq!(cfg.center, sk.camera.center);
+        assert_eq!(sk.underlay.resolved.as_deref(), Some(dir.join("scan.png").as_path()));
+        assert!(sk.underlay.diagnostic.is_none());
+
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_width(40.0);
+        let p = p.unwrap();
+        assert_eq!(p["set"]["underlay"]["scale"], 10.0, "width / pixels");
+        v.send(Request::Command("edit_metadata", p));
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_rotation(30.0).unwrap();
+        assert_eq!(p["set"]["underlay"]["rotation_deg"], 30.0);
+        v.send(Request::Command("edit_metadata", p));
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_opacity_percent(25.0).unwrap();
+        assert_eq!(p["set"]["underlay"]["opacity"], 0.25);
+        v.send(Request::Command("edit_metadata", p));
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_locked(true).unwrap();
+        assert_eq!(p["set"]["underlay"]["locked"], true);
+        v.send(Request::Command("edit_metadata", p));
+        let edited: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&edited);
+        assert_eq!(edits.len(), 4, "{edited:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["scale"], 10.0);
+        assert_eq!(edits[1]["set"]["underlay"]["rotation_deg"], 30.0);
+        assert_eq!(edits[2]["set"]["underlay"]["opacity"], 0.25);
+        assert_eq!(edits[3]["set"]["underlay"]["locked"], true);
+
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_remove();
+        assert_eq!(p["target"], "feature");
+        assert_eq!(p["name"], "outline");
+        assert_eq!(p["remove"], json!(["underlay"]));
+        v.send(Request::Command("edit_metadata", p));
+        let removed: Vec<Request> = inbox.try_iter().collect();
+        assert_eq!(underlay_metadata_params(&removed).len(), 1);
+        assert!(!v.docs[v.active].sketch.as_ref().unwrap().underlay.present);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The underlay block fits a 200 px side bar: its insert button, fields, checkboxes and mode
+    /// buttons stay inside; the checkboxes and mode buttons send one command and clear the tool.
+    #[test]
+    fn underlay_block_fits_narrow_bar_and_its_controls_work() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("block");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        v.docs[v.active].sketch.as_mut().unwrap().draft.take_up(Tool::Line);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([200.0, 1800.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        h.get_by_label("Underlay").click();
+        h.run();
+        for label in
+            ["Underlay PNG/JPEG…", "Show", "Lock", "Width, mm", "Rotation, °", "Opacity, %", "Scale by two points", "Attach point to point", "Remove"]
+        {
+            let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
+            let r = node.rect();
+            assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
+        }
+        inbox.try_iter().for_each(drop);
+        h.get_by_label("Lock").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["locked"], true);
+        h.get_by_label("Show").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["visible"], false);
+        // The width field: typing a value and Enter sends one width change (scale recomputed).
+        let width = h.get_all_by_role(egui::accesskit::Role::SpinButton).next().unwrap();
+        let at = width.rect().center();
+        h.hover_at(at);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+        h.event(egui::Event::Text("40".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        let scale = edits[0]["set"]["underlay"]["scale"].as_f64().unwrap();
+        assert!((scale - 10.0).abs() < 1e-9, "width 40 mm over 4 px: {scale}");
+        h.get_by_label("Scale by two points").click();
+        h.run();
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::TwoPoint { .. }));
+        assert_eq!(sk.draft.tool, Tool::Select, "the mode button clears the drawing tool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two clicks on the underlay open the distance dialog; Enter scales uniformly, keeping the
+    /// first point and the rotation, and Esc before that cancels the mode without a command.
+    #[test]
+    fn underlay_two_point_scale_via_clicks_and_dialog() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("two-point");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        inbox.try_iter().for_each(drop);
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_set_width(4.0).unwrap(); // scale 1 mm/px
+        sk.underlay_set_rotation(15.0).unwrap();
+        sk.underlay_start_two_point();
+        let camera = sk.camera;
+        let cfg = sk.underlay.config.clone().unwrap();
+        let screen = |world: [f64; 2]| {
+            let (x, y) = camera.offset(world, 400.0);
+            egui::pos2(300.0 + x as f32, 200.0 + y as f32)
+        };
+        let first_px = [0.0, 0.0];
+        let second_px = [4.0, 3.0];
+        let first_world = cfg.pixel_to_world(first_px);
+        let second_world = cfg.pixel_to_world(second_px);
+        let (p1, p2) = (screen(first_world), screen(second_world));
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.sketch_input(ui, rect, &r, offset);
+                v.underlay_window(ui.ctx());
+            },
+            v,
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Viewer>, at: egui::Pos2| {
+            h.hover_at(at);
+            h.step();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+        };
+        h.run();
+        click(&mut h, p1);
+        click(&mut h, p2);
+        h.run();
+        assert!(h.state().docs[h.state().active].sketch.as_ref().unwrap().underlay_asking(), "the dialog asks");
+        // Esc cancels the mode and sends nothing.
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(matches!(h.state().docs[h.state().active].sketch.as_ref().unwrap().underlay.mode, crate::underlay::Mode::None));
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Command("edit_metadata", _))));
+
+        // Again, this time enter the distance: the diagonal of 4 × 3 px is 5 px, 10 mm -> scale 2.
+        let active = h.state().active;
+        h.state_mut().docs[active].sketch.as_mut().unwrap().underlay_start_two_point();
+        h.run();
+        click(&mut h, p1);
+        click(&mut h, p2);
+        h.run();
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("10");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["scale"], 2.0);
+        assert_eq!(edits[0]["set"]["underlay"]["rotation_deg"], 15.0);
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::None));
+        let cfg = sk.underlay.config.as_ref().unwrap();
+        assert_eq!(cfg.scale, 2.0);
+        let after = cfg.pixel_to_world(first_px);
+        assert!((after[0] - first_world[0]).abs() < 1e-9 && (after[1] - first_world[1]).abs() < 1e-9, "the first point stayed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Attaching a corner puts it exactly on a sketch point; dragging snaps an edge point to the
+    /// nearest sketch snap, sends one change on release, and is refused when locked or drawing.
+    #[test]
+    fn underlay_attach_corner_and_drag_snap_to_sketch() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("attach-drag");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.draft.take_up(Tool::Line);
+        sk.underlay_start_attach();
+        assert_eq!(sk.draft.tool, Tool::Select, "the mode clears the tool");
+        let camera = sk.camera;
+        let height = 400.0;
+        let offset = |world: [f64; 2]| camera.offset(world, height);
+        let points: Vec<[f64; 2]> = sk.placed.as_ref().unwrap().solved.points.values().map(|v| [v.x, v.y]).collect();
+        let target = points
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                let da = points.iter().map(|q| libm::hypot(q[0] - a[0], q[1] - a[1])).fold(f64::INFINITY, f64::min);
+                let db = points.iter().map(|q| libm::hypot(q[0] - b[0], q[1] - b[1])).fold(f64::INFINITY, f64::min);
+                da.total_cmp(&db)
+            })
+            .unwrap();
+        let cfg = sk.underlay.config.clone().unwrap();
+        let corner = cfg.corner_pixels()[0];
+        let corner_world = cfg.pixel_to_world(corner);
+        let (cx, cy) = offset(corner_world);
+        assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "corner chosen");
+        let (tx, ty) = offset(target);
+        let params = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change");
+        assert_eq!(params["target"], "feature");
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let cfg = sk.underlay.config.as_ref().unwrap();
+        let landed = cfg.pixel_to_world(corner);
+        assert!((landed[0] - target[0]).abs() < 1e-9 && (landed[1] - target[1]).abs() < 1e-9, "corner {landed:?} lands on {target:?}");
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::None));
+
+        // Drag: move so that anchor 0 is close to another sketch point; it snaps exactly onto it.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let cfg = sk.underlay.config.clone().unwrap();
+        let anchor0 = cfg.anchor_points_world()[0];
+        let per_pixel = sk.camera.per_pixel(height);
+        let other = points.iter().copied().find(|p| libm::hypot(p[0] - target[0], p[1] - target[1]) > 0.0).unwrap();
+        let desired_center = [cfg.center[0] + other[0] - anchor0[0], cfg.center[1] + other[1] - anchor0[1]];
+        let grab = cfg.center;
+        let delta = [desired_center[0] - cfg.center[0], desired_center[1] - cfg.center[1]];
+        let move_world = [grab[0] + delta[0] + 0.2 * 10.0 * per_pixel, grab[1] + delta[1]];
+        assert!(sk.underlay_start_drag(grab, height));
+        sk.underlay_drag_to(move_world, height);
+        assert!(sk.underlay.snap_marker.is_some(), "a snap marker is shown");
+        let params = sk.underlay_end_drag().expect("the drag sends one change");
+        let after: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        let snapped = after.anchor_points_world().iter().any(|e| libm::hypot(e[0] - other[0], e[1] - other[1]) < 1e-7);
+        assert!(snapped, "edge snapped to the sketch point: {after:?}");
+
+        // Locked: no drag; drawing tool: no drag.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_set_locked(true).unwrap();
+        assert!(!sk.underlay_start_drag(after.center, height));
+        sk.underlay_set_locked(false).unwrap();
+        sk.draft.take_up(Tool::Line);
+        assert!(!sk.underlay_start_drag(after.center, height));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sketch point inside the underlay's wider grab zone is still dragged as geometry, not
+    /// as the underlay, with Select active.
+    #[test]
+    fn underlay_geometry_drag_keeps_priority_over_grab_zone() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("geometry-priority");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        inbox.try_iter().for_each(drop);
+        let height = 400.0;
+        let (point, camera) = {
+            let sk = v.docs[v.active].sketch.as_mut().unwrap();
+            sk.draft.take_up(Tool::Select);
+            sk.underlay_set_width(400.0).unwrap();
+            let cfg = sk.underlay.config.clone().unwrap();
+            let camera = sk.camera;
+            let point = sk
+                .placed
+                .as_ref()
+                .unwrap()
+                .solved
+                .points
+                .values()
+                .map(|v| [v.x, v.y])
+                .find(|p| {
+                    let (x, y) = camera.offset(*p, height);
+                    cfg.captures_world(*p, camera.per_pixel(height)) && x.abs() <= 250.0 && y.abs() <= 150.0
+                })
+                .expect("a sketch point lies in the view and grab zone");
+            (point, camera)
+        };
+        let (x, y) = camera.offset(point, height);
+        let at = egui::pos2(300.0 + x as f32, 200.0 + y as f32);
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.sketch_input(ui, rect, &r, offset);
+            },
+            v,
+        );
+        h.run();
+        h.hover_at(at);
+        h.run();
+        h.drag_at(at);
+        h.run();
+        assert!(h.state().docs[h.state().active].sketch.as_ref().unwrap().hover.is_some(), "the sketch geometry is hit first");
+        h.hover_at(at + egui::vec2(15.0, 0.0));
+        h.run();
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(!sk.underlay_dragging(), "geometry, not the underlay, owns the drag");
+        h.drop_at(at + egui::vec2(15.0, 0.0));
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("edit_metadata", _))), "{sent:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The centre is the ninth anchor: attach mode picks it and lands it on a sketch point,
+    /// dragging snaps it to a sketch point and to the grid, and painting the markers with it
+    /// selected does not panic.
+    #[test]
+    fn underlay_center_anchor_attaches_drags_and_paints() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("centre");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_set_width(4.0).unwrap(); // 1 mm/px, small enough to keep anchors distinct
+        sk.underlay_set_rotation(15.0).unwrap();
+        let height = 400.0;
+        let camera = sk.camera;
+        let offset = |world: [f64; 2]| camera.offset(world, height);
+        let points: Vec<[f64; 2]> = sk.placed.as_ref().unwrap().solved.points.values().map(|v| [v.x, v.y]).collect();
+        let a = sk.placed.as_ref().unwrap().solved.points.get("a").unwrap();
+        let target = [a.x, a.y];
+        let cfg = sk.underlay.config.clone().unwrap();
+        assert_eq!(cfg.anchor_points_pixels().len(), 9);
+        assert_eq!(cfg.anchor_points_pixels()[8], [cfg.width_px as f64 / 2.0, cfg.height_px as f64 / 2.0]);
+        sk.underlay_start_attach();
+        let (cx, cy) = offset(cfg.center);
+        assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "centre anchor chosen");
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::AttachPoint { anchor: Some(8), .. }));
+        let (tx, ty) = offset(target);
+        let params = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change");
+        let after: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        assert!(
+            (after.center[0] - target[0]).abs() < 1e-9 && (after.center[1] - target[1]).abs() < 1e-9,
+            "centre {:?} lands on {target:?}",
+            after.center
+        );
+        assert_eq!((after.scale, after.rotation_deg), (cfg.scale, cfg.rotation_deg));
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::None));
+
+        // Drag: the centre anchor snaps to another sketch point.
+        let cfg = sk.underlay.config.clone().unwrap();
+        let other = points.iter().copied().find(|p| libm::hypot(p[0] - target[0], p[1] - target[1]) > 30.0).unwrap();
+        assert!(sk.underlay_start_drag(cfg.center, height));
+        sk.underlay_drag_to([other[0] + 0.05, other[1]], height);
+        assert!(sk.underlay.snap_marker.is_some(), "a snap marker is shown");
+        let params = sk.underlay_end_drag().expect("one change");
+        let snapped: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        assert!(
+            (snapped.center[0] - other[0]).abs() < 1e-9 && (snapped.center[1] - other[1]).abs() < 1e-9,
+            "centre {:?} snaps to the sketch point {other:?}",
+            snapped.center
+        );
+
+        // Grid snap: the centre anchor snaps to a grid knot away from the sketch geometry.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.grid.enabled = true;
+        sk.grid.snap = true;
+        sk.grid.step_mm = 10.0;
+        let step = crate::sketch::grid_level(sk.grid.step_mm, sk.camera.per_pixel(height));
+        let knot = [5.0 * step, 7.0 * step];
+        let cfg = sk.underlay.config.clone().unwrap();
+        assert!(sk.underlay_start_drag(cfg.center, height));
+        sk.underlay_drag_to([knot[0] + 0.05, knot[1]], height);
+        assert!(sk.underlay.snap_marker.is_some(), "a grid snap marker is shown");
+        let params = sk.underlay_end_drag().expect("one change");
+        let snapped: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        assert!(
+            (snapped.center[0] - knot[0]).abs() < 1e-9 && (snapped.center[1] - knot[1]).abs() < 1e-9,
+            "the centre {:?} snaps to the grid knot {knot:?}",
+            snapped.center
+        );
+
+        // Painting the handles, the centre ring and the selected attach anchor works.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_start_attach();
+        let (cx, cy) = offset(sk.underlay.config.as_ref().unwrap().center);
+        assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "centre anchor selected for paint");
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, _r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                let sk = v.docs[v.active].sketch.as_mut().unwrap();
+                let palette = crate::palette::Palette::current(ui.ctx());
+                sk.underlay.paint_markers(ui.painter(), rect, &sk.camera, &palette, true);
+            },
+            v,
+        );
+        h.run();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dragging starts from an edge margin and near a corner anchor, attach mode picks corners,
+    /// side midpoints and centre within the wider screen radius, and locked underlay still refuses.
+    #[test]
+    fn underlay_grabs_edge_and_anchor_margins_and_attach_picks_anchors() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("grab-margin");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        let height = 400.0;
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.draft.take_up(Tool::Select);
+        sk.underlay_set_width(60.0).unwrap(); // 15 mm per picture pixel: anchors are far apart on screen
+        sk.underlay_set_rotation(20.0).unwrap();
+        let camera = sk.camera;
+        let cfg = sk.underlay.config.clone().unwrap();
+        let per_pixel = camera.per_pixel(height);
+        let outside_px = 8.0 * per_pixel / cfg.scale;
+        // 8 screen px outside the left edge, away from the anchors (a quarter of the height down).
+        let near_edge = cfg.pixel_to_world([-outside_px, 0.25 * f64::from(cfg.height_px)]);
+        assert!(!cfg.contains_world(near_edge));
+        assert!(sk.underlay_start_drag(near_edge, height), "the edge margin grabs the underlay");
+        assert!(sk.underlay_dragging());
+        sk.underlay_drag_to([near_edge[0] + 5.0, near_edge[1] + 5.0], height);
+        assert!(sk.underlay_end_drag().is_some());
+        let cfg = sk.underlay.config.clone().unwrap();
+        // 11 screen px from the top-left corner: past the edge margin, but within the anchor radius.
+        let corner_px = 11.0 * per_pixel / cfg.scale;
+        let near_corner = cfg.pixel_to_world([-corner_px, 0.0]);
+        assert!(!cfg.contains_world(near_corner));
+        assert!(sk.underlay_start_drag(near_corner, height), "the corner anchor radius grabs it");
+        sk.underlay_end_drag();
+        sk.underlay_set_locked(true).unwrap();
+        assert!(!sk.underlay_start_drag(near_edge, height), "locked underlay stays put");
+        sk.underlay_set_locked(false).unwrap();
+
+        // Attach mode: clicks within the wider radius select the nearest corner, side or centre.
+        sk.underlay_start_attach();
+        let pick = |sk: &mut crate::sketch::SketchEdit, world: [f64; 2]| {
+            let (dx, dy) = camera.offset(world, height);
+            assert!(sk.underlay_mode_click(dx, dy, height).unwrap().is_none());
+            match sk.underlay.mode.clone() {
+                crate::underlay::Mode::AttachPoint { anchor, .. } => anchor,
+                _ => None,
+            }
+        };
+        let outside = 20.0 * per_pixel / cfg.scale;
+        let w = cfg.pixel_to_world([-outside, 0.0]);
+        assert_eq!(pick(sk, w), Some(0), "the corner is picked from just outside it");
+        sk.underlay_cancel_mode();
+        sk.underlay_start_attach();
+        let w = cfg.pixel_to_world([f64::from(cfg.width_px) + outside, 0.5 * f64::from(cfg.height_px)]);
+        assert_eq!(pick(sk, w), Some(5), "the side midpoint is picked from outside the edge");
+        sk.underlay_cancel_mode();
+        sk.underlay_start_attach();
+        let centre = cfg.pixel_to_world([0.5 * f64::from(cfg.width_px), 0.5 * f64::from(cfg.height_px)]);
+        assert_eq!(pick(sk, centre), Some(8), "the centre is picked");
+        sk.underlay_cancel_mode();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drawing with the line tool over an underlay works as before and never starts dragging it.
+    #[test]
+    fn underlay_does_not_intercept_drawing_or_show_a_broken_file_as_model_error() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("drawing");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        inbox.try_iter().for_each(drop);
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.sketch_input(ui, rect, &r, offset);
+            },
+            v,
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Viewer>, at: egui::Pos2| {
+            h.hover_at(at);
+            h.step();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+        };
+        h.run();
+        click(&mut h, egui::pos2(295.0, 195.0));
+        click(&mut h, egui::pos2(315.0, 205.0));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(sent.iter().any(|r| matches!(r, Request::Command("edit_sketch", _))), "{sent:?}");
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("edit_metadata", _))));
+
+        // A broken picture inserted leaves a message in the underlay block and sends nothing.
+        let broken = dir.join("broken.png");
+        std::fs::write(&broken, b"not an image").unwrap();
+        h.state_mut().insert_underlay_file(&broken);
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(matches!(sk.underlay.message, Some(crate::underlay::UnderlayError::Broken(_))));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("edit_metadata", _))));
+        drop(h);
+
+        // Missing file: diagnostic in the block, model still shows the sketch; the block stays
+        // inside 200 px in both languages.
+        let (mut v, _inbox) = viewer_in_sketch();
+        v.i18n = crate::i18n::I18n::of("ru");
+        let (dir, _, model) = underlay_fixture("missing");
+        v.docs[v.active].path = Some(model.clone());
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.model_path = Some(model);
+        sk.json["metadata"] = json!({"underlay": {
+            "file": "missing.png", "width_px": 4, "height_px": 3, "scale": 1.0,
+            "center": [0, 0], "rotation_deg": 0.0, "opacity": 0.55, "visible": true, "locked": false
+        }});
+        sk.sync_underlay();
+        assert!(matches!(sk.underlay.diagnostic, Some(crate::underlay::UnderlayError::Missing(_))));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([200.0, 1600.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        h.get_by_label("Подложка").click();
+        h.run();
+        assert!(h.query_by_label_contains("Файл подложки не найден").is_some());
+        for label in ["Подложка PNG/JPEG…", "Показать", "Закрепить", "Ширина, мм", "Поворот, °", "Прозрачность, %", "Убрать"]
+        {
+            let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
+            let r = node.rect();
+            assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,9 +10,9 @@ use mcadr_ops::{BendDirection, FlatPiece};
 
 use crate::{BendGuide, PartBlank};
 
-/// Endpoint matching tolerance (mm) for chaining DXF entities into closed contours.
-/// Real-world exports from CAD tools commonly round coordinates to 3–4 decimal places.
-const CONNECT_TOL: f64 = 1e-3;
+/// Endpoint matching tolerance (mm) for chaining DXF entities into closed contours and welding
+/// endpoints of imported sketch geometry.
+pub const CONNECT_TOL: f64 = 1e-3;
 
 /// Fallback closure tolerance (mm) when a DXF contains a single almost-closed chain with at least
 /// three pieces and no strictly closed loops.
@@ -51,13 +51,33 @@ pub fn parse_dxf_blank(
     let mut cut_pieces: Vec<FlatPiece> = Vec::new();
     let mut bends: Vec<BendGuide> = Vec::new();
 
-    extract_entities(entity_pairs, &bend_layer_upper, &mut cut_pieces, &mut bends);
+    let pieces = extract_pieces(entity_pairs);
+    for (layer, pieces) in pieces {
+        emit_pieces(layer, &bend_layer_upper, pieces, &mut cut_pieces, &mut bends);
+    }
 
     let (outer, inner) = extract_contours(cut_pieces)?;
 
     let part = PartBlank { id: id.into(), material: material.into(), thickness, outer, inner, bends };
     part.validate()?;
     Ok(part)
+}
+
+/// Parses supported geometry of an ASCII DXF as loose pieces in file order: `LINE`, `ARC`,
+/// `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (bulges become [`FlatPiece::Arc`]). Layers in
+/// `IGNORED_LAYERS` are skipped; bend layers count as ordinary geometry here. Text, points,
+/// inserts, hatches and unknown entities are ignored. The DXF need not contain closed contours.
+pub fn parse_dxf_geometry(text: &str) -> Result<Vec<FlatPiece>, String> {
+    let pairs = parse_pairs(text)?;
+    let entity_pairs = select_entities_section(&pairs);
+    let mut pieces = Vec::new();
+    for (layer, layer_pieces) in extract_pieces(entity_pairs) {
+        if matches!(classify_layer(layer, ""), LayerKind::Ignore) {
+            continue;
+        }
+        pieces.extend(layer_pieces);
+    }
+    Ok(pieces)
 }
 
 /// Reads and parses a single `.dxf` file into a [`PartBlank`] (using file stem as `id`).
@@ -207,7 +227,8 @@ struct PolyVertex {
     bulge: f64,
 }
 
-fn extract_entities(pairs: &[Pair<'_>], custom_bend_upper: &str, cuts: &mut Vec<FlatPiece>, bends: &mut Vec<BendGuide>) {
+fn extract_pieces<'a>(pairs: &[Pair<'a>]) -> Vec<(&'a str, Vec<FlatPiece>)> {
+    let mut out: Vec<(&'a str, Vec<FlatPiece>)> = Vec::new();
     let mut i = 0;
     while i < pairs.len() {
         if pairs[i].0 != 0 {
@@ -226,23 +247,23 @@ fn extract_entities(pairs: &[Pair<'_>], custom_bend_upper: &str, cuts: &mut Vec<
         match kind.as_str() {
             "LINE" => {
                 if let Some((layer, piece)) = parse_line(body) {
-                    emit_pieces(layer, custom_bend_upper, vec![piece], cuts, bends);
+                    out.push((layer, vec![piece]));
                 }
             }
             "ARC" => {
                 if let Some((layer, piece)) = parse_arc(body) {
-                    emit_pieces(layer, custom_bend_upper, vec![piece], cuts, bends);
+                    out.push((layer, vec![piece]));
                 }
             }
             "CIRCLE" => {
                 if let Some((layer, piece)) = parse_circle(body) {
-                    emit_pieces(layer, custom_bend_upper, vec![piece], cuts, bends);
+                    out.push((layer, vec![piece]));
                 }
             }
             "LWPOLYLINE" => {
                 let (layer, pieces) = parse_lwpolyline(body);
                 if !pieces.is_empty() {
-                    emit_pieces(layer, custom_bend_upper, pieces, cuts, bends);
+                    out.push((layer, pieces));
                 }
             }
             "POLYLINE" => {
@@ -272,13 +293,14 @@ fn extract_entities(pairs: &[Pair<'_>], custom_bend_upper: &str, cuts: &mut Vec<
                 }
                 let pieces = polyline_vertices_to_pieces(&vertices, flags & 1 != 0);
                 if !pieces.is_empty() {
-                    emit_pieces(layer, custom_bend_upper, pieces, cuts, bends);
+                    out.push((layer, pieces));
                 }
             }
             "TEXT" | "MTEXT" | "DIMENSION" | "POINT" | "INSERT" | "HATCH" | "SOLID" | "ATTDEF" | "ATTRIB" => {}
             _ => {}
         }
     }
+    out
 }
 
 fn parse_f64(val: &str) -> Option<f64> {
@@ -669,6 +691,76 @@ mod tests {
     use super::*;
     use mcadr_ops::dxf_from_layers;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn raw_geometry_reads_supported_entities_in_order() {
+        let dxf = "\
+  0\nSECTION\n  2\nENTITIES\n\
+  0\nLINE\n  8\n0\n 10\n0\n 20\n0\n 11\n100\n 21\n0\n\
+  0\nTEXT\n  8\n0\n 10\n1\n 20\n2\n 40\n5\n  1\nhello\n\
+  0\nLINE\n  8\nDEFPOINTS\n 10\n0\n 20\n0\n 11\n50\n 21\n50\n\
+  0\nARC\n  8\nBEND\n 10\n0\n 20\n0\n 40\n10\n 50\n0\n 51\n90\n\
+  0\nCIRCLE\n  8\n0\n 10\n20\n 20\n30\n 40\n5\n\
+  0\nLWPOLYLINE\n  8\n0\n 70\n0\n 10\n0\n 20\n0\n 42\n1\n 10\n40\n 20\n0\n\
+  0\nPOLYLINE\n  8\n0\n 70\n0\n\
+  0\nVERTEX\n  8\n0\n 10\n0\n 20\n10\n 42\n1\n\
+  0\nVERTEX\n  8\n0\n 10\n30\n 20\n10\n\
+  0\nSEQEND\n\
+  0\nPOINT\n  8\n0\n 10\n1\n 20\n1\n\
+  0\nWHATEVER\n  8\n0\n\
+  0\nENDSEC\n  0\nEOF\n";
+
+        let pieces = parse_dxf_geometry(dxf).expect("raw parse");
+        assert_eq!(pieces.len(), 5, "{pieces:?}");
+        match pieces[0] {
+            FlatPiece::Line(a, b) => {
+                assert_eq!((a.x, a.y, b.x, b.y), (0.0, 0.0, 100.0, 0.0));
+            }
+            _ => panic!("first piece is a line: {:?}", pieces[0]),
+        }
+        match pieces[1] {
+            FlatPiece::Arc { center, radius, start, end } => {
+                assert_eq!((center.x, center.y), (0.0, 0.0), "a bend layer is geometry here");
+                assert!((radius - 10.0).abs() < 1e-9);
+                assert!((start - 0.0).abs() < 1e-9 && (end - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+            }
+            _ => panic!("second piece is an arc: {:?}", pieces[1]),
+        }
+        match pieces[2] {
+            FlatPiece::Circle { center, radius } => {
+                assert_eq!((center.x, center.y), (20.0, 30.0));
+                assert!((radius - 5.0).abs() < 1e-9);
+            }
+            _ => panic!("third piece is a circle: {:?}", pieces[2]),
+        }
+        match pieces[3] {
+            FlatPiece::Arc { center, radius, .. } => {
+                assert!((center.x - 20.0).abs() < 1e-9 && center.y.abs() < 1e-9);
+                assert!((radius - 20.0).abs() < 1e-9);
+            }
+            _ => panic!("fourth piece is the lwpolyline bulge: {:?}", pieces[3]),
+        }
+        match pieces[4] {
+            FlatPiece::Arc { center, radius, .. } => {
+                assert!((center.x - 15.0).abs() < 1e-9 && (center.y - 10.0).abs() < 1e-9);
+                assert!((radius - 15.0).abs() < 1e-9);
+            }
+            _ => panic!("fifth piece is the polyline bulge: {:?}", pieces[4]),
+        }
+    }
+
+    #[test]
+    fn raw_geometry_ignores_text_layers_and_rejects_broken_pairs() {
+        let dxf = "\
+  0\nSECTION\n  2\nENTITIES\n\
+  0\nTEXT\n  8\n0\n  1\nhello\n\
+  0\nPOINT\n  8\n0\n 10\n1\n 20\n2\n\
+  0\nLINE\n  8\nDEFPOINTS\n 10\n0\n 20\n0\n 11\n5\n 21\n0\n\
+  0\nUNKNOWN\n  8\n0\n\
+  0\nENDSEC\n  0\nEOF\n";
+        assert!(parse_dxf_geometry(dxf).expect("raw parse").is_empty());
+        assert!(parse_dxf_geometry("  0\n").is_err());
+    }
 
     #[test]
     fn round_trip_dxf_from_layers() {

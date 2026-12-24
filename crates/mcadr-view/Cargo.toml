@@ -31,6 +31,7 @@ sys-locale = { workspace = true }
 pollster = { workspace = true }
 png = { workspace = true }
 rfd = { workspace = true }
+zune-jpeg = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }

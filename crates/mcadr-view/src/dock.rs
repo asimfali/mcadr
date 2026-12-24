@@ -32,6 +32,17 @@ impl Pane {
     }
 }
 
+/// The dock's look derived from the window's style, with a separator that is easy to grab: a
+/// visible line and a wider interaction zone, hover highlight from `egui`, and a small minimum
+/// pane size so a pane can be narrowed freely.
+pub fn style(base: &egui::Style) -> egui_dock::Style {
+    let mut style = egui_dock::Style::from_egui(base);
+    style.separator.width = 3.0;
+    style.separator.extra_interact_width = 10.0;
+    style.separator.extra = 24.0;
+    style
+}
+
 /// The layout a first run starts with: the 3D view; the flat pattern opens beside it when asked
 /// for.
 pub fn default_layout() -> DockState<Pane> {

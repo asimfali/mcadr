@@ -754,6 +754,16 @@ pub(crate) fn scaled_views(page: &DrawingPage, view: DimensionView, scale: f64) 
         .collect()
 }
 
+/// A selectable label for the narrow side bar: wraps long text and shows it whole on hover.
+fn selectable_wrapped(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    ui.add(egui::Button::selectable(selected, text).wrap()).on_hover_text(text)
+}
+
+/// A weak label for the narrow side bar: wraps long text and shows it whole on hover.
+fn weak_wrapped(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap()).on_hover_text(text)
+}
+
 impl Standalone {
     pub(crate) fn open(path: std::path::PathBuf, ctx: egui::Context, sources: OpenModels) -> Self {
         let mut standalone = Self {
@@ -1163,7 +1173,7 @@ impl Standalone {
         egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
             for (index, row) in rows.iter().enumerate() {
                 let title = format!("{} — {} {}", row.name, row.standard, row.format);
-                if ui.selectable_label(selected == index, title).clicked() {
+                if selectable_wrapped(ui, selected == index, &title).clicked() {
                     sheet_click = Some(index);
                 }
                 if row.views.is_empty() && row.dimensions.is_none() && row.requirements.is_none() {
@@ -1171,12 +1181,12 @@ impl Standalone {
                 }
                 ui.indent(("drawing-sheet-details", index), |ui| {
                     for view in &row.views {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if view.depth > 0 {
                                 ui.add_space(view.depth as f32 * 16.0);
                             }
                             let on = row.page_index.is_some_and(|page| selected_view == Some((page, view.key)));
-                            if ui.selectable_label(on, view.label.as_str()).clicked() {
+                            if selectable_wrapped(ui, on, &view.label).clicked() {
                                 view_click = Some((index, row.page_index, view.key));
                             }
                         });
@@ -1184,13 +1194,13 @@ impl Standalone {
                     if let Some(dimensions) = &row.dimensions {
                         ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), dimensions.len()));
                         for dimension in dimensions {
-                            ui.weak(dimension.as_str());
+                            weak_wrapped(ui, dimension);
                         }
                     }
                     if let Some(requirements) = &row.requirements {
                         ui.label(format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len()));
                         for line in requirements {
-                            ui.weak(line.as_str());
+                            weak_wrapped(ui, line);
                         }
                     }
                 });
@@ -1371,7 +1381,7 @@ impl Standalone {
             let mut cancel = false;
             let save_label = lang.t("drawing-relink-save", "Save replacement on all sheets");
             let cancel_label = lang.t("cancel", "Cancel");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if icons::button(ui, Icon::Done, save_label, save_label, true).clicked() {
                     save_clicked = true;
                 } else if icons::button(ui, Icon::Remove, cancel_label, cancel_label, true).clicked() {
@@ -1419,9 +1429,10 @@ impl Standalone {
         }
         let reload_label = lang.t("drawing-reload", "Refresh drawing");
         let reload = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 let clicked = icons::button(ui, Icon::Refresh, reload_label, reload_label, true).clicked();
-                ui.label(self.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(self.path.display().to_string());
+                let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+                ui.add(egui::Label::new(name.as_ref()).wrap()).on_hover_text(self.path.display().to_string());
                 clicked
             })
             .inner;
@@ -1439,14 +1450,15 @@ impl Standalone {
             egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                 for (old, reasons) in &drawing.warnings {
                     ui.push_id(old, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let locate = lang.t("drawing-relink", "Locate file…");
                             if self.replacement.is_none() && icons::button(ui, Icon::LocateFile, locate, locate, true).clicked() {
                                 chosen = Some(old.clone());
                             }
-                            ui.colored_label(ui.visuals().warn_fg_color, old.display().to_string());
+                            let shown = old.display().to_string();
+                            ui.add(egui::Label::new(egui::RichText::new(&shown).color(ui.visuals().warn_fg_color)).wrap()).on_hover_text(&shown);
                         });
-                        ui.label(&reasons[0]).on_hover_text(reasons.join("\n"));
+                        ui.add(egui::Label::new(&reasons[0]).wrap()).on_hover_text(reasons.join("\n"));
                     });
                 }
             });
@@ -3545,6 +3557,68 @@ mod tests {
         assert_eq!(h.state().doc().unwrap().sheets().len(), 1);
         assert_eq!(h.state().selected_sheet(), 0);
         assert!(h.state().selection().is_none(), "removing the sheet clears the selected view");
+    }
+
+    #[test]
+    fn narrow_drawing_sidebar_wraps_long_sheet_view_and_document_names() {
+        use egui_kittest::kittest::Queryable;
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("datum-drawing-narrow-sidebar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let long_model = "very_long_linked_model_file_name_for_narrow_sidebar_0123456789.json";
+        let long_drawing = "very_long_drawing_file_name_for_narrow_sidebar_0123456789.drawing.json";
+        let long_sheet = "Очень длинное имя листа для проверки узкой боковой панели 0123456789";
+        fs::write(
+            dir.join(long_model),
+            r#"{"format":"datum/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
+        )
+        .unwrap();
+        let path = dir.join(long_drawing);
+        let output = serde_json::to_value(mcadr_model::drawing::ViewReference::feature("part")).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "format": "datum-drawing/1",
+                "sheets": [{
+                    "name": long_sheet, "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
+                    "metadata": {"drawing.views": [{"id": 1, "direction": "front", "origin": [50, 150], "scale": 1,
+                        "source": {"document": long_model, "output": output}}]}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let warning_path = format!("{long_model} / very_long_missing_source_path_0123456789");
+        if let Some(Ok(loaded)) = &mut drawing.loaded {
+            loaded.warnings.insert(PathBuf::from(&warning_path), vec!["missing source".into()]);
+        }
+        let lang = crate::i18n::I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                egui::Panel::left("datum_drawing_side_narrow").resizable(true).default_size(180.0).min_size(180.0).max_size(800.0).show(ui, |ui| {
+                    drawing.show_tree(ui, &lang);
+                    drawing.sections_for_test(ui, &lang, |_| None, OpenModels::default);
+                });
+            },
+            drawing,
+        );
+        h.run();
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_drawing_side_narrow"))
+            .expect("the narrow drawing sidebar was laid out")
+            .outer_rect;
+        assert!(panel.width() < 230.0, "the drawing sidebar must stay narrow: {panel:?}");
+        let title = format!("{long_sheet} — ESKD A4");
+        let view = format!("FRONT #1 · source {long_model}");
+        for label in [title.as_str(), view.as_str(), long_drawing, warning_path.as_str(), "missing source"] {
+            let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
+            let rect = node.rect();
+            assert!(rect.min.x >= panel.min.x - 0.5 && rect.max.x <= panel.max.x + 0.5, "`{label}` overflows the narrow sidebar {panel:?}: {rect:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
