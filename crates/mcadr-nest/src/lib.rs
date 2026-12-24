@@ -16,7 +16,7 @@ pub use blank::{BendGuide, PartBlank};
 pub use bridges::apply_bridges;
 pub use cassette::{Cassette, StitchEdges, build_cassettes, stitch_edges};
 pub use cut::{Bridge, CutLayout, PartCuts, SharedCut, common_cuts};
-pub use dxf::{nest_dxf, sheet_dxf, write_nest_dxf};
+pub use dxf::{nest_dxf, sheet_cut_layout, sheet_dxf, write_nest_dxf};
 pub use geom::{PlacedBlank, Pose, StraightEdge, outline_loop, straight_edges};
 pub use group::{MaterialGroup, group_parts};
 pub use pack::{NestResult, PlacedPart, SheetNest, nest};

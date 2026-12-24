@@ -6,7 +6,7 @@
 mod drawing_settings;
 mod forms;
 mod native_windows;
-mod nest_dialog;
+mod nest_preview;
 mod part_settings;
 mod stamp_placement;
 mod stamp_preview;
@@ -210,8 +210,8 @@ pub(crate) enum Request {
     /// Remember the model as it is, to come back to by `Back` (a lesson's step shown, D230).
     Mark,
     Back,
-    /// Run `nest` in the background worker without triggering a 3D rebuild.
-    Nest(Json, Sender<Result<Json, String>>),
+    /// Compute DXF nesting preview groups in the background worker without triggering a 3D rebuild.
+    NestPreview(nest_preview::NestPreviewJob),
 }
 
 /// The window's hand: a cursor at `at`, with the key it last pressed beside it.
@@ -780,6 +780,37 @@ fn confirm_library_part(ctx: &egui::Context, id: &str, i18n: &crate::i18n::I18n,
     result.or_else(|| dialog.should_close().then_some(false))
 }
 
+fn compute_nest_preview(
+    session: &mut Session,
+    profile: &mcadr_nest::NestProfile,
+    counts: &BTreeMap<String, u32>,
+) -> Result<Vec<nest_preview::NestPreviewGroup>, String> {
+    let parts = session.nest_parts()?;
+    if parts.is_empty() {
+        return Err("no sheet-metal bodies to nest".into());
+    }
+    let groups = mcadr_nest::group_parts(&parts)?;
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        let group_counts: Vec<u32> = group.parts.iter().map(|part| counts.get(&part.id).copied().unwrap_or(1)).collect();
+        let result = mcadr_nest::nest(&group.parts, &group_counts, profile)?;
+        let report = mcadr_nest::nest_report(&result, &group.parts, profile)?;
+        let mut layouts = Vec::with_capacity(result.sheets.len());
+        for sheet in &result.sheets {
+            layouts.push(mcadr_nest::sheet_cut_layout(sheet, &group.parts, profile)?);
+        }
+        out.push(nest_preview::NestPreviewGroup {
+            material: group.material,
+            thickness: group.thickness,
+            parts: group.parts,
+            result,
+            report,
+            layouts,
+        });
+    }
+    Ok(out)
+}
+
 fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context, dark: Arc<AtomicBool>) {
     let mut session = Session::default();
     let mut meshes = MeshCache::default();
@@ -819,12 +850,12 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
             }
         };
         for r in pending {
-            if !matches!(r, Request::Preview(_) | Request::Mark | Request::DrawingSource(_) | Request::Nest(_, _)) {
+            if !matches!(r, Request::Preview(_) | Request::Mark | Request::DrawingSource(_) | Request::NestPreview(_)) {
                 edge_base = None;
             }
             match r {
                 Request::DrawingSource(reply) => snapshots.push(reply),
-                Request::Nest(params, reply) => nest_jobs.push((params, reply)),
+                Request::NestPreview(job) => nest_jobs.push(job),
                 Request::Open { path, project } => {
                     latest.clear();
                     previewing = None;
@@ -953,9 +984,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         for reply in snapshots {
             let _ = reply.send(session.document().clone());
         }
-        for (params, reply) in nest_jobs {
-            let res = session.execute("nest", &params);
-            let _ = reply.send(res);
+        for job in nest_jobs {
+            let res = compute_nest_preview(&mut session, &job.profile, &job.counts);
+            let _ = job.reply.send(res);
             ctx.request_repaint();
         }
         if !refresh {
@@ -1808,6 +1839,8 @@ struct Document {
     /// where; whether it opened the menu (then its release repeats nothing).
     menu: Option<Menu>,
     flat: crate::flat::FlatView,
+    flat_nest_mode: bool,
+    nest_preview: nest_preview::NestPreview,
     drawing_open: bool,
     drawing_view: crate::drawing::DrawingView,
     table_fill: Option<table_fill::Editor>,
@@ -2009,7 +2042,6 @@ struct Viewer {
     tab_colors_error: Option<String>,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     part_settings: Option<part_settings::PartSettings>,
-    nest_dialog: Option<nest_dialog::NestDialog>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
     /// shows the window.
@@ -3002,6 +3034,8 @@ impl Document {
             forming_owner: None,
             menu: None,
             flat: crate::flat::FlatView::default(),
+            flat_nest_mode: false,
+            nest_preview: nest_preview::NestPreview::default(),
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
             drawing_pick: None,
@@ -3347,7 +3381,6 @@ impl Viewer {
             tab_colors_error: None,
             drawing_settings: None,
             part_settings: None,
-            nest_dialog: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -8158,14 +8191,12 @@ impl Viewer {
         let label = self.i18n.t("nest-dialog-open", "DXF nesting…");
         let hint = self.i18n.t("nest-dialog-open-about", "Automatically nest sheet-metal bodies onto sheets with common cuts and cassettes");
         if ui.add_enabled(has_flats, egui::Button::new(label)).on_hover_text(hint).clicked() {
-            let flat_names: Vec<String> = self
-                .docs
-                .get(self.active)
-                .and_then(|d| d.model.as_ref())
-                .map(|m| m.flats.iter().map(|(name, _)| name.clone()).collect())
-                .unwrap_or_default();
-            let default_out = self.docs[self.active].path.as_deref().and_then(Path::parent).map(|p| p.join("nest-dxf"));
-            self.nest_dialog = Some(nest_dialog::NestDialog::new(&self.nesting, &flat_names, default_out.as_deref()));
+            if !crate::dock::is_open(&self.dock, crate::dock::Pane::Flat) {
+                crate::dock::open(&mut self.dock, crate::dock::Pane::Flat);
+            }
+            let doc = &mut self.docs[self.active];
+            doc.flat_nest_mode = true;
+            doc.nest_preview.trigger_compute();
         }
     }
 
@@ -10905,31 +10936,6 @@ impl Viewer {
     /// and the settings file, as an editable table of its own. An edit applies at once — as the
     /// menu does — and the sections it touched are written into `settings.json`; what the file
     /// cannot take is said under the table. The window belongs to the window, not to a document.
-    fn nest_dialog_window(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.nest_dialog.take() else {
-            return;
-        };
-        let flat_names: Vec<String> = self
-            .docs
-            .get(self.active)
-            .and_then(|d| d.model.as_ref())
-            .map(|m| m.flats.iter().map(|(name, _)| name.clone()).collect())
-            .unwrap_or_default();
-        let actions = dialog.show(ctx, &self.i18n, &self.nesting, &flat_names);
-        if let Some((params, reply)) = actions.run {
-            self.send(Request::Nest(params, reply));
-        }
-        if actions.open_settings {
-            self.settings_tab = crate::table::SettingsSection::Part;
-            if self.settings_editor.is_none() {
-                self.settings_editor = Some(Default::default());
-            }
-        }
-        if !actions.close {
-            self.nest_dialog = Some(dialog);
-        }
-    }
-
     fn settings_window(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         let path = self.settings_editor.as_ref().and(self.settings.as_ref()).cloned();
         self.settings_window_at(ctx, frame, path.as_deref());
@@ -16115,6 +16121,44 @@ impl Viewer {
     /// lines as guides.
     fn flat_pane(&mut self, ui: &mut egui::Ui) {
         let (mut set_back, mut export, mut sketch) = (None, false, false);
+        let has_flats = self.docs.get(self.active).and_then(|d| d.model.as_ref()).is_some_and(|m| !m.flats.is_empty());
+        if has_flats {
+            let mut switched_to_nest = false;
+            ui.horizontal(|ui| {
+                let nest_mode = &mut self.docs[self.active].flat_nest_mode;
+                if ui.selectable_label(!*nest_mode, self.i18n.t("flat-tab-blank", "Flat pattern")).clicked() {
+                    *nest_mode = false;
+                }
+                if ui.selectable_label(*nest_mode, self.i18n.t("flat-tab-nest", "DXF nesting")).clicked() && !*nest_mode {
+                    *nest_mode = true;
+                    switched_to_nest = true;
+                }
+            });
+            ui.separator();
+            if switched_to_nest {
+                self.docs[self.active].nest_preview.trigger_compute();
+            }
+            if self.docs[self.active].flat_nest_mode {
+                let flat_names: Vec<String> = self
+                    .docs
+                    .get(self.active)
+                    .and_then(|d| d.model.as_ref())
+                    .map(|m| m.flats.iter().map(|(name, _)| name.clone()).collect())
+                    .unwrap_or_default();
+                let doc_path = self.docs[self.active].path.clone();
+                let actions = self.docs[self.active].nest_preview.show(ui, &self.i18n, &self.nesting, &flat_names, doc_path.as_deref());
+                if let Some(job) = actions.compute {
+                    self.send(Request::NestPreview(job));
+                }
+                if actions.open_settings {
+                    self.settings_tab = crate::table::SettingsSection::Part;
+                    if self.settings_editor.is_none() {
+                        self.settings_editor = Some(Default::default());
+                    }
+                }
+                return;
+            }
+        }
         let (chosen, back) = {
             let d = &mut self.docs[self.active];
             let Some(m) = &d.model else {
@@ -16382,7 +16426,6 @@ impl Viewer {
         self.table_window(ui.ctx(), frame);
         self.presets_window(ui.ctx(), frame);
         self.settings_window(ui.ctx(), frame);
-        self.nest_dialog_window(ui.ctx());
         self.native_windows.finish_frame();
         self.settings_said(ui.ctx());
         self.docs[self.active].edge_hover = None;
@@ -16546,6 +16589,8 @@ mod tests {
             forming_owner: None,
             menu: None,
             flat: crate::flat::FlatView::default(),
+            flat_nest_mode: false,
+            nest_preview: nest_preview::NestPreview::default(),
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
             drawing_pick: None,
@@ -16679,7 +16724,6 @@ mod tests {
             tab_colors_error: None,
             drawing_settings: None,
             part_settings: None,
-            nest_dialog: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -28021,56 +28065,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The DXF nesting dialog opens from Part commands, runs `nest` via the worker channel, and
-    /// renders the returned report summary.
+    /// The flat pattern pane switches to DXF nesting preview, requests background nesting from
+    /// the worker, and renders the sheet layout and report metrics.
     #[test]
-    fn nest_dialog_runs_nesting_and_shows_report_summary() {
+    fn flat_pane_switches_to_nest_preview_and_renders_sheet() {
         let (mut v, inbox) = viewer("nest_parts.json");
         let flats = vec![("plate_a".to_string(), Err(String::new())), ("plate_b".to_string(), Err(String::new()))];
         v.docs[0].model.as_mut().unwrap().flats = flats;
-        v.nest_dialog = Some(nest_dialog::NestDialog::new(&v.nesting, &["plate_a".into(), "plate_b".into()], None));
         let mut h = egui_kittest::Harness::builder()
             .with_size([900.0, 700.0])
             .with_step_dt(1.0 / 60.0)
-            .build_ui_state(|ui, v: &mut Viewer| v.nest_dialog_window(ui.ctx()), v);
+            .build_ui_state(|ui, v: &mut Viewer| v.flat_pane(ui), v);
         h.run();
-        assert!(h.query_by_label("Run nesting").is_some());
-        h.get_by_label("Run nesting").click();
+        h.get_by_label("DXF nesting").click();
         h.step();
         let mut sent = None;
         while let Ok(req) = inbox.try_recv() {
-            if let Request::Nest(params, reply) = req {
-                sent = Some((params, reply));
+            if let Request::NestPreview(job) = req {
+                sent = Some(job);
             }
         }
-        let (params, reply) = sent.expect("nest request was sent to worker");
-        assert_eq!(params["counts"]["plate_a"], json!(1));
-        assert_eq!(params["counts"]["plate_b"], json!(1));
-        reply
-            .send(Ok(json!({
-                "groups": [{
-                    "material": "Steel",
-                    "thickness": 2.0,
-                    "report": {
-                        "sheets": 1,
-                        "utilization_percent": 62.5,
-                        "cut_length_before_m": 4.0,
-                        "cut_length_after_m": 3.2,
-                        "cut_saved_m": 0.8,
-                        "cut_saved_percent": 20.0,
-                        "insertions": 2,
-                        "bridges": 4,
-                        "sheet_reports": []
-                    },
-                    "dxf": []
-                }]
-            })))
-            .unwrap();
+        let job = sent.expect("nest preview request was sent to worker");
+        assert_eq!(job.counts.get("plate_a"), Some(&1));
+        assert_eq!(job.counts.get("plate_b"), Some(&1));
+        let (profile, reply) = (*job.profile, job.reply);
+        let rect = |id: &str, w: f64, h: f64| mcadr_nest::PartBlank {
+            id: id.into(),
+            material: "Steel".into(),
+            thickness: 2.0,
+            outer: vec![
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(0.0, 0.0), mcadr_math::Vec2::new(w, 0.0)),
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(w, 0.0), mcadr_math::Vec2::new(w, h)),
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(w, h), mcadr_math::Vec2::new(0.0, h)),
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(0.0, h), mcadr_math::Vec2::new(0.0, 0.0)),
+            ],
+            inner: Vec::new(),
+            bends: Vec::new(),
+        };
+        let parts = vec![rect("plate_a", 120.0, 60.0), rect("plate_b", 80.0, 60.0)];
+        let result = mcadr_nest::nest(&parts, &[1, 1], &profile).unwrap();
+        let report = mcadr_nest::nest_report(&result, &parts, &profile).unwrap();
+        let layouts = result.sheets.iter().map(|s| mcadr_nest::sheet_cut_layout(s, &parts, &profile).unwrap()).collect();
+        reply.send(Ok(vec![nest_preview::NestPreviewGroup { material: "Steel".into(), thickness: 2.0, parts, result, report, layouts }])).unwrap();
         h.run();
-        assert!(h.query_by_label_contains("62.5%").is_some(), "utilization is shown");
-        assert!(h.query_by_label_contains("Steel").is_some(), "group header is shown");
-        // Configure profiles button opens Settings on the Part tab.
-        h.get_by_label("Configure profiles…").click();
+        assert!(h.query_by_label("Export DXF…").is_some(), "export button is shown");
+        assert!(h.query_by_label("Fit").is_some(), "fit button is shown");
+        h.get_by_label("Configure…").click();
         h.run();
         assert!(h.state().settings_editor.is_some());
         assert_eq!(h.state().settings_tab, crate::table::SettingsSection::Part);

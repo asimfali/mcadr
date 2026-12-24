@@ -199,7 +199,7 @@ mod tests {
             include_str!("app/forms/rib.rs"),
             include_str!("app/forms/loft.rs"),
             include_str!("app/stamp_placement.rs"),
-            include_str!("app/nest_dialog.rs"),
+            include_str!("app/nest_preview.rs"),
             include_str!("app/part_settings.rs"),
             include_str!("sidebar.rs"),
             include_str!("dock.rs"),
