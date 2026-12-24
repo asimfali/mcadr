@@ -3,6 +3,7 @@ name = "mcadr-nest"
 description = "Nesting of sheet metal blanks: input model, JSON profile and grouping"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
