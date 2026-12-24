@@ -2,9 +2,10 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**Раскладка DXF — CP1251/SPLINE, оптимизация укладки и кэш предпросмотра (PR, ветка `feat/dxf-nest-opt`).** В `mcadr-nest` — декодер Windows-1251 и парсер `SPLINE` (де Бур), оценка занятой части последнего листа, режимы `Compact`/`Balanced`/`CommonCut`, бинарное поджимание к контуру (`compact_position`), расширенные кандидаты для карманов и ускорение полигональных проверок; в `mcadr-view` — `SheetRenderCache` (убран лаг отрисовки) и активная кнопка «Рассчитать» в режиме папки DXF. Проверено на 20 реальных DXF (`datum-demo\DXF`: 20/20 без предупреждений, 1 лист, высота 67.3%, КИМ 42.4%). [План](status/dxf-nesting.md).
+**Раскладка DXF — фикс дуг/наложений и Этап 2: интерактивное редактирование (PR, ветка `feat/dxf-nest-edit`).** В `mcadr-nest`: исправлена ориентация дуг `pieces_to_loop` (выбор обхода по расстоянию до соседей — убрано наложение деталей с пологими дугами из DXF) и точные габариты `PlacedBlank::bounds()` через `loop_extent`; добавлен `edit.rs` (хит-тест, проверка пересечений/полей, прилипание к `margin`/`gap`/`kerf`, поворот/зеркало вокруг центра, `find_free_position`, ручные и подавленные перемычки в `SheetNest`/`sheet_cut_layout`, живой пересчёт `recompute_sheet_edit`, сохранение/открытие `.mcnest.json`). В `mcadr-view`: выделение, панель свойств, перетаскивание с прилипанием и красной подсветкой наложений, клавиши `R`/`M`/`Del`/`Ctrl+Z`/`Ctrl+Y` (EN/RU), добавление/дублирование/перенос на лист, режим перемычек, Undo/Redo, «Сбросить», «Сохранить…»/«Открыть…». [План](status/dxf-nesting.md).
 
 **Влито в `main`:**
+- **Раскладка DXF (#429):** CP1251/SPLINE, оптимизация укладки и кэш предпросмотра. [План](status/dxf-nesting.md).
 - **Эскиз, этапы 2–3 (`feat/sketch-underlay`):** подложка PNG/JPEG с масштабом и 9 якорями, импорт DXF в эскиз, настройки наклона/цвета шрифта, верхняя панель и фиксы приёмки. [План](status/sketch-usability.md).
 - **Раскладка DXF (#427):** настройки «Деталь», полигональный упаковщик, предпросмотр и импорт папки DXF. [План](status/dxf-nesting.md).
 - **Эскиз, этап 1 (#426):** сетка F5, привязка, тёмный холст, компактная панель, подсказка `D`. [План](status/sketch-usability.md).
@@ -17,7 +18,7 @@
 
 ## Следующий шаг
 
-- **Раскладка DXF ([план](status/dxf-nesting.md)):** принять PR (`feat/dxf-nest-opt`), затем Этап 2 — ручное редактирование раскладки (перетаскивание, поворот/зеркало, ручные перемычки, Undo/Redo).
+- **Раскладка DXF ([план](status/dxf-nesting.md)):** принять PR (`feat/dxf-nest-edit`) — все 32/32 пункта плана закрыты.
 - **Эскиз:** приёмка этапов 1–3 в Windows ([план](status/sketch-usability.md)).
 - **UI/UX:** приёмка режима экрана/переходов в Windows, затем UI-команды видов ([план](status/drawing-ui.md)).
 - **Гибка деталей:** сверить [план](status/part-bending.md) и начать этап 1.
@@ -25,7 +26,7 @@
 
 ## Проверки
 
-- `feat/dxf-nest-opt`: `fmt`, `clippy -D warnings`, тесты `mcadr-nest`/`mcadr-model`/`mcadr-view`/`mcadr-mcp`/`mcadr-cli`, `determinism-check tests/models`, Windows-сборка `mcadr.exe` проверена автором.
+- `feat/dxf-nest-edit`: `fmt`, `clippy --workspace -D warnings`, тесты `mcadr-nest` (87/87), `mcadr-view` (включая `nest_preview_select_drag_rotate_and_mirror` и `i18n`), `determinism-check`, Windows-сборка проверена автором.
 
 ## Не трогать
 

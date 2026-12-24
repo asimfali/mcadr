@@ -3,6 +3,7 @@
 
 use mcadr_math::{Sign, Vec2, orient2d, parallel2d, within_rounding};
 use mcadr_ops::FlatPiece;
+use serde::{Deserialize, Serialize};
 
 use crate::geom::{PlacedBlank, StraightEdge, straight_edges};
 
@@ -23,7 +24,7 @@ pub struct PartCuts {
 }
 
 /// A bridge across a cut line: a gap of the cut that holds the parts together.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Bridge {
     pub from: Vec2,
     pub to: Vec2,

@@ -6,12 +6,13 @@ use std::f64::consts::FRAC_PI_2;
 use mcadr_brep::{ProfileArc, ProfileLoop, TopoId};
 use mcadr_math::{Vec2, within_rounding};
 use mcadr_ops::FlatPiece;
+use serde::{Deserialize, Serialize};
 
 use crate::{BendGuide, PartBlank};
 
 /// Mirror across the X axis if `mirror` (y -> -y), rotate CCW by `angle_deg` around the
 /// origin, then translate by `offset`. Multiples of 90° are applied exactly (no trig).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pose {
     pub offset: Vec2,
     pub angle_deg: f64,
@@ -138,8 +139,10 @@ impl<'a> PlacedBlank<'a> {
     }
 
     pub fn bounds(&self) -> Result<[Vec2; 2], String> {
-        let (lo, hi) = outline_loop(self.blank, &self.pose)?.bounds();
-        Ok([lo, hi])
+        let loop_ = outline_loop(self.blank, &self.pose)?;
+        let [min_x, max_x] = loop_extent(&loop_, Vec2::new(1.0, 0.0));
+        let [min_y, max_y] = loop_extent(&loop_, Vec2::new(0.0, 1.0));
+        Ok([Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)])
     }
 }
 
@@ -165,18 +168,8 @@ fn pieces_to_loop(pieces: &[FlatPiece], id: &str) -> Result<ProfileLoop, String>
     if pieces.is_empty() {
         return Err(format!("part `{id}`: outer outline is empty"));
     }
-    let mut scale = 1.0f64;
-    let endpoints: Vec<Option<(Vec2, Vec2)>> = pieces
-        .iter()
-        .map(|piece| {
-            let ep = piece_endpoints(piece);
-            if let Some((a, b)) = ep {
-                scale = scale.max(a.x.abs()).max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
-            }
-            ep
-        })
-        .collect();
-    let near = |a: Vec2, b: Vec2| within_rounding(a.x - b.x, scale) && within_rounding(a.y - b.y, scale);
+    let endpoints: Vec<Option<(Vec2, Vec2)>> = pieces.iter().map(piece_endpoints).collect();
+    let dist = |a: Vec2, b: Vec2| libm::hypot(a.x - b.x, a.y - b.y);
 
     let len = pieces.len();
     let mut points = Vec::new();
@@ -196,16 +189,28 @@ fn pieces_to_loop(pieces: &[FlatPiece], id: &str) -> Result<ProfileLoop, String>
                 let ccw = if len == 1 {
                     true
                 } else {
-                    let prev_ep = endpoints[(i + len - 1) % len];
-                    let next_ep = endpoints[(i + 1) % len];
-                    let prev_hits = |pt: Vec2| match prev_end {
-                        Some(pe) => near(pe, pt),
-                        None => matches!(prev_ep, Some((ps, pe)) if near(ps, pt) || near(pe, pt)),
+                    let prev_idx = (i + len - 1) % len;
+                    let next_idx = (i + 1) % len;
+                    let prev_ep = endpoints[prev_idx];
+                    let next_ep = endpoints[next_idx];
+                    let prev_dist = |pt: Vec2| match prev_end {
+                        Some(pe) => dist(pe, pt),
+                        None => match prev_ep {
+                            Some((ps, pe)) => match &pieces[prev_idx] {
+                                FlatPiece::Line(_, _) | FlatPiece::Polyline(_) => dist(pe, pt),
+                                _ => dist(ps, pt).min(dist(pe, pt)),
+                            },
+                            None => 0.0,
+                        },
                     };
-                    let next_hits = |pt: Vec2| matches!(next_ep, Some((ns, ne)) if near(ns, pt) || near(ne, pt));
-                    let fwd = u8::from(prev_hits(s)) + u8::from(next_hits(e));
-                    let rev = u8::from(prev_hits(e)) + u8::from(next_hits(s));
-                    fwd >= rev
+                    let next_dist = |pt: Vec2| match next_ep {
+                        Some((ns, ne)) => match &pieces[next_idx] {
+                            FlatPiece::Line(_, _) | FlatPiece::Polyline(_) => dist(ns, pt),
+                            _ => dist(ns, pt).min(dist(ne, pt)),
+                        },
+                        None => 0.0,
+                    };
+                    prev_dist(s) + next_dist(e) <= prev_dist(e) + next_dist(s)
                 };
                 if ccw {
                     points.push(s);

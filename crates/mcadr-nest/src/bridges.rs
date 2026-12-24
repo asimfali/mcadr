@@ -12,16 +12,16 @@ use crate::geom::PlacedBlank;
 use crate::{BendGuide, BridgesProfile};
 
 #[derive(Clone, Copy)]
-struct LineParams {
-    from: Vec2,
-    to: Vec2,
-    len: f64,
-    u: Vec2,
-    scale: f64,
+pub(crate) struct LineParams {
+    pub(crate) from: Vec2,
+    pub(crate) to: Vec2,
+    pub(crate) len: f64,
+    pub(crate) u: Vec2,
+    pub(crate) scale: f64,
 }
 
 impl LineParams {
-    fn new(from: Vec2, to: Vec2) -> Option<Self> {
+    pub(crate) fn new(from: Vec2, to: Vec2) -> Option<Self> {
         let (dx, dy) = (to.x - from.x, to.y - from.y);
         let len = libm::hypot(dx, dy);
         if len <= 0.0 || !len.is_finite() {
@@ -32,7 +32,7 @@ impl LineParams {
         Some(Self { from, to, len, u, scale })
     }
 
-    fn point(&self, t: f64) -> Vec2 {
+    pub(crate) fn point(&self, t: f64) -> Vec2 {
         if t == 0.0 {
             self.from
         } else if t == self.len {
@@ -42,8 +42,12 @@ impl LineParams {
         }
     }
 
-    fn projection(&self, p: Vec2) -> f64 {
+    pub(crate) fn projection(&self, p: Vec2) -> f64 {
         (p.x - self.from.x) * self.u.x + (p.y - self.from.y) * self.u.y
+    }
+
+    pub(crate) fn perp_distance(&self, p: Vec2) -> f64 {
+        ((p.x - self.from.x) * (-self.u.y) + (p.y - self.from.y) * self.u.x).abs()
     }
 
     fn on_segment(&self, t: f64) -> Option<f64> {
@@ -128,7 +132,7 @@ fn circle_intervals(line: &LineParams, center: Vec2, radius: f64, arc: Option<(f
     out
 }
 
-fn bend_intervals(line: &LineParams, piece: &FlatPiece) -> Result<Vec<(f64, f64)>, String> {
+pub(crate) fn bend_intervals(line: &LineParams, piece: &FlatPiece) -> Result<Vec<(f64, f64)>, String> {
     match piece {
         FlatPiece::Line(q0, q1) => Ok(line_segment_intervals(line, *q0, *q1)),
         FlatPiece::Arc { center, radius, start, end } => Ok(circle_intervals(line, *center, *radius, Some((*start, *end)))),
@@ -142,11 +146,6 @@ fn bend_intervals(line: &LineParams, piece: &FlatPiece) -> Result<Vec<(f64, f64)
         }
         FlatPiece::Spline { .. } => Err("bend guide spline is not supported for bridges".into()),
     }
-}
-
-struct BrokenLine {
-    cuts: Vec<(f64, f64)>,
-    bridges: Vec<(f64, f64)>,
 }
 
 /// The bridge width, spacing and optional exact count shared by cut lines and cassettes.
@@ -323,21 +322,11 @@ pub(crate) fn bridge_spans(
         }
     };
 
-    let mut cuts = Vec::new();
-    let mut cursor = 0.0;
-    for &(lo, hi) in &intervals {
-        if lo > cursor {
-            cuts.push((cursor, lo));
-        }
-        cursor = hi;
-    }
-    if len > cursor {
-        cuts.push((cursor, len));
-    }
+    let cuts = cut_segment_by_intervals(len, scale, &intervals);
     Ok((cuts, intervals))
 }
 
-fn break_line(line: &LineParams, bend_sets: &[&[BendGuide]], bridges: &BridgesProfile) -> Result<BrokenLine, String> {
+fn break_line(line: &LineParams, bend_sets: &[&[BendGuide]], bridges: &BridgesProfile) -> Result<ParamSpans, String> {
     let half = 0.5 * bridges.width;
     let mut intersections = Vec::new();
     for set in bend_sets {
@@ -348,16 +337,104 @@ fn break_line(line: &LineParams, bend_sets: &[&[BendGuide]], bridges: &BridgesPr
     let forbidden: Vec<(f64, f64)> =
         intersections.into_iter().map(|(a, b)| (a - bridges.bend_clearance - half, b + bridges.bend_clearance + half)).collect();
     let opts = BridgeBreak::from_profile(bridges);
-    let (cuts, gaps) = bridge_spans(line.len, line.scale, &opts, bridges.corner_clearance, bridges.corner_clearance, &forbidden, false)?;
-    Ok(BrokenLine { cuts, bridges: gaps })
+    let (_cuts, gaps) = bridge_spans(line.len, line.scale, &opts, bridges.corner_clearance, bridges.corner_clearance, &forbidden, false)?;
+    Ok(gaps)
 }
 
-/// Breaks straight cut lines of `layout` by bridges from `bridges`: shared cuts and, when
-/// `bridges.outer_contour` is set, straight individual pieces of `outer`. Arcs, circles and
-/// `inner` curves are left untouched.
-pub fn apply_bridges(layout: &CutLayout, placed: &[PlacedBlank], bridges: &BridgesProfile) -> Result<CutLayout, String> {
+/// Merges `intervals` clamped to `[0, len]` and returns the remaining cut spans in `[0, len]`.
+pub(crate) fn cut_segment_by_intervals(len: f64, scale: f64, intervals: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut clamped: Vec<(f64, f64)> = intervals
+        .iter()
+        .filter_map(|&(lo, hi)| {
+            let (lo, hi) = (lo.max(0.0), hi.min(len));
+            (hi > lo).then_some((lo, hi))
+        })
+        .collect();
+    clamped.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(clamped.len());
+    for (lo, hi) in clamped {
+        if let Some(last) = merged.last_mut()
+            && (lo <= last.1 || within_rounding(lo - last.1, scale))
+        {
+            if hi > last.1 {
+                last.1 = hi;
+            }
+            continue;
+        }
+        merged.push((lo, hi));
+    }
+    let mut cuts = Vec::new();
+    let mut cursor = 0.0;
+    for (lo, hi) in merged {
+        if lo > cursor && !within_rounding(lo - cursor, scale) {
+            cuts.push((cursor, lo));
+        }
+        if hi > cursor {
+            cursor = hi;
+        }
+    }
+    if len > cursor && !within_rounding(len - cursor, scale) {
+        cuts.push((cursor, len));
+    }
+    cuts
+}
+
+pub(crate) fn sorted_parts(parts: &[usize]) -> Vec<usize> {
+    let mut v = parts.to_vec();
+    v.sort_unstable();
+    v
+}
+
+pub(crate) fn bridge_midpoint(bridge: &Bridge) -> Vec2 {
+    Vec2::new(0.5 * (bridge.from.x + bridge.to.x), 0.5 * (bridge.from.y + bridge.to.y))
+}
+
+pub(crate) fn bridge_matches(a: &Bridge, b: &Bridge, tol: f64) -> bool {
+    if sorted_parts(&a.parts) != sorted_parts(&b.parts) {
+        return false;
+    }
+    let ma = bridge_midpoint(a);
+    let mb = bridge_midpoint(b);
+    libm::hypot(ma.x - mb.x, ma.y - mb.y) <= tol
+}
+
+fn is_suppressed(candidate: &Bridge, suppressed: &[Bridge]) -> bool {
+    if suppressed.is_empty() {
+        return false;
+    }
+    let len = libm::hypot(candidate.to.x - candidate.from.x, candidate.to.y - candidate.from.y);
+    let tol = 0.5 * len.max(1.0);
+    suppressed.iter().any(|s| bridge_matches(candidate, s, tol))
+}
+
+pub(crate) fn bridge_interval_on_line(line: &LineParams, bridge: &Bridge) -> Option<(f64, f64)> {
+    if !within_rounding(line.perp_distance(bridge.from), line.scale) || !within_rounding(line.perp_distance(bridge.to), line.scale) {
+        return None;
+    }
+    let t0 = line.projection(bridge.from);
+    let t1 = line.projection(bridge.to);
+    let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let (lo, hi) = (lo.max(0.0), hi.min(line.len));
+    (hi > lo && !within_rounding(hi - lo, line.scale)).then_some((lo, hi))
+}
+
+fn interval_overlaps_any(iv: (f64, f64), others: &[(f64, f64)], scale: f64) -> bool {
+    others.iter().any(|&(lo, hi)| iv.0 < hi && lo < iv.1 && !within_rounding(hi - iv.0, scale) && !within_rounding(iv.1 - lo, scale))
+}
+
+/// Breaks straight cut lines of `layout` by bridges from `bridges`, honoring explicit manual
+/// bridges (cut out without duplicating auto bridges on the same span) and suppressed auto
+/// bridges (skipped completely). Returns only newly generated surviving auto bridges in
+/// `CutLayout::bridges`.
+pub(crate) fn apply_bridges_with_overrides(
+    layout: &CutLayout,
+    placed: &[PlacedBlank],
+    bridges: &BridgesProfile,
+    explicit: &[Bridge],
+    suppressed: &[Bridge],
+) -> Result<CutLayout, String> {
     bridges.validate()?;
-    if bridges.width == 0.0 {
+    if bridges.width == 0.0 && explicit.is_empty() {
         return Ok(layout.clone());
     }
     if layout.parts.len() != placed.len() {
@@ -369,6 +446,7 @@ pub fn apply_bridges(layout: &CutLayout, placed: &[PlacedBlank], bridges: &Bridg
         }
     }
     let bends: Vec<Vec<BendGuide>> = placed.iter().map(|p| p.bends()).collect();
+    let explicit_sorted: Vec<(Vec<usize>, &Bridge)> = explicit.iter().map(|b| (sorted_parts(&b.parts), b)).collect();
     let mut out = CutLayout { shared: Vec::new(), parts: layout.parts.clone(), bridges: Vec::new() };
 
     for cut in &layout.shared {
@@ -376,52 +454,98 @@ pub fn apply_bridges(layout: &CutLayout, placed: &[PlacedBlank], bridges: &Bridg
             out.shared.push(cut.clone());
             continue;
         };
-        let sets: [&[BendGuide]; 2] = [&bends[cut.parts[0]], &bends[cut.parts[1]]];
-        let broken = break_line(&line, &sets, bridges)?;
-        for (t0, t1) in broken.cuts {
+        let key = vec![cut.parts[0].min(cut.parts[1]), cut.parts[0].max(cut.parts[1])];
+        let explicit_ivs: Vec<(f64, f64)> =
+            explicit_sorted.iter().filter(|(k, _)| *k == key).filter_map(|(_, b)| bridge_interval_on_line(&line, b)).collect();
+        let mut cut_ivs = explicit_ivs.clone();
+        if bridges.width > 0.0 {
+            let sets: [&[BendGuide]; 2] = [&bends[cut.parts[0]], &bends[cut.parts[1]]];
+            for (t0, t1) in break_line(&line, &sets, bridges)? {
+                if interval_overlaps_any((t0, t1), &explicit_ivs, line.scale) {
+                    continue;
+                }
+                let cand = Bridge { from: line.point(t0), to: line.point(t1), parts: cut.parts.to_vec() };
+                if is_suppressed(&cand, suppressed) {
+                    continue;
+                }
+                cut_ivs.push((t0, t1));
+                out.bridges.push(cand);
+            }
+        }
+        for (t0, t1) in cut_segment_by_intervals(line.len, line.scale, &cut_ivs) {
             if t1 > t0 {
                 out.shared.push(SharedCut { from: line.point(t0), to: line.point(t1), parts: cut.parts });
             }
         }
-        for (t0, t1) in broken.bridges {
-            out.bridges.push(Bridge { from: line.point(t0), to: line.point(t1), parts: cut.parts.to_vec() });
-        }
     }
 
-    if bridges.outer_contour {
-        for (p, part) in layout.parts.iter().enumerate() {
-            if let Some(limit) = bridges.max_outer_part_size {
-                let [lo, hi] = placed[p].bounds()?;
-                let max_side = (hi.x - lo.x).max(hi.y - lo.y);
-                let scale = 1.0f64.max(max_side).max(limit);
-                if max_side > limit && !within_rounding(max_side - limit, scale) {
-                    continue;
+    for (p, part) in layout.parts.iter().enumerate() {
+        let key = vec![p];
+        let has_explicit = explicit_sorted.iter().any(|(k, _)| *k == key);
+        let allow_auto = bridges.width > 0.0
+            && bridges.outer_contour
+            && match bridges.max_outer_part_size {
+                Some(limit) => {
+                    let [lo, hi] = placed[p].bounds()?;
+                    let max_side = (hi.x - lo.x).max(hi.y - lo.y);
+                    let scale = 1.0f64.max(max_side).max(limit);
+                    max_side <= limit || within_rounding(max_side - limit, scale)
                 }
-            }
-            let mut outer = Vec::with_capacity(part.outer.len());
-            for piece in &part.outer {
-                match piece {
-                    FlatPiece::Line(a, b) => {
-                        if let Some(line) = LineParams::new(*a, *b) {
+                None => true,
+            };
+        if !allow_auto && !has_explicit {
+            continue;
+        }
+        let mut outer = Vec::with_capacity(part.outer.len());
+        for piece in &part.outer {
+            match piece {
+                FlatPiece::Line(a, b) => {
+                    if let Some(line) = LineParams::new(*a, *b) {
+                        let explicit_ivs: Vec<(f64, f64)> =
+                            explicit_sorted.iter().filter(|(k, _)| *k == key).filter_map(|(_, br)| bridge_interval_on_line(&line, br)).collect();
+                        let mut cut_ivs = explicit_ivs.clone();
+                        if allow_auto {
                             let sets: [&[BendGuide]; 1] = [&bends[p]];
-                            let broken = break_line(&line, &sets, bridges)?;
-                            for (t0, t1) in broken.cuts {
+                            for (t0, t1) in break_line(&line, &sets, bridges)? {
+                                if interval_overlaps_any((t0, t1), &explicit_ivs, line.scale) {
+                                    continue;
+                                }
+                                let cand = Bridge { from: line.point(t0), to: line.point(t1), parts: vec![p] };
+                                if is_suppressed(&cand, suppressed) {
+                                    continue;
+                                }
+                                cut_ivs.push((t0, t1));
+                                out.bridges.push(cand);
+                            }
+                        }
+                        if cut_ivs.is_empty() {
+                            outer.push(piece.clone());
+                        } else {
+                            for (t0, t1) in cut_segment_by_intervals(line.len, line.scale, &cut_ivs) {
                                 if t1 > t0 {
                                     outer.push(FlatPiece::Line(line.point(t0), line.point(t1)));
                                 }
                             }
-                            for (t0, t1) in broken.bridges {
-                                out.bridges.push(Bridge { from: line.point(t0), to: line.point(t1), parts: vec![p] });
-                            }
-                        } else {
-                            outer.push(piece.clone());
                         }
+                    } else {
+                        outer.push(piece.clone());
                     }
-                    _ => outer.push(piece.clone()),
                 }
+                _ => outer.push(piece.clone()),
             }
-            out.parts[p].outer = outer;
         }
+        out.parts[p].outer = outer;
     }
     Ok(out)
+}
+
+/// Breaks straight cut lines of `layout` by bridges from `bridges`: shared cuts and, when
+/// `bridges.outer_contour` is set, straight individual pieces of `outer`. Arcs, circles and
+/// `inner` curves are left untouched.
+pub fn apply_bridges(layout: &CutLayout, placed: &[PlacedBlank], bridges: &BridgesProfile) -> Result<CutLayout, String> {
+    bridges.validate()?;
+    if bridges.width == 0.0 {
+        return Ok(layout.clone());
+    }
+    apply_bridges_with_overrides(layout, placed, bridges, &[], &[])
 }
