@@ -390,6 +390,14 @@ pub fn apply_bridges(layout: &CutLayout, placed: &[PlacedBlank], bridges: &Bridg
 
     if bridges.outer_contour {
         for (p, part) in layout.parts.iter().enumerate() {
+            if let Some(limit) = bridges.max_outer_part_size {
+                let [lo, hi] = placed[p].bounds()?;
+                let max_side = (hi.x - lo.x).max(hi.y - lo.y);
+                let scale = 1.0f64.max(max_side).max(limit);
+                if max_side > limit && !within_rounding(max_side - limit, scale) {
+                    continue;
+                }
+            }
             let mut outer = Vec::with_capacity(part.outer.len());
             for piece in &part.outer {
                 match piece {

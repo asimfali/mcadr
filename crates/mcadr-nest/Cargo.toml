@@ -20,4 +20,9 @@ serde_json = { workspace = true }
 schemars = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 proptest = { workspace = true }
+
+[[bench]]
+name = "nest"
+harness = false

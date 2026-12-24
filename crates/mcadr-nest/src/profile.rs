@@ -50,6 +50,9 @@ pub struct BridgesProfile {
     pub bend_clearance: f64,
     /// Whether bridges are also placed on straight individual outer contour pieces.
     pub outer_contour: bool,
+    /// Optional maximum part bounding-box side (mm) for outer-contour bridges (protects small
+    /// parts from falling into the cutting table grate). `None` applies to all parts.
+    pub max_outer_part_size: Option<f64>,
 }
 
 /// The rotations allowed for a part.
@@ -211,6 +214,9 @@ impl BridgesProfile {
         }
         if self.width > 0.0 && self.count.is_none() && self.spacing <= 0.0 {
             return Err("`bridges.spacing` must be greater than 0 when `bridges.width` is positive".into());
+        }
+        if let Some(limit) = self.max_outer_part_size {
+            check_positive(limit, "bridges.max_outer_part_size")?;
         }
         Ok(())
     }

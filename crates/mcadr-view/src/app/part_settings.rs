@@ -446,6 +446,19 @@ impl PartSettings {
             ui.label("");
             ui.checkbox(&mut bridges.outer_contour, i18n.t("part-settings-nest-outer-contour", "Bridges on outer contour"));
             ui.end_row();
+
+            if bridges.outer_contour {
+                let mut has_limit = bridges.max_outer_part_size.is_some();
+                if ui.checkbox(&mut has_limit, i18n.t("part-settings-nest-outer-max-size", "Small parts only, up to (mm)")).changed() {
+                    bridges.max_outer_part_size = if has_limit { Some(100.0) } else { None };
+                }
+                if let Some(limit) = &mut bridges.max_outer_part_size {
+                    ui.add(crate::number::drag(limit).speed(5.0).range(1.0..=100_000.0));
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+            }
         });
     }
 

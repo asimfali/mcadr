@@ -166,12 +166,35 @@ pub fn common_cuts(placed: &[PlacedBlank], kerf: f64) -> Result<CutLayout, Strin
     let mut removals: Vec<Vec<Vec<(f64, f64)>>> = placed.iter().map(|p| vec![Vec::new(); p.blank.outer.len()]).collect();
     let mut shared = Vec::new();
 
-    for i in 0..edges.len() {
-        for j in i + 1..edges.len() {
-            let (a, b) = if edges[i].part < edges[j].part {
-                (&edges[i], &edges[j])
-            } else if edges[i].part > edges[j].part {
-                (&edges[j], &edges[i])
+    // Sweep-line by min_x with AABB rejection reduces common-cut pairing from O(E^2) to O(E log E)
+    // while checking every pair that could be within `kerf` + rounding.
+    let mut max_coord = kerf.abs().max(1.0);
+    let mut sweep: Vec<(f64, f64, f64, f64, usize)> = Vec::with_capacity(edges.len());
+    for (idx, edge) in edges.iter().enumerate() {
+        let min_x = edge.from.x.min(edge.to.x);
+        let max_x = edge.from.x.max(edge.to.x);
+        let min_y = edge.from.y.min(edge.to.y);
+        let max_y = edge.from.y.max(edge.to.y);
+        max_coord = max_coord.max(min_x.abs()).max(max_x.abs()).max(min_y.abs()).max(max_y.abs());
+        sweep.push((min_x, max_x, min_y, max_y, idx));
+    }
+    sweep.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.4.cmp(&b.4)));
+    let margin = kerf + 1e-6 * max_coord + 1e-9;
+
+    for si in 0..sweep.len() {
+        let (_, a_max_x, a_min_y, a_max_y, ei) = sweep[si];
+        let x_limit = a_max_x + margin;
+        for &(b_min_x, _, b_min_y, b_max_y, ej) in &sweep[si + 1..] {
+            if b_min_x > x_limit {
+                break;
+            }
+            if b_min_y > a_max_y + margin || a_min_y > b_max_y + margin {
+                continue;
+            }
+            let (a, b) = if edges[ei].part < edges[ej].part {
+                (&edges[ei], &edges[ej])
+            } else if edges[ei].part > edges[ej].part {
+                (&edges[ej], &edges[ei])
             } else {
                 continue;
             };

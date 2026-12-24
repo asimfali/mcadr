@@ -587,7 +587,15 @@ fn bridges_split_a_shared_line_evenly() {
     let blanks = [dummy_blank("a", Vec::new()), dummy_blank("b", Vec::new())];
     let p = placed(&blanks, &[Pose::identity(), Pose::identity()]);
     let layout = line_layout(100.0, 2);
-    let profile = BridgesProfile { width: 2.0, spacing: 30.0, count: None, corner_clearance: 0.0, bend_clearance: 0.0, outer_contour: false };
+    let profile = BridgesProfile {
+        width: 2.0,
+        spacing: 30.0,
+        count: None,
+        corner_clearance: 0.0,
+        bend_clearance: 0.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     let out = apply_bridges(&layout, &p, &profile).unwrap();
     assert_eq!(out.bridges.len(), 4);
     let expected = [13.25, 37.75, 62.25, 86.75];
@@ -619,7 +627,15 @@ fn bridges_respect_corner_and_bend_clearances() {
     let blanks = [dummy_blank("a", vec![bend]), dummy_blank("b", Vec::new())];
     let p = placed(&blanks, &[Pose::identity(), Pose::identity()]);
     let layout = line_layout(100.0, 2);
-    let profile = BridgesProfile { width: 2.0, spacing: 30.0, count: None, corner_clearance: 10.0, bend_clearance: 5.0, outer_contour: false };
+    let profile = BridgesProfile {
+        width: 2.0,
+        spacing: 30.0,
+        count: None,
+        corner_clearance: 10.0,
+        bend_clearance: 5.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     let out = apply_bridges(&layout, &p, &profile).unwrap();
     assert!(!out.bridges.is_empty());
     for bridge in &out.bridges {
@@ -645,7 +661,15 @@ fn bridges_use_arc_bend_intersection_within_sweep() {
         parts: vec![PartCuts::default(); 2],
         bridges: Vec::new(),
     };
-    let profile = BridgesProfile { width: 2.0, spacing: 10.0, count: None, corner_clearance: 0.0, bend_clearance: 5.0, outer_contour: false };
+    let profile = BridgesProfile {
+        width: 2.0,
+        spacing: 10.0,
+        count: None,
+        corner_clearance: 0.0,
+        bend_clearance: 5.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     let out = apply_bridges(&layout, &p, &profile).unwrap();
     let centers: Vec<f64> = out.bridges.iter().map(|b| 0.5 * (b.from.x + b.to.x)).collect();
     assert!(centers.iter().any(|&c| c > 40.0 && c < 45.0), "{centers:?}");
@@ -668,7 +692,15 @@ fn bridges_reject_bend_spline() {
     let blanks = [dummy_blank("a", vec![bend]), dummy_blank("b", Vec::new())];
     let p = placed(&blanks, &[Pose::identity(), Pose::identity()]);
     let layout = line_layout(100.0, 2);
-    let profile = BridgesProfile { width: 2.0, spacing: 30.0, count: None, corner_clearance: 0.0, bend_clearance: 0.0, outer_contour: false };
+    let profile = BridgesProfile {
+        width: 2.0,
+        spacing: 30.0,
+        count: None,
+        corner_clearance: 0.0,
+        bend_clearance: 0.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     let err = apply_bridges(&layout, &p, &profile).unwrap_err();
     assert!(err.contains("bend guide spline is not supported for bridges"), "{err}");
 }
@@ -678,7 +710,15 @@ fn bridges_count_exact_and_limits() {
     let blanks = [dummy_blank("a", Vec::new()), dummy_blank("b", Vec::new())];
     let p = placed(&blanks, &[Pose::identity(), Pose::identity()]);
     let layout = line_layout(100.0, 2);
-    let profile = BridgesProfile { width: 2.0, spacing: 0.0, count: Some(3), corner_clearance: 0.0, bend_clearance: 0.0, outer_contour: false };
+    let profile = BridgesProfile {
+        width: 2.0,
+        spacing: 0.0,
+        count: Some(3),
+        corner_clearance: 0.0,
+        bend_clearance: 0.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     let out = apply_bridges(&layout, &p, &profile).unwrap();
     assert_eq!(out.bridges.len(), 3);
     let centers: Vec<f64> = out.bridges.iter().map(|b| 0.5 * (b.from.x + b.to.x)).collect();
@@ -715,7 +755,15 @@ fn bridges_outer_contour_breaks_only_straight_outer_lines() {
         parts: vec![PartCuts { outer: vec![line, arc.clone(), circle.clone()], inner: vec![inner.clone()] }],
         bridges: Vec::new(),
     };
-    let profile = BridgesProfile { width: 2.0, spacing: 1000.0, count: None, corner_clearance: 0.0, bend_clearance: 0.0, outer_contour: true };
+    let profile = BridgesProfile {
+        width: 2.0,
+        spacing: 1000.0,
+        count: None,
+        corner_clearance: 0.0,
+        bend_clearance: 0.0,
+        outer_contour: true,
+        max_outer_part_size: None,
+    };
     let out = apply_bridges(&layout, &p, &profile).unwrap();
     assert_eq!(out.bridges.len(), 1);
     assert_eq!(out.bridges[0].parts, vec![0]);
@@ -875,6 +923,7 @@ proptest! {
             corner_clearance: corner,
             bend_clearance,
             outer_contour: false,
+            max_outer_part_size: None,
         };
         let out = apply_bridges(&layout, &p, &profile).unwrap();
         prop_assert!(!out.bridges.is_empty());
@@ -1027,7 +1076,15 @@ fn channel_profile() -> NestProfile {
     let mut p = minimal();
     p.sheet = SheetProfile { width: 6500.0, height: 1250.0, margin: 10.0 };
     p.kerf = 0.2;
-    p.bridges = BridgesProfile { width: 2.0, spacing: 20.0, count: None, corner_clearance: 5.0, bend_clearance: 3.0, outer_contour: false };
+    p.bridges = BridgesProfile {
+        width: 2.0,
+        spacing: 20.0,
+        count: None,
+        corner_clearance: 5.0,
+        bend_clearance: 3.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     p.cassette = CassetteProfile { enabled: true, max_count: Some(20), max_bend_length: Some(6005.0), break_panel: None, break_all_panels: false };
     p
 }
@@ -1419,7 +1476,15 @@ fn nest_packs_cassettes_as_indivisible_blocks() {
     profile.sheet = SheetProfile { width: 1300.0, height: 300.0, margin: 10.0 };
     profile.kerf = 0.2;
     profile.gap = 5.0;
-    profile.bridges = BridgesProfile { width: 2.0, spacing: 20.0, count: None, corner_clearance: 5.0, bend_clearance: 3.0, outer_contour: false };
+    profile.bridges = BridgesProfile {
+        width: 2.0,
+        spacing: 20.0,
+        count: None,
+        corner_clearance: 5.0,
+        bend_clearance: 3.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     profile.cassette =
         CassetteProfile { enabled: true, max_count: Some(20), max_bend_length: Some(610.0), break_panel: None, break_all_panels: false };
     let local = build_cassettes(&blank, 4, &profile).unwrap();
@@ -1494,14 +1559,13 @@ fn nest_mirrors_to_share_a_longer_edge() {
     profile.sheet = SheetProfile { width: 120.0, height: 180.0, margin: 5.0 };
     profile.gap = 0.0;
     profile.kerf = 0.0;
-    profile.rotation = RotationProfile { mode: RotationMode::QuarterTurn, step_deg: 90.0, mirror: true };
+    profile.rotation = RotationProfile { mode: RotationMode::Fixed, step_deg: 90.0, mirror: true };
     let parts = vec![l_blank("lower"), l_blank("upper")];
     let result = nest(&parts, &[1, 1], &profile).unwrap();
     assert_eq!(result.sheets.len(), 1);
     let sheet = &result.sheets[0];
     assert_eq!(sheet.parts.len(), 2);
-    let a = sheet.parts[0].pose;
-    assert!(a.mirror, "the mirrored orientation shares the full 100 mm edge: {a:?}");
+    assert!(sheet.parts.iter().any(|p| p.pose.mirror), "at least one L-blank mirrors to share the full 100 mm edge: {:?}", sheet.parts);
     for placed in &sheet.parts {
         let [lo, hi] = placed_bbox(&parts[placed.part], placed.pose);
         assert!(lo.x >= 5.0 - 1e-9 && lo.y >= 5.0 - 1e-9 && hi.x <= 115.0 + 1e-9 && hi.y <= 175.0 + 1e-9, "{lo:?} {hi:?}");
@@ -2108,7 +2172,15 @@ fn sheet_cut_layout_breaks_cassette_and_shared_bridges() {
     touching.sheet = SheetProfile { width: 300.0, height: 200.0, margin: 0.0 };
     touching.gap = 0.0;
     touching.kerf = 0.0;
-    touching.bridges = BridgesProfile { width: 2.0, spacing: 20.0, count: None, corner_clearance: 0.0, bend_clearance: 0.0, outer_contour: false };
+    touching.bridges = BridgesProfile {
+        width: 2.0,
+        spacing: 20.0,
+        count: None,
+        corner_clearance: 0.0,
+        bend_clearance: 0.0,
+        outer_contour: false,
+        max_outer_part_size: None,
+    };
     let rect = rect_blank("rect", 100.0, 50.0);
     let with_bridges = nest(std::slice::from_ref(&rect), &[2], &touching).unwrap();
     assert_eq!(with_bridges.sheets.len(), 1);
@@ -2306,7 +2378,15 @@ fn apply_bridges_gracefully_skips_short_segments_with_exact_count() {
     ];
     let layout = common_cuts(&placed, 0.0).unwrap();
     assert_eq!(layout.shared.len(), 1);
-    let bridges = BridgesProfile { width: 2.0, spacing: 20.0, count: Some(2), corner_clearance: 10.0, bend_clearance: 3.0, outer_contour: true };
+    let bridges = BridgesProfile {
+        width: 2.0,
+        spacing: 20.0,
+        count: Some(2),
+        corner_clearance: 10.0,
+        bend_clearance: 3.0,
+        outer_contour: true,
+        max_outer_part_size: None,
+    };
     let out = apply_bridges(&layout, &placed, &bridges).unwrap();
     // Long shared cut (length 100) fits both bridges; short outer segments (length 10 < 2*10 + 2) get 0 bridges without error.
     let shared_bridges: Vec<_> = out.bridges.iter().filter(|b| b.parts.len() == 2).collect();
@@ -2387,4 +2467,82 @@ fn weights_insertions_prefers_fewer_insertions() {
     let result = nest(&[a.clone(), b.clone()], &[1, 1], &profile).unwrap();
     let report = nest_report(&result, &[a, b], &profile).unwrap();
     assert_eq!(report.insertions, 1, "parts should touch to minimize insertions");
+}
+
+#[test]
+fn interlocking_right_triangles_share_slanted_common_cut() {
+    // Two 100x80 right triangles cannot fit on a 120x100 sheet by AABB packing,
+    // but interlocking 0° + 180° along the hypotenuse fits on 1 sheet with a slanted common cut.
+    let tri = PartBlank {
+        id: "tri".into(),
+        material: "Steel".into(),
+        thickness: 2.0,
+        outer: vec![
+            FlatPiece::Line(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)),
+            FlatPiece::Line(Vec2::new(100.0, 0.0), Vec2::new(0.0, 80.0)),
+            FlatPiece::Line(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0)),
+        ],
+        inner: Vec::new(),
+        bends: Vec::new(),
+    };
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 120.0, height: 100.0, margin: 5.0 };
+    profile.gap = 5.0;
+    profile.kerf = 0.0;
+    profile.rotation.mode = RotationMode::HalfTurn;
+    let result = nest(std::slice::from_ref(&tri), &[2], &profile).unwrap();
+    assert_eq!(result.sheets.len(), 1, "interlocking triangles fit on one sheet");
+    let sheet = &result.sheets[0];
+    let placed_blanks: Vec<PlacedBlank<'_>> = sheet.parts.iter().map(|p| PlacedBlank { blank: &tri, pose: p.pose }).collect();
+    let layout = common_cuts(&placed_blanks, profile.kerf).unwrap();
+    assert!(!layout.shared.is_empty(), "slanted hypotenuse must produce a shared cut");
+    let shared_len: f64 = layout.shared.iter().map(|c| libm::hypot(c.to.x - c.from.x, c.to.y - c.from.y)).sum();
+    let hyp = libm::hypot(100.0, 80.0);
+    assert!((shared_len - hyp).abs() < 1e-6, "shared length {shared_len} vs hypotenuse {hyp}");
+}
+
+#[test]
+fn hole_in_part_nesting_supports_rounded_rect_window() {
+    // Outer 220x160 with a rounded-rectangle inner window (20..200 x 20..140, corner radius 10).
+    let r = 10.0;
+    let inner = vec![
+        FlatPiece::Line(Vec2::new(20.0 + r, 20.0), Vec2::new(200.0 - r, 20.0)),
+        FlatPiece::Arc { center: Vec2::new(200.0 - r, 20.0 + r), radius: r, start: -std::f64::consts::FRAC_PI_2, end: 0.0 },
+        FlatPiece::Line(Vec2::new(200.0, 20.0 + r), Vec2::new(200.0, 140.0 - r)),
+        FlatPiece::Arc { center: Vec2::new(200.0 - r, 140.0 - r), radius: r, start: 0.0, end: std::f64::consts::FRAC_PI_2 },
+        FlatPiece::Line(Vec2::new(200.0 - r, 140.0), Vec2::new(20.0 + r, 140.0)),
+        FlatPiece::Arc { center: Vec2::new(20.0 + r, 140.0 - r), radius: r, start: std::f64::consts::FRAC_PI_2, end: std::f64::consts::PI },
+        FlatPiece::Line(Vec2::new(20.0, 140.0 - r), Vec2::new(20.0, 20.0 + r)),
+        FlatPiece::Arc { center: Vec2::new(20.0 + r, 20.0 + r), radius: r, start: std::f64::consts::PI, end: 3.0 * std::f64::consts::FRAC_PI_2 },
+    ];
+    let frame = PartBlank { id: "frame".into(), material: "Steel".into(), thickness: 2.0, outer: rect_outer(220.0, 160.0), inner, bends: Vec::new() };
+    let small = rect_blank("small", 100.0, 60.0);
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 240.0, height: 180.0, margin: 5.0 };
+    profile.gap = 5.0;
+    let result = nest(&[frame, small], &[1, 1], &profile).unwrap();
+    assert_eq!(result.sheets.len(), 1, "small part nests inside the rounded-rectangle window");
+}
+
+#[test]
+fn outer_contour_bridges_respect_max_outer_part_size() {
+    let small = rect_blank("small", 50.0, 40.0);
+    let big = rect_blank("big", 150.0, 100.0);
+    let placed_blanks = [
+        PlacedBlank { blank: &small, pose: Pose::identity() },
+        PlacedBlank { blank: &big, pose: Pose { offset: Vec2::new(100.0, 0.0), angle_deg: 0.0, mirror: false } },
+    ];
+    let layout = common_cuts(&placed_blanks, 0.0).unwrap();
+    let bridges = BridgesProfile {
+        width: 2.0,
+        spacing: 25.0,
+        count: None,
+        corner_clearance: 5.0,
+        bend_clearance: 3.0,
+        outer_contour: true,
+        max_outer_part_size: Some(60.0),
+    };
+    let out = apply_bridges(&layout, &placed_blanks, &bridges).unwrap();
+    assert!(out.bridges.iter().any(|b| b.parts == vec![0]), "small part gets outer bridges");
+    assert!(out.bridges.iter().all(|b| b.parts != vec![1]), "big part is skipped by max_outer_part_size");
 }

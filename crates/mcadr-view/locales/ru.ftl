@@ -753,6 +753,7 @@ part-settings-nest-bridge-count = Количество перемычек
 part-settings-nest-corner-clearance = Отступ от углов, мм
 part-settings-nest-bend-clearance = Отступ от линий гиба, мм
 part-settings-nest-outer-contour = Перемычки на внешнем контуре
+part-settings-nest-outer-max-size = Только для мелких деталей до, мм
 part-settings-nest-rot-mode = Режим поворота
 part-settings-nest-rot-fixed = Без поворота (0°)
 part-settings-nest-rot-half = 0° / 180°

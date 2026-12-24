@@ -87,10 +87,6 @@ fn endpoints(piece: &FlatPiece) -> Option<(Vec2, Vec2)> {
     }
 }
 
-fn points_near(a: Vec2, b: Vec2, scale: f64) -> bool {
-    within_rounding(a.x - b.x, scale) && within_rounding(a.y - b.y, scale)
-}
-
 fn find(parent: &mut [usize], mut index: usize) -> usize {
     while parent[index] != index {
         parent[index] = parent[parent[index]];
@@ -104,19 +100,23 @@ fn insertions(curves: &[FlatPiece], scale: f64) -> usize {
     if count == 0 {
         return 0;
     }
-    let ends: Vec<Option<(Vec2, Vec2)>> = curves.iter().map(endpoints).collect();
+    let mut pts: Vec<(f64, f64, usize)> = Vec::with_capacity(count * 2);
+    for (index, curve) in curves.iter().enumerate() {
+        if let Some((a, b)) = endpoints(curve) {
+            pts.push((a.x, a.y, index));
+            pts.push((b.x, b.y, index));
+        }
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
     let mut parent: Vec<usize> = (0..count).collect();
-    for i in 0..count {
-        let Some((a0, a1)) = ends[i] else {
-            continue;
-        };
-        for (j, end_j) in ends.iter().enumerate().skip(i + 1) {
-            let Some((b0, b1)) = *end_j else {
-                continue;
-            };
-            let touch = points_near(a0, b0, scale) || points_near(a0, b1, scale) || points_near(a1, b0, scale) || points_near(a1, b1, scale);
-            if touch {
-                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+    for i in 0..pts.len() {
+        let (ax, ay, ci) = pts[i];
+        for &(bx, by, cj) in &pts[i + 1..] {
+            if !within_rounding(bx - ax, scale) {
+                break;
+            }
+            if ci != cj && within_rounding(by - ay, scale) {
+                let (ri, rj) = (find(&mut parent, ci), find(&mut parent, cj));
                 if ri != rj {
                     parent[ri] = rj;
                 }
