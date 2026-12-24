@@ -191,6 +191,8 @@ pub(super) struct NestPreview {
     load_error: Option<String>,
     export_status: Option<Result<PathBuf, String>>,
     open_error: Option<String>,
+    #[cfg(test)]
+    last_canvas_rect: Option<egui::Rect>,
     // Stage 2: interactive editing state.
     selected_part: Option<usize>,
     drag: Option<DragState>,
@@ -212,6 +214,31 @@ impl NestPreview {
     /// Whether a part is selected or a layout is loaded for interactive editing.
     pub(super) fn has_selection(&self) -> bool {
         self.selected_part.is_some() || self.bridge_mode
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_part_screen_center(&self, part_idx: usize) -> Option<egui::Pos2> {
+        let rect = self.last_canvas_rect?;
+        let cache = self.render_cache.as_ref()?;
+        let part = cache.parts.iter().find(|p| p.index == part_idx)?;
+        let c = [0.5 * (part.lo.x + part.hi.x), 0.5 * (part.lo.y + part.hi.y)];
+        Some(self.canvas.screen(rect, c))
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_part_pose(&self, part_idx: usize) -> Option<Pose> {
+        let Ok(groups) = self.computed.as_ref()? else { return None };
+        Some(groups.get(self.group_index)?.result.sheets.get(self.sheet_index)?.parts.get(part_idx)?.pose)
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_selected(&self) -> Option<usize> {
+        self.selected_part
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     pub(super) fn show(
@@ -596,18 +623,14 @@ impl NestPreview {
             ui.colored_label(error_color, err);
         }
 
-        // Keyboard shortcuts when no text input is focused.
-        if matches!(&self.computed, Some(Ok(groups)) if !groups.is_empty()) && !ui.ctx().egui_wants_keyboard_input() {
+        // Keyboard shortcuts when no text field is focused (supports both EN and RU layouts).
+        if matches!(&self.computed, Some(Ok(groups)) if !groups.is_empty()) && !ui.ctx().text_edit_focused() {
             let step = rotation_step_deg(&active_profile);
             ui.input(|i| {
-                if i.modifiers.command && i.key_pressed(egui::Key::Z) {
-                    if i.modifiers.shift {
-                        do_redo = true;
-                    } else {
-                        do_undo = true;
-                    }
-                } else if i.modifiers.command && i.key_pressed(egui::Key::Y) {
+                if key_pressed_any_layout(i, egui::Key::Z, true, true) || key_pressed_any_layout(i, egui::Key::Y, true, false) {
                     do_redo = true;
+                } else if key_pressed_any_layout(i, egui::Key::Z, true, false) {
+                    do_undo = true;
                 } else if i.key_pressed(egui::Key::Escape) {
                     if self.bridge_mode {
                         self.bridge_mode = false;
@@ -615,10 +638,10 @@ impl NestPreview {
                         self.selected_part = None;
                     }
                     self.edit_notice = None;
-                } else if self.selected_part.is_some() && !i.modifiers.command && !i.modifiers.alt {
-                    if i.key_pressed(egui::Key::R) {
+                } else if self.selected_part.is_some() {
+                    if key_pressed_any_layout(i, egui::Key::R, false, false) {
                         do_rotate_delta = Some(step);
-                    } else if i.key_pressed(egui::Key::M) {
+                    } else if key_pressed_any_layout(i, egui::Key::M, false, false) {
                         do_mirror = true;
                     } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
                         do_delete = true;
@@ -627,20 +650,21 @@ impl NestPreview {
             });
         }
 
-        // Apply toolbar / keyboard edits before rendering metrics & inspector.
+        // Apply toolbar / keyboard edits before rendering metrics & inspector (consume flags so
+        // they cannot fire a second time after the inspector strip).
         if do_undo {
             self.apply_undo(&active_profile);
         } else if do_redo {
             self.apply_redo(&active_profile);
         } else if do_reset {
             self.apply_reset(&active_profile);
-        } else if let Some(part_idx) = do_add_part {
+        } else if let Some(part_idx) = do_add_part.take() {
             self.add_part_copy(part_idx, &active_profile);
-        } else if let Some(delta) = do_rotate_delta {
+        } else if let Some(delta) = do_rotate_delta.take() {
             self.rotate_selected(delta, &active_profile);
-        } else if do_mirror {
+        } else if std::mem::take(&mut do_mirror) {
             self.mirror_selected(&active_profile);
-        } else if do_delete {
+        } else if std::mem::take(&mut do_delete) {
             self.delete_selected(&active_profile);
         }
 
@@ -678,20 +702,20 @@ impl NestPreview {
             legend_dot(ui, BRIDGE_COLOR, i18n.t("nest-preview-legend-bridge", "Bridge"));
         });
 
-        // Selected part properties bar.
-        if let Some(sel_idx) = self.selected_part
-            && let Some(sheet) = group.result.sheets.get(self.sheet_index)
-            && let Some(placed) = sheet.parts.get(sel_idx)
-            && let Some(blank) = group.parts.get(placed.part)
-        {
-            let sheet_count = group.result.sheets.len();
-            let mut x = placed.pose.offset.x;
-            let mut y = placed.pose.offset.y;
-            let mut angle = placed.pose.angle_deg;
-            let mirror = placed.pose.mirror;
-            let step = rotation_step_deg(profile);
+        // Fixed-height selected part properties bar (always present so canvas rect never jumps).
+        ui.horizontal_wrapped(|ui| {
+            if let Some(sel_idx) = self.selected_part
+                && let Some(sheet) = group.result.sheets.get(self.sheet_index)
+                && let Some(placed) = sheet.parts.get(sel_idx)
+                && let Some(blank) = group.parts.get(placed.part)
+            {
+                let sheet_count = group.result.sheets.len();
+                let mut x = placed.pose.offset.x;
+                let mut y = placed.pose.offset.y;
+                let mut angle = placed.pose.angle_deg;
+                let mirror = placed.pose.mirror;
+                let step = rotation_step_deg(profile);
 
-            ui.horizontal_wrapped(|ui| {
                 ui.strong(&blank.id);
                 ui.separator();
                 ui.label("X:");
@@ -731,8 +755,10 @@ impl NestPreview {
                         do_move_sheet = Some(sheet_count);
                     }
                 });
-            });
-        }
+            } else {
+                ui.weak(i18n.t("nest-preview-select-hint", "Click a part to select; drag to move (hold Alt to disable snap)."));
+            }
+        });
 
         // Apply inspector edits immediately so canvas reflects them on the same frame.
         if let Some((offset, angle)) = do_set_pose {
@@ -771,7 +797,14 @@ impl NestPreview {
         let fit_hash = if self.computed_profile.is_some() { self.computed_profile_hash } else { profile_hash(profile) };
         let fit_key = (self.group_index, self.sheet_index, fit_hash);
 
-        let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        // Allocate canvas with a stable persistent ID so widget changes above never drop drags.
+        let rect = ui.available_rect_before_wrap();
+        ui.advance_cursor_after_rect(rect);
+        #[cfg(test)]
+        {
+            self.last_canvas_rect = Some(rect);
+        }
+        let r = ui.interact(rect, ui.make_persistent_id("nest_preview_canvas"), egui::Sense::click_and_drag());
         if self.fitted_key != Some(fit_key) || r.double_clicked() {
             self.canvas.fit([sheet_w, sheet_h], rect);
             self.fitted_key = Some(fit_key);
@@ -779,24 +812,33 @@ impl NestPreview {
         self.canvas.navigate(ui, &r, f64::MIN_POSITIVE..=f64::MAX);
 
         // Handle interactive canvas clicks & drags.
-        let pointer_world = r.interact_pointer_pos().map(|pos| {
+        let (alt_held, primary_down, latest_pos, press_origin) =
+            ui.input(|i| (i.modifiers.alt, i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin()));
+        let interact_world = r.interact_pointer_pos().map(|pos| {
             let q = self.canvas.local(rect, pos, [0.0, 0.0]);
             Vec2::new(q[0], q[1])
         });
-        let (alt_held, primary_down) = ui.input(|i| (i.modifiers.alt, i.pointer.primary_down()));
+        let latest_world = latest_pos.map(|pos| {
+            let q = self.canvas.local(rect, pos, [0.0, 0.0]);
+            Vec2::new(q[0], q[1])
+        });
+        let press_world = press_origin.map(|pos| {
+            let q = self.canvas.local(rect, pos, [0.0, 0.0]);
+            Vec2::new(q[0], q[1])
+        });
         let snap_radius = (10.0 / self.canvas.scale.max(1e-6)).clamp(2.0, 25.0);
         let bridge_hit_dist = (8.0 / self.canvas.scale.max(1e-6)).clamp(1.5, 15.0);
 
         if self.bridge_mode {
             self.drag = None;
             if r.clicked_by(egui::PointerButton::Primary)
-                && let Some(world) = pointer_world
+                && let Some(world) = interact_world
             {
                 self.handle_bridge_click(world, bridge_hit_dist, &active_profile);
             }
         } else {
             if r.drag_started_by(egui::PointerButton::Primary)
-                && let Some(world) = pointer_world
+                && let Some(world) = press_world.or(interact_world).or(latest_world)
                 && let Some(Ok(groups)) = &self.computed
                 && let Some(group) = groups.get(self.group_index)
                 && let Some(sheet) = group.result.sheets.get(self.sheet_index)
@@ -816,8 +858,7 @@ impl NestPreview {
             }
 
             if primary_down
-                && r.dragged_by(egui::PointerButton::Primary)
-                && let Some(world) = pointer_world
+                && let Some(world) = latest_world.or(interact_world)
                 && let Some(drag) = self.drag.as_mut()
                 && libm::hypot(world.x - drag.last_world.x, world.y - drag.last_world.y) > 1e-4
             {
@@ -858,7 +899,7 @@ impl NestPreview {
             }
 
             if r.clicked_by(egui::PointerButton::Primary)
-                && let Some(world) = pointer_world
+                && let Some(world) = interact_world
                 && let Some(Ok(groups)) = &self.computed
                 && let Some(group) = groups.get(self.group_index)
                 && let Some(sheet) = group.result.sheets.get(self.sheet_index)
@@ -1555,6 +1596,19 @@ impl NestPreview {
             }
         }
     }
+}
+
+fn key_pressed_any_layout(i: &egui::InputState, target: egui::Key, cmd: bool, shift: bool) -> bool {
+    i.events.iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. }
+                if physical_key.unwrap_or(*key) == target
+                    && modifiers.command == cmd
+                    && modifiers.shift == shift
+                    && !modifiers.alt
+        )
+    })
 }
 
 fn rotation_step_deg(profile: &NestProfile) -> f64 {

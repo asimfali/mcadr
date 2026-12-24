@@ -831,6 +831,7 @@ nest-preview-new-sheet = + Новый лист
 nest-preview-overlap-warn = Есть наложение деталей или выход за поля листа.
 nest-preview-save-layout = Сохранить…
 nest-preview-open-layout = Открыть…
+nest-preview-select-hint = Клик по детали — выбрать; перетаскивание — переместить (Alt — без прилипания).
 drawing-settings-standard = Стандарт
 drawing-settings-thick = Основная линия, мм
 drawing-settings-thin = Тонкая линия, мм

@@ -28792,6 +28792,115 @@ mod tests {
         assert_eq!(h.state().settings_tab, crate::table::SettingsSection::Part);
     }
 
+    /// Selecting, rotating (`R`), mirroring (`M`) and dragging a part in DXF nesting preview
+    /// works without being intercepted by global model/sketch shortcuts.
+    #[test]
+    fn nest_preview_select_drag_rotate_and_mirror() {
+        let (mut v, inbox) = viewer("nest_parts.json");
+        let flats = vec![("plate_a".to_string(), Err(String::new())), ("plate_b".to_string(), Err(String::new()))];
+        v.docs[0].model.as_mut().unwrap().flats = flats;
+        crate::dock::open(&mut v.dock, crate::dock::Pane::Flat);
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 700.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.flat_pane(ui);
+            },
+            v,
+        );
+        h.run();
+        h.get_by_label("DXF nesting").click();
+        h.step();
+        let mut sent = None;
+        while let Ok(req) = inbox.try_recv() {
+            if let Request::NestPreview(job) = req {
+                sent = Some(job);
+            }
+        }
+        let job = sent.expect("nest preview request");
+        let (profile, reply) = (*job.profile, job.reply);
+        let rect_part = |id: &str, w: f64, h: f64| mcadr_nest::PartBlank {
+            id: id.into(),
+            material: "Steel".into(),
+            thickness: 2.0,
+            outer: vec![
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(0.0, 0.0), mcadr_math::Vec2::new(w, 0.0)),
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(w, 0.0), mcadr_math::Vec2::new(w, h)),
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(w, h), mcadr_math::Vec2::new(0.0, h)),
+                mcadr_ops::FlatPiece::Line(mcadr_math::Vec2::new(0.0, h), mcadr_math::Vec2::new(0.0, 0.0)),
+            ],
+            inner: Vec::new(),
+            bends: Vec::new(),
+        };
+        let parts = vec![rect_part("plate_a", 300.0, 200.0), rect_part("plate_b", 200.0, 150.0)];
+        let result = mcadr_nest::nest(&parts, &[1, 1], &profile).unwrap();
+        let report = mcadr_nest::nest_report(&result, &parts, &profile).unwrap();
+        let layouts = result.sheets.iter().map(|s| mcadr_nest::sheet_cut_layout(s, &parts, &profile).unwrap()).collect();
+        reply.send(Ok(vec![nest_preview::NestPreviewGroup { material: "Steel".into(), thickness: 2.0, parts, result, report, layouts }])).unwrap();
+        h.run();
+
+        // Click the center of part 0.
+        let center = h.state().docs[0].nest_preview.debug_part_screen_center(0).expect("part 0 center");
+        let before = h.state().docs[0].nest_preview.debug_part_pose(0).expect("part 0 pose");
+
+        // Click to select part 0.
+        h.input_mut().events.push(egui::Event::PointerMoved(center));
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert_eq!(h.state().docs[0].nest_preview.debug_selected(), Some(0), "clicking part selects it");
+
+        // Press R to rotate by 90° (must NOT trigger Revolve).
+        h.key_press(egui::Key::R);
+        h.step();
+        assert!(h.state().docs[0].contour_hint.is_none(), "R must not trigger Revolve in nest preview");
+        let after_r = h.state().docs[0].nest_preview.debug_part_pose(0).unwrap();
+        assert!((after_r.angle_deg - (before.angle_deg + 90.0).rem_euclid(360.0)).abs() < 1e-6, "R rotated part: {before:?} -> {after_r:?}");
+
+        // Press M to mirror.
+        h.key_press(egui::Key::M);
+        h.step();
+        let after_m = h.state().docs[0].nest_preview.debug_part_pose(0).unwrap();
+        assert_ne!(after_m.mirror, after_r.mirror, "M mirrored part");
+
+        // Drag part 0 by (+80, -60) screen pixels.
+        let start = h.state().docs[0].nest_preview.debug_part_screen_center(0).unwrap();
+        let target = start + egui::vec2(80.0, -60.0);
+        h.input_mut().events.push(egui::Event::PointerMoved(start));
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerMoved(target));
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(!h.state().docs[0].nest_preview.debug_dragging(), "drag finalized cleanly on release");
+        let after_drag = h.state().docs[0].nest_preview.debug_part_pose(0).unwrap();
+        assert!(
+            (after_drag.offset.x - after_m.offset.x).abs() > 10.0 || (after_drag.offset.y - after_m.offset.y).abs() > 10.0,
+            "dragging moved part: {after_m:?} -> {after_drag:?}"
+        );
+    }
+
     /// F5 turns the grid mode on and off in the window and the open sketch follows it; the mode
     /// is written to `settings.json`.
     #[test]
