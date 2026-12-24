@@ -169,8 +169,10 @@ type ParamSpans = Vec<(f64, f64)>;
 /// Breaks a segment of length `len` with bridges. `forbidden` holds intervals in `[0, len]` where
 /// a bridge center is not allowed (already widened by half the bridge width and clearance). The
 /// ends forbid centers in `[0, start_clearance + width / 2]` and
-/// `[len - end_clearance - width / 2, len]`. Returns the remaining cut pieces and the bridge gaps,
-/// both as intervals of the segment parameter in `[0, len]`.
+/// `[len - end_clearance - width / 2, len]`. When `strict_count` is `true` and `opts.count` is
+/// `Some(n)`, fails if `n` bridges cannot fit; when `false`, gracefully places as many bridges as
+/// fit (or 0 if none fit). Returns the remaining cut pieces and the bridge gaps, both as intervals
+/// of the segment parameter in `[0, len]`.
 pub(crate) fn bridge_spans(
     len: f64,
     scale: f64,
@@ -178,6 +180,7 @@ pub(crate) fn bridge_spans(
     start_clearance: f64,
     end_clearance: f64,
     forbidden: &[(f64, f64)],
+    strict_count: bool,
 ) -> Result<(ParamSpans, ParamSpans), String> {
     let half = 0.5 * opts.width;
     let mut zones: Vec<(f64, f64)> = forbidden.to_vec();
@@ -217,34 +220,88 @@ pub(crate) fn bridge_spans(
         allowed.push((cursor, len));
     }
 
-    let centers: Vec<f64> = match opts.count {
+    let validate_centers = |centers: &[f64]| -> Result<Vec<(f64, f64)>, String> {
+        let mut intervals: Vec<(f64, f64)> = Vec::with_capacity(centers.len());
+        let mut previous_hi: Option<f64> = None;
+        for &c in centers {
+            let mut lo = c - half;
+            let mut hi = c + half;
+            if lo < 0.0 {
+                if within_rounding(lo, scale) {
+                    lo = 0.0;
+                } else {
+                    return Err("`bridges`: a bridge extends outside the cut line".into());
+                }
+            }
+            if hi > len {
+                if within_rounding(hi - len, scale) {
+                    hi = len;
+                } else {
+                    return Err("`bridges`: a bridge extends outside the cut line".into());
+                }
+            }
+            if let Some(prev) = previous_hi
+                && (lo <= prev || within_rounding(lo - prev, scale))
+            {
+                return Err("`bridges`: bridge centers are closer than or equal to `bridges.width`".into());
+            }
+            intervals.push((lo, hi));
+            previous_hi = Some(hi);
+        }
+        Ok(intervals)
+    };
+
+    let intervals: Vec<(f64, f64)> = match opts.count {
         Some(n) => {
             let total: f64 = allowed.iter().map(|&(a, b)| b - a).sum();
             if allowed.is_empty() || total <= 0.0 || !total.is_finite() {
-                return Err(format!("`bridges`: no allowed space for {n} bridges on a cut line"));
+                if strict_count {
+                    return Err(format!("`bridges`: no allowed space for {n} bridges on a cut line"));
+                }
+                return Ok((vec![(0.0, len)], Vec::new()));
             }
-            let mut centers = Vec::with_capacity(n as usize);
-            for k in 0..n {
-                let target = (k as f64 + 0.5) / n as f64 * total;
-                let mut acc = 0.0;
-                let mut center = None;
-                for &(a, b) in &allowed {
-                    let len = b - a;
-                    if target <= acc + len {
-                        center = Some(a + (target - acc));
+            let count_centers = |m: u32| -> Result<Vec<f64>, String> {
+                let mut centers = Vec::with_capacity(m as usize);
+                for k in 0..m {
+                    let target = (k as f64 + 0.5) / m as f64 * total;
+                    let mut acc = 0.0;
+                    let mut center = None;
+                    for &(a, b) in &allowed {
+                        let seg_len = b - a;
+                        if target <= acc + seg_len {
+                            center = Some(a + (target - acc));
+                            break;
+                        }
+                        acc += seg_len;
+                    }
+                    match center {
+                        Some(c) => centers.push(c),
+                        None => match allowed.last() {
+                            Some(&(_, b)) => centers.push(b),
+                            None => return Err("`bridges`: no allowed space for bridges on a cut line".into()),
+                        },
+                    }
+                }
+                Ok(centers)
+            };
+            if strict_count {
+                let centers = count_centers(n)?;
+                validate_centers(&centers)?
+            } else {
+                let max_fit = (total / opts.width).floor();
+                let mut m = if max_fit.is_finite() && max_fit >= 0.0 { (max_fit as u32).min(n) } else { 0 };
+                let mut placed = Vec::new();
+                while m > 0 {
+                    if let Ok(centers) = count_centers(m)
+                        && let Ok(ivs) = validate_centers(&centers)
+                    {
+                        placed = ivs;
                         break;
                     }
-                    acc += len;
+                    m -= 1;
                 }
-                match center {
-                    Some(c) => centers.push(c),
-                    None => match allowed.last() {
-                        Some(&(_, b)) => centers.push(b),
-                        None => return Err("`bridges`: no allowed space for bridges on a cut line".into()),
-                    },
-                }
+                placed
             }
-            centers
         }
         None => {
             let mut centers = Vec::new();
@@ -262,37 +319,9 @@ pub(crate) fn bridge_spans(
                     centers.push(a + len * (k as f64 + 0.5) / m as f64);
                 }
             }
-            centers
+            validate_centers(&centers)?
         }
     };
-
-    let mut intervals: Vec<(f64, f64)> = Vec::with_capacity(centers.len());
-    let mut previous_hi: Option<f64> = None;
-    for c in centers {
-        let mut lo = c - half;
-        let mut hi = c + half;
-        if lo < 0.0 {
-            if within_rounding(lo, scale) {
-                lo = 0.0;
-            } else {
-                return Err("`bridges`: a bridge extends outside the cut line".into());
-            }
-        }
-        if hi > len {
-            if within_rounding(hi - len, scale) {
-                hi = len;
-            } else {
-                return Err("`bridges`: a bridge extends outside the cut line".into());
-            }
-        }
-        if let Some(prev) = previous_hi
-            && (lo <= prev || within_rounding(lo - prev, scale))
-        {
-            return Err("`bridges`: bridge centers are closer than or equal to `bridges.width`".into());
-        }
-        intervals.push((lo, hi));
-        previous_hi = Some(hi);
-    }
 
     let mut cuts = Vec::new();
     let mut cursor = 0.0;
@@ -319,7 +348,7 @@ fn break_line(line: &LineParams, bend_sets: &[&[BendGuide]], bridges: &BridgesPr
     let forbidden: Vec<(f64, f64)> =
         intersections.into_iter().map(|(a, b)| (a - bridges.bend_clearance - half, b + bridges.bend_clearance + half)).collect();
     let opts = BridgeBreak::from_profile(bridges);
-    let (cuts, gaps) = bridge_spans(line.len, line.scale, &opts, bridges.corner_clearance, bridges.corner_clearance, &forbidden)?;
+    let (cuts, gaps) = bridge_spans(line.len, line.scale, &opts, bridges.corner_clearance, bridges.corner_clearance, &forbidden, false)?;
     Ok(BrokenLine { cuts, bridges: gaps })
 }
 
@@ -361,6 +390,14 @@ pub fn apply_bridges(layout: &CutLayout, placed: &[PlacedBlank], bridges: &Bridg
 
     if bridges.outer_contour {
         for (p, part) in layout.parts.iter().enumerate() {
+            if let Some(limit) = bridges.max_outer_part_size {
+                let [lo, hi] = placed[p].bounds()?;
+                let max_side = (hi.x - lo.x).max(hi.y - lo.y);
+                let scale = 1.0f64.max(max_side).max(limit);
+                if max_side > limit && !within_rounding(max_side - limit, scale) {
+                    continue;
+                }
+            }
             let mut outer = Vec::with_capacity(part.outer.len());
             for piece in &part.outer {
                 match piece {

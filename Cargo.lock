@@ -1703,6 +1703,7 @@ dependencies = [
 name = "mcadr-nest"
 version = "0.6.3"
 dependencies = [
+ "criterion",
  "libm",
  "mcadr-brep",
  "mcadr-math",
@@ -1765,6 +1766,7 @@ dependencies = [
  "mcadr-graph",
  "mcadr-math",
  "mcadr-model",
+ "mcadr-nest",
  "mcadr-ops",
  "mcadr-sketch",
  "mcadr-table",

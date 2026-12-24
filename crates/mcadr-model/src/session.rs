@@ -1380,8 +1380,9 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "nest",
-        description: "Nest the sheet-metal bodies of the level worked in onto sheets by nesting profile `profile` or JSON file \
-                      `profile_path` (exactly one), writing DXF under directory `out` (one `group-N` folder per material and \
+        description: "Nest the sheet-metal bodies of the level worked in onto sheets by nesting profile `profile`, JSON file \
+                      `profile_path`, or named profile `profile_name` from `settings.json` (empty string uses the active profile; \
+                      give exactly one), writing DXF under directory `out` (one `group-N` folder per material and \
                       thickness) and a JSON report to `report`. `counts` maps a part id to a non-negative integer (default 1); \
                       unknown ids and invalid counts are errors. Returns `groups` with material, thickness, report and DXF paths.",
         params: || {
@@ -1390,11 +1391,14 @@ const COMMANDS: &[Command] = &[
                 "properties": {
                     "profile": {"type": "object"},
                     "profile_path": {"type": "string"},
+                    "profile_name": {"type": "string"},
+                    "settings_path": {"type": "string"},
+                    "dxf_dir": {"type": "string"},
                     "counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
                     "out": {"type": "string"},
                     "report": {"type": "string"}
                 },
-                "oneOf": [{"required": ["profile"]}, {"required": ["profile_path"]}],
+                "oneOf": [{"required": ["profile"]}, {"required": ["profile_path"]}, {"required": ["profile_name"]}],
                 "additionalProperties": false
             })
         },

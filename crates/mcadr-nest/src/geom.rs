@@ -143,47 +143,176 @@ impl<'a> PlacedBlank<'a> {
     }
 }
 
-/// The outer contour of `blank` at `pose` as an exact profile loop: lines are segments, arcs keep
-/// their centre, circles become two half-circle arcs and polylines consecutive segments.
-pub fn outline_loop(blank: &PartBlank, pose: &Pose) -> Result<ProfileLoop, String> {
-    if blank.outer.is_empty() {
-        return Err(format!("part `{}`: outer outline is empty", blank.id));
+fn arc_point(center: Vec2, radius: f64, angle: f64) -> Vec2 {
+    let (sin, cos) = libm::sincos(angle);
+    Vec2::new(center.x + radius * cos, center.y + radius * sin)
+}
+
+fn piece_endpoints(piece: &FlatPiece) -> Option<(Vec2, Vec2)> {
+    match piece {
+        FlatPiece::Line(a, b) => Some((*a, *b)),
+        FlatPiece::Arc { center, radius, start, end } => Some((arc_point(*center, *radius, *start), arc_point(*center, *radius, *end))),
+        FlatPiece::Circle { .. } => None,
+        FlatPiece::Polyline(points) => match points.as_slice() {
+            [first, .., last] => Some((*first, *last)),
+            _ => None,
+        },
+        FlatPiece::Spline { .. } => None,
     }
+}
+
+fn pieces_to_loop(pieces: &[FlatPiece], id: &str) -> Result<ProfileLoop, String> {
+    if pieces.is_empty() {
+        return Err(format!("part `{id}`: outer outline is empty"));
+    }
+    let mut scale = 1.0f64;
+    let endpoints: Vec<Option<(Vec2, Vec2)>> = pieces
+        .iter()
+        .map(|piece| {
+            let ep = piece_endpoints(piece);
+            if let Some((a, b)) = ep {
+                scale = scale.max(a.x.abs()).max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
+            }
+            ep
+        })
+        .collect();
+    let near = |a: Vec2, b: Vec2| within_rounding(a.x - b.x, scale) && within_rounding(a.y - b.y, scale);
+
+    let len = pieces.len();
     let mut points = Vec::new();
     let mut arcs = Vec::new();
-    let arc_at = |angle: f64, center: Vec2, radius: f64| {
-        let (sin, cos) = libm::sincos(angle);
-        Vec2::new(center.x + radius * cos, center.y + radius * sin)
-    };
-    for piece in &blank.outer {
-        match pose.apply_piece(piece) {
-            FlatPiece::Line(a, _) => {
-                points.push(a);
+    let mut prev_end: Option<Vec2> = None;
+
+    for (i, piece) in pieces.iter().enumerate() {
+        match piece {
+            FlatPiece::Line(a, b) => {
+                points.push(*a);
                 arcs.push(None);
+                prev_end = Some(*b);
             }
-            FlatPiece::Arc { center, radius, start, .. } => {
-                points.push(arc_at(start, center, radius));
-                arcs.push(Some(ProfileArc { center, ccw: true }));
+            FlatPiece::Arc { center, radius, start, end } => {
+                let s = arc_point(*center, *radius, *start);
+                let e = arc_point(*center, *radius, *end);
+                let ccw = if len == 1 {
+                    true
+                } else {
+                    let prev_ep = endpoints[(i + len - 1) % len];
+                    let next_ep = endpoints[(i + 1) % len];
+                    let prev_hits = |pt: Vec2| match prev_end {
+                        Some(pe) => near(pe, pt),
+                        None => matches!(prev_ep, Some((ps, pe)) if near(ps, pt) || near(pe, pt)),
+                    };
+                    let next_hits = |pt: Vec2| matches!(next_ep, Some((ns, ne)) if near(ns, pt) || near(ne, pt));
+                    let fwd = u8::from(prev_hits(s)) + u8::from(next_hits(e));
+                    let rev = u8::from(prev_hits(e)) + u8::from(next_hits(s));
+                    fwd >= rev
+                };
+                if ccw {
+                    points.push(s);
+                    arcs.push(Some(ProfileArc { center: *center, ccw: true }));
+                    prev_end = Some(e);
+                } else {
+                    points.push(e);
+                    arcs.push(Some(ProfileArc { center: *center, ccw: false }));
+                    prev_end = Some(s);
+                }
             }
             FlatPiece::Circle { center, radius } => {
                 points.push(Vec2::new(center.x + radius, center.y));
-                arcs.push(Some(ProfileArc { center, ccw: true }));
+                arcs.push(Some(ProfileArc { center: *center, ccw: true }));
                 points.push(Vec2::new(center.x - radius, center.y));
-                arcs.push(Some(ProfileArc { center, ccw: true }));
+                arcs.push(Some(ProfileArc { center: *center, ccw: true }));
+                prev_end = None;
             }
             FlatPiece::Polyline(points_in) => {
                 for w in points_in.windows(2) {
                     points.push(w[0]);
                     arcs.push(None);
                 }
+                prev_end = points_in.last().copied();
             }
             FlatPiece::Spline { .. } => {
-                return Err(format!("part `{}`: spline outer contour is not supported yet", blank.id));
+                return Err(format!("part `{id}`: spline outer contour is not supported yet"));
             }
         }
     }
     let n = points.len();
     Ok(ProfileLoop { points, vertices: vec![[TopoId(0); 2]; n], sides: vec![TopoId(0); n], arcs })
+}
+
+/// The outer contour of `blank` at `pose` as an exact profile loop: lines are segments, arcs keep
+/// their centre and orientation from adjacent-piece connectivity, circles become two half-circle
+/// arcs and polylines consecutive segments.
+pub fn outline_loop(blank: &PartBlank, pose: &Pose) -> Result<ProfileLoop, String> {
+    if blank.outer.is_empty() {
+        return Err(format!("part `{}`: outer outline is empty", blank.id));
+    }
+    let transformed: Vec<FlatPiece> = blank.outer.iter().map(|piece| pose.apply_piece(piece)).collect();
+    pieces_to_loop(&transformed, &blank.id)
+}
+
+/// The net material area of `blank`: outer contour area minus the areas of closed inner cutouts
+/// (circles and closed piece loops), clamped at `>= 0.0`.
+pub(crate) fn blank_net_area(blank: &PartBlank) -> Result<f64, String> {
+    let outer_area = outline_loop(blank, &Pose::identity())?.area().abs();
+    if blank.inner.is_empty() {
+        return Ok(outer_area);
+    }
+    let mut inner_area = 0.0;
+    let mut scale = 1.0f64;
+    let mut open_pieces: Vec<&FlatPiece> = Vec::new();
+    for piece in &blank.inner {
+        match piece {
+            FlatPiece::Circle { radius, .. } => {
+                inner_area += std::f64::consts::PI * radius * radius;
+            }
+            FlatPiece::Spline { .. } => {}
+            _ => {
+                if let Some((a, b)) = piece_endpoints(piece) {
+                    scale = scale.max(a.x.abs()).max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
+                }
+                open_pieces.push(piece);
+            }
+        }
+    }
+    let near = |a: Vec2, b: Vec2| within_rounding(a.x - b.x, scale) && within_rounding(a.y - b.y, scale);
+    let endpoints: Vec<Option<(Vec2, Vec2)>> = open_pieces.iter().map(|p| piece_endpoints(p)).collect();
+    let mut used = vec![false; open_pieces.len()];
+    for first in 0..open_pieces.len() {
+        if used[first] {
+            continue;
+        }
+        let Some((start, mut cur_end)) = endpoints[first] else {
+            used[first] = true;
+            continue;
+        };
+        used[first] = true;
+        let mut chain = vec![open_pieces[first].clone()];
+        let mut closed = near(cur_end, start);
+        while !closed {
+            let next = (0..open_pieces.len()).find(|&idx| {
+                if used[idx] {
+                    return false;
+                }
+                matches!(endpoints[idx], Some((s, e)) if near(s, cur_end) || near(e, cur_end))
+            });
+            let Some(next) = next else {
+                break;
+            };
+            used[next] = true;
+            chain.push(open_pieces[next].clone());
+            if let Some((s, e)) = endpoints[next] {
+                cur_end = if near(s, cur_end) { e } else { s };
+            }
+            if near(cur_end, start) {
+                closed = true;
+            }
+        }
+        if closed && let Ok(loop_) = pieces_to_loop(&chain, &blank.id) {
+            inner_area += loop_.area().abs();
+        }
+    }
+    Ok((outer_area - inner_area).max(0.0))
 }
 
 /// A straight piece of an outer contour oriented so that the part's material is on its left.

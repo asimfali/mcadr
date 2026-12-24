@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use mcadr_drawing::sheet::{LayerAssignments, format_hex_color, parse_hex_color};
+use mcadr_nest::{NestProfile, SheetProfile};
 
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde_json::{Value as Json, json};
@@ -81,6 +82,62 @@ pub(crate) const GRID_STEP_PROBLEM: &str = "`part_grid`: `step_mm` from 0.001 to
 pub(crate) const GRID_SNAP_PROBLEM: &str = "`part_grid`: `snap` is true or false (true stands)";
 pub(crate) const GRID_ENABLED_PROBLEM: &str = "`part_grid`: `enabled` is true or false (false stands)";
 pub(crate) const PART_GRID_PROBLEM: &str = "`part_grid`: expected an object (the defaults stand)";
+pub const DEFAULT_NEST_PROFILE_NAME: &str = "1250x2500";
+const NESTING: &str = "nesting";
+
+/// Default DXF nesting profile for a standard 1250x2500 mm sheet.
+pub fn default_nest_profile() -> NestProfile {
+    NestProfile {
+        sheet: SheetProfile { width: 1250.0, height: 2500.0, margin: 10.0 },
+        gap: 5.0,
+        kerf: 0.0,
+        bridges: Default::default(),
+        rotation: Default::default(),
+        cassette: Default::default(),
+        fill: Default::default(),
+        weights: Default::default(),
+        dxf: Default::default(),
+    }
+}
+
+/// Named DXF nesting profiles kept in `settings.json`'s `nesting` section:
+/// `{"active": "<name>", "profiles": {"<name>": <NestProfile>, ...}}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestSettings {
+    pub active: String,
+    pub profiles: BTreeMap<String, NestProfile>,
+}
+
+impl Default for NestSettings {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(DEFAULT_NEST_PROFILE_NAME.to_string(), default_nest_profile());
+        Self { active: DEFAULT_NEST_PROFILE_NAME.to_string(), profiles }
+    }
+}
+
+impl NestSettings {
+    /// Returns the currently active nesting profile (falling back to the first profile or default).
+    pub fn active_profile(&self) -> NestProfile {
+        self.profiles.get(&self.active).or_else(|| self.profiles.values().next()).cloned().unwrap_or_else(default_nest_profile)
+    }
+}
+
+/// The `nesting` section as the file writes it.
+pub(crate) fn nesting_json(nesting: &NestSettings) -> Json {
+    let mut profiles = serde_json::Map::new();
+    for (name, profile) in &nesting.profiles {
+        if let Ok(value) = serde_json::to_value(profile) {
+            profiles.insert(name.clone(), value);
+        }
+    }
+    json!({"active": nesting.active, "profiles": Json::Object(profiles)})
+}
+
+/// Saves the `nesting` section into `path`, leaving all other sections intact.
+pub(crate) fn save_nesting(path: &std::path::Path, nesting: &NestSettings) -> Result<(), String> {
+    save(path, &[(NESTING.to_string(), nesting_json(nesting))])
+}
 
 /// The sketch grid's settings: its step in millimetres, whether the cursor snaps to it, and
 /// whether the grid mode is on (F5). Kept in `settings.json`'s `part_grid` section.
@@ -152,6 +209,8 @@ pub struct Settings {
     pub side_width: f32,
     /// The sketch grid: step, snap and whether its mode is on.
     pub part_grid: PartGrid,
+    /// Named DXF nesting profiles and the active profile name.
+    pub nesting: NestSettings,
     /// Personal drawing colors by element. Missing entries follow each sheet's standard.
     pub screen_colors: BTreeMap<String, [u8; 3]>,
     /// Personal tab background colors by document kind (`part`, `drawing`, `assembly`).
@@ -177,6 +236,7 @@ impl Default for Settings {
             default_view_mm: DEFAULT_VIEW_MM,
             side_width: DEFAULT_SIDE_WIDTH,
             part_grid: PartGrid::default(),
+            nesting: NestSettings::default(),
             screen_colors: BTreeMap::new(),
             tab_colors: BTreeMap::new(),
             fillet_presets: vec![2.0, 5.0],
@@ -216,6 +276,7 @@ pub(crate) fn parse(text: &str) -> Settings {
                 "fillet_presets",
                 "chamfer_presets",
                 "part_grid",
+                NESTING,
             ]
             .contains(&k.as_str())
         })
@@ -333,6 +394,66 @@ pub(crate) fn parse(text: &str) -> Settings {
             settings.problems.push(PART_GRID_PROBLEM.into());
         }
     }
+    if let Some(nesting) = sections.get(NESTING) {
+        if let Some(object) = nesting.as_object() {
+            let mut loaded = BTreeMap::new();
+            match object.get("profiles") {
+                None | Some(Json::Null) => {}
+                Some(Json::Object(map)) => {
+                    for (name, value) in map {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            settings.problems.push("`nesting.profiles`: profile name must not be empty".into());
+                            continue;
+                        }
+                        match serde_json::from_value::<NestProfile>(value.clone()) {
+                            Ok(profile) => match profile.validate() {
+                                Ok(()) => {
+                                    loaded.insert(trimmed.to_string(), profile);
+                                }
+                                Err(err) => settings.problems.push(format!("`nesting.profiles.{trimmed}`: {err}")),
+                            },
+                            Err(err) => settings.problems.push(format!("`nesting.profiles.{trimmed}`: {err}")),
+                        }
+                    }
+                }
+                Some(_) => settings.problems.push("`nesting.profiles`: expected an object (the defaults stand)".into()),
+            }
+            if !loaded.is_empty() {
+                settings.nesting.profiles = loaded;
+            }
+            match object.get("active") {
+                None | Some(Json::Null) => {
+                    if !settings.nesting.profiles.contains_key(&settings.nesting.active)
+                        && let Some(first) = settings.nesting.profiles.keys().next().cloned()
+                    {
+                        settings.nesting.active = first;
+                    }
+                }
+                Some(Json::String(name)) => {
+                    let trimmed = name.trim();
+                    if settings.nesting.profiles.contains_key(trimmed) {
+                        settings.nesting.active = trimmed.to_string();
+                    } else {
+                        settings.problems.push(format!("`nesting.active`: unknown profile `{trimmed}`"));
+                        if let Some(first) = settings.nesting.profiles.keys().next().cloned() {
+                            settings.nesting.active = first;
+                        }
+                    }
+                }
+                Some(_) => {
+                    settings.problems.push("`nesting.active`: expected a profile name string".into());
+                    if !settings.nesting.profiles.contains_key(&settings.nesting.active)
+                        && let Some(first) = settings.nesting.profiles.keys().next().cloned()
+                    {
+                        settings.nesting.active = first;
+                    }
+                }
+            }
+        } else {
+            settings.problems.push("`nesting`: expected an object (the defaults stand)".into());
+        }
+    }
     // The fillet tool's presets (D283): positive numbers; what is not one is said, what is, stays.
     match sections.get("fillet_presets") {
         None | Some(Json::Null) => {}
@@ -407,6 +528,55 @@ pub(crate) fn sorted_chamfer(mut presets: Vec<crate::presets::ChamferPreset>) ->
     presets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     presets.dedup();
     presets
+}
+
+/// Formats fillet presets for display in settings inputs (`2; 5`).
+pub(crate) fn format_fillet_presets(presets: &[f64]) -> String {
+    presets.iter().map(|r| point(*r)).collect::<Vec<_>>().join("; ")
+}
+
+/// Formats chamfer presets for display in settings inputs (`2; 2x4; 2x30°`).
+pub(crate) fn format_chamfer_presets(presets: &[crate::presets::ChamferPreset]) -> String {
+    presets
+        .iter()
+        .map(|(a, b)| match b {
+            Some(b) => format!("{}x{}", point(*a), b.label()),
+            None => point(*a),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Prefer a single decimal value. Keep reading comma-separated lists from older settings.
+fn preset_list<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, usize> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(single) = parse(text) {
+        return Ok(vec![single]);
+    }
+    let separator = if text.contains(';') { ';' } else { ',' };
+    text.split(separator).enumerate().map(|(i, part)| parse(part).ok_or(i)).collect()
+}
+
+/// Parses a semicolon- or comma-separated list of fillet radii from user input.
+pub(crate) fn parse_fillet_presets_text(text: &str) -> Result<Vec<f64>, String> {
+    preset_list(text, |s| crate::number::parse(s).filter(|n| *n > 0.0)).map(sorted_fillet).map_err(fillet_problem)
+}
+
+/// A chamfer size of a settings input: a number, or a pair `2x4` / `2x30°`.
+fn chamfer_pair(part: &str) -> Option<crate::presets::ChamferPreset> {
+    use crate::presets::{Dimension, positive};
+    match part.split_once(['x', 'X', '\u{00d7}']) {
+        Some((a, b)) => Some((positive(a)?, Some(Dimension::parse(b)?))),
+        None => Some((positive(part)?, None)),
+    }
+}
+
+/// Parses a semicolon- or comma-separated list of chamfer presets from user input.
+pub(crate) fn parse_chamfer_presets_text(text: &str, i18n: &crate::i18n::I18n) -> Result<Vec<crate::presets::ChamferPreset>, String> {
+    preset_list(text, chamfer_pair).map(sorted_chamfer).map_err(|i| crate::presets::chamfer_error(i18n, i))
 }
 
 /// Writes `sections` into the settings at `path`: the file read, those sections set, the rest
@@ -907,6 +1077,39 @@ mod tests {
                 assert!(s.problems.join("\n").contains("`ui`: `side_width` from 180 to 800"), "{bad}: {:?}", s.problems);
             }
         }
+    }
+
+    #[test]
+    fn nesting_profiles_are_parsed_validated_and_saved() {
+        let def = parse("{}");
+        assert!(def.problems.is_empty());
+        assert_eq!(def.nesting.active, DEFAULT_NEST_PROFILE_NAME);
+        assert_eq!(def.nesting.active_profile(), default_nest_profile());
+
+        let mut custom = default_nest_profile();
+        custom.sheet.width = 1500.0;
+        custom.sheet.height = 3000.0;
+        custom.kerf = 0.2;
+        let mut nesting = NestSettings::default();
+        nesting.profiles.insert("Laser 1500x3000".into(), custom.clone());
+        nesting.active = "Laser 1500x3000".into();
+
+        let dir = std::env::temp_dir().join(format!("datum-nesting-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        save_nesting(&path, &nesting).unwrap();
+        let read = load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.nesting, nesting);
+        assert_eq!(read.nesting.active_profile(), custom);
+        assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");
+
+        let bad = parse(r#"{"nesting":{"active":"missing","profiles":{"bad":{"sheet":{"width":0,"height":1000}}}}}"#);
+        assert_eq!(bad.nesting.active, DEFAULT_NEST_PROFILE_NAME);
+        assert!(!bad.problems.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,6 +16,7 @@ mcadr-graph = { workspace = true }
 mcadr-ops = { workspace = true }
 mcadr-sketch = { workspace = true }
 mcadr-model = { workspace = true }
+mcadr-nest = { workspace = true }
 mcadr-table = { workspace = true }
 mcadr-drawing = { workspace = true }
 libm = { workspace = true }

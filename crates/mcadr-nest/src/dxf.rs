@@ -11,7 +11,7 @@ use crate::{Bridge, CutLayout, MultiSheet, NestProfile, NestResult, PartBlank, P
 
 /// Final cut curves of a sheet: individual outer (with shared segments and shared bridges cut
 /// out), inner curves, shared cut lines (with cassette bridge gaps cut out) and all bridges.
-pub(crate) fn sheet_cut_layout(sheet: &SheetNest, parts: &[PartBlank], profile: &NestProfile) -> Result<CutLayout, String> {
+pub fn sheet_cut_layout(sheet: &SheetNest, parts: &[PartBlank], profile: &NestProfile) -> Result<CutLayout, String> {
     let placed: Vec<PlacedBlank<'_>> = sheet
         .parts
         .iter()
