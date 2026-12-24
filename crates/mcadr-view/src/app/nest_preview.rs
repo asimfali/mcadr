@@ -59,6 +59,66 @@ struct ExportGroupReport<'a> {
     report: &'a NestReport,
 }
 
+struct CachedPartBox {
+    id: String,
+    angle_deg: f64,
+    mirror: bool,
+    lo: Vec2,
+    hi: Vec2,
+}
+
+struct SheetRenderCache {
+    key: (u64, usize, usize),
+    parts: Vec<CachedPartBox>,
+    inner_polylines: Vec<Vec<[f64; 2]>>,
+    outer_polylines: Vec<Vec<[f64; 2]>>,
+    bend_polylines: Vec<Vec<[f64; 2]>>,
+}
+
+impl SheetRenderCache {
+    fn build(key: (u64, usize, usize), group: &NestPreviewGroup, sheet_index: usize) -> Option<Self> {
+        let sheet = group.result.sheets.get(sheet_index)?;
+        let layout = group.layouts.get(sheet_index)?;
+
+        let mut parts = Vec::with_capacity(sheet.parts.len());
+        let mut bend_polylines = Vec::new();
+        for placed in &sheet.parts {
+            let Some(blank) = group.parts.get(placed.part) else {
+                continue;
+            };
+            let placed_blank = PlacedBlank { blank, pose: placed.pose };
+            if let Ok([lo, hi]) = placed_blank.bounds() {
+                parts.push(CachedPartBox { id: blank.id.clone(), angle_deg: placed.pose.angle_deg, mirror: placed.pose.mirror, lo, hi });
+            }
+            for bend in placed_blank.bends() {
+                let pts = piece_points_world(&bend.curve);
+                if pts.len() >= 2 {
+                    bend_polylines.push(pts);
+                }
+            }
+        }
+
+        let mut inner_polylines = Vec::new();
+        let mut outer_polylines = Vec::new();
+        for part_cuts in &layout.parts {
+            for curve in &part_cuts.inner {
+                let pts = piece_points_world(curve);
+                if pts.len() >= 2 {
+                    inner_polylines.push(pts);
+                }
+            }
+            for curve in &part_cuts.outer {
+                let pts = piece_points_world(curve);
+                if pts.len() >= 2 {
+                    outer_polylines.push(pts);
+                }
+            }
+        }
+
+        Some(Self { key, parts, inner_polylines, outer_polylines, bend_polylines })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct NestPreview {
     canvas: Canvas,
@@ -71,6 +131,10 @@ pub(super) struct NestPreview {
     in_flight_profile: Option<NestProfile>,
     computed: Option<Result<Vec<NestPreviewGroup>, String>>,
     computed_profile: Option<NestProfile>,
+    computed_profile_hash: u64,
+    compute_gen: u64,
+    render_cache: Option<SheetRenderCache>,
+    scratch_pts: Vec<egui::Pos2>,
     want_compute: bool,
     auto_triggered: bool,
     dxf_folder: Option<(PathBuf, Vec<PartBlank>, Vec<String>)>,
@@ -132,10 +196,13 @@ impl NestPreview {
                 Ok(res) => {
                     let profile = self.in_flight_profile.take();
                     if res.is_ok() {
+                        self.compute_gen = self.compute_gen.wrapping_add(1);
+                        self.computed_profile_hash = profile.as_ref().map_or(0, profile_hash);
                         self.computed_profile = profile;
                         self.group_index = 0;
                         self.sheet_index = 0;
                         self.fitted_key = None;
+                        self.render_cache = None;
                         self.export_status = None;
                     }
                     self.computed = Some(res);
@@ -225,7 +292,7 @@ impl NestPreview {
             });
 
             if ui
-                .add_enabled(!flat_names.is_empty() && self.pending.is_none(), egui::Button::new(i18n.t("nest-preview-run", "Recalculate")))
+                .add_enabled(!active_names.is_empty() && self.pending.is_none(), egui::Button::new(i18n.t("nest-preview-run", "Recalculate")))
                 .clicked()
             {
                 run_now = true;
@@ -381,17 +448,26 @@ impl NestPreview {
             legend_dot(ui, BRIDGE_COLOR, i18n.t("nest-preview-legend-bridge", "Bridge"));
         });
 
-        let Some(sheet) = group.result.sheets.get(self.sheet_index) else {
+        let Some(layout) = group.layouts.get(self.sheet_index) else {
             return actions;
         };
-        let Some(layout) = group.layouts.get(self.sheet_index) else {
+        if group.result.sheets.get(self.sheet_index).is_none() {
+            return actions;
+        }
+
+        let cache_key = (self.compute_gen, self.group_index, self.sheet_index);
+        if self.render_cache.as_ref().is_none_or(|c| c.key != cache_key) {
+            self.render_cache = SheetRenderCache::build(cache_key, group, self.sheet_index);
+        }
+        let Some(cache) = self.render_cache.as_ref() else {
             return actions;
         };
 
         let sheet_w = profile.sheet.width;
         let sheet_h = profile.sheet.height;
         let margin = profile.sheet.margin;
-        let fit_key = (self.group_index, self.sheet_index, profile_hash(profile));
+        let fit_hash = if self.computed_profile.is_some() { self.computed_profile_hash } else { profile_hash(profile) };
+        let fit_key = (self.group_index, self.sheet_index, fit_hash);
 
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if self.fitted_key != Some(fit_key) || r.double_clicked() {
@@ -422,67 +498,43 @@ impl NestPreview {
             crate::draw::dashed(&painter, &m, egui::Stroke::new(1.0, MARGIN_COLOR), 6.0, 4.0);
         }
 
-        // Compute placed part bounding boxes and find hovered part (smallest area wins).
+        // Find hovered part from cached bounding boxes (smallest area wins).
         let pointer = r.hover_pos();
-        let mut part_boxes = Vec::with_capacity(sheet.parts.len());
-        let mut hovered: Option<(usize, f32)> = None;
-        for (idx, placed) in sheet.parts.iter().enumerate() {
-            let Some(blank) = group.parts.get(placed.part) else {
-                continue;
-            };
-            let Ok([lo, hi]) = (PlacedBlank { blank, pose: placed.pose }).bounds() else {
-                continue;
-            };
-            let srect = egui::Rect::from_two_pos(pt(lo), pt(hi));
+        let mut hovered: Option<(&CachedPartBox, egui::Rect, f32)> = None;
+        for part in &cache.parts {
+            let srect = egui::Rect::from_two_pos(pt(part.lo), pt(part.hi));
             if let Some(pos) = pointer
                 && srect.contains(pos)
             {
                 let area = srect.width().max(0.0) * srect.height().max(0.0);
-                if hovered.is_none_or(|(_, best)| area < best) {
-                    hovered = Some((idx, area));
+                if hovered.is_none_or(|(_, _, best)| area < best) {
+                    hovered = Some((part, srect, area));
                 }
             }
-            part_boxes.push((idx, blank, placed, lo, hi, srect));
         }
 
         // Subtle highlight under curves for hovered part.
-        if let Some((hover_idx, _)) = hovered
-            && let Some((_, _, _, _, _, srect)) = part_boxes.iter().find(|(idx, ..)| *idx == hover_idx)
-        {
-            painter.rect_filled(*srect, 0.0, HOVER_FILL);
+        if let Some((_, srect, _)) = hovered {
+            painter.rect_filled(srect, 0.0, HOVER_FILL);
         }
 
         // Inner curves.
-        for part_cuts in &layout.parts {
-            for curve in &part_cuts.inner {
-                let pts = piece_points(curve, &screen);
-                if pts.len() >= 2 {
-                    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, INNER_COLOR)));
-                }
-            }
+        for poly in &cache.inner_polylines {
+            let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen(p)).collect();
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, INNER_COLOR)));
         }
 
         // Bend lines.
-        for placed in &sheet.parts {
-            let Some(blank) = group.parts.get(placed.part) else {
-                continue;
-            };
-            for bend in (PlacedBlank { blank, pose: placed.pose }).bends() {
-                let pts = piece_points(&bend.curve, &screen);
-                if pts.len() >= 2 {
-                    crate::draw::dashed(&painter, &pts, egui::Stroke::new(1.1, BEND_COLOR), 7.0, 4.0);
-                }
-            }
+        for poly in &cache.bend_polylines {
+            self.scratch_pts.clear();
+            self.scratch_pts.extend(poly.iter().map(|&p| screen(p)));
+            crate::draw::dashed(&painter, &self.scratch_pts, egui::Stroke::new(1.1, BEND_COLOR), 7.0, 4.0);
         }
 
         // Outer cut curves.
-        for part_cuts in &layout.parts {
-            for curve in &part_cuts.outer {
-                let pts = piece_points(curve, &screen);
-                if pts.len() >= 2 {
-                    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, CUT_COLOR)));
-                }
-            }
+        for poly in &cache.outer_polylines {
+            let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen(p)).collect();
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, CUT_COLOR)));
         }
 
         // Shared / common cuts.
@@ -500,9 +552,10 @@ impl NestPreview {
         }
 
         // Part labels inside sufficiently large screen boxes.
-        for (_, blank, _, _, _, srect) in &part_boxes {
+        for part in &cache.parts {
+            let srect = egui::Rect::from_two_pos(pt(part.lo), pt(part.hi));
             if srect.width() >= 24.0 && srect.height() >= 12.0 {
-                painter.text(srect.center(), egui::Align2::CENTER_CENTER, &blank.id, egui::FontId::proportional(11.0), LABEL_COLOR);
+                painter.text(srect.center(), egui::Align2::CENTER_CENTER, &part.id, egui::FontId::proportional(11.0), LABEL_COLOR);
             }
         }
 
@@ -516,13 +569,11 @@ impl NestPreview {
         );
 
         // Tooltip for hovered part.
-        if let Some((hover_idx, _)) = hovered
-            && let Some((_, blank, placed, lo, hi, _)) = part_boxes.iter().find(|(idx, ..)| *idx == hover_idx)
-        {
-            let w = hi.x - lo.x;
-            let h = hi.y - lo.y;
-            let mirror = if placed.pose.mirror { ", mirror" } else { "" };
-            r.on_hover_text(format!("{}\n{w:.1} × {h:.1} mm\n{:.1}°{mirror}", blank.id, placed.pose.angle_deg));
+        if let Some((part, _, _)) = hovered {
+            let w = part.hi.x - part.lo.x;
+            let h = part.hi.y - part.lo.y;
+            let mirror = if part.mirror { ", mirror" } else { "" };
+            r.on_hover_text(format!("{}\n{w:.1} × {h:.1} mm\n{:.1}°{mirror}", part.id, part.angle_deg));
         }
 
         actions
@@ -565,17 +616,39 @@ fn legend_dot(ui: &mut egui::Ui, color: egui::Color32, label: &str) {
     });
 }
 
-fn piece_points(piece: &FlatPiece, screen: &impl Fn([f64; 2]) -> egui::Pos2) -> Vec<egui::Pos2> {
-    let point = |p: Vec2| screen([p.x, p.y]);
+fn sample_arc_world(center: Vec2, radius: f64, start: f64, sweep: f64) -> Vec<[f64; 2]> {
+    let sweep_mag = sweep.abs();
+    if !radius.is_finite() || radius <= 0.0 || !sweep_mag.is_finite() || sweep_mag == 0.0 {
+        return Vec::new();
+    }
+    let per_turn = (16.0 + radius * 0.5).clamp(16.0, 48.0);
+    let requested = (sweep_mag / TAU * per_turn).ceil();
+    let count = if requested.is_finite() { requested.clamp(2.0, 48.0) as u32 } else { 2 };
+    let closed = sweep_mag == TAU;
+    let mut pts = Vec::with_capacity(count as usize + 1);
+    for i in 0..=count {
+        if closed && i == count {
+            pts.push(pts[0]);
+            continue;
+        }
+        let (sin, cos) = libm::sincos(start + sweep * f64::from(i) / f64::from(count));
+        pts.push([center.x + radius * cos, center.y + radius * sin]);
+    }
+    pts
+}
+
+fn piece_points_world(piece: &FlatPiece) -> Vec<[f64; 2]> {
     match *piece {
-        FlatPiece::Line(a, b) => vec![point(a), point(b)],
+        FlatPiece::Line(a, b) => vec![[a.x, a.y], [b.x, b.y]],
         FlatPiece::Arc { center, radius, start, end } => {
             let sweep = (end - start).rem_euclid(TAU);
-            crate::drawing::arc_points([center.x, center.y], radius, start, if sweep == 0.0 { TAU } else { sweep }, screen)
+            sample_arc_world(center, radius, start, if sweep == 0.0 { TAU } else { sweep })
         }
-        FlatPiece::Circle { center, radius } => crate::drawing::arc_points([center.x, center.y], radius, 0.0, TAU, screen),
-        FlatPiece::Polyline(ref pts) => pts.iter().copied().map(point).collect(),
-        FlatPiece::Spline { degree, ref control_points, .. } => FlatPiece::sample_spline(degree, control_points, 12).into_iter().map(point).collect(),
+        FlatPiece::Circle { center, radius } => sample_arc_world(center, radius, 0.0, TAU),
+        FlatPiece::Polyline(ref pts) => pts.iter().map(|p| [p.x, p.y]).collect(),
+        FlatPiece::Spline { degree, ref control_points, .. } => {
+            FlatPiece::sample_spline(degree, control_points, 12).into_iter().map(|p| [p.x, p.y]).collect()
+        }
     }
 }
 
