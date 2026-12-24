@@ -27589,7 +27589,8 @@ mod tests {
             Section::DrawingDecoration,
             Section::DrawingDocument,
         ];
-        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        let mut h =
+            egui_kittest::Harness::builder().with_size([1400.0, 900.0]).with_max_steps(32).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
         assert!(h.query_by_label("Show part beside").is_some());
@@ -27642,9 +27643,9 @@ mod tests {
         assert_eq!(sheet["format"], json!("A3"), "the split top bar drives the drawing's format");
         assert_eq!(sheet["orientation"], json!("landscape"), "and its orientation");
         h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
-        h.run();
+        h.run_steps(2);
         h.get_by_label("1:1").click();
-        h.run();
+        h.run_steps(2);
         assert_eq!(h.state().shown_drawing().unwrap().view_scale(), Some(1.0), "and its scale");
         assert_eq!(h.state().drawings.len(), 1);
         assert!(is_open(&h.state().dock, Pane::Drawing), "the drawing half stays open");
