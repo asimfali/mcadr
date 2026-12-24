@@ -308,7 +308,7 @@ fn extract_pieces<'a>(pairs: &[Pair<'a>]) -> Vec<(&'a str, Vec<FlatPiece>)> {
             "SPLINE" => {
                 let (layer, pieces) = parse_spline(body);
                 if !pieces.is_empty() {
-                    emit_pieces(layer, custom_bend_upper, pieces, cuts, bends);
+                    out.push((layer, pieces));
                 }
             }
             "POLYLINE" => {
