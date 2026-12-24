@@ -7277,38 +7277,108 @@ impl Viewer {
     /// The toolbar beside the menu; a `.json` dropped on the window opens.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         self.apply_icon_scale(ui);
-        ui.horizontal(|ui| {
-            if let Ok(n) = self.update.try_recv() {
-                self.newer = Some(n);
-            }
-            if let Some((version, url)) = &self.newer {
-                ui.hyperlink_to(self.i18n.f("update-out", "MCADR { $version } is out", &[("version", version)]), url)
-                    .on_hover_text(self.i18n.t("update-hint", "Its page: what is new, and the download"));
-                ui.separator();
-            }
-            use crate::icons::button;
-            for (act, icon) in [(Act::Undo, Icon::Undo), (Act::Redo, Icon::Redo)] {
-                let a = act.action();
-                if button(ui, icon, self.i18n.label(act), &self.keys.hint(ui.ctx(), &self.i18n, act), self.available(a)).clicked() {
-                    self.run(ui, act);
+        let split_drawing = self.workspace_mode == WorkspaceMode::Split && self.drawing_present();
+        let has_model = self.docs.get(self.active).is_some_and(|doc| doc.model.is_some());
+        let show_part = has_model && (!self.drawing_environment_active() || split_drawing);
+        let show_drawing = self.drawing_environment_active() || split_drawing;
+        let remaining = (ui.max_rect().right() - ui.cursor().left()).max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(remaining, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                if let Ok(n) = self.update.try_recv() {
+                    self.newer = Some(n);
                 }
-            }
-            if self.available(Act::DrawingSplit.action()) {
-                self.drawing_split_button(ui);
-            }
-            if self.available(Act::DrawingSplitAxis.action()) {
-                self.drawing_split_axis_button(ui);
-            }
-            if self.drawing_environment_active() {
-                self.drawing_to_part_button(ui);
-            } else if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
-                self.drawing_for_part_button(ui);
-            }
-            ui.separator();
-            if self.drawing_environment_active() {
-                self.drawing_sheet_fields(ui);
-            }
-        });
+                if let Some((version, url)) = &self.newer {
+                    ui.hyperlink_to(self.i18n.f("update-out", "MCADR { $version } is out", &[("version", version)]), url)
+                        .on_hover_text(self.i18n.t("update-hint", "Its page: what is new, and the download"));
+                    ui.separator();
+                }
+                use crate::icons::button;
+                for (act, icon) in [(Act::Undo, Icon::Undo), (Act::Redo, Icon::Redo)] {
+                    let a = act.action();
+                    if button(ui, icon, self.i18n.label(act), &self.keys.hint(ui.ctx(), &self.i18n, act), self.available(a)).clicked() {
+                        self.run(ui, act);
+                    }
+                }
+                if self.available(Act::DrawingSplit.action()) {
+                    self.drawing_split_button(ui);
+                }
+                if self.available(Act::DrawingSplitAxis.action()) {
+                    self.drawing_split_axis_button(ui);
+                }
+                if self.drawing_environment_active() {
+                    self.drawing_to_part_button(ui);
+                } else if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
+                    self.drawing_for_part_button(ui);
+                }
+                if show_part {
+                    ui.separator();
+                    // Global commands of the part environment, as undo and redo: the name and what
+                    // it does on hover. The part's own four (loft, edge finish, group, mirror) stay
+                    // in the side bar.
+                    for (act, icon) in [
+                        (Act::NewSketch, Icon::NewSketch),
+                        (Act::Extrude, Icon::Extrude),
+                        (Act::Revolve, Icon::Revolve),
+                        (Act::Pattern, Icon::Pattern),
+                        (Act::FlatPane, Icon::Flat),
+                        (Act::WorkPlane, Icon::WorkPlane),
+                        (Act::WorkAxis, Icon::WorkAxis),
+                        (Act::LookAt, Icon::LookAt),
+                        (Act::Measure, Icon::Measure),
+                    ] {
+                        if act == Act::Measure {
+                            ui.separator();
+                        }
+                        let hint = if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
+                            format!(
+                                "{}\n{}",
+                                self.keys.labelled(ui.ctx(), &self.i18n, act),
+                                self.i18n.t(
+                                    "part-pattern-about",
+                                    "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
+                                ),
+                            )
+                        } else {
+                            format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
+                        };
+                        let (on, enabled) = (self.checked(act), self.available(act.action()));
+                        let r =
+                            crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
+                        self.spots.insert(act.action().name, r.rect);
+                        if r.clicked() {
+                            self.run(ui, act);
+                        }
+                    }
+                    let combo = ui.spacing().combo_width;
+                    let gap = ui.spacing().item_spacing.x;
+                    let material_width = body_text_width(ui, self.i18n.t("toolbar-material", "Material"))
+                        + body_text_width(ui, self.i18n.t("toolbar-rule", "Rule"))
+                        + combo * 2.0
+                        + gap * 3.0;
+                    wrap_before(ui, material_width + 8.0);
+                    ui.separator();
+                    self.material_and_rule(ui);
+                    let selection_width = body_text_width(ui, self.i18n.t("selection-mode-label", "Selection mode")) + combo + gap;
+                    wrap_before(ui, selection_width);
+                    self.selection_mode_menu(ui);
+                }
+                if show_drawing {
+                    let combo = ui.spacing().combo_width;
+                    let gap = ui.spacing().item_spacing.x;
+                    let tile = ui.spacing().interact_size.y.max(20.0) * crate::icons::scale(ui.ctx());
+                    let drawing_width = body_text_width(ui, self.i18n.t("drawing-scale", "Scale"))
+                        + body_text_width(ui, self.i18n.t("drawing-format", "Format"))
+                        + combo * 2.0
+                        + tile * 2.0
+                        + gap * 6.0
+                        + 12.0;
+                    wrap_before(ui, drawing_width);
+                    self.drawing_sheet_fields(ui);
+                }
+            },
+        );
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
             self.open_path(ui.ctx(), p);
@@ -7489,19 +7559,17 @@ impl Viewer {
         };
         let before = d.selection_mode;
         ui.add_enabled_ui(d.model.is_some() && d.sketch.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let label_text = self.i18n.t("selection-mode-label", "Selection mode");
-                ui.label(label_text);
-                egui::ComboBox::from_id_salt("model-selection-mode")
-                    .selected_text(label(before))
-                    .show_ui(ui, |ui| {
-                        for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
-                            ui.selectable_value(&mut d.selection_mode, mode, label(mode));
-                        }
-                    })
-                    .response
-                    .on_hover_text(label_text);
-            });
+            let label_text = self.i18n.t("selection-mode-label", "Selection mode");
+            ui.label(label_text);
+            egui::ComboBox::from_id_salt("model-selection-mode")
+                .selected_text(label(before))
+                .show_ui(ui, |ui| {
+                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
+                        ui.selectable_value(&mut d.selection_mode, mode, label(mode));
+                    }
+                })
+                .response
+                .on_hover_text(label_text);
         });
         if d.selection_mode != before {
             d.model_selection.clear();
@@ -7518,7 +7586,7 @@ impl Viewer {
     /// The top toolbar's drawing fields: the scale of a new or picked view, the format and the
     /// orientation of the active sheet. Greyed out while the document has no drawing sheets.
     fn drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
-        if self.drawing_active() {
+        if self.drawings.get(self.active_drawing).is_some() {
             self.standalone_drawing_sheet_fields(ui);
             return;
         }
@@ -7744,56 +7812,54 @@ impl Viewer {
         let mut apply: Option<Option<String>> = None;
         let mut pick_material: Option<Option<String>> = None;
         ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(self.i18n.t("toolbar-material", "Material"));
-                let material_box = egui::ComboBox::from_id_salt("datum_toolbar_material")
-                    .selected_text(material.as_deref().unwrap_or("—"))
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(material.is_none(), "—").clicked() {
-                            pick_material = Some(None);
-                        }
-                        let mut sheet_material = false;
-                        for name in self.materials.iter().filter_map(|e| e["name"].as_str()) {
-                            let mut r = ui.selectable_label(material.as_deref() == Some(name), name);
-                            if !sheet_material && !rules_of(&self.rules, Some(name), Some("sheet")).is_empty() {
-                                sheet_material = true;
-                                self.spots.insert("toolbar.material.sheet", r.rect);
-                            }
-                            if rules_of(&self.rules, Some(name), kind).is_empty() {
-                                r = r.on_hover_text(self.i18n.t("toolbar-no-rules", "No rules of this material: add one in the View menu, Rules"));
-                            }
-                            if r.clicked() {
-                                pick_material = Some(Some(name.to_string()));
-                            }
-                        }
-                    })
-                    .response;
-                self.spots.insert("toolbar.material", material_box.rect);
-                material_box.on_hover_text(self.i18n.t("toolbar-material-hint", "The active part's material; with no part, for the next new one"));
-                ui.label(self.i18n.t("toolbar-rule", "Rule"));
-                let rules = material.as_deref().map_or_else(Vec::new, |m| rules_of(&self.rules, Some(m), kind));
-                let r = egui::ComboBox::from_id_salt("datum_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
-                    if ui.selectable_label(rule.is_none(), "—").clicked() {
-                        apply = Some(None);
+            ui.label(self.i18n.t("toolbar-material", "Material"));
+            let material_box = egui::ComboBox::from_id_salt("datum_toolbar_material")
+                .selected_text(material.as_deref().unwrap_or("—"))
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(material.is_none(), "—").clicked() {
+                        pick_material = Some(None);
                     }
-                    let mut sheet_rule = false;
-                    for name in &rules {
-                        let r = ui.selectable_label(rule.as_deref() == Some(name), *name);
-                        if !sheet_rule && self.rules.iter().any(|e| e["name"] == *name && e["kind"] == "sheet") {
-                            sheet_rule = true;
-                            self.spots.insert("toolbar.rule.sheet", r.rect);
+                    let mut sheet_material = false;
+                    for name in self.materials.iter().filter_map(|e| e["name"].as_str()) {
+                        let mut r = ui.selectable_label(material.as_deref() == Some(name), name);
+                        if !sheet_material && !rules_of(&self.rules, Some(name), Some("sheet")).is_empty() {
+                            sheet_material = true;
+                            self.spots.insert("toolbar.material.sheet", r.rect);
+                        }
+                        if rules_of(&self.rules, Some(name), kind).is_empty() {
+                            r = r.on_hover_text(self.i18n.t("toolbar-no-rules", "No rules of this material: add one in the View menu, Rules"));
                         }
                         if r.clicked() {
-                            apply = Some(Some(name.to_string()));
+                            pick_material = Some(Some(name.to_string()));
                         }
                     }
-                });
-                self.spots.insert("toolbar.rule", r.response.rect);
-                r.response.on_hover_text(self.i18n.t(
-                    "toolbar-rule-hint",
-                    "The active part's rule: material, and for a sheet its thickness and bend radius; with no part, for the next new one (E)",
-                ));
+                })
+                .response;
+            self.spots.insert("toolbar.material", material_box.rect);
+            material_box.on_hover_text(self.i18n.t("toolbar-material-hint", "The active part's material; with no part, for the next new one"));
+            ui.label(self.i18n.t("toolbar-rule", "Rule"));
+            let rules = material.as_deref().map_or_else(Vec::new, |m| rules_of(&self.rules, Some(m), kind));
+            let r = egui::ComboBox::from_id_salt("datum_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
+                if ui.selectable_label(rule.is_none(), "—").clicked() {
+                    apply = Some(None);
+                }
+                let mut sheet_rule = false;
+                for name in &rules {
+                    let r = ui.selectable_label(rule.as_deref() == Some(name), *name);
+                    if !sheet_rule && self.rules.iter().any(|e| e["name"] == *name && e["kind"] == "sheet") {
+                        sheet_rule = true;
+                        self.spots.insert("toolbar.rule.sheet", r.rect);
+                    }
+                    if r.clicked() {
+                        apply = Some(Some(name.to_string()));
+                    }
+                }
             });
+            self.spots.insert("toolbar.rule", r.response.rect);
+            r.response.on_hover_text(self.i18n.t(
+                "toolbar-rule-hint",
+                "The active part's rule: material, and for a sheet its thickness and bend radius; with no part, for the next new one (E)",
+            ));
         });
         if let Some(chosen) = pick_material {
             // The first rule of the material; none: the material alone is shown.
@@ -8265,25 +8331,12 @@ impl Viewer {
         }
     }
 
-    /// The part's commands, material and rule, and the selection mode, in the side bar.
+    /// The part's own commands, and DXF nesting, in the side bar.
     fn part_commands_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             // Icons, as undo and redo: the name and what it does on hover.
-            for (act, icon) in [
-                (Act::NewSketch, Icon::NewSketch),
-                (Act::Extrude, Icon::Extrude),
-                (Act::Revolve, Icon::Revolve),
-                (Act::Loft, Icon::Loft),
-                (Act::EdgeFinish, Icon::Fillet),
-                (Act::Group, Icon::Group),
-                (Act::MirrorPart, Icon::Mirror),
-                (Act::Pattern, Icon::Pattern),
-                (Act::FlatPane, Icon::Flat),
-                (Act::WorkPlane, Icon::WorkPlane),
-                (Act::WorkAxis, Icon::WorkAxis),
-                (Act::LookAt, Icon::LookAt),
-                (Act::Measure, Icon::Measure),
-            ] {
+            for (act, icon) in [(Act::Loft, Icon::Loft), (Act::EdgeFinish, Icon::Fillet), (Act::Group, Icon::Group), (Act::MirrorPart, Icon::Mirror)]
+            {
                 if act == Act::Group && self.docs[self.active].sketch.is_some() {
                     continue;
                 }
@@ -8292,15 +8345,6 @@ impl Viewer {
                         "{}\n{}",
                         self.keys.labelled(ui.ctx(), &self.i18n, act),
                         self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
-                    )
-                } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
-                    format!(
-                        "{}\n{}",
-                        self.keys.labelled(ui.ctx(), &self.i18n, act),
-                        self.i18n.t(
-                            "part-pattern-about",
-                            "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
-                        ),
                     )
                 } else {
                     format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
@@ -8314,8 +8358,6 @@ impl Viewer {
             }
         });
         ui.separator();
-        self.material_and_rule(ui);
-        self.selection_mode_menu(ui);
         let label = self.i18n.t("nest-dialog-open", "DXF nesting…");
         let hint = self.i18n.t("nest-dialog-open-about", "Automatically nest sheet-metal bodies onto sheets with common cuts and cassettes");
         if ui.button(label).on_hover_text(hint).clicked() {
@@ -16258,6 +16300,20 @@ fn scale_name(scale: f64) -> &'static str {
 }
 
 /// An orientation tile for the top bar: a sheet outline with its title block, upright or flat.
+/// Width of `text` in the UI's body font.
+fn body_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    ui.ctx().fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, color).size().x)
+}
+
+/// Ends a wrapping row before a group that no longer fits, keeping it together.
+fn wrap_before(ui: &mut egui::Ui, width: f32) {
+    if ui.cursor().left() > ui.max_rect().left() + 1.0 && ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
+}
+
 fn orientation_tile(ui: &mut egui::Ui, label: &str, hint: &str, portrait: bool, selected: bool, enabled: bool) -> egui::Response {
     crate::icons::tile(ui, label, hint, selected, enabled, |p, c, colour| {
         let s = crate::icons::scale(p.ctx());
@@ -22227,7 +22283,9 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Scale").is_none(), "the part environment has no sheet fields");
         assert!(h.query_by_label("Format").is_none());
-        assert!(h.query_by_label("New sketch").is_none(), "and no command ribbon");
+        assert!(h.query_by_label("New sketch").is_some(), "the part's global commands are in the top bar");
+        assert!(h.query_by_label("Extrude").is_some());
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3, "material, rule and selection mode");
         let mut v = h.into_state();
         assert!(v.apply_drawing_close(DrawingClose::Discard));
         crate::dock::open(&mut v.dock, crate::dock::Pane::Drawing);
@@ -24228,7 +24286,7 @@ mod tests {
         v.materials = vec![json!({"name": "steel"})];
         v.rules =
             vec![json!({"name": "body", "kind": "part", "material": "steel"}), json!({"name": "plate_s", "kind": "sheet", "material": "steel"})];
-        let h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.part_commands_section(ui), v);
+        let h = egui_kittest::Harness::builder().with_size([900.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.toolbar(ui), v);
         (h, inbox)
     }
 
@@ -25740,8 +25798,11 @@ mod tests {
         top.state_mut().activate(0);
         top.run();
         assert!(!top.state().drawing_active());
-        assert!(top.query_by_label("New sketch").is_none(), "the part's commands live in the side bar");
-        assert!(top.query_by_label("Extrude").is_none());
+        assert!(top.query_by_label("New sketch").is_some(), "the part's global commands are in the top bar");
+        assert!(top.query_by_label("Extrude").is_some());
+        assert!(top.query_by_label("Material").is_some());
+        assert!(top.query_by_label("Rule").is_some());
+        assert!(top.query_by_label("Selection mode").is_some());
         assert!(top.query_by_label("Add sheet").is_none());
         assert!(top.query_by_label("Remove sheet").is_none());
         assert!(top.query_by_label("Refresh drawing").is_none());
@@ -25749,7 +25810,7 @@ mod tests {
         assert!(top.query_by_label("Format").is_none());
         assert!(top.query_by_label("Portrait").is_none());
         assert!(top.query_by_label("Landscape").is_none());
-        assert!(top.query_by_role(egui::accesskit::Role::ComboBox).is_none());
+        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3, "material, rule and selection mode");
         let mut v = top.into_state();
 
         v.drawing_focus = true;
@@ -26922,42 +26983,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The part's commands live in their own folding side bar section; the top bar carries none.
+    /// The part's global commands, material, rule and selection mode are in the top bar; the
+    /// side bar's commands section keeps only the part's own four and DXF nesting.
     #[test]
-    fn part_top_bar_has_no_command_ribbon_and_side_commands_work() {
+    fn part_top_bar_has_global_commands_and_side_commands_work() {
         use crate::sidebar::Section;
-        let (v, inbox) = viewer("symmetric_plate.json");
-        let labels: Vec<String> = [
-            Act::NewSketch,
-            Act::Extrude,
-            Act::Revolve,
-            Act::Loft,
-            Act::EdgeFinish,
-            Act::Group,
-            Act::MirrorPart,
-            Act::Pattern,
-            Act::FlatPane,
-            Act::WorkPlane,
-            Act::WorkAxis,
-            Act::LookAt,
-            Act::Measure,
-        ]
-        .into_iter()
-        .map(|act| v.i18n.label(act).to_owned())
-        .collect();
-        let mut top = egui_kittest::Harness::builder().with_size([1400.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
-        top.run();
-        assert!(top.query_by_label("Undo").is_some());
-        for label in labels.iter().map(String::as_str).chain(["Material", "Rule", "Selection mode", "Scale", "Format"]) {
-            assert!(top.query_by_label(label).is_none(), "{label} stays off the top bar");
-        }
-        let mut v = top.into_state();
+        let (mut v, inbox) = viewer("symmetric_plate.json");
         v.docs[0].model.as_mut().unwrap().inspect["parts"] = json!([{"part": "plate", "rule": null}]);
         v.materials = vec![json!({"name": "steel"})];
         v.rules =
             vec![json!({"name": "body", "kind": "part", "material": "steel"}), json!({"name": "plate_s", "kind": "sheet", "material": "steel"})];
         v.docs[0].part = Some("plate".into());
         v.docs[0].material = Some((Some("plate".into()), "steel".into()));
+        let label = |act| v.i18n.label(act).to_owned();
+        let global: Vec<String> =
+            [Act::NewSketch, Act::Extrude, Act::Revolve, Act::Pattern, Act::FlatPane, Act::WorkPlane, Act::WorkAxis, Act::LookAt, Act::Measure]
+                .into_iter()
+                .map(label)
+                .collect();
+        let part: Vec<String> = [Act::Loft, Act::EdgeFinish, Act::Group, Act::MirrorPart].into_iter().map(label).collect();
+        let nesting = v.i18n.t("nest-dialog-open", "DXF nesting…").to_owned();
+
+        let mut top = egui_kittest::Harness::builder().with_size([1400.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        top.run();
+        assert!(top.query_by_label("Undo").is_some());
+        for label in &global {
+            assert!(top.query_by_label(label).is_some(), "{label} is in the top bar");
+        }
+        for label in ["Material", "Rule", "Selection mode"] {
+            assert!(top.query_by_label(label).is_some(), "{label} field in the top bar");
+        }
+        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3, "material, rule and selection mode");
+        for label in part.iter().chain([&nesting]) {
+            assert!(top.query_by_label(label).is_none(), "{label} stays off the top bar");
+        }
+        for label in ["Scale", "Format", "Portrait", "Landscape"] {
+            assert!(top.query_by_label(label).is_none(), "{label} is a drawing field");
+        }
+
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+        top.run();
+        top.get_by_label("body").click();
+        top.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("set_part", params) if *params == json!({"body": "plate", "rule": "body"}))),
+            "{sent:?}"
+        );
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).unwrap().click();
+        top.run();
+        top.get_by_label("Bodies").click();
+        top.run();
+        assert!(matches!(top.state().docs[0].selection_mode, SelectionMode::Bodies));
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+        top.run();
+        top.get_by_label("—").click();
+        top.run();
+        assert!(top.state().docs[0].material.is_none());
+        let work_plane = top.state().i18n.label(Act::WorkPlane).to_owned();
+        top.get_by_label(&work_plane).click();
+        top.run();
+        assert_eq!(top.state().docs[0].picking, Some(Purpose::Plane));
+
+        let mut v = top.into_state();
         v.side_bar.folded = vec![Section::Parts, Section::Parameters, Section::Features];
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
@@ -26967,44 +27055,27 @@ mod tests {
         );
         side.run();
         assert!(side.query_by_label("COMMANDS").is_some());
-        for label in &labels {
+        for label in &part {
             assert!(side.query_by_label(label).is_some(), "{label} is in the commands section");
         }
-        for label in ["Material", "Rule", "Selection mode"] {
-            assert!(side.query_by_label(label).is_some(), "{label} field in the section");
+        assert!(side.query_by_label(&nesting).is_some(), "DXF nesting stays in the commands section");
+        for label in global.iter().map(String::as_str).chain(["Material", "Rule", "Selection mode", "Scale", "Format"]) {
+            assert!(side.query_by_label(label).is_none(), "{label} stays off the side bar");
         }
-        side.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+        let loft = side.state().i18n.label(Act::Loft).to_owned();
+        side.get_by_label(&loft).click();
         side.run();
-        side.get_by_label("body").click();
-        side.run();
-        let sent: Vec<Request> = inbox.try_iter().collect();
-        assert!(
-            sent.iter().any(|request| matches!(request, Request::Command("set_part", params) if *params == json!({"body": "plate", "rule": "body"}))),
-            "{sent:?}"
-        );
-        side.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).unwrap().click();
-        side.run();
-        side.get_by_label("Bodies").click();
-        side.run();
-        assert!(matches!(side.state().docs[0].selection_mode, SelectionMode::Bodies));
-        side.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
-        side.run();
-        side.get_by_label("—").click();
-        side.run();
-        assert!(side.state().docs[0].material.is_none());
-        let work_plane = side.state().i18n.label(Act::WorkPlane).to_owned();
-        side.get_by_label(&work_plane).click();
-        side.run();
-        assert_eq!(side.state().docs[0].picking, Some(Purpose::Plane));
+        assert!(side.state().docs[0].contour_hint.is_some_and(|(_, _, act)| act == Act::Loft), "the side Loft command runs");
 
         let v = side.into_state();
         let mut narrow = egui_kittest::Harness::builder().with_size([200.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
         narrow.run();
-        let first = narrow.get_by_label(&labels[0]).rect();
-        let second = narrow.get_by_label(&labels[1]).rect();
-        let last = narrow.get_by_label(labels.last().unwrap()).rect();
-        assert!((first.top() - second.top()).abs() < 1.0, "the tiles flow in a row");
-        assert!(last.top() > first.top() + 4.0, "the row wraps by the panel width");
+        let first = narrow.get_by_label(&part[0]).rect();
+        for label in &part[1..] {
+            assert!((narrow.get_by_label(label).rect().top() - first.top()).abs() < 1.0, "{label} fits the side row");
+        }
+        let dxf = narrow.get_by_label(&nesting).rect();
+        assert!(dxf.top() > first.top() + 4.0, "the nesting button is below the command tiles");
 
         let mut v = narrow.into_state();
         v.i18n = crate::i18n::I18n::of("ru");
@@ -27033,7 +27104,8 @@ mod tests {
         h.get_by_label("COMMANDS").click();
         h.run();
         assert!(!h.state().side_bar.is_open(Section::PartCommands));
-        assert!(h.query_by_label("New sketch").is_none(), "the folded commands are hidden");
+        let loft = h.state().i18n.label(Act::Loft).to_owned();
+        assert!(h.query_by_label(&loft).is_none(), "the folded commands are hidden");
         let folded = h.state().side_bar.folded.clone();
         let ctx = egui::Context::default();
         h.state_mut().open_path(&ctx, path);
@@ -27078,6 +27150,8 @@ mod tests {
         for field in ["Scale", "Format", "Portrait", "Landscape"] {
             assert!(h.query_by_label(field).is_some(), "{field} in the drawing's top bar");
         }
+        assert!(h.query_by_label("New sketch").is_some(), "the split top bar keeps the part's global commands");
+        assert!(h.query_by_label("Material").is_some());
         assert!(h.state().available(Act::DrawingDimension.action()), "D is available for the embedded drawing");
         assert!(h.query_by_label("Dimension").is_some(), "and the smart tile is in the dimensions section");
 
@@ -27089,7 +27163,11 @@ mod tests {
         assert!(h.query_by_label("PARTS").is_some());
         assert!(h.query_by_label("SHEET").is_none());
         for field in ["Scale", "Format", "Portrait", "Landscape"] {
-            assert!(h.query_by_label(field).is_none(), "{field} leaves the part's top bar");
+            assert!(h.query_by_label(field).is_some(), "{field} stays in the split top bar");
+        }
+        assert!(h.query_by_label("New sketch").is_some(), "the part's top bar has its global commands");
+        for field in ["Material", "Rule", "Selection mode"] {
+            assert!(h.query_by_label(field).is_some(), "{field} in the part's top bar");
         }
         assert!(!h.state().available(Act::DrawingDimension.action()), "D does not belong to the part environment");
         h.key_press(egui::Key::D);
@@ -27102,6 +27180,8 @@ mod tests {
         assert!(h.state().drawing_environment_active());
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some(), "the split top bar keeps the part's global commands");
+        assert!(h.query_by_label("Material").is_some());
 
         // A click in the Drawing pane's body focuses it for the next frame too.
         h.get_by_label(&part_label).click();
@@ -27439,7 +27519,7 @@ mod tests {
     #[test]
     fn drawing_split_mode_shows_part_and_drawing_with_focus_and_keeps_layout() {
         use crate::dock::{Pane, is_open, split_fraction};
-        use crate::sidebar::Container;
+        use crate::sidebar::{Container, Section};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         v.docs[0].path = Some(reference_model("symmetric_plate.json"));
@@ -27449,11 +27529,26 @@ mod tests {
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
         v.shown_drawing_mut().unwrap().wait_preview();
+        v.side_bar.folded = vec![
+            Section::Parts,
+            Section::Parameters,
+            Section::Features,
+            Section::PartCommands,
+            Section::Sketch,
+            Section::DrawingSheet,
+            Section::DrawingViews,
+            Section::DrawingDimensions,
+            Section::DrawingDecoration,
+            Section::DrawingDocument,
+        ];
         let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
         assert!(h.query_by_label("Show part beside").is_some());
         assert!(h.query_by_label("Expand drawing").is_none());
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none(), "the drawing's top bar has no part commands");
+        assert!(h.query_by_label("Material").is_none());
         h.state_mut().docs[0].viewport = egui::Rect::NOTHING;
         h.run();
         assert_eq!(h.state().docs[0].viewport, egui::Rect::NOTHING, "one screen hides the 3D view");
@@ -27470,6 +27565,8 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Drawing);
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some(), "the split top bar also has the part's global commands");
+        assert!(h.query_by_label("Material").is_some());
 
         click_with(&mut h, rect.center(), egui::Modifiers::NONE);
         h.run();
@@ -27479,7 +27576,28 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Part);
         assert!(h.query_by_label("PARTS").is_some());
         assert!(h.query_by_label("SHEET").is_none());
-        assert!(h.query_by_label("Scale").is_none(), "the part's top bar has no sheet fields");
+        for field in ["Scale", "Format", "Portrait", "Landscape"] {
+            assert!(h.query_by_label(field).is_some(), "{field} stays in the split top bar");
+        }
+        assert!(h.query_by_label("New sketch").is_some());
+        for field in ["Material", "Rule", "Selection mode"] {
+            assert!(h.query_by_label(field).is_some(), "{field} in the split top bar");
+        }
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 5, "part selects and drawing fields");
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
+        h.run();
+        h.get_by_label("A3").click();
+        h.run();
+        h.get_by_label("Landscape").click();
+        h.run();
+        let sheet = &h.state().shown_drawing().unwrap().doc().unwrap().sheets()[0];
+        assert_eq!(sheet["format"], json!("A3"), "the split top bar drives the drawing's format");
+        assert_eq!(sheet["orientation"], json!("landscape"), "and its orientation");
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        h.run();
+        h.get_by_label("1:1").click();
+        h.run();
+        assert_eq!(h.state().shown_drawing().unwrap().view_scale(), Some(1.0), "and its scale");
         assert_eq!(h.state().drawings.len(), 1);
         assert!(is_open(&h.state().dock, Pane::Drawing), "the drawing half stays open");
         assert_eq!(h.state().docs[0].camera, camera);
@@ -27561,6 +27679,8 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Drawing);
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none(), "single drawing hides the part's commands");
+        assert!(h.query_by_label("Material").is_none());
         assert_eq!(h.state().docs[0].viewport, egui::Rect::NOTHING, "the drawing alone takes one screen");
         assert!(h.state().available(Act::DrawingSplit.action()));
 
@@ -27571,6 +27691,8 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Part);
         assert!(h.query_by_label("PARTS").is_some());
         assert!(h.query_by_label("Scale").is_none());
+        assert!(h.query_by_label("New sketch").is_some(), "the part's top bar has its global commands");
+        assert!(h.query_by_label("Material").is_some());
         assert!(h.state().docs[0].drawing_open, "the drawing stays open when its pane is hidden");
         assert!(is_open(&h.state().dock, Pane::Drawing));
         let single_width = h.state().docs[0].viewport.width();
@@ -27582,6 +27704,8 @@ mod tests {
         assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
         assert!(h.state().embedded_drawing_focused());
         assert!(h.query_by_label("SHEET").is_some());
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none());
         h.state_mut().docs[0].viewport = egui::Rect::NOTHING;
         h.run();
         assert_eq!(h.state().docs[0].viewport, egui::Rect::NOTHING, "the drawing half is the whole screen");
@@ -27595,6 +27719,9 @@ mod tests {
         let rect = h.state().docs[0].viewport;
         assert!(rect.width() > 10.0 && rect.width() < single_width - 100.0, "both panes are shown in split: {rect:?} from {single_width}");
         assert!(h.query_by_label("SHEET").is_some());
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some(), "split keeps both the part's commands and the sheet fields");
+        assert!(h.query_by_label("Material").is_some());
 
         click_with(&mut h, rect.center(), egui::Modifiers::NONE);
         h.run();
@@ -27602,7 +27729,8 @@ mod tests {
         assert!(!h.state().drawing_environment_active());
         assert_eq!(h.state().side_bar.container, Container::Part);
         assert!(h.query_by_label("PARTS").is_some());
-        assert!(h.query_by_label("Scale").is_none());
+        assert!(h.query_by_label("Scale").is_some(), "the split top bar keeps the sheet fields");
+        assert!(h.query_by_label("New sketch").is_some());
         assert!(is_open(&h.state().dock, Pane::Drawing), "the drawing half is kept in split");
         assert!(h.state().docs[0].drawing_open);
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Split);
@@ -27615,12 +27743,15 @@ mod tests {
         assert_eq!(h.state().side_bar.container, Container::Drawing);
         assert!(h.query_by_label("SHEET").is_some());
         assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_some());
 
         h.get_by_label("Expand drawing").click();
         h.run();
         assert_eq!(h.state().workspace_mode, WorkspaceMode::Single);
         assert!(h.state().docs[0].drawing_open);
         assert!(is_open(&h.state().dock, Pane::Drawing), "the pane and its state are kept");
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("New sketch").is_none(), "single drawing hides the part's commands again");
         assert_eq!(h.state().side_bar.folded, folded);
         h.key_press(egui::Key::F11);
         h.run();
