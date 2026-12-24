@@ -171,19 +171,21 @@ impl NestPreview {
                 actions.open_settings = true;
             }
 
-            ui.menu_button(i18n.t("nest-preview-parts", "Parts…"), |ui| {
+            let parts_btn = ui.button(i18n.t("nest-preview-parts", "Parts…"));
+            egui::Popup::menu(&parts_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 if matches!(selected_profile.fill, FillMode::Fill) {
                     ui.label(i18n.t("nest-preview-fill-hint", "In Fill sheet mode quantities are chosen automatically."));
                 } else {
-                    for name in flat_names {
-                        let count = self.counts.entry(name.clone()).or_insert(1);
-                        ui.horizontal(|ui| {
+                    egui::Grid::new("nest_preview_counts").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        for name in flat_names {
+                            let count = self.counts.entry(name.clone()).or_insert(1);
                             ui.label(name);
                             if ui.add(egui::DragValue::new(count).range(0..=100_000)).changed() {
                                 self.want_compute = true;
                             }
-                        });
-                    }
+                            ui.end_row();
+                        }
+                    });
                 }
             });
 
