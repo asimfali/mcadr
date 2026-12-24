@@ -22,6 +22,13 @@ pub const KEY: &str = "underlay";
 /// The default opacity of a freshly inserted underlay.
 pub const DEFAULT_OPACITY: f64 = 0.55;
 
+/// How far outside the picture's edge, in screen pixels, a drag may still grab the underlay.
+const DRAG_EDGE_MARGIN_PX: f64 = 10.0;
+/// How close to one of the nine anchors, in screen pixels, a drag may still grab the underlay.
+const DRAG_ANCHOR_RADIUS_PX: f64 = 12.0;
+/// How close to an anchor, in screen pixels, a click selects it in the underlay modes.
+const ANCHOR_PICK_PX: f64 = 26.0;
+
 /// The underlay as stored in `metadata.underlay` of the sketch feature. Width and height in
 /// pixels are those of the decoded picture; `scale` is millimetres per pixel (positive); `center`
 /// is the picture's centre in sketch millimetres; `rotation_deg` turns it counterclockwise
@@ -128,6 +135,26 @@ impl Underlay {
     /// Whether a sketch point lies inside the image.
     pub fn contains_world(&self, q: [f64; 2]) -> bool {
         self.contains_pixel(self.world_to_pixel(q))
+    }
+
+    /// Whether a sketch point `q` grabs the picture on screen: it lies inside the image, within
+    /// the edge margin, or near one of the nine anchors, with `per_pixel` millimetres per screen
+    /// pixel. Rotation is respected through [`Self::world_to_pixel`].
+    pub fn captures_world(&self, q: [f64; 2], per_pixel: f64) -> bool {
+        if self.contains_world(q) {
+            return true;
+        }
+        if !per_pixel.is_finite() || per_pixel <= 0.0 {
+            return false;
+        }
+        let px = self.world_to_pixel(q);
+        let edge = DRAG_EDGE_MARGIN_PX * per_pixel / self.scale;
+        let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
+        if px[0] >= -edge && px[0] <= w + edge && px[1] >= -edge && px[1] <= h + edge {
+            return true;
+        }
+        let radius = DRAG_ANCHOR_RADIUS_PX * per_pixel;
+        self.anchor_points_world().iter().any(|a| libm::hypot(a[0] - q[0], a[1] - q[1]) <= radius)
     }
 
     /// The four corners in picture pixels: top-left, top-right, bottom-right, bottom-left.
@@ -924,11 +951,11 @@ impl UnderlayState {
             for (i, anchor) in cfg.anchor_points_pixels().iter().enumerate() {
                 let at = screen(cfg.pixel_to_world(*anchor));
                 let r = if i == 8 {
-                    4.5
+                    5.0
                 } else if i < 4 {
-                    4.0
+                    4.5
                 } else {
-                    3.0
+                    4.0
                 };
                 painter.circle_filled(at, r, palette.selected);
                 painter.circle_stroke(at, r, egui::Stroke::new(1.0, palette.background_color));
@@ -1110,7 +1137,7 @@ impl SketchEdit {
             Mode::TwoPoint { first: Some(_), second: None, .. } => {
                 let px = cfg.world_to_pixel(world);
                 let per_pixel = self.camera.per_pixel(height);
-                let tol = SNAP_POINT * per_pixel;
+                let tol = ANCHOR_PICK_PX * per_pixel;
                 let mut snapped = if cfg.contains_pixel(px) { Some(px) } else { None };
                 let mut best = None;
                 for anchor in cfg.anchor_points_pixels() {
@@ -1149,7 +1176,7 @@ impl SketchEdit {
                     }
                 }
                 if let Some((d, i)) = best
-                    && d <= SNAP_POINT * 2.0
+                    && d <= ANCHOR_PICK_PX
                 {
                     if let Mode::AttachPoint { anchor, error } = &mut self.underlay.mode {
                         *anchor = Some(i);
@@ -1175,7 +1202,7 @@ impl SketchEdit {
                     return Ok(None);
                 }
                 let per_pixel = self.camera.per_pixel(height);
-                let tol = SNAP_POINT * per_pixel;
+                let tol = ANCHOR_PICK_PX * per_pixel;
                 let px = cfg.world_to_pixel(world);
                 let mut best: Option<(f64, [f64; 2])> = None;
                 for anchor in cfg.anchor_points_pixels() {
@@ -1245,18 +1272,15 @@ impl SketchEdit {
         self.underlay.drag.is_some()
     }
 
-    /// Whether a sketch point lies inside the shown underlay.
-    pub fn underlay_contains(&self, world: [f64; 2]) -> bool {
-        self.underlay.effective().is_some_and(|cfg| cfg.contains_world(world))
-    }
-
-    /// Starts dragging the underlay from `grab` (in sketch millimetres).
-    pub fn underlay_start_drag(&mut self, grab: [f64; 2]) -> bool {
+    /// Starts dragging the underlay from `grab` (in sketch millimetres) when the point grabs the
+    /// picture or its edge/anchor handles; `height` is the sketch canvas height for the screen
+    /// pixel size.
+    pub fn underlay_start_drag(&mut self, grab: [f64; 2], height: f64) -> bool {
         if !self.underlay_draggable() {
             return false;
         }
         let Some(cfg) = self.underlay.config.clone() else { return false };
-        if !cfg.contains_world(grab) {
+        if !cfg.captures_world(grab, self.camera.per_pixel(height)) {
             return false;
         }
         self.underlay.preview = Some(cfg.clone());
@@ -1463,6 +1487,20 @@ mod tests {
         assert!((shifted.center[0] - target[0]).abs() < 1e-12 && (shifted.center[1] - target[1]).abs() < 1e-12);
         assert!((centre[0] - target[0]).abs() < 1e-12 && (centre[1] - target[1]).abs() < 1e-12);
         assert_eq!((shifted.scale, shifted.rotation_deg), (u.scale, u.rotation_deg));
+    }
+
+    #[test]
+    fn grab_zone_covers_edge_and_anchor_margins() {
+        let u = sample(); // 4 × 2, 0.5 mm/px, turned 30°
+        let per_pixel = 0.05; // 1 picture pixel = 10 screen pixels
+        let world = |px: [f64; 2]| u.pixel_to_world(px);
+        assert!(u.captures_world(world([2.0, 1.0]), per_pixel), "inside the picture");
+        assert!(u.captures_world(world([2.0, -0.5]), per_pixel), "5 px outside the top edge");
+        assert!(!u.captures_world(world([-2.5, 1.0]), per_pixel), "25 px outside the left edge, away from anchors");
+        let corner_near = world([-1.1, 0.2]); // about 11.2 px from the top-left corner, beyond the edge margin
+        assert!(!u.contains_world(corner_near));
+        assert!(u.captures_world(corner_near, per_pixel), "near the corner anchor");
+        assert!(!u.captures_world(world([-2.5, 1.0]), 0.0), "no screen scale, only the picture itself");
     }
 
     #[test]

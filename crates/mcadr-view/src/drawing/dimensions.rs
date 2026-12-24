@@ -868,7 +868,7 @@ impl DrawingView {
                     } else if let Some(candidate) = candidates.first() {
                         ui.label(hole_group_candidate_label(i18n, candidate));
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let confirm = i18n.t("drawing-hole-group-confirm", "Confirm group");
                         if crate::icons::button(ui, crate::icons::Icon::Done, confirm, confirm, true).clicked() {
                             action = Some(0);

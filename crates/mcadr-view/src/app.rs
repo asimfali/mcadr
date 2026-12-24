@@ -14953,7 +14953,7 @@ impl Viewer {
             let (x, y) = (f64::from(o.x - rect.center().x), f64::from(o.y - rect.center().y));
             sk.hover = sk.hit(x, y, h, |t| crate::sketch::label_size(ui.painter(), t));
             let at = sk.camera.at(x, y, h);
-            if sk.hover.is_none() && sk.underlay_draggable() && sk.underlay_contains(at) && sk.underlay_start_drag(at) {
+            if sk.hover.is_none() && sk.underlay_start_drag(at, h) {
                 for r in sent {
                     self.send(r);
                 }
@@ -16931,11 +16931,18 @@ impl Viewer {
                 .max_size(crate::settings::MAX_SIDE_WIDTH)
                 .show(ui, |ui| self.side(ui));
             let width = shown.response.rect.width();
-            let (down, pointer) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos()));
-            let edge = if self.side_bar.right { shown.response.rect.left() } else { shown.response.rect.right() };
+            let (down, pointer, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
+            let rect = shown.response.rect;
+            let edge = if self.side_bar.right { rect.left() } else { rect.right() };
+            let old_edge = if self.side_bar.right { rect.right() - self.side_width } else { rect.left() + self.side_width };
             // Only the dragged edge changes the kept width: content wider than a narrow panel
-            // must not overwrite what the engineer chose.
-            if down && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0) && (width - self.side_width).abs() > 0.5 {
+            // must not overwrite what the engineer chose. The press must have begun at the
+            // side bar's edge so dragging a dock separator near it cannot move the side bar.
+            if down
+                && origin.is_some_and(|p| (p.x - old_edge).abs() <= 12.0)
+                && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0)
+                && (width - self.side_width).abs() > 0.5
+            {
                 self.side_width = width.clamp(crate::settings::MIN_SIDE_WIDTH, crate::settings::MAX_SIDE_WIDTH);
                 self.side_width_dragging = true;
             }
@@ -16996,7 +17003,7 @@ impl Viewer {
                 crate::dock::close(&mut self.dock, crate::dock::Pane::Drawing);
             }
             let mut dock = std::mem::replace(&mut self.dock, egui_dock::DockState::new(Vec::new()));
-            let style = egui_dock::Style::from_egui(ui.style());
+            let style = crate::dock::style(ui.style());
             let rs = frame.and_then(eframe::Frame::wgpu_render_state);
             egui_dock::DockArea::new(&mut dock).style(style).show_add_buttons(false).show_inside(ui, &mut Tabs { v: self, rs });
             self.stamp_after_dock(ui);
@@ -26297,6 +26304,47 @@ mod tests {
         assert!(dimensions[2].top() > dimensions[0].top() + 4.0, "the dimension modes wrap by the panel width: {dimensions:?}");
     }
 
+    /// A drawing open in the window keeps the side bar at its narrow width even with a long
+    /// drawing file name and sheet name: the names wrap inside the panel instead of widening it.
+    #[test]
+    fn drawing_window_side_bar_shrinks_with_long_names() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-narrow-side-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let long_drawing = "very_long_drawing_file_name_for_narrow_side_bar_0123456789.drawing.json";
+        let long_sheet = "Очень длинное имя листа для проверки узкой боковой панели 0123456789";
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let mut doc: Json = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+        doc["sheets"][0]["name"] = json!(long_sheet);
+        let path = dir.join(long_drawing);
+        fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        v.side_width = crate::settings::MIN_SIDE_WIDTH;
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 25.0, "the drawing side bar stays narrow: {panel:?}");
+        let title = format!("{long_sheet} — ESKD A4");
+        let node = h.query_by_label(&title).unwrap_or_else(|| panic!("`{title}` is shown"));
+        let rect = node.rect();
+        assert!(rect.min.x >= panel.min.x - 0.5 && rect.max.x <= panel.max.x + 0.5, "`{title}` overflows the narrow side bar {panel:?}: {rect:?}");
+        let file = h
+            .query_all_by_label(long_drawing)
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Label)
+            .expect("the drawing file name is shown in the Document section");
+        let rect = file.rect();
+        assert!(
+            rect.min.x >= panel.min.x - 0.5 && rect.max.x <= panel.max.x + 0.5,
+            "the drawing file name overflows the narrow side bar {panel:?}: {rect:?}"
+        );
+        drop(h);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn icon_scale_setting_grows_the_side_bar_tiles_and_is_saved() {
         let dir = std::env::temp_dir().join(format!("mcadr-view-icon-scale-{}", std::process::id()));
@@ -28903,6 +28951,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Drags the side bar's edge, then the dock separator of the Library pane: the side width and
+    /// the dock share are independent and the Library pane can shrink and grow again.
+    fn drag_sidebar_then_dock_separator(mut v: Viewer) {
+        use crate::dock::{Pane, is_open, split_fraction};
+        crate::dock::open(&mut v.dock, Pane::Library);
+        assert!(is_open(&v.dock, Pane::Library));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1200.0, 800.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        // Resize the side bar first.
+        let initial_side_width = h.state().side_width;
+        let side_before =
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        let start = egui::pos2(side_before.right(), 300.0);
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(start + egui::vec2(40.0, 0.0));
+        h.run();
+        h.drop_at(start + egui::vec2(40.0, 0.0));
+        h.run();
+        let side_width = h.state().side_width;
+        assert!(side_width > initial_side_width + 10.0, "the side bar drag is recorded: {initial_side_width} -> {side_width}");
+        let side_panel =
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        assert!(side_panel.width() > side_before.width() + 10.0, "the side bar was resized: {side_before:?} -> {side_panel:?}");
+        let pane_rect = |state: &Viewer, pane: Pane| {
+            let path = state.dock.find_tab(&pane).unwrap();
+            state.dock[path.surface][path.node].rect().expect("laid out")
+        };
+        let separator_x = |state: &Viewer| {
+            let model = pane_rect(state, Pane::Model);
+            let library = pane_rect(state, Pane::Library);
+            ((model.max.x + library.min.x) * 0.5, model.center().y)
+        };
+        let drag_separator = |h: &mut egui_kittest::Harness<'_, Viewer>, dx: f32| {
+            let (x, y) = separator_x(h.state());
+            let from = egui::pos2(x, y);
+            let to = from + egui::vec2(dx, 0.0);
+            h.hover_at(from);
+            h.run();
+            h.drag_at(from);
+            h.run();
+            h.hover_at(to);
+            h.run();
+            h.drop_at(to);
+            h.run();
+        };
+        let fraction0 = split_fraction(&h.state().dock).expect("the main split");
+        let library0 = pane_rect(h.state(), Pane::Library).width();
+        // Right: the model takes more, the Library pane shrinks.
+        drag_separator(&mut h, 90.0);
+        let fraction1 = split_fraction(&h.state().dock).expect("the main split");
+        let library1 = pane_rect(h.state(), Pane::Library).width();
+        assert!(fraction1 > fraction0 + 0.03, "the dock separator drag changed the share: {fraction0} -> {fraction1}");
+        assert!(library1 + 20.0 < library0, "the Library pane shrank: {library0} -> {library1}");
+        // Left: the Library pane grows again.
+        drag_separator(&mut h, -160.0);
+        let fraction2 = split_fraction(&h.state().dock).expect("the main split");
+        let library2 = pane_rect(h.state(), Pane::Library).width();
+        assert!(fraction2 < fraction1 - 0.05, "the dock separator drag changed the share back: {fraction1} -> {fraction2}");
+        assert!(library2 > library1 + 20.0, "the Library pane grew: {library1} -> {library2}");
+        assert_eq!(h.state().side_width, side_width, "dragging the dock separator leaves the side width alone");
+        let side_after =
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        assert!(
+            (side_after.width() - side_panel.width()).abs() < 1.0,
+            "the side bar kept its width across dock drags: {side_panel:?} -> {side_after:?}"
+        );
+        drop(h);
+    }
+
+    #[test]
+    fn dock_separator_drags_library_in_part_and_sketch_views() {
+        let (v, _inbox) = viewer("symmetric_plate.json");
+        drag_sidebar_then_dock_separator(v);
+        let (v, _inbox) = viewer_in_sketch();
+        drag_sidebar_then_dock_separator(v);
+    }
+
     /// The settings window's Interface tab chooses the UI font and its size; both apply and are
     /// written to `ui`.
     #[test]
@@ -29397,7 +29528,7 @@ mod tests {
         let grab = cfg.center;
         let delta = [desired_center[0] - cfg.center[0], desired_center[1] - cfg.center[1]];
         let move_world = [grab[0] + delta[0] + 0.2 * 10.0 * per_pixel, grab[1] + delta[1]];
-        assert!(sk.underlay_start_drag(grab));
+        assert!(sk.underlay_start_drag(grab, height));
         sk.underlay_drag_to(move_world, height);
         assert!(sk.underlay.snap_marker.is_some(), "a snap marker is shown");
         let params = sk.underlay_end_drag().expect("the drag sends one change");
@@ -29408,10 +29539,68 @@ mod tests {
         // Locked: no drag; drawing tool: no drag.
         let sk = v.docs[v.active].sketch.as_mut().unwrap();
         sk.underlay_set_locked(true).unwrap();
-        assert!(!sk.underlay_start_drag(after.center));
+        assert!(!sk.underlay_start_drag(after.center, height));
         sk.underlay_set_locked(false).unwrap();
         sk.draft.take_up(Tool::Line);
-        assert!(!sk.underlay_start_drag(after.center));
+        assert!(!sk.underlay_start_drag(after.center, height));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sketch point inside the underlay's wider grab zone is still dragged as geometry, not
+    /// as the underlay, with Select active.
+    #[test]
+    fn underlay_geometry_drag_keeps_priority_over_grab_zone() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("geometry-priority");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        inbox.try_iter().for_each(drop);
+        let height = 400.0;
+        let (point, camera) = {
+            let sk = v.docs[v.active].sketch.as_mut().unwrap();
+            sk.draft.take_up(Tool::Select);
+            sk.underlay_set_width(400.0).unwrap();
+            let cfg = sk.underlay.config.clone().unwrap();
+            let camera = sk.camera;
+            let point = sk
+                .placed
+                .as_ref()
+                .unwrap()
+                .solved
+                .points
+                .values()
+                .map(|v| [v.x, v.y])
+                .find(|p| {
+                    let (x, y) = camera.offset(*p, height);
+                    cfg.captures_world(*p, camera.per_pixel(height)) && x.abs() <= 250.0 && y.abs() <= 150.0
+                })
+                .expect("a sketch point lies in the view and grab zone");
+            (point, camera)
+        };
+        let (x, y) = camera.offset(point, height);
+        let at = egui::pos2(300.0 + x as f32, 200.0 + y as f32);
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.sketch_input(ui, rect, &r, offset);
+            },
+            v,
+        );
+        h.run();
+        h.hover_at(at);
+        h.run();
+        h.drag_at(at);
+        h.run();
+        assert!(h.state().docs[h.state().active].sketch.as_ref().unwrap().hover.is_some(), "the sketch geometry is hit first");
+        h.hover_at(at + egui::vec2(15.0, 0.0));
+        h.run();
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(!sk.underlay_dragging(), "geometry, not the underlay, owns the drag");
+        h.drop_at(at + egui::vec2(15.0, 0.0));
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("edit_metadata", _))), "{sent:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -29454,7 +29643,7 @@ mod tests {
         // Drag: the centre anchor snaps to another sketch point.
         let cfg = sk.underlay.config.clone().unwrap();
         let other = points.iter().copied().find(|p| libm::hypot(p[0] - target[0], p[1] - target[1]) > 30.0).unwrap();
-        assert!(sk.underlay_start_drag(cfg.center));
+        assert!(sk.underlay_start_drag(cfg.center, height));
         sk.underlay_drag_to([other[0] + 0.05, other[1]], height);
         assert!(sk.underlay.snap_marker.is_some(), "a snap marker is shown");
         let params = sk.underlay_end_drag().expect("one change");
@@ -29473,7 +29662,7 @@ mod tests {
         let step = crate::sketch::grid_level(sk.grid.step_mm, sk.camera.per_pixel(height));
         let knot = [5.0 * step, 7.0 * step];
         let cfg = sk.underlay.config.clone().unwrap();
-        assert!(sk.underlay_start_drag(cfg.center));
+        assert!(sk.underlay_start_drag(cfg.center, height));
         sk.underlay_drag_to([knot[0] + 0.05, knot[1]], height);
         assert!(sk.underlay.snap_marker.is_some(), "a grid snap marker is shown");
         let params = sk.underlay_end_drag().expect("one change");
@@ -29499,6 +29688,66 @@ mod tests {
             v,
         );
         h.run();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dragging starts from an edge margin and near a corner anchor, attach mode picks corners,
+    /// side midpoints and centre within the wider screen radius, and locked underlay still refuses.
+    #[test]
+    fn underlay_grabs_edge_and_anchor_margins_and_attach_picks_anchors() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("grab-margin");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        let height = 400.0;
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.draft.take_up(Tool::Select);
+        sk.underlay_set_width(60.0).unwrap(); // 15 mm per picture pixel: anchors are far apart on screen
+        sk.underlay_set_rotation(20.0).unwrap();
+        let camera = sk.camera;
+        let cfg = sk.underlay.config.clone().unwrap();
+        let per_pixel = camera.per_pixel(height);
+        let outside_px = 8.0 * per_pixel / cfg.scale;
+        // 8 screen px outside the left edge, away from the anchors (a quarter of the height down).
+        let near_edge = cfg.pixel_to_world([-outside_px, 0.25 * f64::from(cfg.height_px)]);
+        assert!(!cfg.contains_world(near_edge));
+        assert!(sk.underlay_start_drag(near_edge, height), "the edge margin grabs the underlay");
+        assert!(sk.underlay_dragging());
+        sk.underlay_drag_to([near_edge[0] + 5.0, near_edge[1] + 5.0], height);
+        assert!(sk.underlay_end_drag().is_some());
+        let cfg = sk.underlay.config.clone().unwrap();
+        // 11 screen px from the top-left corner: past the edge margin, but within the anchor radius.
+        let corner_px = 11.0 * per_pixel / cfg.scale;
+        let near_corner = cfg.pixel_to_world([-corner_px, 0.0]);
+        assert!(!cfg.contains_world(near_corner));
+        assert!(sk.underlay_start_drag(near_corner, height), "the corner anchor radius grabs it");
+        sk.underlay_end_drag();
+        sk.underlay_set_locked(true).unwrap();
+        assert!(!sk.underlay_start_drag(near_edge, height), "locked underlay stays put");
+        sk.underlay_set_locked(false).unwrap();
+
+        // Attach mode: clicks within the wider radius select the nearest corner, side or centre.
+        sk.underlay_start_attach();
+        let pick = |sk: &mut crate::sketch::SketchEdit, world: [f64; 2]| {
+            let (dx, dy) = camera.offset(world, height);
+            assert!(sk.underlay_mode_click(dx, dy, height).unwrap().is_none());
+            match sk.underlay.mode.clone() {
+                crate::underlay::Mode::AttachPoint { anchor, .. } => anchor,
+                _ => None,
+            }
+        };
+        let outside = 20.0 * per_pixel / cfg.scale;
+        let w = cfg.pixel_to_world([-outside, 0.0]);
+        assert_eq!(pick(sk, w), Some(0), "the corner is picked from just outside it");
+        sk.underlay_cancel_mode();
+        sk.underlay_start_attach();
+        let w = cfg.pixel_to_world([f64::from(cfg.width_px) + outside, 0.5 * f64::from(cfg.height_px)]);
+        assert_eq!(pick(sk, w), Some(5), "the side midpoint is picked from outside the edge");
+        sk.underlay_cancel_mode();
+        sk.underlay_start_attach();
+        let centre = cfg.pixel_to_world([0.5 * f64::from(cfg.width_px), 0.5 * f64::from(cfg.height_px)]);
+        assert_eq!(pick(sk, centre), Some(8), "the centre is picked");
+        sk.underlay_cancel_mode();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
