@@ -425,6 +425,8 @@ struct Model {
     geometry: Arc<Geometry>,
     /// The last command's error, if it was refused.
     error: Option<String>,
+    /// The outcome of the last sketch DXF import in this rebuild, for the sketch's notice.
+    sketch_import: Option<Result<Json, String>>,
     /// What the commands of this rebuild changed beyond what they were asked: a body's shape.
     notes: Vec<String>,
     /// A model was opened in this rebuild: the view fits it.
@@ -841,6 +843,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         let mut stamp = None;
         let mut edge_applied = None;
         let mut notes = Vec::new();
+        let mut sketch_import = None;
         // A body whose shape an edit changed (pieces, through holes): worth a word.
         let mut note = |reply: &Json| {
             for c in reply["shape_changed"].as_array().into_iter().flatten() {
@@ -920,6 +923,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 Request::Command(command, params) => match journaled(&mut session, command, &params) {
                     Ok(reply) => {
                         note(&reply);
+                        if command == "import_sketch_dxf" {
+                            sketch_import = Some(Ok(reply.clone()));
+                        }
                         if command == "save" {
                             wrote = params["path"].as_str().map(PathBuf::from);
                         }
@@ -927,6 +933,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     }
                     Err(e) => {
                         crate::log::write(&format!("{command} refused: {e}"));
+                        if command == "import_sketch_dxf" {
+                            sketch_import = Some(Err(e.clone()));
+                        }
                         error = Some(e);
                     }
                 },
@@ -1083,6 +1092,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 scene,
                 geometry,
                 error,
+                sketch_import,
                 notes,
                 opened,
                 closed,
@@ -4914,6 +4924,82 @@ impl Viewer {
         }
     }
 
+    /// The dialog to import a `.dxf` into the sketch being edited, in the working folder.
+    fn import_dxf_dialog(&self) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new().add_filter("DXF", &["dxf"]);
+        match self.working_folder().or_else(|| self.current_project()) {
+            Some(d) => dialog.set_directory(d),
+            None => dialog,
+        }
+    }
+
+    /// Sends `import_sketch_dxf` for sketch `name` from `path`.
+    fn send_import_sketch_dxf(&mut self, name: &str, path: &Path) {
+        self.send(Request::Command("import_sketch_dxf", json!({"name": name, "path": path.display().to_string()})));
+    }
+
+    /// The dialog to insert a PNG or JPEG underlay into the sketch being edited, in the working
+    /// folder.
+    fn underlay_file_dialog(&self) -> rfd::FileDialog {
+        let dialog =
+            rfd::FileDialog::new().add_filter("PNG/JPEG", &["png", "jpg", "jpeg"]).add_filter("PNG", &["png"]).add_filter("JPEG", &["jpg", "jpeg"]);
+        match self.working_folder().or_else(|| self.current_project()) {
+            Some(d) => dialog.set_directory(d),
+            None => dialog,
+        }
+    }
+
+    /// Opens the picture chooser and inserts the chosen underlay into the sketch being edited.
+    fn insert_underlay_dialog(&mut self) {
+        if let Some(path) = self.underlay_file_dialog().pick_file() {
+            self.insert_underlay_file(&path);
+        }
+    }
+
+    /// Decodes picture `path` and writes it into the sketch's `metadata.underlay` (one
+    /// `edit_metadata`). A broken or unsupported picture leaves a message in the underlay block,
+    /// not an error of the model.
+    fn insert_underlay_file(&mut self, path: &Path) {
+        let (feature, camera, model_path, aspect) = {
+            let d = &self.docs[self.active];
+            if d.local_sketch.is_some() || d.forming_owner.is_some() {
+                return;
+            }
+            let Some(sk) = &d.sketch else { return };
+            let rect = d.sketch_rect;
+            let aspect = if rect.height() > 1.0 { f64::from(rect.width()) / f64::from(rect.height()) } else { 1.0 };
+            (sk.feature.clone(), sk.camera, d.path.clone(), aspect)
+        };
+        match crate::underlay::decode_file(path) {
+            Ok(image) => {
+                let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+                let stored = crate::underlay::store_file_path(&absolute, model_path.as_deref());
+                let resolved = crate::underlay::resolve_path(&stored, model_path.as_deref()).unwrap_or(absolute);
+                let cfg = crate::underlay::Underlay {
+                    file: stored,
+                    width_px: image.size[0],
+                    height_px: image.size[1],
+                    scale: crate::underlay::initial_scale(image.size, &camera, aspect),
+                    center: camera.center,
+                    rotation_deg: 0.0,
+                    opacity: crate::underlay::DEFAULT_OPACITY,
+                    visible: true,
+                    locked: false,
+                };
+                let params = crate::underlay::edit_metadata_params(&feature, Some(&cfg));
+                if let Some(sk) = self.docs[self.active].sketch.as_mut() {
+                    sk.underlay.set_loaded(cfg, resolved, image);
+                }
+                self.send(Request::Command("edit_metadata", params));
+            }
+            Err(e) => {
+                if let Some(sk) = self.docs[self.active].sketch.as_mut() {
+                    sk.underlay.message = Some(crate::underlay::UnderlayError::Broken(e));
+                }
+            }
+        }
+    }
+
     /// Exports drawing `index` with the same command handler and options as CLI/MCP; unsaved
     /// edits of that drawing and modified source models are refused rather than exporting a stale
     /// PDF from disk.
@@ -7085,6 +7171,7 @@ impl Viewer {
             return;
         }
         let Some(m) = &d.model else { return };
+        let model_path = d.path.clone();
         let features = m.inspect["features"].as_array().map_or(&[][..], Vec::as_slice);
         let feature = |name: &str| features.iter().find(|f| f["name"] == name);
         let wanted = d.sketch.as_ref().map(|s| s.feature.clone()).or_else(|| d.entering.clone());
@@ -7115,6 +7202,7 @@ impl Viewer {
         match context {
             Some((context, json, params)) => match &mut d.sketch {
                 Some(s) => {
+                    s.model_path = model_path.clone();
                     s.refresh(context, json, params);
                     s.grid = self.grid;
                     s.draft.fillet_presets = self.fillet_presets.clone();
@@ -7124,6 +7212,7 @@ impl Viewer {
                     let scene =
                         m.scene.bounds.filter(|_| d.forming_owner.is_none()).map(|(lo, hi)| (m.scene.anchor(), (hi - lo).dot(hi - lo).sqrt() * 0.5));
                     let mut sk = SketchEdit::new(name, context, json, params, scene);
+                    sk.set_model_path(model_path.as_deref());
                     sk.modes = self.modes;
                     sk.grid = self.grid;
                     // On the blank: in the flat pattern pane, framing the blank (there).
@@ -7719,6 +7808,7 @@ impl Viewer {
     /// Applies model `m` sent by the worker of document `i`.
     fn took(&mut self, i: usize, mut m: Model) {
         let active = i == self.active;
+        let sketch_import = m.sketch_import.take();
         if active && let Some((stamp, preview)) = m.stamp.take() {
             self.keeping = Some(Keep { preview, ..Keep::new(stamp) });
         }
@@ -7801,6 +7891,28 @@ impl Viewer {
         }
         self.docs[i].model = if m.closed { None } else { Some(m) };
         self.sync_sketch(i);
+        if let Some(result) = sketch_import {
+            let message = match result {
+                Ok(reply) => {
+                    let n = |k: &str| reply[k].as_u64().unwrap_or(0).to_string();
+                    self.i18n.f(
+                        "sketch-import-dxf-done",
+                        "DXF imported: { $points } points, { $lines } lines, { $arcs } arcs, { $circles } circles, skipped { $skipped }",
+                        &[
+                            ("points", &n("points")),
+                            ("lines", &n("lines")),
+                            ("arcs", &n("arcs")),
+                            ("circles", &n("circles")),
+                            ("skipped", &n("skipped")),
+                        ],
+                    )
+                }
+                Err(error) => self.i18n.f("sketch-import-dxf-failed", "DXF import failed: { $error }", &[("error", &error)]),
+            };
+            if let Some(sk) = self.docs[i].sketch.as_mut() {
+                sk.notice = Some(message);
+            }
+        }
         if self.docs[i].model.is_none() {
             self.docs[i].pending_part = None;
         } else {
@@ -8541,6 +8653,7 @@ impl Viewer {
     fn sketch_section(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.docs[self.active];
         let local = d.local_sketch.is_some();
+        let forming = d.forming_owner.is_some();
         if !local && d.model.is_none() {
             return;
         }
@@ -8555,7 +8668,7 @@ impl Viewer {
                 .filter_map(|feature| Some((feature["name"].as_str()?.to_owned(), feature["error"].as_str()?.to_owned())))
                 .collect()
         };
-        let (mut done, mut cancel_local, mut pattern, mut toggle_grid) = (false, false, false, false);
+        let (mut done, mut cancel_local, mut pattern, mut toggle_grid, mut insert_underlay) = (false, false, false, false, false);
         let mut sent = Vec::new();
         if let Some(sk) = &mut d.sketch {
             ui.heading(self.i18n.f("sketch-heading", "Sketch { $name }", &[("name", &sk.feature)]));
@@ -8615,6 +8728,7 @@ impl Viewer {
                     });
                     self.spots.insert(act.action().name, r.rect);
                     if r.clicked() {
+                        sk.underlay_cancel_mode();
                         if act == Act::Mirror && sk.draft.tool != Tool::Mirror {
                             sk.start_mirror();
                         } else {
@@ -8815,6 +8929,7 @@ impl Viewer {
             mcadr_sketch::text::set_extra_font_dirs(extra_fonts);
             // Text blocks in the sketch (with optional stencil bridges for DXF cutting).
             let mut export_sketch_dxf = None;
+            let mut import_sketch_dxf: Option<String> = None;
             ui.collapsing(self.i18n.t("sketch-text", "Text"), |ui| {
                 if ui.button(self.i18n.t("sketch-text-add", "+ Add text")).clicked() {
                     sent.push(Request::Command("edit_sketch", sk.add_text()));
@@ -8898,6 +9013,156 @@ impl Viewer {
                     ui.colored_label(ui.visuals().warn_fg_color, w);
                 }
             });
+            if !local && !forming {
+                ui.collapsing(self.i18n.t("sketch-underlay", "Underlay"), |ui| {
+                    if ui
+                        .button(self.i18n.t("sketch-underlay-insert", "Underlay PNG/JPEG…"))
+                        .on_hover_text(self.i18n.t("sketch-underlay-insert-hint", "Insert a raster underlay (PNG or JPEG) into the sketch plane"))
+                        .clicked()
+                    {
+                        insert_underlay = true;
+                    }
+                    let cfg = sk.underlay.config.clone();
+                    if let Some(diag) = &sk.underlay.diagnostic {
+                        ui.colored_label(ui.visuals().error_fg_color, diag.text(&self.i18n));
+                    }
+                    if let Some(msg) = &sk.underlay.message {
+                        ui.colored_label(ui.visuals().warn_fg_color, msg.text(&self.i18n));
+                    }
+                    let Some(cfg) = cfg else {
+                        if sk.underlay.present && ui.button(self.i18n.t("sketch-underlay-remove", "Remove")).clicked() {
+                            let p = sk.underlay_remove();
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                        return;
+                    };
+                    let name =
+                        std::path::Path::new(&cfg.file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| cfg.file.clone());
+                    ui.weak(self.i18n.f("sketch-underlay-file", "File: { $name }", &[("name", &name)])).on_hover_text(&cfg.file);
+                    let mut visible = cfg.visible;
+                    if ui.checkbox(&mut visible, self.i18n.t("sketch-underlay-show", "Show")).changed()
+                        && let Ok(p) = sk.underlay_set_visible(visible)
+                    {
+                        sent.push(Request::Command("edit_metadata", p));
+                    }
+                    let mut locked = cfg.locked;
+                    if ui.checkbox(&mut locked, self.i18n.t("sketch-underlay-lock", "Lock")).changed()
+                        && let Ok(p) = sk.underlay_set_locked(locked)
+                    {
+                        sent.push(Request::Command("edit_metadata", p));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-width", "Width, mm"));
+                        let mut value = sk.underlay.draft_width.unwrap_or_else(|| cfg.width_mm());
+                        let r = ui.add(crate::number::drag(&mut value).speed(0.5).range(0.01..=1_000_000.0).max_decimals(3));
+                        if r.changed() {
+                            sk.underlay.draft_width = Some(value);
+                        }
+                        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (r.drag_stopped() || r.lost_focus() || enter)
+                            && let Some(v) = sk.underlay.draft_width.take()
+                            && v != cfg.width_mm()
+                            && let Ok(p) = sk.underlay_set_width(v)
+                        {
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-rotation", "Rotation, °"));
+                        let mut value = sk.underlay.draft_rotation.unwrap_or(cfg.rotation_deg);
+                        let r = ui.add(crate::number::drag(&mut value).speed(1.0).range(-360.0..=360.0).max_decimals(2));
+                        if r.changed() {
+                            sk.underlay.draft_rotation = Some(value);
+                        }
+                        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (r.drag_stopped() || r.lost_focus() || enter)
+                            && let Some(v) = sk.underlay.draft_rotation.take()
+                            && v != cfg.rotation_deg
+                            && let Ok(p) = sk.underlay_set_rotation(v)
+                        {
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-opacity", "Opacity, %"));
+                        let mut value = sk.underlay.draft_opacity.unwrap_or(cfg.opacity * 100.0);
+                        let r = ui.add(crate::number::drag(&mut value).speed(1.0).range(0.0..=100.0).max_decimals(0));
+                        if r.changed() {
+                            sk.underlay.draft_opacity = Some(value);
+                        }
+                        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (r.drag_stopped() || r.lost_focus() || enter)
+                            && let Some(v) = sk.underlay.draft_opacity.take()
+                            && v != cfg.opacity * 100.0
+                            && let Ok(p) = sk.underlay_set_opacity_percent(v)
+                        {
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let two = matches!(sk.underlay.mode, crate::underlay::Mode::TwoPoint { .. });
+                        let attach = matches!(sk.underlay.mode, crate::underlay::Mode::AttachCorner { .. });
+                        if ui
+                            .selectable_label(two, self.i18n.t("sketch-underlay-scale-two", "Scale by two points"))
+                            .on_hover_text(
+                                self.i18n.t(
+                                    "sketch-underlay-scale-two-hint",
+                                    "Click two points on the underlay, then enter the known distance between them",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            if two {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_two_point();
+                            }
+                        }
+                        if ui
+                            .selectable_label(attach, self.i18n.t("sketch-underlay-attach", "Attach corner to point"))
+                            .on_hover_text(self.i18n.t(
+                                "sketch-underlay-attach-hint",
+                                "Click a corner of the underlay, then a sketch snap: the corner lands exactly on it",
+                            ))
+                            .clicked()
+                        {
+                            if attach {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_attach();
+                            }
+                        }
+                        if ui.button(self.i18n.t("sketch-underlay-remove", "Remove")).clicked() {
+                            let p = sk.underlay_remove();
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                    });
+                    if let crate::underlay::Mode::TwoPoint { first, second, error, .. } = &sk.underlay.mode {
+                        let hint = if first.is_none() {
+                            self.i18n.t("sketch-underlay-two-first", "Click the first point on the underlay")
+                        } else if second.is_none() {
+                            self.i18n.t("sketch-underlay-two-second", "Click the second point on the underlay")
+                        } else {
+                            self.i18n.t("sketch-underlay-two-distance", "Enter the known distance in the dialog")
+                        };
+                        ui.weak(hint);
+                        if let Some(e) = error {
+                            ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                        }
+                    }
+                    if let crate::underlay::Mode::AttachCorner { corner, error } = &sk.underlay.mode {
+                        let hint = if corner.is_none() {
+                            self.i18n.t("sketch-underlay-attach-corner", "Click a corner of the underlay")
+                        } else {
+                            self.i18n.t("sketch-underlay-attach-target", "Click a sketch point or snap")
+                        };
+                        ui.weak(hint);
+                        if let Some(e) = error {
+                            ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                        }
+                    }
+                });
+            }
             ui.collapsing(self.i18n.t("sketch-dxf-options", "DXF Export"), |ui| {
                 ui.checkbox(&mut sk.dxf_opts.with_bridges, self.i18n.t("sketch-dxf-bridges", "With bridges (cut, layer 0)"));
                 ui.checkbox(&mut sk.dxf_opts.engrave_hatch, self.i18n.t("sketch-dxf-engrave", "Engrave without bridges + hatch (ENGRAVE)"));
@@ -8929,12 +9194,19 @@ impl Viewer {
                     });
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let r = ui.button(self.i18n.t("done", "Done"));
                 self.spots.insert("sketch.done", r.rect);
                 done = r.clicked();
                 if local && ui.button(self.i18n.t("cancel", "Cancel")).clicked() {
                     cancel_local = true;
+                }
+                if !local && !forming {
+                    let r = ui.button(self.i18n.label(Act::ImportDxf)).on_hover_text(self.keys.hint(ui.ctx(), &self.i18n, Act::ImportDxf));
+                    self.spots.insert(Act::ImportDxf.action().name, r.rect);
+                    if r.clicked() {
+                        import_sketch_dxf = Some(sk.feature.clone());
+                    }
                 }
                 if !local
                     && ui
@@ -8951,6 +9223,12 @@ impl Viewer {
                 // Handled below outside the `sk` borrow.
                 sent.push(Request::Command("__export_sketch_dxf_dialog", json!({"name": sname, "opts": opts})));
             }
+            if let Some(sname) = import_sketch_dxf {
+                sent.push(Request::Command("__import_sketch_dxf_dialog", json!({"name": sname})));
+            }
+        }
+        if insert_underlay {
+            self.insert_underlay_dialog();
         }
         if cancel_local {
             self.cancel_local_sketch_edit();
@@ -8964,19 +9242,33 @@ impl Viewer {
             self.run(ui, Act::Pattern);
         }
         for r in sent {
-            if let Request::Command("__export_sketch_dxf_dialog", ref p) = r
-                && let Some(sname) = p["name"].as_str()
-            {
-                if let Some(path) = self.exported("dxf", self.docs[self.active].path.as_deref(), sname).save_file() {
-                    let mut cmd = p["opts"].as_object().cloned().unwrap_or_default();
-                    cmd.insert("name".into(), json!(sname));
-                    cmd.insert("path".into(), json!(path.display().to_string()));
-                    self.send(Request::Command("export_sketch_dxf", Json::Object(cmd)));
-                }
-                continue;
-            }
-            self.send(r);
+            self.send_sketch_request(r);
         }
+    }
+
+    /// Delivers a request from the sketch section, answering its dialog hooks.
+    fn send_sketch_request(&mut self, r: Request) {
+        if let Request::Command("__export_sketch_dxf_dialog", ref p) = r
+            && let Some(sname) = p["name"].as_str()
+        {
+            if let Some(path) = self.exported("dxf", self.docs[self.active].path.as_deref(), sname).save_file() {
+                let mut cmd = p["opts"].as_object().cloned().unwrap_or_default();
+                cmd.insert("name".into(), json!(sname));
+                cmd.insert("path".into(), json!(path.display().to_string()));
+                self.send(Request::Command("export_sketch_dxf", Json::Object(cmd)));
+            }
+            return;
+        }
+        if let Request::Command("__import_sketch_dxf_dialog", ref p) = r
+            && let Some(sname) = p["name"].as_str()
+        {
+            let chosen = p["path"].as_str().map(PathBuf::from).or_else(|| self.import_dxf_dialog().pick_file());
+            if let Some(path) = chosen {
+                self.send_import_sketch_dxf(sname, &path);
+            }
+            return;
+        }
+        self.send(r);
     }
 
     /// The parameters of the level worked in: changed in place, added, removed or back as the
@@ -13860,6 +14152,65 @@ impl Viewer {
         }
     }
 
+    /// The modal dialog asking the known distance between the two points marked for an
+    /// underlay's two-point scale. Enter applies it, Esc cancels the mode.
+    fn underlay_window(&mut self, ctx: &egui::Context) {
+        let i18n = &self.i18n;
+        let Some(sk) = self.docs[self.active].sketch.as_mut() else { return };
+        let mut text = match &sk.underlay.mode {
+            crate::underlay::Mode::TwoPoint { first: Some(_), second: Some(_), text, .. } => text.clone(),
+            _ => return,
+        };
+        let error = match &sk.underlay.mode {
+            crate::underlay::Mode::TwoPoint { error, .. } => error.as_ref().map(|e| e.text(i18n)),
+            _ => None,
+        };
+        let (mut apply, mut cancel) = (false, false);
+        egui::Window::new(i18n.t("sketch-underlay-two-point-title", "Distance between the points"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(i18n.t("sketch-underlay-two-point-ask", "Known distance between the marked points, mm"));
+                let id = egui::Id::new("datum_underlay_distance");
+                let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(140.0).hint_text("—"));
+                if !ui.memory(|m| m.has_focus(id)) {
+                    r.request_focus();
+                }
+                if let Some(e) = &error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                ui.horizontal(|ui| {
+                    if ui.button(i18n.t("ok", "OK")).clicked() || enter {
+                        apply = true;
+                    }
+                    if ui.button(i18n.t("cancel", "Cancel")).clicked() || esc {
+                        cancel = true;
+                    }
+                });
+            });
+        let mut to_send = None;
+        if cancel {
+            sk.underlay_cancel_mode();
+        } else if apply {
+            match sk.underlay_apply_two_point(&text) {
+                Ok(params) => to_send = Some(params),
+                Err(_) => {
+                    if let crate::underlay::Mode::TwoPoint { text: t, .. } = &mut sk.underlay.mode {
+                        *t = text;
+                    }
+                }
+            }
+        } else if let crate::underlay::Mode::TwoPoint { text: t, .. } = &mut sk.underlay.mode {
+            *t = text;
+        }
+        if let Some(params) = to_send {
+            self.send(Request::Command("edit_metadata", params));
+        }
+    }
+
     fn sketch_input(&mut self, ui: &egui::Ui, rect: egui::Rect, r: &egui::Response, offset: Option<(f64, f64)>) {
         let d = &mut self.docs[self.active];
         let Some(sk) = &mut d.sketch else { return };
@@ -13867,6 +14218,10 @@ impl Viewer {
             sk.draft.press(Tool::Select);
         }
         let h = f64::from(rect.height());
+        // The two-point distance dialog is modal: the canvas takes no input while it is open.
+        if sk.underlay_asking() {
+            return;
+        }
         let nav = navigation(ui, r, self.touchpad);
         // The tool over: the view is the sketch's again (D248).
         if sk.turned.is_some() && sk.draft.tool != Tool::Project {
@@ -14247,6 +14602,32 @@ impl Viewer {
                 sk.field = Some(Field { entry: Entry::Draw, text: t, at: spot.at });
             }
         }
+        // Underlay modes (two-point scale, attach corner): the mouse marks points on the
+        // underlay or the sketch's snaps; Esc cancels. A drawing tool chosen meanwhile ends the
+        // mode, so drawing is never intercepted.
+        if sk.draft.tool != Tool::Select && sk.underlay_mode_active() {
+            sk.underlay_cancel_mode();
+        }
+        if sk.underlay_mode_active() && !typing {
+            let esc = !typing_field && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                sk.underlay_cancel_mode();
+            } else {
+                if let Some((x, y)) = offset {
+                    sk.underlay_mode_hover(x, y, h);
+                }
+                if r.clicked()
+                    && let Some((x, y)) = offset
+                    && let Ok(Some(p)) = sk.underlay_mode_click(x, y, h)
+                {
+                    sent.push(Request::Command("edit_metadata", p));
+                }
+            }
+            for r in sent {
+                self.send(r);
+            }
+            return;
+        }
         if sk.draft.tool != Tool::Select {
             let free = ui.input(|i| i.modifiers.shift);
             let mut draft = std::mem::take(&mut sk.draft);
@@ -14435,18 +14816,42 @@ impl Viewer {
             }
             return;
         }
+        // Dragging the underlay (Select tool, shown and unlocked): its edge points snap to the
+        // sketch's snaps; the preview is live and one edit_metadata goes on release.
+        if sk.underlay_dragging() {
+            if let Some((x, y)) = offset {
+                sk.underlay_drag_to(sk.camera.at(x, y, h), h);
+            }
+            if r.drag_stopped()
+                && let Some(p) = sk.underlay_end_drag()
+            {
+                sent.push(Request::Command("edit_metadata", p));
+            }
+            for r in sent {
+                self.send(r);
+            }
+            return;
+        }
         if sk.drag.is_none() {
             let painter = ui.painter();
             sk.hover = offset.and_then(|(x, y)| sk.hit(x, y, h, |t| crate::sketch::label_size(painter, t)));
         }
         // A drag starts a few pixels from where the button went down: what is there is dragged;
-        // from an empty place, a selection frame.
+        // from an empty place, a selection frame. Over an unlocked underlay, off its own sketch
+        // geometry, it drags the underlay.
         if r.drag_started_by(egui::PointerButton::Primary)
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
         {
             let (x, y) = (f64::from(o.x - rect.center().x), f64::from(o.y - rect.center().y));
             sk.hover = sk.hit(x, y, h, |t| crate::sketch::label_size(ui.painter(), t));
-            if !sk.start_drag(sk.camera.at(x, y, h)) && sk.hover.is_none() {
+            let at = sk.camera.at(x, y, h);
+            if sk.hover.is_none() && sk.underlay_draggable() && sk.underlay_contains(at) && sk.underlay_start_drag(at) {
+                for r in sent {
+                    self.send(r);
+                }
+                return;
+            }
+            if !sk.start_drag(at) && sk.hover.is_none() {
                 sk.frame = Some(SelectFrame { ends: [(x, y); 2], touching: false });
             }
         }
@@ -15077,6 +15482,7 @@ impl Viewer {
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
             Act::Rectangle => !self.library.is_empty(),
+            Act::ImportDxf => self.docs[self.active].forming_owner.is_none() && !self.local_sketch_editing(),
             Act::Group => self.docs[self.active]
                 .sketch
                 .as_ref()
@@ -15395,12 +15801,14 @@ impl Viewer {
             | Act::Offset
             | Act::Dimension => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.draft.take_up(tool(act));
                 }
             }
             // F3 again ends measuring, as Esc does (D177).
             Act::Measure => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.draft.press(Tool::Measure);
                 }
             }
@@ -15415,13 +15823,22 @@ impl Viewer {
                 self.sync_grid();
                 self.persist_section("part_grid");
             }
+            Act::ImportDxf => {
+                let Some(name) = self.docs[self.active].sketch.as_ref().map(|sk| sk.feature.clone()) else { return };
+                let chosen = self.import_dxf_dialog().pick_file();
+                if let Some(path) = chosen {
+                    self.send_import_sketch_dxf(&name, &path);
+                }
+            }
             Act::Mirror => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.start_mirror();
                 }
             }
             Act::Polygon => {
                 if let Some(sk) = &mut self.docs[self.active].sketch {
+                    sk.underlay_cancel_mode();
                     sk.draft.press(Tool::Polygon);
                 }
             }
@@ -16502,6 +16919,7 @@ impl Viewer {
             self.remember_drawing();
         }
         self.link_dialog(ui.ctx());
+        self.underlay_window(ui.ctx());
         self.edge_finish_ui(ui.ctx());
         // The flat pattern pane closed on a sketch on the blank finishes the sketch, as Done does.
         if self.docs[self.active].sketch.as_ref().is_some_and(SketchEdit::on_blank) && !crate::dock::is_open(&self.dock, crate::dock::Pane::Flat) {
@@ -16538,6 +16956,7 @@ mod tests {
                 scene: Scene::default(),
                 geometry: Arc::new(Geometry::new(&Scene::default(), mcadr_math::Vec3::ZERO)),
                 error: None,
+                sketch_import: None,
                 notes: Vec::new(),
                 opened: false,
                 closed: false,
@@ -28162,13 +28581,78 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
         h.run();
         assert!(h.query_by_label_contains("Dimension — D").is_some(), "the hint is shown");
-        for label in
-            ["Grid", "Construction", "Infer constraints", "By presets", "Badges", "Names", "Dimensions", "Line", "Arc", "Circle", "Dimension"]
-        {
+        for label in [
+            "Grid",
+            "Construction",
+            "Infer constraints",
+            "By presets",
+            "Badges",
+            "Names",
+            "Dimensions",
+            "Line",
+            "Arc",
+            "Circle",
+            "Dimension",
+            "Import DXF…",
+        ] {
             let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
             let r = node.rect();
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
         }
+    }
+
+    /// The import DXF action is listed in the sketch context, its button is in the sketch
+    /// section, and the dialog hook sends the model command with the chosen path.
+    #[test]
+    fn import_dxf_action_and_dialog_hook() {
+        let (v, inbox) = viewer_in_sketch();
+        assert_eq!(Act::ImportDxf.action().name, "sketch.import_dxf");
+        assert_eq!(Act::ImportDxf.action().context, crate::actions::Context::Sketch);
+        assert!(v.available(Act::ImportDxf.action()), "available in a sketch");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([360.0, 900.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        assert!(h.query_by_label("Import DXF…").is_some(), "the button is in the sketch section");
+
+        let path = std::env::temp_dir().join(format!("datum-import-dxf-view-{}.dxf", std::process::id()));
+        h.state_mut()
+            .send_sketch_request(Request::Command("__import_sketch_dxf_dialog", json!({"name": "outline", "path": path.display().to_string()})));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, Request::Command("import_sketch_dxf", p) if p["name"] == "outline" && p["path"] == path.display().to_string())),
+            "the command carries the chosen file: {sent:?}"
+        );
+        h.state_mut().leave();
+        assert!(!h.state().available(Act::ImportDxf.action()), "no sketch: no import");
+    }
+
+    /// A refused or completed import says so in the sketch's notice, where it stays readable.
+    #[test]
+    fn import_dxf_result_is_shown_as_a_sketch_notice() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let mut m = v.docs[v.active].model.take().unwrap();
+        m.error = Some("bad DXF".into());
+        m.sketch_import = Some(Err("bad DXF".into()));
+        v.took(v.active, m);
+        let notice = v.docs[v.active].sketch.as_ref().unwrap().notice.clone().expect("an error notice");
+        assert!(notice.contains("DXF import failed: bad DXF"), "{notice}");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([360.0, 900.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        assert!(h.query_by_label_contains("DXF import failed: bad DXF").is_some());
+
+        let active = h.state().active;
+        let mut m = h.state_mut().docs[active].model.take().unwrap();
+        m.error = None;
+        m.sketch_import = Some(Ok(json!({"points": 5, "lines": 4, "arcs": 1, "circles": 0, "skipped": 2})));
+        h.state_mut().took(active, m);
+        h.run();
+        assert!(h.query_by_label_contains("DXF imported: 5 points, 4 lines, 1 arcs, 0 circles, skipped 2").is_some(), "the success counts are shown");
     }
 
     /// `ui.side_width` is read at startup, written after a change, and kept when another `ui`
@@ -28297,5 +28781,379 @@ mod tests {
         let isolation = v.drawings[0].isolation.as_ref().unwrap();
         assert!(!isolation.dark);
         assert_eq!(edge(isolation), Some(crate::palette::Palette::light().scene_edge));
+    }
+
+    /// A temporary folder with `scan.png` (4 × 3, opaque) and the model path beside it.
+    fn underlay_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("datum-underlay-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("scan.png");
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 4, 3);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[200u8; 4 * 3 * 4]).unwrap();
+        }
+        std::fs::write(&png, out).unwrap();
+        let model = dir.join("part.json");
+        std::fs::write(&model, "{}").unwrap();
+        (dir, png, model)
+    }
+
+    fn underlay_metadata_params(sent: &[Request]) -> Vec<Json> {
+        sent.iter().filter_map(|r| if let Request::Command("edit_metadata", p) = r { Some(p.clone()) } else { None }).collect()
+    }
+
+    /// Inserting a PNG sets `metadata.underlay` through one `edit_metadata` with a relative path,
+    /// a scale that makes it visible at the view's centre; width, rotation, opacity, lock and
+    /// removal each send their own command.
+    #[test]
+    fn underlay_insert_edit_and_remove_send_metadata_commands() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("insert");
+        v.docs[v.active].path = Some(model.clone());
+        v.insert_underlay_file(&png);
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["target"], "feature");
+        assert_eq!(edits[0]["name"], "outline");
+        let u = &edits[0]["set"]["underlay"];
+        assert_eq!(u["file"], "scan.png");
+        assert_eq!((u["width_px"].as_u64(), u["height_px"].as_u64()), (Some(4), Some(3)));
+        assert!(u["scale"].as_f64().is_some_and(|s| s > 0.0));
+        assert_eq!(u["opacity"], json!(crate::underlay::DEFAULT_OPACITY));
+        let sk = v.docs[v.active].sketch.as_ref().unwrap();
+        let cfg = sk.underlay.config.as_ref().expect("the underlay is installed at once");
+        assert_eq!(cfg.file, "scan.png");
+        assert_eq!(cfg.center, sk.camera.center);
+        assert_eq!(sk.underlay.resolved.as_deref(), Some(dir.join("scan.png").as_path()));
+        assert!(sk.underlay.diagnostic.is_none());
+
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_width(40.0);
+        let p = p.unwrap();
+        assert_eq!(p["set"]["underlay"]["scale"], 10.0, "width / pixels");
+        v.send(Request::Command("edit_metadata", p));
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_rotation(30.0).unwrap();
+        assert_eq!(p["set"]["underlay"]["rotation_deg"], 30.0);
+        v.send(Request::Command("edit_metadata", p));
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_opacity_percent(25.0).unwrap();
+        assert_eq!(p["set"]["underlay"]["opacity"], 0.25);
+        v.send(Request::Command("edit_metadata", p));
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_set_locked(true).unwrap();
+        assert_eq!(p["set"]["underlay"]["locked"], true);
+        v.send(Request::Command("edit_metadata", p));
+        let edited: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&edited);
+        assert_eq!(edits.len(), 4, "{edited:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["scale"], 10.0);
+        assert_eq!(edits[1]["set"]["underlay"]["rotation_deg"], 30.0);
+        assert_eq!(edits[2]["set"]["underlay"]["opacity"], 0.25);
+        assert_eq!(edits[3]["set"]["underlay"]["locked"], true);
+
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let p = sk.underlay_remove();
+        assert_eq!(p["target"], "feature");
+        assert_eq!(p["name"], "outline");
+        assert_eq!(p["remove"], json!(["underlay"]));
+        v.send(Request::Command("edit_metadata", p));
+        let removed: Vec<Request> = inbox.try_iter().collect();
+        assert_eq!(underlay_metadata_params(&removed).len(), 1);
+        assert!(!v.docs[v.active].sketch.as_ref().unwrap().underlay.present);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The underlay block fits a 200 px side bar: its insert button, fields, checkboxes and mode
+    /// buttons stay inside; the checkboxes and mode buttons send one command and clear the tool.
+    #[test]
+    fn underlay_block_fits_narrow_bar_and_its_controls_work() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("block");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        v.docs[v.active].sketch.as_mut().unwrap().draft.take_up(Tool::Line);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([200.0, 1800.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        h.get_by_label("Underlay").click();
+        h.run();
+        for label in [
+            "Underlay PNG/JPEG…",
+            "Show",
+            "Lock",
+            "Width, mm",
+            "Rotation, °",
+            "Opacity, %",
+            "Scale by two points",
+            "Attach corner to point",
+            "Remove",
+        ] {
+            let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
+            let r = node.rect();
+            assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
+        }
+        inbox.try_iter().for_each(drop);
+        h.get_by_label("Lock").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["locked"], true);
+        h.get_by_label("Show").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["visible"], false);
+        // The width field: typing a value and Enter sends one width change (scale recomputed).
+        let width = h.get_all_by_role(egui::accesskit::Role::SpinButton).next().unwrap();
+        let at = width.rect().center();
+        h.hover_at(at);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+        h.event(egui::Event::Text("40".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        let scale = edits[0]["set"]["underlay"]["scale"].as_f64().unwrap();
+        assert!((scale - 10.0).abs() < 1e-9, "width 40 mm over 4 px: {scale}");
+        h.get_by_label("Scale by two points").click();
+        h.run();
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::TwoPoint { .. }));
+        assert_eq!(sk.draft.tool, Tool::Select, "the mode button clears the drawing tool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two clicks on the underlay open the distance dialog; Enter scales uniformly, keeping the
+    /// first point and the rotation, and Esc before that cancels the mode without a command.
+    #[test]
+    fn underlay_two_point_scale_via_clicks_and_dialog() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("two-point");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        inbox.try_iter().for_each(drop);
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_set_width(4.0).unwrap(); // scale 1 mm/px
+        sk.underlay_set_rotation(15.0).unwrap();
+        sk.underlay_start_two_point();
+        let camera = sk.camera;
+        let cfg = sk.underlay.config.clone().unwrap();
+        let screen = |world: [f64; 2]| {
+            let (x, y) = camera.offset(world, 400.0);
+            egui::pos2(300.0 + x as f32, 200.0 + y as f32)
+        };
+        let first_px = [0.0, 0.0];
+        let second_px = [4.0, 3.0];
+        let first_world = cfg.pixel_to_world(first_px);
+        let second_world = cfg.pixel_to_world(second_px);
+        let (p1, p2) = (screen(first_world), screen(second_world));
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.sketch_input(ui, rect, &r, offset);
+                v.underlay_window(ui.ctx());
+            },
+            v,
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Viewer>, at: egui::Pos2| {
+            h.hover_at(at);
+            h.step();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+        };
+        h.run();
+        click(&mut h, p1);
+        click(&mut h, p2);
+        h.run();
+        assert!(h.state().docs[h.state().active].sketch.as_ref().unwrap().underlay_asking(), "the dialog asks");
+        // Esc cancels the mode and sends nothing.
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(matches!(h.state().docs[h.state().active].sketch.as_ref().unwrap().underlay.mode, crate::underlay::Mode::None));
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Command("edit_metadata", _))));
+
+        // Again, this time enter the distance: the diagonal of 4 × 3 px is 5 px, 10 mm -> scale 2.
+        let active = h.state().active;
+        h.state_mut().docs[active].sketch.as_mut().unwrap().underlay_start_two_point();
+        h.run();
+        click(&mut h, p1);
+        click(&mut h, p2);
+        h.run();
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("10");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1, "{sent:?}");
+        assert_eq!(edits[0]["set"]["underlay"]["scale"], 2.0);
+        assert_eq!(edits[0]["set"]["underlay"]["rotation_deg"], 15.0);
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::None));
+        let cfg = sk.underlay.config.as_ref().unwrap();
+        assert_eq!(cfg.scale, 2.0);
+        let after = cfg.pixel_to_world(first_px);
+        assert!((after[0] - first_world[0]).abs() < 1e-9 && (after[1] - first_world[1]).abs() < 1e-9, "the first point stayed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Attaching a corner puts it exactly on a sketch point; dragging snaps an edge point to the
+    /// nearest sketch snap, sends one change on release, and is refused when locked or drawing.
+    #[test]
+    fn underlay_attach_corner_and_drag_snap_to_sketch() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("attach-drag");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.draft.take_up(Tool::Line);
+        sk.underlay_start_attach();
+        assert_eq!(sk.draft.tool, Tool::Select, "the mode clears the tool");
+        let camera = sk.camera;
+        let height = 400.0;
+        let offset = |world: [f64; 2]| camera.offset(world, height);
+        let points: Vec<[f64; 2]> = sk.placed.as_ref().unwrap().solved.points.values().map(|v| [v.x, v.y]).collect();
+        let target = points
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                let da = points.iter().map(|q| libm::hypot(q[0] - a[0], q[1] - a[1])).fold(f64::INFINITY, f64::min);
+                let db = points.iter().map(|q| libm::hypot(q[0] - b[0], q[1] - b[1])).fold(f64::INFINITY, f64::min);
+                da.total_cmp(&db)
+            })
+            .unwrap();
+        let cfg = sk.underlay.config.clone().unwrap();
+        let corner = cfg.corner_pixels()[0];
+        let corner_world = cfg.pixel_to_world(corner);
+        let (cx, cy) = offset(corner_world);
+        assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "corner chosen");
+        let (tx, ty) = offset(target);
+        let params = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change");
+        assert_eq!(params["target"], "feature");
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let cfg = sk.underlay.config.as_ref().unwrap();
+        let landed = cfg.pixel_to_world(corner);
+        assert!((landed[0] - target[0]).abs() < 1e-9 && (landed[1] - target[1]).abs() < 1e-9, "corner {landed:?} lands on {target:?}");
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::None));
+
+        // Drag: move so that edge 0 is close to another sketch point; it snaps exactly onto it.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let cfg = sk.underlay.config.clone().unwrap();
+        let edge0 = cfg.edge_points_world()[0];
+        let per_pixel = sk.camera.per_pixel(height);
+        let other = points.iter().copied().find(|p| libm::hypot(p[0] - target[0], p[1] - target[1]) > 0.0).unwrap();
+        let desired_center = [cfg.center[0] + other[0] - edge0[0], cfg.center[1] + other[1] - edge0[1]];
+        let grab = cfg.center;
+        let delta = [desired_center[0] - cfg.center[0], desired_center[1] - cfg.center[1]];
+        let move_world = [grab[0] + delta[0] + 0.2 * 10.0 * per_pixel, grab[1] + delta[1]];
+        assert!(sk.underlay_start_drag(grab));
+        sk.underlay_drag_to(move_world, height);
+        assert!(sk.underlay.snap_marker.is_some(), "a snap marker is shown");
+        let params = sk.underlay_end_drag().expect("the drag sends one change");
+        let after: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        let snapped = after.edge_points_world().iter().any(|e| libm::hypot(e[0] - other[0], e[1] - other[1]) < 1e-7);
+        assert!(snapped, "edge snapped to the sketch point: {after:?}");
+
+        // Locked: no drag; drawing tool: no drag.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_set_locked(true).unwrap();
+        assert!(!sk.underlay_start_drag(after.center));
+        sk.underlay_set_locked(false).unwrap();
+        sk.draft.take_up(Tool::Line);
+        assert!(!sk.underlay_start_drag(after.center));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drawing with the line tool over an underlay works as before and never starts dragging it.
+    #[test]
+    fn underlay_does_not_intercept_drawing_or_show_a_broken_file_as_model_error() {
+        let (mut v, inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("drawing");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        inbox.try_iter().for_each(drop);
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.sketch_input(ui, rect, &r, offset);
+            },
+            v,
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Viewer>, at: egui::Pos2| {
+            h.hover_at(at);
+            h.step();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+        };
+        h.run();
+        click(&mut h, egui::pos2(295.0, 195.0));
+        click(&mut h, egui::pos2(315.0, 205.0));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(sent.iter().any(|r| matches!(r, Request::Command("edit_sketch", _))), "{sent:?}");
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("edit_metadata", _))));
+
+        // A broken picture inserted leaves a message in the underlay block and sends nothing.
+        let broken = dir.join("broken.png");
+        std::fs::write(&broken, b"not an image").unwrap();
+        h.state_mut().insert_underlay_file(&broken);
+        let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+        assert!(matches!(sk.underlay.message, Some(crate::underlay::UnderlayError::Broken(_))));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("edit_metadata", _))));
+        drop(h);
+
+        // Missing file: diagnostic in the block, model still shows the sketch; the block stays
+        // inside 200 px in both languages.
+        let (mut v, _inbox) = viewer_in_sketch();
+        v.i18n = crate::i18n::I18n::of("ru");
+        let (dir, _, model) = underlay_fixture("missing");
+        v.docs[v.active].path = Some(model.clone());
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.model_path = Some(model);
+        sk.json["metadata"] = json!({"underlay": {
+            "file": "missing.png", "width_px": 4, "height_px": 3, "scale": 1.0,
+            "center": [0, 0], "rotation_deg": 0.0, "opacity": 0.55, "visible": true, "locked": false
+        }});
+        sk.sync_underlay();
+        assert!(matches!(sk.underlay.diagnostic, Some(crate::underlay::UnderlayError::Missing(_))));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([200.0, 1600.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        h.get_by_label("Подложка").click();
+        h.run();
+        assert!(h.query_by_label_contains("Файл подложки не найден").is_some());
+        for label in ["Подложка PNG/JPEG…", "Показать", "Закрепить", "Ширина, мм", "Поворот, °", "Прозрачность, %", "Убрать"]
+        {
+            let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
+            let r = node.rect();
+            assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

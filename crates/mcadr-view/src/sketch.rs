@@ -109,6 +109,10 @@ pub struct SketchEdit {
     pub notice: Option<String>,
     /// The grid's settings as the window has them: shown and snapped only while enabled.
     pub grid: crate::settings::PartGrid,
+    /// The model file's path, to resolve a relative underlay picture (stage 2).
+    pub model_path: Option<std::path::PathBuf>,
+    /// The raster underlay: its metadata, decoded picture and interaction (stage 2).
+    pub underlay: crate::underlay::UnderlayState,
 }
 
 /// The parts a drag step that would turn a tangency over is taken in (D241).
@@ -529,8 +533,11 @@ impl SketchEdit {
             conflict: None,
             notice: None,
             grid: crate::settings::PartGrid::default(),
+            model_path: None,
+            underlay: crate::underlay::UnderlayState::default(),
         };
         s.solve();
+        s.sync_underlay();
         // A new sketch shows what there is to project, however small it starts (D220).
         let new = s.drawn().is_empty() && s.projections().is_empty();
         s.fit(scene, new);
@@ -617,6 +624,7 @@ impl SketchEdit {
         }
         (self.context, self.json, self.params) = (context, json, params);
         self.solve();
+        self.sync_underlay();
     }
 
     /// The feature's operation, from its JSON.
@@ -1989,10 +1997,15 @@ impl SketchEdit {
 
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
         let palette = Palette::current(painter.ctx());
+        self.underlay.paint(painter, rect, &self.camera, &palette);
         if self.grid.enabled {
             paint_grid(painter, &self.camera, rect, self.grid.step_mm, &palette);
         }
-        let Ok(p) = &self.placed else { return };
+        let select = self.draft.tool == crate::draw::Tool::Select;
+        let Ok(p) = &self.placed else {
+            self.underlay.paint_markers(painter, rect, &self.camera, &palette, select);
+            return;
+        };
         let Palette { defined, free, projected, selected, dimension, name, copy: copy_colour, fill, .. } = palette;
         let height = f64::from(rect.height());
         let screen = |q: [f64; 2]| {
@@ -2162,6 +2175,7 @@ impl SketchEdit {
             }
             painter.galley(r.min + egui::vec2(2.0 + room, 1.0), painter.layout_no_wrap(l.text, LABEL, c), c);
         }
+        self.underlay.paint_markers(painter, rect, &self.camera, &palette, select);
     }
 }
 

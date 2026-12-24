@@ -13,7 +13,7 @@ impl SketchPatch {
     /// A patch to sketch feature `feature` (its JSON: `sketch` and `project`).
     pub fn new(feature: &Value) -> Self {
         let sketch = &feature["sketch"];
-        let mut taken: Vec<String> = ["points", "lines", "arcs", "circles", "measures", "groups", "patterns"]
+        let mut taken: Vec<String> = ["points", "lines", "arcs", "circles", "texts", "measures", "groups", "patterns"]
             .iter()
             .filter_map(|k| sketch[k].as_object())
             .flat_map(|m| m.keys().cloned())
@@ -81,5 +81,22 @@ impl SketchPatch {
     /// The patch, unless it changes nothing.
     pub fn done(self) -> Option<Map<String, Value>> {
         (!self.params.is_empty()).then_some(self.params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_skips_text_and_group_names() {
+        let feature = json!({"sketch": {
+            "points": {"dxf_p1": [0, 0]},
+            "texts": {"dxf_p2": {}},
+            "groups": {"dxf_l1": ["dxf_p1"]}
+        }});
+        let mut patch = SketchPatch::new(&feature);
+        assert_eq!(patch.fresh("dxf_p"), "dxf_p3");
+        assert_eq!(patch.fresh("dxf_l"), "dxf_l2");
     }
 }

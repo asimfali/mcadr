@@ -71,6 +71,7 @@ pub enum Act {
     Names,
     Dimensions,
     Grid,
+    ImportDxf,
     ParameterTable,
     MaterialTable,
     RuleTable,
@@ -136,7 +137,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, Sketch};
 
-pub const ACTIONS: [Action; 83] = [
+pub const ACTIONS: [Action; 84] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -442,6 +443,14 @@ pub const ACTIONS: [Action; 83] = [
         "Grid",
         "Show the sketch grid as dots and snap the cursor to its visible step; the step and snap are in Settings, Part",
         plain(Key::F5),
+        Sketch,
+    ),
+    action(
+        Act::ImportDxf,
+        "sketch.import_dxf",
+        "Import DXF…",
+        "Import lines, arcs, circles and polylines from a DXF as the sketch's own geometry; endpoints and centres closer than 0.001 mm are joined",
+        None,
         Sketch,
     ),
     action(

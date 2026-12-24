@@ -3,14 +3,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mcadr_brep::{Body, Curve, Ix, Surface, TopoId};
 use mcadr_graph::{Evaluation, Evaluator, Graph, NodeIx, Op, Value as Feature, ValueRef};
 use mcadr_math::expr::{ExprError, Num, parameter_values};
 use mcadr_math::{Vec2, Vec3};
-use mcadr_ops::{Flat, PartDef, PatternInstance, Placed, Placement};
+use mcadr_ops::{Flat, FlatPiece, PartDef, PatternInstance, Placed, Placement};
 use serde_json::{Map, Value, json};
 
 use crate::drawing::dimensions::{DimensionView, DrawingAnnotation};
@@ -221,6 +221,17 @@ const COMMANDS: &[Command] = &[
                 "warnings": out.warnings,
             }))
         },
+    },
+    Command {
+        name: "import_sketch_dxf",
+        description: "Import DXF geometry from `path` into sketch feature `name` as its own points, lines, arcs and circles: \
+                      `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (bulges become arcs) in file order; text, points, inserts, \
+                      hatches, dimensions and ignored layers are skipped, and endpoints and centres closer than `CONNECT_TOL` \
+                      (0.001 mm) are joined to one point. Replies with counts (`points`, `lines`, `arcs`, `circles`, `skipped`) \
+                      as one undo step. Refuses a feature that is not a sketch and a file with no usable geometry. The engineer's \
+                      DXF is imported as real sketch geometry, not an underlay.",
+        params: || json!({"type": "object", "properties": {"name": {"type": "string"}, "path": {"type": "string"}}, "required": ["name", "path"]}),
+        run: |s, p| s.import_sketch_dxf(text(p, "name")?, &PathBuf::from(text(p, "path")?)),
     },
     Command {
         name: "export_pdf",
@@ -1787,6 +1798,118 @@ fn apply_sketch_patch(op: &mut Op, name: &str, p: &Map<String, Value>) -> Result
     Ok(also)
 }
 
+struct SketchDxfPatch {
+    params: Map<String, Value>,
+    points: usize,
+    lines: usize,
+    arcs: usize,
+    circles: usize,
+    skipped: usize,
+}
+
+enum ImportedCurve {
+    Line(usize, usize),
+    Arc { center: usize, from: usize, to: usize },
+    Circle { center: usize, diameter: f64 },
+}
+
+/// Point index of a welded position: the first existing point within `CONNECT_TOL`, or a new one.
+fn weld_point(positions: &mut Vec<Vec2>, p: Vec2) -> usize {
+    for (i, &q) in positions.iter().enumerate() {
+        if libm::hypot(p.x - q.x, p.y - q.y) <= mcadr_nest::CONNECT_TOL {
+            return i;
+        }
+    }
+    positions.push(p);
+    positions.len() - 1
+}
+
+/// Builds an `edit_sketch` patch from loose DXF geometry: welded points and `dxf_p*`, `dxf_l*`,
+/// `dxf_a*`, `dxf_c*` names clear of the sketch's existing names.
+fn sketch_patch_from_dxf(feature: &Value, pieces: &[FlatPiece]) -> SketchDxfPatch {
+    let mut positions: Vec<Vec2> = Vec::new();
+    let mut curves: Vec<ImportedCurve> = Vec::new();
+    let mut skipped = 0usize;
+    for piece in pieces {
+        match *piece {
+            FlatPiece::Line(a, b) => {
+                let a = weld_point(&mut positions, a);
+                let b = weld_point(&mut positions, b);
+                if a == b {
+                    skipped += 1;
+                } else {
+                    curves.push(ImportedCurve::Line(a, b));
+                }
+            }
+            FlatPiece::Arc { center, radius, start, end } => {
+                if radius <= mcadr_nest::CONNECT_TOL {
+                    skipped += 1;
+                    continue;
+                }
+                let (sin_s, cos_s) = libm::sincos(start);
+                let from = Vec2::new(center.x + radius * cos_s, center.y + radius * sin_s);
+                let (sin_e, cos_e) = libm::sincos(end);
+                let to = Vec2::new(center.x + radius * cos_e, center.y + radius * sin_e);
+                let c = weld_point(&mut positions, center);
+                let f = weld_point(&mut positions, from);
+                let t = weld_point(&mut positions, to);
+                if c == f || c == t || f == t {
+                    skipped += 1;
+                } else {
+                    curves.push(ImportedCurve::Arc { center: c, from: f, to: t });
+                }
+            }
+            FlatPiece::Circle { center, radius } => {
+                let c = weld_point(&mut positions, center);
+                curves.push(ImportedCurve::Circle { center: c, diameter: 2.0 * radius });
+            }
+            FlatPiece::Polyline(_) | FlatPiece::Spline { .. } => skipped += 1,
+        }
+    }
+    let mut patch = SketchPatch::new(feature);
+    let mut point_names: Vec<Option<String>> = vec![None; positions.len()];
+    let (mut lines, mut arcs, mut circles) = (0usize, 0usize, 0usize);
+    for curve in curves {
+        match curve {
+            ImportedCurve::Line(a, b) => {
+                let from = imported_point(&mut patch, &mut point_names, &positions, a);
+                let to = imported_point(&mut patch, &mut point_names, &positions, b);
+                let name = patch.fresh("dxf_l");
+                patch.set("lines", &name, json!({"from": from, "to": to}));
+                lines += 1;
+            }
+            ImportedCurve::Arc { center, from, to } => {
+                let center = imported_point(&mut patch, &mut point_names, &positions, center);
+                let from = imported_point(&mut patch, &mut point_names, &positions, from);
+                let to = imported_point(&mut patch, &mut point_names, &positions, to);
+                let name = patch.fresh("dxf_a");
+                patch.set("arcs", &name, json!({"center": center, "from": from, "to": to}));
+                arcs += 1;
+            }
+            ImportedCurve::Circle { center, diameter } => {
+                let center = imported_point(&mut patch, &mut point_names, &positions, center);
+                let name = patch.fresh("dxf_c");
+                patch.set("circles", &name, json!({"center": center, "diameter": diameter}));
+                circles += 1;
+            }
+        }
+    }
+    let points = point_names.iter().filter(|n| n.is_some()).count();
+    let params = patch.done().unwrap_or_default();
+    SketchDxfPatch { params, points, lines, arcs, circles, skipped }
+}
+
+fn imported_point(patch: &mut SketchPatch, names: &mut [Option<String>], positions: &[Vec2], index: usize) -> String {
+    if let Some(name) = &names[index] {
+        return name.clone();
+    }
+    let name = patch.fresh("dxf_p");
+    let p = positions[index];
+    patch.set("points", &name, json!([p.x, p.y]));
+    names[index] = Some(name.clone());
+    name
+}
+
 fn feature_metadata_target(p: &Map<String, Value>) -> Result<bool, String> {
     match p.get("target") {
         None => Ok(false),
@@ -1986,6 +2109,32 @@ impl Session {
         self.graph.set_inputs(ix, &inputs).map_err(|e| e.to_string())?;
         let mut reply = self.rebuild_recording(ix);
         reply["also_removed"] = json!(also);
+        Ok(reply)
+    }
+
+    /// Imports DXF geometry of `path` into sketch feature `name` as one undoable edit.
+    fn import_sketch_dxf(&mut self, name: &str, path: &Path) -> Result<Value, String> {
+        let ix = self.find(name)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, Op::Sketch { .. }) {
+            return Err(format!("`{name}` is not a sketch"));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        let pieces = mcadr_nest::parse_dxf_geometry(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if pieces.is_empty() {
+            return Err(format!("`{}`: no supported DXF geometry (LINE, ARC, CIRCLE, LWPOLYLINE, POLYLINE)", path.display()));
+        }
+        let feature = serde_json::to_value(&self.graph.nodes()[ix as usize].op).map_err(|e| e.to_string())?;
+        let SketchDxfPatch { mut params, points, lines, arcs, circles, skipped } = sketch_patch_from_dxf(&feature, &pieces);
+        if lines + arcs + circles == 0 {
+            return Err(format!("`{}`: no usable DXF geometry (degenerate curves only)", path.display()));
+        }
+        params.insert("name".into(), json!(name));
+        let mut reply = self.edit_sketch(name, None, &params)?;
+        reply["points"] = json!(points);
+        reply["lines"] = json!(lines);
+        reply["arcs"] = json!(arcs);
+        reply["circles"] = json!(circles);
+        reply["skipped"] = json!(skipped);
         Ok(reply)
     }
 
