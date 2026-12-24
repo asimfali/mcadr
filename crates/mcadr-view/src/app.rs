@@ -15424,7 +15424,13 @@ impl Viewer {
             }
             return;
         }
+        let nest_active = self.docs[self.active].flat_nest_mode
+            && crate::dock::is_open(&self.dock, crate::dock::Pane::Flat)
+            && (self.dock_focused_pane() == Some(crate::dock::Pane::Flat) || self.docs[self.active].nest_preview.has_selection());
         for a in &ACTIONS {
+            if nest_active && matches!(a.act, Act::Revolve | Act::Mirror | Act::MirrorPart | Act::Undo | Act::Redo) {
+                continue;
+            }
             if self.docs[self.active].edge_finish.is_some() && matches!(a.act, Act::Mirror | Act::MirrorPart) {
                 continue;
             }

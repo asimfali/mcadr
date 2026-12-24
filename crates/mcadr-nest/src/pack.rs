@@ -9,6 +9,7 @@ use std::f64::consts::{PI, TAU};
 use mcadr_math::{Sign, Vec2, orient2d, within_rounding};
 use mcadr_ops::FlatPiece;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::cassette::max_cassette;
 use crate::geom::{PlacedBlank, blank_net_area, loop_extent, outline_loop};
@@ -30,7 +31,7 @@ const SLIDE_STOP_MM: f64 = 0.1;
 const COMPACT_TOP_K: usize = 6;
 
 /// A copy of a part placed on a sheet.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlacedPart {
     /// The index of the part in the input `parts`.
     pub part: usize,
@@ -39,19 +40,21 @@ pub struct PlacedPart {
 }
 
 /// The parts and bridges placed on one sheet.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct SheetNest {
     /// The placed copies of the sheet (for a cassette, all of its copies in a row).
     pub parts: Vec<PlacedPart>,
     /// Cassette and manual bridges in sheet coordinates; `parts` are indices into `self.parts` of
     /// this sheet.
+    #[serde(default)]
     pub bridges: Vec<Bridge>,
     /// Auto-generated bridges suppressed by the user (matched by sorted `parts` and midpoint).
+    #[serde(default)]
     pub suppressed_bridges: Vec<Bridge>,
 }
 
 /// The result of nesting one pair (material, thickness).
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct NestResult {
     pub sheets: Vec<SheetNest>,
 }

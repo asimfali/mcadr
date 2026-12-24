@@ -2895,3 +2895,115 @@ fn manual_bridges_and_suppressed_auto_bridges_round_trip() {
         .count();
     assert_eq!(matching_at_mid, 1, "explicit bridge must suppress duplicate auto bridge on the same span");
 }
+
+#[test]
+fn saved_nest_layout_round_trips_and_validates_version() {
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 1000.0, height: 500.0, margin: 10.0 };
+    profile.gap = 3.0;
+    profile.kerf = 0.2;
+    profile.bridges.width = 2.0;
+    profile.bridges.spacing = 100.0;
+    profile.bridges.outer_contour = true;
+
+    let part_a = rect_blank("a", 100.0, 50.0);
+    let manual = Bridge { from: Vec2::new(40.0, 10.0), to: Vec2::new(42.0, 10.0), parts: vec![0] };
+    let suppressed = Bridge { from: Vec2::new(80.0, 60.0), to: Vec2::new(82.0, 60.0), parts: vec![0] };
+    let layout = SavedNestLayout {
+        version: NEST_LAYOUT_VERSION,
+        profile,
+        groups: vec![SavedNestGroup {
+            material: "Steel".into(),
+            thickness: 2.0,
+            parts: vec![part_a],
+            result: NestResult {
+                sheets: vec![SheetNest {
+                    parts: vec![PlacedPart { part: 0, pose: Pose { offset: Vec2::new(10.0, 10.0), angle_deg: 90.0, mirror: true } }],
+                    bridges: vec![manual],
+                    suppressed_bridges: vec![suppressed],
+                }],
+            },
+        }],
+    };
+
+    let dir = std::env::temp_dir().join(format!("mcadr-nest-layout-test-{}", std::process::id()));
+    let path = dir.join("layout.json");
+    save_nest_layout(&layout, &path).unwrap();
+    let loaded = load_nest_layout(&path).unwrap();
+    assert_eq!(loaded, layout);
+
+    // Omitting `bridges` and `suppressed_bridges` defaults both to empty.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let sheet_obj = value["groups"][0]["result"]["sheets"][0].as_object_mut().unwrap();
+    sheet_obj.remove("bridges");
+    sheet_obj.remove("suppressed_bridges");
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    let loaded_defaults = load_nest_layout(&path).unwrap();
+    assert!(loaded_defaults.groups[0].result.sheets[0].bridges.is_empty());
+    assert!(loaded_defaults.groups[0].result.sheets[0].suppressed_bridges.is_empty());
+
+    // Unsupported version is rejected.
+    value["version"] = serde_json::json!(NEST_LAYOUT_VERSION + 1);
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    let err = load_nest_layout(&path).unwrap_err();
+    assert!(err.contains("version"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_free_position_tries_neighbors_then_grid() {
+    let parts = [rect_blank("r", 100.0, 60.0)];
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 500.0, height: 300.0, margin: 10.0 };
+    profile.gap = 5.0;
+    let at = |x: f64, y: f64| Pose { offset: Vec2::new(x, y), angle_deg: 0.0, mirror: false };
+
+    let orig = at(120.0, 80.0);
+    let orig_bounds = [Vec2::new(120.0, 80.0), Vec2::new(220.0, 140.0)];
+    let mut sheet = SheetNest { parts: vec![PlacedPart { part: 0, pose: orig }], bridges: Vec::new(), suppressed_bridges: Vec::new() };
+
+    // Right neighbor is free: placed at x = 120 + 100 + 5 = 225, y = 80.
+    let right = find_free_position(&sheet, &parts, &profile, 0, orig, Some(orig_bounds));
+    close(right.offset.x, 225.0);
+    close(right.offset.y, 80.0);
+    sheet.parts.push(PlacedPart { part: 0, pose: right });
+    assert!(sheet_overlaps(&sheet, &parts, &profile).is_empty());
+
+    // Right is now blocked: falls back to above (x = 120, y = 80 + 60 + 5 = 145).
+    let above = find_free_position(&sheet, &parts, &profile, 0, orig, Some(orig_bounds));
+    close(above.offset.x, 120.0);
+    close(above.offset.y, 145.0);
+    sheet.parts.push(PlacedPart { part: 0, pose: above });
+    assert!(sheet_overlaps(&sheet, &parts, &profile).is_empty());
+
+    // Block left and below as well: falls back to bottom-left grid spot (10, 10).
+    let left = at(15.0, 80.0);
+    let below = at(120.0, 15.0);
+    sheet.parts.push(PlacedPart { part: 0, pose: left });
+    sheet.parts.push(PlacedPart { part: 0, pose: below });
+    let grid = find_free_position(&sheet, &parts, &profile, 0, orig, Some(orig_bounds));
+    close(grid.offset.x, 10.0);
+    close(grid.offset.y, 10.0);
+    sheet.parts.push(PlacedPart { part: 0, pose: grid });
+    assert!(sheet_overlaps(&sheet, &parts, &profile).is_empty());
+
+    // Without `near_bounds`, scans grid directly and picks the next free cell.
+    let mut small_profile = profile.clone();
+    small_profile.sheet = SheetProfile { width: 230.0, height: 150.0, margin: 10.0 };
+    let full_sheet = SheetNest {
+        parts: vec![
+            PlacedPart { part: 0, pose: at(10.0, 10.0) },
+            PlacedPart { part: 0, pose: at(115.0, 10.0) },
+            PlacedPart { part: 0, pose: at(10.0, 75.0) },
+            PlacedPart { part: 0, pose: at(115.0, 75.0) },
+        ],
+        bridges: Vec::new(),
+        suppressed_bridges: Vec::new(),
+    };
+    let fallback = find_free_position(&full_sheet, &parts, &small_profile, 0, at(10.0, 10.0), Some([Vec2::new(10.0, 10.0), Vec2::new(110.0, 70.0)]));
+    // Shifted right by 105, clamped within [10, 220 - 100 = 120].
+    close(fallback.offset.x, 115.0);
+    close(fallback.offset.y, 10.0);
+}

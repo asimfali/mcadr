@@ -7,9 +7,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use mcadr_math::Vec2;
 use mcadr_nest::{
-    CutLayout, FillMode, MultiSheet, NestProfile, NestReport, NestResult, PartBlank, PlacedBlank, PlacedPart, Pose, RotationMode, SheetNest,
-    clear_part_bridges, find_bridge_at, hit_test_part, mirror_part_in_place, nest_report, recompute_sheet_edit, remove_bridge_from_sheet,
-    remove_part_from_sheet, rotate_part_in_place, sheet_cut_layout, sheet_overlaps, snap_drag_offset, try_add_manual_bridge, write_nest_dxf,
+    CutLayout, FillMode, MultiSheet, NEST_LAYOUT_VERSION, NestProfile, NestReport, NestResult, PartBlank, PlacedBlank, PlacedPart, Pose,
+    RotationMode, SavedNestGroup, SavedNestLayout, SheetNest, clear_part_bridges, find_bridge_at, find_free_position, hit_test_part,
+    load_nest_layout, mirror_part_in_place, nest_report, recompute_sheet_edit, remove_bridge_from_sheet, remove_part_from_sheet,
+    rotate_part_in_place, save_nest_layout, sheet_cut_layout, sheet_overlaps, snap_drag_offset, try_add_manual_bridge, write_nest_dxf,
 };
 use mcadr_ops::FlatPiece;
 use serde::Serialize;
@@ -31,6 +32,7 @@ const SELECT_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(35, 11
 const SELECT_STROKE: egui::Color32 = egui::Color32::from_rgb(25, 95, 225);
 const OVERLAP_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(220, 40, 35, 55);
 const OVERLAP_STROKE: egui::Color32 = egui::Color32::from_rgb(210, 30, 25);
+const OVERLAY_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(250, 250, 252, 230);
 const LABEL_COLOR: egui::Color32 = egui::Color32::from_rgb(55, 60, 70);
 const MAX_UNDO: usize = 64;
 
@@ -81,9 +83,9 @@ struct SheetRenderCache {
     key: (u64, usize, usize),
     parts: Vec<CachedPartBox>,
     part_outlines: Vec<Vec<Vec<[f64; 2]>>>,
-    inner_polylines: Vec<Vec<[f64; 2]>>,
-    outer_polylines: Vec<Vec<[f64; 2]>>,
-    bend_polylines: Vec<Vec<[f64; 2]>>,
+    part_outer_cuts: Vec<Vec<Vec<[f64; 2]>>>,
+    part_inner_cuts: Vec<Vec<Vec<[f64; 2]>>>,
+    part_bends: Vec<Vec<Vec<[f64; 2]>>>,
 }
 
 impl SheetRenderCache {
@@ -91,12 +93,14 @@ impl SheetRenderCache {
         let sheet = group.result.sheets.get(sheet_index)?;
         let layout = group.layouts.get(sheet_index)?;
 
-        let mut parts = Vec::with_capacity(sheet.parts.len());
-        let mut part_outlines = Vec::with_capacity(sheet.parts.len());
-        let mut bend_polylines = Vec::new();
+        let n = sheet.parts.len();
+        let mut parts = Vec::with_capacity(n);
+        let mut part_outlines = Vec::with_capacity(n);
+        let mut part_bends = Vec::with_capacity(n);
         for (index, placed) in sheet.parts.iter().enumerate() {
             let Some(blank) = group.parts.get(placed.part) else {
                 part_outlines.push(Vec::new());
+                part_bends.push(Vec::new());
                 continue;
             };
             let placed_blank = PlacedBlank { blank, pose: placed.pose };
@@ -111,32 +115,39 @@ impl SheetRenderCache {
                 }
             }
             part_outlines.push(outline);
+            let mut bends = Vec::new();
             for bend in placed_blank.bends() {
                 let pts = piece_points_world(&bend.curve);
                 if pts.len() >= 2 {
-                    bend_polylines.push(pts);
+                    bends.push(pts);
                 }
             }
+            part_bends.push(bends);
         }
 
-        let mut inner_polylines = Vec::new();
-        let mut outer_polylines = Vec::new();
+        let mut part_inner_cuts = Vec::with_capacity(layout.parts.len());
+        let mut part_outer_cuts = Vec::with_capacity(layout.parts.len());
         for part_cuts in &layout.parts {
+            let mut inner = Vec::new();
             for curve in &part_cuts.inner {
                 let pts = piece_points_world(curve);
                 if pts.len() >= 2 {
-                    inner_polylines.push(pts);
+                    inner.push(pts);
                 }
             }
+            part_inner_cuts.push(inner);
+
+            let mut outer = Vec::new();
             for curve in &part_cuts.outer {
                 let pts = piece_points_world(curve);
                 if pts.len() >= 2 {
-                    outer_polylines.push(pts);
+                    outer.push(pts);
                 }
             }
+            part_outer_cuts.push(outer);
         }
 
-        Some(Self { key, parts, part_outlines, inner_polylines, outer_polylines, bend_polylines })
+        Some(Self { key, parts, part_outlines, part_outer_cuts, part_inner_cuts, part_bends })
     }
 }
 
@@ -150,6 +161,7 @@ struct EditSnapshot {
 struct DragState {
     part_index: usize,
     start_world: Vec2,
+    last_world: Vec2,
     initial_offset: Vec2,
     snapshot_before: EditSnapshot,
     moved: bool,
@@ -175,6 +187,7 @@ pub(super) struct NestPreview {
     want_compute: bool,
     auto_triggered: bool,
     dxf_folder: Option<(PathBuf, Vec<PartBlank>, Vec<String>)>,
+    saved_layout_path: Option<PathBuf>,
     load_error: Option<String>,
     export_status: Option<Result<PathBuf, String>>,
     open_error: Option<String>,
@@ -191,9 +204,14 @@ pub(super) struct NestPreview {
 impl NestPreview {
     /// Marks that nesting should be recomputed on the next frame if no run is currently pending.
     pub(super) fn trigger_compute(&mut self) {
-        if self.pending.is_none() {
+        if self.pending.is_none() && self.saved_layout_path.is_none() {
             self.want_compute = true;
         }
+    }
+
+    /// Whether a part is selected or a layout is loaded for interactive editing.
+    pub(super) fn has_selection(&self) -> bool {
+        self.selected_part.is_some() || self.bridge_mode
     }
 
     pub(super) fn show(
@@ -212,27 +230,34 @@ impl NestPreview {
         }
         let selected_profile = nesting.profiles.get(&self.profile_name).cloned().unwrap_or_else(|| nesting.active_profile());
 
-        // Active part names come either from an imported DXF folder or from the open 3D model.
-        let active_names: Vec<String> = match &self.dxf_folder {
-            Some((_, parts, _)) => parts.iter().map(|p| p.id.clone()).collect(),
-            None => flat_names.to_vec(),
+        // Active part names come from an imported DXF folder, a loaded layout, or the open 3D model.
+        let active_names: Vec<String> = if let Some((_, parts, _)) = &self.dxf_folder {
+            parts.iter().map(|p| p.id.clone()).collect()
+        } else if self.saved_layout_path.is_some()
+            && let Some(Ok(groups)) = &self.computed
+        {
+            groups.get(self.group_index).map(|g| g.parts.iter().map(|p| p.id.clone()).collect()).unwrap_or_default()
+        } else {
+            flat_names.to_vec()
         };
 
-        // Sync part counts with the active parts list.
-        let mut counts_changed = false;
-        let before_len = self.counts.len();
-        self.counts.retain(|name, _| active_names.iter().any(|n| n == name));
-        if self.counts.len() != before_len {
-            counts_changed = true;
-        }
-        for name in &active_names {
-            if let std::collections::btree_map::Entry::Vacant(entry) = self.counts.entry(name.clone()) {
-                entry.insert(1);
+        // Sync part counts with the active parts list (only when not viewing a loaded saved layout).
+        if self.saved_layout_path.is_none() {
+            let mut counts_changed = false;
+            let before_len = self.counts.len();
+            self.counts.retain(|name, _| active_names.iter().any(|n| n == name));
+            if self.counts.len() != before_len {
                 counts_changed = true;
             }
-        }
-        if counts_changed && self.auto_triggered && !active_names.is_empty() {
-            self.want_compute = true;
+            for name in &active_names {
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.counts.entry(name.clone()) {
+                    entry.insert(1);
+                    counts_changed = true;
+                }
+            }
+            if counts_changed && self.auto_triggered && !active_names.is_empty() {
+                self.want_compute = true;
+            }
         }
 
         // Poll background nesting computation.
@@ -245,6 +270,7 @@ impl NestPreview {
                         self.compute_gen = self.compute_gen.wrapping_add(1);
                         self.computed_profile_hash = profile.as_ref().map_or(0, profile_hash);
                         self.computed_profile = profile;
+                        self.saved_layout_path = None;
                         self.group_index = 0;
                         self.sheet_index = 0;
                         self.fitted_key = None;
@@ -277,16 +303,23 @@ impl NestPreview {
         }
 
         let mut pick_dxf_folder = false;
+        let mut open_layout_file = false;
+        let mut save_layout_file = false;
         let mut switch_to_model = false;
 
-        if active_names.is_empty() {
+        if active_names.is_empty() && !matches!(&self.computed, Some(Ok(groups)) if !groups.is_empty()) {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
                 ui.label(i18n.t("nest-preview-no-parts", "No sheet-metal flat patterns to nest."));
                 ui.add_space(8.0);
-                if ui.button(i18n.t("nest-preview-load-folder", "DXF folder…")).clicked() {
-                    pick_dxf_folder = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button(i18n.t("nest-preview-load-folder", "DXF folder…")).clicked() {
+                        pick_dxf_folder = true;
+                    }
+                    if ui.button(i18n.t("nest-preview-open-layout", "Open…")).clicked() {
+                        open_layout_file = true;
+                    }
+                });
                 if let Some(err) = &self.load_error {
                     ui.add_space(6.0);
                     ui.colored_label(ui.visuals().error_fg_color, err);
@@ -295,11 +328,14 @@ impl NestPreview {
             if pick_dxf_folder {
                 self.pick_and_load_dxf_folder(&selected_profile, doc_path);
             }
+            if open_layout_file {
+                self.pick_and_open_layout(doc_path);
+            }
             return actions;
         }
 
         // Auto-trigger once when first shown with available parts.
-        if !self.auto_triggered && self.computed.is_none() && self.pending.is_none() {
+        if !self.auto_triggered && self.computed.is_none() && self.pending.is_none() && self.saved_layout_path.is_none() {
             self.auto_triggered = true;
             self.want_compute = true;
         }
@@ -324,7 +360,17 @@ impl NestPreview {
             if ui.button(i18n.t("nest-preview-load-folder", "DXF folder…")).clicked() {
                 pick_dxf_folder = true;
             }
-            if let Some((dir, _, _)) = &self.dxf_folder {
+            if ui.button(i18n.t("nest-preview-open-layout", "Open…")).clicked() {
+                open_layout_file = true;
+            }
+            if let Some(path) = &self.saved_layout_path {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    ui.weak(name);
+                }
+                if !flat_names.is_empty() && ui.button(i18n.t("nest-preview-from-model", "From model")).clicked() {
+                    switch_to_model = true;
+                }
+            } else if let Some((dir, _, _)) = &self.dxf_folder {
                 if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
                     ui.weak(name);
                 }
@@ -337,7 +383,9 @@ impl NestPreview {
                 for name in nesting.profiles.keys() {
                     if ui.selectable_label(&self.profile_name == name, name).clicked() && &self.profile_name != name {
                         self.profile_name = name.clone();
-                        self.want_compute = true;
+                        if self.saved_layout_path.is_none() {
+                            self.want_compute = true;
+                        }
                     }
                 }
             });
@@ -355,7 +403,7 @@ impl NestPreview {
                         for name in &active_names {
                             let count = self.counts.entry(name.clone()).or_insert(1);
                             ui.label(name);
-                            if ui.add(egui::DragValue::new(count).range(0..=100_000)).changed() {
+                            if ui.add(egui::DragValue::new(count).range(0..=100_000)).changed() && self.saved_layout_path.is_none() {
                                 self.want_compute = true;
                             }
                             ui.end_row();
@@ -365,7 +413,10 @@ impl NestPreview {
             });
 
             if ui
-                .add_enabled(!active_names.is_empty() && self.pending.is_none(), egui::Button::new(i18n.t("nest-preview-run", "Recalculate")))
+                .add_enabled(
+                    !active_names.is_empty() && self.pending.is_none() && self.saved_layout_path.is_none(),
+                    egui::Button::new(i18n.t("nest-preview-run", "Recalculate")),
+                )
                 .clicked()
             {
                 run_now = true;
@@ -466,6 +517,10 @@ impl NestPreview {
 
                 ui.separator();
 
+                if ui.button(i18n.t("nest-preview-save-layout", "Save…")).clicked() {
+                    save_layout_file = true;
+                }
+
                 if ui.button(i18n.t("nest-preview-export", "Export DXF…")).clicked() {
                     let mut dialog = rfd::FileDialog::new();
                     if let Some(parent) = doc_path.and_then(Path::parent) {
@@ -493,8 +548,15 @@ impl NestPreview {
         if pick_dxf_folder {
             self.pick_and_load_dxf_folder(&selected_profile, doc_path);
         }
+        if open_layout_file {
+            self.pick_and_open_layout(doc_path);
+        }
+        if save_layout_file {
+            self.pick_and_save_layout(&active_profile, doc_path);
+        }
         if switch_to_model {
             self.dxf_folder = None;
+            self.saved_layout_path = None;
             self.load_error = None;
             self.counts.clear();
             for name in flat_names {
@@ -522,7 +584,7 @@ impl NestPreview {
                 Some(NestPreviewJob { profile: Box::new(selected_profile.clone()), counts: self.counts.clone(), external_parts, reply: tx });
         }
 
-        // Errors & notices.
+        // Errors.
         let error_color = ui.visuals().error_fg_color;
         if let Some(Err(err)) = &self.computed {
             ui.colored_label(error_color, err);
@@ -615,17 +677,6 @@ impl NestPreview {
             legend_dot(ui, BEND_COLOR, i18n.t("nest-preview-legend-bend", "Bend"));
             legend_dot(ui, BRIDGE_COLOR, i18n.t("nest-preview-legend-bridge", "Bridge"));
         });
-
-        // Bridge mode hint, overlap warning, or edit notice.
-        if self.bridge_mode {
-            ui.weak(i18n.t("nest-preview-edit-bridges-hint", "Click a cut line to add a bridge; click a bridge to remove it."));
-        }
-        if !self.overlaps.is_empty() {
-            ui.colored_label(error_color, i18n.t("nest-preview-overlap-warn", "Parts overlap or extend outside sheet margins."));
-        }
-        if let Some(notice) = &self.edit_notice {
-            ui.colored_label(ui.visuals().warn_fg_color, notice);
-        }
 
         // Selected part properties bar.
         if let Some(sel_idx) = self.selected_part
@@ -732,11 +783,12 @@ impl NestPreview {
             let q = self.canvas.local(rect, pos, [0.0, 0.0]);
             Vec2::new(q[0], q[1])
         });
-        let alt_held = ui.input(|i| i.modifiers.alt);
+        let (alt_held, primary_down) = ui.input(|i| (i.modifiers.alt, i.pointer.primary_down()));
         let snap_radius = (10.0 / self.canvas.scale.max(1e-6)).clamp(2.0, 25.0);
         let bridge_hit_dist = (8.0 / self.canvas.scale.max(1e-6)).clamp(1.5, 15.0);
 
         if self.bridge_mode {
+            self.drag = None;
             if r.clicked_by(egui::PointerButton::Primary)
                 && let Some(world) = pointer_world
             {
@@ -756,16 +808,20 @@ impl NestPreview {
                 self.drag = Some(DragState {
                     part_index: hit,
                     start_world: world,
+                    last_world: world,
                     initial_offset,
                     snapshot_before: EditSnapshot { group_index: self.group_index, sheet_index: self.sheet_index, result: group.result.clone() },
                     moved: false,
                 });
             }
 
-            if r.dragged_by(egui::PointerButton::Primary)
+            if primary_down
+                && r.dragged_by(egui::PointerButton::Primary)
                 && let Some(world) = pointer_world
                 && let Some(drag) = self.drag.as_mut()
+                && libm::hypot(world.x - drag.last_world.x, world.y - drag.last_world.y) > 1e-4
             {
+                drag.last_world = world;
                 let delta = Vec2::new(world.x - drag.start_world.x, world.y - drag.start_world.y);
                 if libm::hypot(delta.x, delta.y) > 0.05 {
                     drag.moved = true;
@@ -779,12 +835,15 @@ impl NestPreview {
                 {
                     let snapped =
                         if alt_held { desired } else { snap_drag_offset(sheet, &group.parts, &active_profile, part_index, desired, snap_radius) };
-                    sheet.parts[part_index].pose.offset = snapped;
-                    self.overlaps = sheet_overlaps(sheet, &group.parts, &active_profile);
+                    if snapped != sheet.parts[part_index].pose.offset {
+                        sheet.parts[part_index].pose.offset = snapped;
+                        self.overlaps = sheet_overlaps(sheet, &group.parts, &active_profile);
+                    }
                 }
             }
 
-            if r.drag_stopped_by(egui::PointerButton::Primary)
+            // Always finalize drag when released (even if pointer left canvas rect).
+            if (r.drag_stopped_by(egui::PointerButton::Primary) || (self.drag.is_some() && !primary_down))
                 && let Some(drag) = self.drag.take()
                 && drag.moved
             {
@@ -834,6 +893,7 @@ impl NestPreview {
             let cur = sheet.parts.get(d.part_index)?.pose.offset;
             Some((d.part_index, Vec2::new(cur.x - d.initial_offset.x, cur.y - d.initial_offset.y)))
         });
+        let shift_for = |idx: usize| -> Vec2 { drag_shift.filter(|(di, _)| *di == idx).map_or(Vec2::new(0.0, 0.0), |(_, d)| d) };
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, crate::flat::PAPER);
@@ -861,7 +921,7 @@ impl NestPreview {
         let pointer = r.hover_pos();
         let mut hovered: Option<(&CachedPartBox, egui::Rect, f32)> = None;
         for part in &cache.parts {
-            let shift = drag_shift.filter(|(idx, _)| *idx == part.index).map_or(Vec2::new(0.0, 0.0), |(_, d)| d);
+            let shift = shift_for(part.index);
             let srect = egui::Rect::from_two_pos(
                 pt(Vec2::new(part.lo.x + shift.x, part.lo.y + shift.y)),
                 pt(Vec2::new(part.hi.x + shift.x, part.hi.y + shift.y)),
@@ -877,13 +937,15 @@ impl NestPreview {
         }
 
         // Subtle fill under curves for hovered, selected, and overlapping parts.
-        if let Some((_, srect, _)) = hovered {
+        if self.drag.is_none()
+            && let Some((_, srect, _)) = hovered
+        {
             painter.rect_filled(srect, 0.0, HOVER_FILL);
         }
         if let Some(sel) = self.selected_part
             && let Some(part) = cache.parts.iter().find(|p| p.index == sel)
         {
-            let shift = drag_shift.filter(|(idx, _)| *idx == sel).map_or(Vec2::new(0.0, 0.0), |(_, d)| d);
+            let shift = shift_for(sel);
             let srect = egui::Rect::from_two_pos(
                 pt(Vec2::new(part.lo.x + shift.x, part.lo.y + shift.y)),
                 pt(Vec2::new(part.hi.x + shift.x, part.hi.y + shift.y)),
@@ -892,7 +954,7 @@ impl NestPreview {
         }
         for &ov in &self.overlaps {
             if let Some(part) = cache.parts.iter().find(|p| p.index == ov) {
-                let shift = drag_shift.filter(|(idx, _)| *idx == ov).map_or(Vec2::new(0.0, 0.0), |(_, d)| d);
+                let shift = shift_for(ov);
                 let srect = egui::Rect::from_two_pos(
                     pt(Vec2::new(part.lo.x + shift.x, part.lo.y + shift.y)),
                     pt(Vec2::new(part.hi.x + shift.x, part.hi.y + shift.y)),
@@ -901,32 +963,49 @@ impl NestPreview {
             }
         }
 
-        // Inner curves.
-        for poly in &cache.inner_polylines {
-            let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen(p)).collect();
-            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, INNER_COLOR)));
+        // Inner curves (shifted cleanly for the dragged part).
+        for (idx, polys) in cache.part_inner_cuts.iter().enumerate() {
+            let shift = shift_for(idx);
+            for poly in polys {
+                let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen([p[0] + shift.x, p[1] + shift.y])).collect();
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, INNER_COLOR)));
+            }
         }
 
-        // Bend lines.
-        for poly in &cache.bend_polylines {
-            self.scratch_pts.clear();
-            self.scratch_pts.extend(poly.iter().map(|&p| screen(p)));
-            crate::draw::dashed(&painter, &self.scratch_pts, egui::Stroke::new(1.1, BEND_COLOR), 7.0, 4.0);
+        // Bend lines (shifted cleanly for the dragged part).
+        for (idx, polys) in cache.part_bends.iter().enumerate() {
+            let shift = shift_for(idx);
+            for poly in polys {
+                self.scratch_pts.clear();
+                self.scratch_pts.extend(poly.iter().map(|&p| screen([p[0] + shift.x, p[1] + shift.y])));
+                crate::draw::dashed(&painter, &self.scratch_pts, egui::Stroke::new(1.1, BEND_COLOR), 7.0, 4.0);
+            }
         }
 
-        // Outer cut curves.
-        for poly in &cache.outer_polylines {
-            let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen(p)).collect();
-            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, CUT_COLOR)));
+        // Outer cut curves (shifted cleanly for the dragged part; full outline while dragging so no gap/ghost).
+        for (idx, polys) in cache.part_outer_cuts.iter().enumerate() {
+            if drag_shift.is_some_and(|(di, _)| di == idx) {
+                continue;
+            }
+            for poly in polys {
+                let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen(p)).collect();
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, CUT_COLOR)));
+            }
         }
 
-        // Shared / common cuts.
+        // Shared / common cuts (skip stale cuts attached to the part currently being dragged).
         for shared in &layout.shared {
+            if drag_shift.is_some_and(|(di, _)| shared.parts.contains(&di)) {
+                continue;
+            }
             painter.line_segment([pt(shared.from), pt(shared.to)], egui::Stroke::new(2.3, COMMON_CUT_COLOR));
         }
 
         // Bridges with midpoint marker for visibility when zoomed out.
         for bridge in &layout.bridges {
+            if drag_shift.is_some_and(|(di, _)| bridge.parts.contains(&di)) {
+                continue;
+            }
             let a = pt(bridge.from);
             let b = pt(bridge.to);
             painter.line_segment([a, b], egui::Stroke::new(3.2, BRIDGE_COLOR));
@@ -938,7 +1017,7 @@ impl NestPreview {
         if let Some(sel) = self.selected_part
             && let Some(outlines) = cache.part_outlines.get(sel)
         {
-            let shift = drag_shift.filter(|(idx, _)| *idx == sel).map_or(Vec2::new(0.0, 0.0), |(_, d)| d);
+            let shift = shift_for(sel);
             let color = if self.overlaps.contains(&sel) { OVERLAP_STROKE } else { SELECT_STROKE };
             for poly in outlines {
                 let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen([p[0] + shift.x, p[1] + shift.y])).collect();
@@ -961,7 +1040,7 @@ impl NestPreview {
 
         // Part labels inside sufficiently large screen boxes.
         for part in &cache.parts {
-            let shift = drag_shift.filter(|(idx, _)| *idx == part.index).map_or(Vec2::new(0.0, 0.0), |(_, d)| d);
+            let shift = shift_for(part.index);
             let srect = egui::Rect::from_two_pos(
                 pt(Vec2::new(part.lo.x + shift.x, part.lo.y + shift.y)),
                 pt(Vec2::new(part.hi.x + shift.x, part.hi.y + shift.y)),
@@ -969,6 +1048,30 @@ impl NestPreview {
             if srect.width() >= 24.0 && srect.height() >= 12.0 {
                 painter.text(srect.center(), egui::Align2::CENTER_CENTER, &part.id, egui::FontId::proportional(11.0), LABEL_COLOR);
             }
+        }
+
+        // Non-layout-shifting top-left status badges (overlap warning, bridge mode hint, edit notice).
+        let mut badge_y = rect.top() + 8.0;
+        let draw_badge = |y: &mut f32, text: &str, color: egui::Color32| {
+            let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), color);
+            let pos = egui::pos2(rect.left() + 10.0, *y);
+            let bg = egui::Rect::from_min_size(pos - egui::vec2(4.0, 2.0), galley.size() + egui::vec2(8.0, 4.0));
+            painter.rect_filled(bg, 3.0, OVERLAY_BG);
+            painter.galley(pos, galley, color);
+            *y += bg.height() + 4.0;
+        };
+        if !self.overlaps.is_empty() {
+            draw_badge(&mut badge_y, i18n.t("nest-preview-overlap-warn", "Parts overlap or extend outside sheet margins."), OVERLAP_STROKE);
+        }
+        if self.bridge_mode {
+            draw_badge(
+                &mut badge_y,
+                i18n.t("nest-preview-edit-bridges-hint", "Click a cut line to add a bridge; click a bridge to remove it."),
+                LABEL_COLOR,
+            );
+        }
+        if let Some(notice) = &self.edit_notice {
+            draw_badge(&mut badge_y, notice, ui.visuals().warn_fg_color);
         }
 
         // Bottom-left sheet dimensions overlay.
@@ -1206,11 +1309,11 @@ impl NestPreview {
             && let Some(group) = groups.get_mut(self.group_index)
             && let Some(sheet) = group.result.sheets.get_mut(self.sheet_index)
             && let Some(placed) = sheet.parts.get(sel).cloned()
+            && let Some(blank) = group.parts.get(placed.part)
         {
-            let shift = profile.gap.max(10.0) + 10.0;
-            let mut copy = placed;
-            copy.pose.offset = Vec2::new(copy.pose.offset.x + shift, copy.pose.offset.y + shift);
-            sheet.parts.push(copy);
+            let near = (PlacedBlank { blank, pose: placed.pose }).bounds().ok();
+            let free_pose = find_free_position(sheet, &group.parts, profile, placed.part, placed.pose, near);
+            sheet.parts.push(PlacedPart { part: placed.part, pose: free_pose });
             new_sel = Some(sheet.parts.len() - 1);
         }
         if let Some(idx) = new_sel {
@@ -1250,24 +1353,16 @@ impl NestPreview {
         let mut new_sel = None;
         if let Some(Ok(groups)) = &mut self.computed
             && let Some(group) = groups.get_mut(self.group_index)
-            && let Some(blank) = group.parts.get(part_idx)
+            && part_idx < group.parts.len()
         {
             if group.result.sheets.is_empty() {
                 group.result.sheets.push(SheetNest::default());
                 group.layouts.push(CutLayout::default());
                 self.sheet_index = 0;
             }
-            let margin = profile.sheet.margin;
-            let base = PlacedBlank { blank, pose: Pose::identity() };
-            let offset = if let Ok([lo, hi]) = base.bounds() {
-                let cx = 0.5 * (lo.x + hi.x);
-                let cy = 0.5 * (lo.y + hi.y);
-                Vec2::new((0.5 * profile.sheet.width - cx).max(margin - lo.x), (0.5 * profile.sheet.height - cy).max(margin - lo.y))
-            } else {
-                Vec2::new(margin, margin)
-            };
             if let Some(sheet) = group.result.sheets.get_mut(self.sheet_index) {
-                sheet.parts.push(PlacedPart { part: part_idx, pose: Pose { offset, angle_deg: 0.0, mirror: false } });
+                let free_pose = find_free_position(sheet, &group.parts, profile, part_idx, Pose::identity(), None);
+                sheet.parts.push(PlacedPart { part: part_idx, pose: free_pose });
                 new_sel = Some(sheet.parts.len() - 1);
             }
         }
@@ -1352,6 +1447,87 @@ impl NestPreview {
         }
     }
 
+    fn pick_and_save_layout(&mut self, profile: &NestProfile, doc_path: Option<&Path>) {
+        let Some(Ok(groups)) = &self.computed else {
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new().add_filter("MCADR Nesting Layout", &["mcnest.json", "json"]).set_file_name("layout.mcnest.json");
+        if let Some(parent) = self.saved_layout_path.as_deref().and_then(Path::parent).or_else(|| doc_path.and_then(Path::parent)) {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        let saved = SavedNestLayout {
+            version: NEST_LAYOUT_VERSION,
+            profile: profile.clone(),
+            groups: groups
+                .iter()
+                .map(|g| SavedNestGroup { material: g.material.clone(), thickness: g.thickness, parts: g.parts.clone(), result: g.result.clone() })
+                .collect(),
+        };
+        match save_nest_layout(&saved, &path) {
+            Ok(()) => {
+                self.saved_layout_path = Some(path);
+                self.load_error = None;
+                self.edit_notice = None;
+            }
+            Err(err) => {
+                self.load_error = Some(err);
+            }
+        }
+    }
+
+    fn pick_and_open_layout(&mut self, doc_path: Option<&Path>) {
+        let mut dialog = rfd::FileDialog::new().add_filter("MCADR Nesting Layout", &["mcnest.json", "json"]);
+        if let Some(parent) = self.saved_layout_path.as_deref().and_then(Path::parent).or_else(|| doc_path.and_then(Path::parent)) {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+        match load_nest_layout(&path).and_then(|saved| {
+            let mut groups = Vec::with_capacity(saved.groups.len());
+            for g in saved.groups {
+                let mut layouts = Vec::with_capacity(g.result.sheets.len());
+                for sheet in &g.result.sheets {
+                    layouts.push(sheet_cut_layout(sheet, &g.parts, &saved.profile)?);
+                }
+                let report = nest_report(&g.result, &g.parts, &saved.profile)?;
+                groups.push(NestPreviewGroup { material: g.material, thickness: g.thickness, parts: g.parts, result: g.result, report, layouts });
+            }
+            Ok((saved.profile, groups))
+        }) {
+            Ok((profile, groups)) => {
+                self.auto_results = groups.iter().map(|g| g.result.clone()).collect();
+                self.computed_profile_hash = profile_hash(&profile);
+                self.overlaps =
+                    groups.first().and_then(|g| g.result.sheets.first().map(|s| sheet_overlaps(s, &g.parts, &profile))).unwrap_or_default();
+                self.computed_profile = Some(profile);
+                self.computed = Some(Ok(groups));
+                self.saved_layout_path = Some(path);
+                self.dxf_folder = None;
+                self.group_index = 0;
+                self.sheet_index = 0;
+                self.selected_part = None;
+                self.drag = None;
+                self.fitted_key = None;
+                self.render_cache = None;
+                self.compute_gen = self.compute_gen.wrapping_add(1);
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.load_error = None;
+                self.edit_notice = None;
+                self.export_status = None;
+                self.auto_triggered = true;
+                self.want_compute = false;
+            }
+            Err(err) => {
+                self.load_error = Some(err);
+            }
+        }
+    }
+
     fn pick_and_load_dxf_folder(&mut self, profile: &NestProfile, doc_path: Option<&Path>) {
         let mut dialog = rfd::FileDialog::new();
         if let Some((dir, _, _)) = &self.dxf_folder {
@@ -1369,6 +1545,7 @@ impl NestPreview {
                     self.counts.insert(part.id.clone(), 1);
                 }
                 self.dxf_folder = Some((folder, loaded.parts, loaded.warnings));
+                self.saved_layout_path = None;
                 self.load_error = None;
                 self.auto_triggered = true;
                 self.want_compute = true;

@@ -3,9 +3,11 @@
 //! placement/suppression, and sheet layout/report recomputation.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use mcadr_math::{Vec2, within_rounding};
 use mcadr_ops::FlatPiece;
+use serde::{Deserialize, Serialize};
 
 use crate::bridges::{LineParams, bend_intervals, bridge_matches, bridge_midpoint};
 use crate::geom::{PlacedBlank, Pose, loop_extent, outline_loop, straight_edges};
@@ -13,6 +15,50 @@ use crate::pack::{LocalWindow, inner_windows, loop_to_polygon, poly_inside_windo
 use crate::{Bridge, CutLayout, NestProfile, NestReport, NestResult, PartBlank, PlacedPart, SheetNest, common_cuts, nest_report, sheet_cut_layout};
 
 const BRIDGE_MATCH_TOL: f64 = 0.5;
+const FREE_GRID_MAX_STEPS: usize = 24;
+const FREE_GRID_MIN_STEP: f64 = 10.0;
+
+/// Format version for saved nesting layout JSON files.
+pub const NEST_LAYOUT_VERSION: u32 = 1;
+
+/// One material/thickness nesting group inside a saved layout file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedNestGroup {
+    pub material: String,
+    pub thickness: f64,
+    pub parts: Vec<PartBlank>,
+    pub result: NestResult,
+}
+
+/// A serialized nesting workspace snapshot: profile, input blanks, placements, and bridge edits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedNestLayout {
+    pub version: u32,
+    pub profile: NestProfile,
+    pub groups: Vec<SavedNestGroup>,
+}
+
+/// Writes `layout` as pretty-printed JSON to `path`, creating parent directories if needed.
+pub fn save_nest_layout(layout: &SavedNestLayout, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(layout).map_err(|e| format!("cannot serialize nest layout: {e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
+}
+
+/// Reads and validates a saved nesting layout JSON file from `path`.
+pub fn load_nest_layout(path: &Path) -> Result<SavedNestLayout, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    let layout: SavedNestLayout = serde_json::from_str(&text).map_err(|e| format!("cannot parse `{}`: {e}", path.display()))?;
+    if layout.version != NEST_LAYOUT_VERSION {
+        return Err(format!("unsupported nest layout version {} (expected {NEST_LAYOUT_VERSION})", layout.version));
+    }
+    layout.profile.validate()?;
+    Ok(layout)
+}
 
 fn point_to_segment_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let dx = b.x - a.x;
@@ -59,27 +105,16 @@ pub fn hit_test_part(sheet: &SheetNest, parts: &[PartBlank], point: Vec2) -> Opt
     best.map(|(idx, _)| idx)
 }
 
-/// Returns sorted, deduplicated indices into `sheet.parts` for any placed part that extends
-/// outside the usable sheet margin or overlaps another placed part (respecting inner cutout
-/// windows).
-pub fn sheet_overlaps(sheet: &SheetNest, parts: &[PartBlank], profile: &NestProfile) -> Vec<usize> {
-    struct Entry {
-        idx: usize,
-        lo: Vec2,
-        hi: Vec2,
-        poly: Vec<Vec2>,
-        windows: Vec<LocalWindow>,
-    }
+struct SheetEntry {
+    idx: usize,
+    lo: Vec2,
+    hi: Vec2,
+    poly: Vec<Vec2>,
+    windows: Vec<LocalWindow>,
+}
 
-    let min_x = profile.sheet.margin;
-    let max_x = profile.sheet.width - profile.sheet.margin;
-    let min_y = profile.sheet.margin;
-    let max_y = profile.sheet.height - profile.sheet.margin;
-    let scale = 1.0f64.max(profile.sheet.width.abs()).max(profile.sheet.height.abs());
-
-    let mut flagged = BTreeSet::new();
+fn build_sheet_entries(sheet: &SheetNest, parts: &[PartBlank]) -> Vec<SheetEntry> {
     let mut entries = Vec::with_capacity(sheet.parts.len());
-
     for (idx, placed) in sheet.parts.iter().enumerate() {
         let Some(blank) = parts.get(placed.part) else {
             continue;
@@ -89,32 +124,52 @@ pub fn sheet_overlaps(sheet: &SheetNest, parts: &[PartBlank], profile: &NestProf
         };
         let [x0, x1] = loop_extent(&loop_, Vec2::new(1.0, 0.0));
         let [y0, y1] = loop_extent(&loop_, Vec2::new(0.0, 1.0));
-        let lo = Vec2::new(x0, y0);
-        let hi = Vec2::new(x1, y1);
-        let outside = (lo.x < min_x && !within_rounding(min_x - lo.x, scale))
-            || (hi.x > max_x && !within_rounding(hi.x - max_x, scale))
-            || (lo.y < min_y && !within_rounding(min_y - lo.y, scale))
-            || (hi.y > max_y && !within_rounding(hi.y - max_y, scale));
-        if outside {
-            flagged.insert(idx);
-        }
         let poly = loop_to_polygon(&loop_, true);
         let windows = inner_windows(&blank.inner, &placed.pose, 0.0);
-        entries.push(Entry { idx, lo, hi, poly, windows });
+        entries.push(SheetEntry { idx, lo: Vec2::new(x0, y0), hi: Vec2::new(x1, y1), poly, windows });
+    }
+    entries
+}
+
+#[inline]
+fn aabb_separated(a_lo: Vec2, a_hi: Vec2, b_lo: Vec2, b_hi: Vec2, scale: f64) -> bool {
+    a_hi.x <= b_lo.x
+        || within_rounding(a_hi.x - b_lo.x, scale)
+        || b_hi.x <= a_lo.x
+        || within_rounding(b_hi.x - a_lo.x, scale)
+        || a_hi.y <= b_lo.y
+        || within_rounding(a_hi.y - b_lo.y, scale)
+        || b_hi.y <= a_lo.y
+        || within_rounding(b_hi.y - a_lo.y, scale)
+}
+
+/// Returns sorted, deduplicated indices into `sheet.parts` for any placed part that extends
+/// outside the usable sheet margin or overlaps another placed part (respecting inner cutout
+/// windows).
+pub fn sheet_overlaps(sheet: &SheetNest, parts: &[PartBlank], profile: &NestProfile) -> Vec<usize> {
+    let min_x = profile.sheet.margin;
+    let max_x = profile.sheet.width - profile.sheet.margin;
+    let min_y = profile.sheet.margin;
+    let max_y = profile.sheet.height - profile.sheet.margin;
+    let scale = 1.0f64.max(profile.sheet.width.abs()).max(profile.sheet.height.abs());
+
+    let mut flagged = BTreeSet::new();
+    let entries = build_sheet_entries(sheet, parts);
+
+    for entry in &entries {
+        let outside = (entry.lo.x < min_x && !within_rounding(min_x - entry.lo.x, scale))
+            || (entry.hi.x > max_x && !within_rounding(entry.hi.x - max_x, scale))
+            || (entry.lo.y < min_y && !within_rounding(min_y - entry.lo.y, scale))
+            || (entry.hi.y > max_y && !within_rounding(entry.hi.y - max_y, scale));
+        if outside {
+            flagged.insert(entry.idx);
+        }
     }
 
     for i in 0..entries.len() {
         let a = &entries[i];
         for b in &entries[i + 1..] {
-            let separated = a.hi.x <= b.lo.x
-                || within_rounding(a.hi.x - b.lo.x, scale)
-                || b.hi.x <= a.lo.x
-                || within_rounding(b.hi.x - a.lo.x, scale)
-                || a.hi.y <= b.lo.y
-                || within_rounding(a.hi.y - b.lo.y, scale)
-                || b.hi.y <= a.lo.y
-                || within_rounding(b.hi.y - a.lo.y, scale);
-            if separated {
+            if aabb_separated(a.lo, a.hi, b.lo, b.hi, scale) {
                 continue;
             }
             if b.windows.iter().any(|w| poly_inside_window(&a.poly, w, scale)) || a.windows.iter().any(|w| poly_inside_window(&b.poly, w, scale)) {
@@ -128,6 +183,123 @@ pub fn sheet_overlaps(sheet: &SheetNest, parts: &[PartBlank], profile: &NestProf
     }
 
     flagged.into_iter().collect()
+}
+
+/// Finds a non-overlapping placement pose for `parts[part_idx]` with the orientation/mirror of
+/// `template`. If `near_bounds` is given, tries the four immediate neighbors (right, above, left,
+/// below) first; otherwise (or if all four are blocked) scans a bounded bottom-left grid inside
+/// the sheet margins; if the sheet is full, falls back to shifting right clamped to sheet bounds.
+pub fn find_free_position(
+    sheet: &SheetNest,
+    parts: &[PartBlank],
+    profile: &NestProfile,
+    part_idx: usize,
+    template: Pose,
+    near_bounds: Option<[Vec2; 2]>,
+) -> Pose {
+    let Some(blank) = parts.get(part_idx) else {
+        return template;
+    };
+    let Ok(base_loop) = outline_loop(blank, &template) else {
+        return template;
+    };
+    let [tlo_x, thi_x] = loop_extent(&base_loop, Vec2::new(1.0, 0.0));
+    let [tlo_y, thi_y] = loop_extent(&base_loop, Vec2::new(0.0, 1.0));
+    let tlo = Vec2::new(tlo_x, tlo_y);
+    let thi = Vec2::new(thi_x, thi_y);
+    let w = thi.x - tlo.x;
+    let h = thi.y - tlo.y;
+    let gap = profile.gap.max(0.0);
+    let step_x = w + gap;
+    let step_y = h + gap;
+
+    let min_x = profile.sheet.margin;
+    let max_x = profile.sheet.width - profile.sheet.margin;
+    let min_y = profile.sheet.margin;
+    let max_y = profile.sheet.height - profile.sheet.margin;
+    let scale = 1.0f64.max(profile.sheet.width.abs()).max(profile.sheet.height.abs());
+
+    let base_poly = loop_to_polygon(&base_loop, true);
+    let entries = build_sheet_entries(sheet, parts);
+    let mut shifted_poly = Vec::with_capacity(base_poly.len());
+
+    let mut is_free = |candidate: Pose| -> bool {
+        let dx = candidate.offset.x - template.offset.x;
+        let dy = candidate.offset.y - template.offset.y;
+        let cand_lo = Vec2::new(tlo.x + dx, tlo.y + dy);
+        let cand_hi = Vec2::new(thi.x + dx, thi.y + dy);
+        let inside_sheet = (cand_lo.x >= min_x || within_rounding(min_x - cand_lo.x, scale))
+            && (cand_hi.x <= max_x || within_rounding(cand_hi.x - max_x, scale))
+            && (cand_lo.y >= min_y || within_rounding(min_y - cand_lo.y, scale))
+            && (cand_hi.y <= max_y || within_rounding(cand_hi.y - max_y, scale));
+        if !inside_sheet {
+            return false;
+        }
+        let mut shifted_ready = false;
+        let mut cand_windows: Option<Vec<LocalWindow>> = None;
+        for entry in &entries {
+            if aabb_separated(cand_lo, cand_hi, entry.lo, entry.hi, scale) {
+                continue;
+            }
+            if !entry.windows.is_empty() {
+                if !shifted_ready {
+                    shifted_poly.clear();
+                    shifted_poly.extend(base_poly.iter().map(|p| Vec2::new(p.x + dx, p.y + dy)));
+                    shifted_ready = true;
+                }
+                if entry.windows.iter().any(|win| poly_inside_window(&shifted_poly, win, scale)) {
+                    continue;
+                }
+            }
+            if !blank.inner.is_empty() {
+                let wins = cand_windows.get_or_insert_with(|| inner_windows(&blank.inner, &candidate, 0.0));
+                if wins.iter().any(|win| poly_inside_window(&entry.poly, win, scale)) {
+                    continue;
+                }
+            }
+            if polygons_overlap(&base_poly, dx, dy, &entry.poly, 0.0, 0.0) {
+                return false;
+            }
+        }
+        true
+    };
+
+    if let Some([nlo, nhi]) = near_bounds {
+        let near_step_x = (nhi.x - nlo.x) + gap;
+        let near_step_y = (nhi.y - nlo.y) + gap;
+        for (ox, oy) in [(near_step_x, 0.0), (0.0, near_step_y), (-near_step_x, 0.0), (0.0, -near_step_y)] {
+            let candidate = Pose { offset: Vec2::new(template.offset.x + ox, template.offset.y + oy), ..template };
+            if is_free(candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    let limit_x = max_x - w;
+    let limit_y = max_y - h;
+    let gx = step_x.max(FREE_GRID_MIN_STEP);
+    let gy = step_y.max(FREE_GRID_MIN_STEP);
+    for iy in 0..FREE_GRID_MAX_STEPS {
+        let y = min_y + iy as f64 * gy;
+        if y > limit_y && !within_rounding(y - limit_y, scale) {
+            break;
+        }
+        for ix in 0..FREE_GRID_MAX_STEPS {
+            let x = min_x + ix as f64 * gx;
+            if x > limit_x && !within_rounding(x - limit_x, scale) {
+                break;
+            }
+            let candidate = Pose { offset: Vec2::new(template.offset.x + (x - tlo.x), template.offset.y + (y - tlo.y)), ..template };
+            if is_free(candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    let fallback_shift_x = near_bounds.map_or(step_x, |[nlo, nhi]| (nhi.x - nlo.x) + gap);
+    let clamped_lo_x = (tlo.x + fallback_shift_x).min(limit_x.max(min_x)).max(min_x);
+    let clamped_lo_y = tlo.y.min(limit_y.max(min_y)).max(min_y);
+    Pose { offset: Vec2::new(template.offset.x + (clamped_lo_x - tlo.x), template.offset.y + (clamped_lo_y - tlo.y)), ..template }
 }
 
 /// Snaps `desired_offset` independently on X and Y (within `snap_radius`) to the sheet inner

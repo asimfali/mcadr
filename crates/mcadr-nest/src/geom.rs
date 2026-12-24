@@ -6,12 +6,13 @@ use std::f64::consts::FRAC_PI_2;
 use mcadr_brep::{ProfileArc, ProfileLoop, TopoId};
 use mcadr_math::{Vec2, within_rounding};
 use mcadr_ops::FlatPiece;
+use serde::{Deserialize, Serialize};
 
 use crate::{BendGuide, PartBlank};
 
 /// Mirror across the X axis if `mirror` (y -> -y), rotate CCW by `angle_deg` around the
 /// origin, then translate by `offset`. Multiples of 90° are applied exactly (no trig).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pose {
     pub offset: Vec2,
     pub angle_deg: f64,
