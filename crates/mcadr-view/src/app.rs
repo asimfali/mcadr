@@ -8685,12 +8685,6 @@ impl Viewer {
         let mut sent = Vec::new();
         if let Some(sk) = &mut d.sketch {
             ui.heading(self.i18n.f("sketch-heading", "Sketch { $name }", &[("name", &sk.feature)]));
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.i18n.t("sketch-dimension-tip", "Dimension — D; the value can be set by a parameter formula")).small(),
-                )
-                .wrap(),
-            );
             match &sk.placed {
                 Ok(p) if p.solved.dof == 0 => ui.label(self.i18n.t("fully-defined", "Fully defined")),
                 Ok(p) => ui.colored_label(
@@ -9114,7 +9108,7 @@ impl Viewer {
                     });
                     ui.horizontal_wrapped(|ui| {
                         let two = matches!(sk.underlay.mode, crate::underlay::Mode::TwoPoint { .. });
-                        let attach = matches!(sk.underlay.mode, crate::underlay::Mode::AttachCorner { .. });
+                        let attach = matches!(sk.underlay.mode, crate::underlay::Mode::AttachPoint { .. });
                         if ui
                             .selectable_label(two, self.i18n.t("sketch-underlay-scale-two", "Scale by two points"))
                             .on_hover_text(
@@ -9132,10 +9126,10 @@ impl Viewer {
                             }
                         }
                         if ui
-                            .selectable_label(attach, self.i18n.t("sketch-underlay-attach", "Attach corner to point"))
+                            .selectable_label(attach, self.i18n.t("sketch-underlay-attach", "Attach point to point"))
                             .on_hover_text(self.i18n.t(
                                 "sketch-underlay-attach-hint",
-                                "Click a corner of the underlay, then a sketch snap: the corner lands exactly on it",
+                                "Click a corner, side midpoint or centre of the underlay, then a sketch snap: the point lands exactly on it",
                             ))
                             .clicked()
                         {
@@ -9163,9 +9157,9 @@ impl Viewer {
                             ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
                         }
                     }
-                    if let crate::underlay::Mode::AttachCorner { corner, error } = &sk.underlay.mode {
-                        let hint = if corner.is_none() {
-                            self.i18n.t("sketch-underlay-attach-corner", "Click a corner of the underlay")
+                    if let crate::underlay::Mode::AttachPoint { anchor, error } = &sk.underlay.mode {
+                        let hint = if anchor.is_none() {
+                            self.i18n.t("sketch-underlay-attach-corner", "Click a corner, side midpoint or centre of the underlay")
                         } else {
                             self.i18n.t("sketch-underlay-attach-target", "Click a sketch point or snap")
                         };
@@ -28612,10 +28606,10 @@ mod tests {
         assert_eq!(h.state().settings_tab, crate::table::SettingsSection::Part);
     }
 
-    /// F5 turns the grid mode on and off in the window, the open sketch follows it, the mode is
-    /// written to `settings.json`, and the sketch's dimension hint is in the side bar.
+    /// F5 turns the grid mode on and off in the window and the open sketch follows it; the mode
+    /// is written to `settings.json`.
     #[test]
-    fn f5_toggles_the_grid_mode_and_the_sketch_hint_is_shown() {
+    fn f5_toggles_the_grid_mode_in_the_window() {
         let (mut v, _inbox) = viewer_in_sketch();
         v.i18n = crate::i18n::I18n::of("ru");
         let dir = std::env::temp_dir().join(format!("datum-grid-f5-{}", std::process::id()));
@@ -28629,7 +28623,6 @@ mod tests {
             .with_step_dt(1.0 / 60.0)
             .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
-        assert!(h.query_by_label_contains("Размер — D").is_some(), "the dimension hint is in the sketch's side section");
         assert!(!h.state().grid.enabled);
         h.key_press(egui::Key::F5);
         h.run();
@@ -28648,7 +28641,7 @@ mod tests {
     }
 
     /// The sketch section stays whole and readable in a narrow side bar: every tool and mode is
-    /// an icon tile inside the panel, and the dimension hint wraps under the heading.
+    /// an icon tile inside the panel.
     #[test]
     fn the_compact_sketch_section_fits_a_narrow_side_bar() {
         let (v, _inbox) = viewer_in_sketch();
@@ -28657,7 +28650,6 @@ mod tests {
             .with_step_dt(1.0 / 60.0)
             .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
         h.run();
-        assert!(h.query_by_label_contains("Dimension — D").is_some(), "the hint is shown");
         for label in [
             "Grid",
             "Construction",
@@ -29101,17 +29093,9 @@ mod tests {
         h.run();
         h.get_by_label("Underlay").click();
         h.run();
-        for label in [
-            "Underlay PNG/JPEG…",
-            "Show",
-            "Lock",
-            "Width, mm",
-            "Rotation, °",
-            "Opacity, %",
-            "Scale by two points",
-            "Attach corner to point",
-            "Remove",
-        ] {
+        for label in
+            ["Underlay PNG/JPEG…", "Show", "Lock", "Width, mm", "Rotation, °", "Opacity, %", "Scale by two points", "Attach point to point", "Remove"]
+        {
             let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
             let r = node.rect();
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
@@ -29272,13 +29256,13 @@ mod tests {
         assert!((landed[0] - target[0]).abs() < 1e-9 && (landed[1] - target[1]).abs() < 1e-9, "corner {landed:?} lands on {target:?}");
         assert!(matches!(sk.underlay.mode, crate::underlay::Mode::None));
 
-        // Drag: move so that edge 0 is close to another sketch point; it snaps exactly onto it.
+        // Drag: move so that anchor 0 is close to another sketch point; it snaps exactly onto it.
         let sk = v.docs[v.active].sketch.as_mut().unwrap();
         let cfg = sk.underlay.config.clone().unwrap();
-        let edge0 = cfg.edge_points_world()[0];
+        let anchor0 = cfg.anchor_points_world()[0];
         let per_pixel = sk.camera.per_pixel(height);
         let other = points.iter().copied().find(|p| libm::hypot(p[0] - target[0], p[1] - target[1]) > 0.0).unwrap();
-        let desired_center = [cfg.center[0] + other[0] - edge0[0], cfg.center[1] + other[1] - edge0[1]];
+        let desired_center = [cfg.center[0] + other[0] - anchor0[0], cfg.center[1] + other[1] - anchor0[1]];
         let grab = cfg.center;
         let delta = [desired_center[0] - cfg.center[0], desired_center[1] - cfg.center[1]];
         let move_world = [grab[0] + delta[0] + 0.2 * 10.0 * per_pixel, grab[1] + delta[1]];
@@ -29287,7 +29271,7 @@ mod tests {
         assert!(sk.underlay.snap_marker.is_some(), "a snap marker is shown");
         let params = sk.underlay_end_drag().expect("the drag sends one change");
         let after: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
-        let snapped = after.edge_points_world().iter().any(|e| libm::hypot(e[0] - other[0], e[1] - other[1]) < 1e-7);
+        let snapped = after.anchor_points_world().iter().any(|e| libm::hypot(e[0] - other[0], e[1] - other[1]) < 1e-7);
         assert!(snapped, "edge snapped to the sketch point: {after:?}");
 
         // Locked: no drag; drawing tool: no drag.
@@ -29297,6 +29281,93 @@ mod tests {
         sk.underlay_set_locked(false).unwrap();
         sk.draft.take_up(Tool::Line);
         assert!(!sk.underlay_start_drag(after.center));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The centre is the ninth anchor: attach mode picks it and lands it on a sketch point,
+    /// dragging snaps it to a sketch point and to the grid, and painting the markers with it
+    /// selected does not panic.
+    #[test]
+    fn underlay_center_anchor_attaches_drags_and_paints() {
+        let (mut v, _inbox) = viewer_in_sketch();
+        let (dir, png, model) = underlay_fixture("centre");
+        v.docs[v.active].path = Some(model);
+        v.insert_underlay_file(&png);
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_set_width(4.0).unwrap(); // 1 mm/px, small enough to keep anchors distinct
+        sk.underlay_set_rotation(15.0).unwrap();
+        let height = 400.0;
+        let camera = sk.camera;
+        let offset = |world: [f64; 2]| camera.offset(world, height);
+        let points: Vec<[f64; 2]> = sk.placed.as_ref().unwrap().solved.points.values().map(|v| [v.x, v.y]).collect();
+        let a = sk.placed.as_ref().unwrap().solved.points.get("a").unwrap();
+        let target = [a.x, a.y];
+        let cfg = sk.underlay.config.clone().unwrap();
+        assert_eq!(cfg.anchor_points_pixels().len(), 9);
+        assert_eq!(cfg.anchor_points_pixels()[8], [cfg.width_px as f64 / 2.0, cfg.height_px as f64 / 2.0]);
+        sk.underlay_start_attach();
+        let (cx, cy) = offset(cfg.center);
+        assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "centre anchor chosen");
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::AttachPoint { anchor: Some(8), .. }));
+        let (tx, ty) = offset(target);
+        let params = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change");
+        let after: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        assert!(
+            (after.center[0] - target[0]).abs() < 1e-9 && (after.center[1] - target[1]).abs() < 1e-9,
+            "centre {:?} lands on {target:?}",
+            after.center
+        );
+        assert_eq!((after.scale, after.rotation_deg), (cfg.scale, cfg.rotation_deg));
+        assert!(matches!(sk.underlay.mode, crate::underlay::Mode::None));
+
+        // Drag: the centre anchor snaps to another sketch point.
+        let cfg = sk.underlay.config.clone().unwrap();
+        let other = points.iter().copied().find(|p| libm::hypot(p[0] - target[0], p[1] - target[1]) > 30.0).unwrap();
+        assert!(sk.underlay_start_drag(cfg.center));
+        sk.underlay_drag_to([other[0] + 0.05, other[1]], height);
+        assert!(sk.underlay.snap_marker.is_some(), "a snap marker is shown");
+        let params = sk.underlay_end_drag().expect("one change");
+        let snapped: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        assert!(
+            (snapped.center[0] - other[0]).abs() < 1e-9 && (snapped.center[1] - other[1]).abs() < 1e-9,
+            "centre {:?} snaps to the sketch point {other:?}",
+            snapped.center
+        );
+
+        // Grid snap: the centre anchor snaps to a grid knot away from the sketch geometry.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.grid.enabled = true;
+        sk.grid.snap = true;
+        sk.grid.step_mm = 10.0;
+        let step = crate::sketch::grid_level(sk.grid.step_mm, sk.camera.per_pixel(height));
+        let knot = [5.0 * step, 7.0 * step];
+        let cfg = sk.underlay.config.clone().unwrap();
+        assert!(sk.underlay_start_drag(cfg.center));
+        sk.underlay_drag_to([knot[0] + 0.05, knot[1]], height);
+        assert!(sk.underlay.snap_marker.is_some(), "a grid snap marker is shown");
+        let params = sk.underlay_end_drag().expect("one change");
+        let snapped: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
+        assert!(
+            (snapped.center[0] - knot[0]).abs() < 1e-9 && (snapped.center[1] - knot[1]).abs() < 1e-9,
+            "the centre {:?} snaps to the grid knot {knot:?}",
+            snapped.center
+        );
+
+        // Painting the handles, the centre ring and the selected attach anchor works.
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        sk.underlay_start_attach();
+        let (cx, cy) = offset(sk.underlay.config.as_ref().unwrap().center);
+        assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "centre anchor selected for paint");
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let (rect, _r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                let sk = v.docs[v.active].sketch.as_mut().unwrap();
+                let palette = crate::palette::Palette::current(ui.ctx());
+                sk.underlay.paint_markers(ui.painter(), rect, &sk.camera, &palette, true);
+            },
+            v,
+        );
+        h.run();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

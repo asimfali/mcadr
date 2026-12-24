@@ -136,15 +136,16 @@ impl Underlay {
         [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
     }
 
-    /// The eight edge points in picture pixels: four corners, then four side midpoints.
-    pub fn edge_points_pixels(&self) -> [[f64; 2]; 8] {
+    /// The nine anchor points in picture pixels: four corners, then four side midpoints, then
+    /// the centre.
+    pub fn anchor_points_pixels(&self) -> [[f64; 2]; 9] {
         let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
-        [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h], [0.5 * w, 0.0], [w, 0.5 * h], [0.5 * w, h], [0.0, 0.5 * h]]
+        [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h], [0.5 * w, 0.0], [w, 0.5 * h], [0.5 * w, h], [0.0, 0.5 * h], [0.5 * w, 0.5 * h]]
     }
 
-    /// The eight edge points in sketch millimetres.
-    pub fn edge_points_world(&self) -> [[f64; 2]; 8] {
-        self.edge_points_pixels().map(|p| self.pixel_to_world(p))
+    /// The nine anchor points in sketch millimetres.
+    pub fn anchor_points_world(&self) -> [[f64; 2]; 9] {
+        self.anchor_points_pixels().map(|p| self.pixel_to_world(p))
     }
 
     /// The same underlay with a new width in millimetres; proportions stay.
@@ -171,17 +172,14 @@ impl Underlay {
         out.validate()
     }
 
-    /// The same underlay shifted so edge point `edge` (`0..8`) lands exactly at `target`.
-    pub fn shifted_to_edge(&self, edge: usize, target: [f64; 2]) -> Self {
-        let p = self.edge_points_world()[edge.min(7)];
+    /// The same underlay shifted so anchor `anchor` (`0..9`, see [`Self::anchor_points_pixels`])
+    /// lands exactly at `target`.
+    pub fn shifted_to_anchor(&self, anchor: usize, target: [f64; 2]) -> Self {
+        let anchors = self.anchor_points_world();
+        let p = anchors[anchor.min(anchors.len() - 1)];
         let mut out = self.clone();
         out.center = [self.center[0] + target[0] - p[0], self.center[1] + target[1] - p[1]];
         out
-    }
-
-    /// The same underlay shifted so corner `corner` (`0..4`) lands exactly at `target`.
-    pub fn shifted_corner_to(&self, corner: usize, target: [f64; 2]) -> Self {
-        self.shifted_to_edge(corner.min(3), target)
     }
 
     /// The same underlay uniformly scaled to a known distance between two picture pixels:
@@ -240,7 +238,7 @@ impl UnderlayError {
             Self::Invalid(why) => i18n.f("underlay-invalid", "Underlay is invalid: { $error }", &[("error", why)]),
             Self::Missing(path) => i18n.f("underlay-missing", "Underlay file not found: { $path }", &[("path", path)]),
             Self::Broken(why) => i18n.f("underlay-broken", "Underlay file cannot be read: { $error }", &[("error", why)]),
-            Self::ClickCorner => i18n.t("underlay-click-corner", "Click a corner of the underlay").into(),
+            Self::ClickCorner => i18n.t("underlay-click-corner", "Click a corner, side midpoint or centre of the underlay").into(),
             Self::NoTarget => i18n.t("underlay-no-target", "No sketch snap under the cursor").into(),
             Self::ClickImage => i18n.t("underlay-click-image", "Click the underlay to mark a point").into(),
             Self::BadDistance => i18n.t("underlay-bad-distance", "Enter a positive distance between two different points").into(),
@@ -669,7 +667,7 @@ struct TextureCache {
 }
 
 /// What the window is doing with the underlay right now: placing a two-point scale, attaching
-/// a corner, or dragging it.
+/// an anchor point, or dragging it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Mode {
     #[default]
@@ -681,8 +679,8 @@ pub enum Mode {
         text: String,
         error: Option<UnderlayError>,
     },
-    AttachCorner {
-        corner: Option<usize>,
+    AttachPoint {
+        anchor: Option<usize>,
         error: Option<UnderlayError>,
     },
 }
@@ -903,7 +901,7 @@ impl UnderlayState {
         painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
     }
 
-    /// Draws the edge handles, two-point markers, attach corner and snap marker above the sketch.
+    /// Draws the anchor handles, two-point markers, attach anchor and snap marker above the sketch.
     pub fn paint_markers(&self, painter: &egui::Painter, rect: egui::Rect, camera: &SketchCamera, palette: &Palette, select_tool: bool) {
         if !self.drawable() {
             return;
@@ -923,11 +921,20 @@ impl UnderlayState {
         if show_handles {
             let pts: Vec<egui::Pos2> = cfg.corner_pixels().iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
             painter.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.0, palette.name)));
-            for (i, edge) in cfg.edge_points_pixels().iter().enumerate() {
-                let at = screen(cfg.pixel_to_world(*edge));
-                let r = if i < 4 { 4.0 } else { 3.0 };
+            for (i, anchor) in cfg.anchor_points_pixels().iter().enumerate() {
+                let at = screen(cfg.pixel_to_world(*anchor));
+                let r = if i == 8 {
+                    4.5
+                } else if i < 4 {
+                    4.0
+                } else {
+                    3.0
+                };
                 painter.circle_filled(at, r, palette.selected);
                 painter.circle_stroke(at, r, egui::Stroke::new(1.0, palette.background_color));
+                if i == 8 {
+                    painter.circle_stroke(at, r + 2.0, egui::Stroke::new(1.0, palette.selected));
+                }
             }
         }
         match &self.mode {
@@ -951,8 +958,8 @@ impl UnderlayState {
                     marker(*px, palette.draft);
                 }
             }
-            Mode::AttachCorner { corner: Some(c), .. } => {
-                let at = screen(cfg.pixel_to_world(cfg.corner_pixels()[(*c).min(3)]));
+            Mode::AttachPoint { anchor: Some(a), .. } => {
+                let at = screen(cfg.pixel_to_world(cfg.anchor_points_pixels()[(*a).min(8)]));
                 painter.circle_filled(at, 5.0, palette.selected);
                 painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, palette.background_color));
             }
@@ -1049,13 +1056,13 @@ impl SketchEdit {
         self.underlay.message = None;
     }
 
-    /// Starts the attach-corner mode: a corner of the picture, then a sketch snap.
+    /// Starts the attach-point mode: an anchor point of the picture, then a sketch snap.
     pub fn underlay_start_attach(&mut self) {
         if self.underlay.config.is_none() {
             return;
         }
         self.draft.take_up(crate::draw::Tool::Select);
-        self.underlay.mode = Mode::AttachCorner { corner: None, error: None };
+        self.underlay.mode = Mode::AttachPoint { anchor: None, error: None };
         self.underlay.preview = None;
         self.underlay.snap_marker = None;
         self.underlay.message = None;
@@ -1077,7 +1084,7 @@ impl SketchEdit {
 
     fn underlay_set_mode_error(&mut self, error: UnderlayError) {
         match &mut self.underlay.mode {
-            Mode::AttachCorner { error: slot, .. } | Mode::TwoPoint { error: slot, .. } => *slot = Some(error),
+            Mode::AttachPoint { error: slot, .. } | Mode::TwoPoint { error: slot, .. } => *slot = Some(error),
             Mode::None => {}
         }
     }
@@ -1087,16 +1094,16 @@ impl SketchEdit {
         let world = self.camera.at(dx, dy, height);
         let Some(cfg) = self.underlay.config.clone() else { return };
         match &self.underlay.mode {
-            Mode::AttachCorner { corner: Some(c), .. } => {
+            Mode::AttachPoint { anchor: Some(a), .. } => {
                 if let Some(hit) = self.underlay_snap_world(world, height) {
-                    self.underlay.preview = Some(cfg.shifted_corner_to(*c, hit.at));
+                    self.underlay.preview = Some(cfg.shifted_to_anchor(*a, hit.at));
                     self.underlay.snap_marker = Some(hit.at);
                 } else {
                     self.underlay.preview = None;
                     self.underlay.snap_marker = None;
                 }
             }
-            Mode::AttachCorner { corner: None, .. } => {
+            Mode::AttachPoint { anchor: None, .. } => {
                 self.underlay.preview = None;
                 self.underlay.snap_marker = None;
             }
@@ -1106,14 +1113,14 @@ impl SketchEdit {
                 let tol = SNAP_POINT * per_pixel;
                 let mut snapped = if cfg.contains_pixel(px) { Some(px) } else { None };
                 let mut best = None;
-                for edge in cfg.edge_points_pixels() {
-                    let d = libm::hypot((edge[0] - px[0]) * cfg.scale, (edge[1] - px[1]) * cfg.scale);
+                for anchor in cfg.anchor_points_pixels() {
+                    let d = libm::hypot((anchor[0] - px[0]) * cfg.scale, (anchor[1] - px[1]) * cfg.scale);
                     if d <= tol && best.as_ref().is_none_or(|b: &(f64, [f64; 2])| d < b.0) {
-                        best = Some((d, edge));
+                        best = Some((d, anchor));
                     }
                 }
-                if let Some((_, edge)) = best {
-                    snapped = Some(edge);
+                if let Some((_, anchor)) = best {
+                    snapped = Some(anchor);
                 }
                 if let Mode::TwoPoint { hover, .. } = &mut self.underlay.mode {
                     *hover = snapped;
@@ -1131,10 +1138,10 @@ impl SketchEdit {
         let mode = self.underlay.mode.clone();
         match mode {
             Mode::None => Ok(None),
-            Mode::AttachCorner { corner: None, .. } => {
+            Mode::AttachPoint { anchor: None, .. } => {
                 let per_pixel = self.camera.per_pixel(height);
                 let mut best: Option<(f64, usize)> = None;
-                for (i, px) in cfg.corner_pixels().iter().enumerate() {
+                for (i, px) in cfg.anchor_points_pixels().iter().enumerate() {
                     let w = cfg.pixel_to_world(*px);
                     let d = libm::hypot(w[0] - world[0], w[1] - world[1]) / per_pixel;
                     if best.as_ref().is_none_or(|b| d < b.0) {
@@ -1144,8 +1151,8 @@ impl SketchEdit {
                 if let Some((d, i)) = best
                     && d <= SNAP_POINT * 2.0
                 {
-                    if let Mode::AttachCorner { corner, error } = &mut self.underlay.mode {
-                        *corner = Some(i);
+                    if let Mode::AttachPoint { anchor, error } = &mut self.underlay.mode {
+                        *anchor = Some(i);
                         *error = None;
                     }
                     return Ok(None);
@@ -1153,12 +1160,12 @@ impl SketchEdit {
                 self.underlay_set_mode_error(UnderlayError::ClickCorner);
                 Err(UnderlayError::ClickCorner)
             }
-            Mode::AttachCorner { corner: Some(c), .. } => {
+            Mode::AttachPoint { anchor: Some(a), .. } => {
                 let Some(hit) = self.underlay_snap_world(world, height) else {
                     self.underlay_set_mode_error(UnderlayError::NoTarget);
                     return Err(UnderlayError::NoTarget);
                 };
-                let next = cfg.shifted_corner_to(c, hit.at);
+                let next = cfg.shifted_to_anchor(a, hit.at);
                 self.underlay.commit(next.clone());
                 self.underlay_cancel_mode();
                 Ok(Some(edit_metadata_params(&self.feature, Some(&next))))
@@ -1171,15 +1178,15 @@ impl SketchEdit {
                 let tol = SNAP_POINT * per_pixel;
                 let px = cfg.world_to_pixel(world);
                 let mut best: Option<(f64, [f64; 2])> = None;
-                for edge in cfg.edge_points_pixels() {
-                    let ew = cfg.pixel_to_world(edge);
-                    let d = libm::hypot(ew[0] - world[0], ew[1] - world[1]);
+                for anchor in cfg.anchor_points_pixels() {
+                    let aw = cfg.pixel_to_world(anchor);
+                    let d = libm::hypot(aw[0] - world[0], aw[1] - world[1]);
                     if d <= tol && best.as_ref().is_none_or(|b| d < b.0) {
-                        best = Some((d, edge));
+                        best = Some((d, anchor));
                     }
                 }
                 let point = match best {
-                    Some((_, edge)) => edge,
+                    Some((_, anchor)) => anchor,
                     None if cfg.contains_pixel(px) => px,
                     None => {
                         self.underlay_set_mode_error(UnderlayError::ClickImage);
@@ -1259,7 +1266,7 @@ impl SketchEdit {
         true
     }
 
-    /// Moves the drag preview to `world`, snapping its nearest edge point to the nearest sketch
+    /// Moves the drag preview to `world`, snapping its nearest anchor point to the nearest sketch
     /// snap when there is one.
     pub fn underlay_drag_to(&mut self, world: [f64; 2], height: f64) {
         let Some(drag) = self.underlay.drag.as_ref() else { return };
@@ -1269,10 +1276,10 @@ impl SketchEdit {
         let per_pixel = self.camera.per_pixel(height);
         let point_tol = SNAP_POINT * per_pixel;
         let curve_tol = SNAP_CURVE * per_pixel;
-        let edges = moved.edge_points_world();
+        let anchors = moved.anchor_points_world();
         let mut best: Option<(u8, f64, [f64; 2], SnapHit)> = None;
-        for edge in edges.iter() {
-            if let Some(hit) = snap_point(*edge, &geo.points, &geo.middles, &geo.curves, geo.grid.map(|s| (s, point_tol)), point_tol, curve_tol) {
+        for anchor in anchors.iter() {
+            if let Some(hit) = snap_point(*anchor, &geo.points, &geo.middles, &geo.curves, geo.grid.map(|s| (s, point_tol)), point_tol, curve_tol) {
                 let rank = match hit.kind {
                     SnapKind::Point | SnapKind::Middle => 0u8,
                     SnapKind::Curve => 1,
@@ -1283,12 +1290,12 @@ impl SketchEdit {
                     Some((b_rank, b_dist, ..)) => (rank, hit.distance) < (*b_rank, *b_dist),
                 };
                 if better {
-                    best = Some((rank, hit.distance, *edge, hit));
+                    best = Some((rank, hit.distance, *anchor, hit));
                 }
             }
         }
-        if let Some((_, _, edge, hit)) = best {
-            moved.center = [moved.center[0] + hit.at[0] - edge[0], moved.center[1] + hit.at[1] - edge[1]];
+        if let Some((_, _, anchor, hit)) = best {
+            moved.center = [moved.center[0] + hit.at[0] - anchor[0], moved.center[1] + hit.at[1] - anchor[1]];
             self.underlay.snap_marker = Some(hit.at);
         } else {
             self.underlay.snap_marker = None;
@@ -1443,11 +1450,19 @@ mod tests {
         // top-left local (-2, +1) -> (-1, -2)
         let tl = r.pixel_to_world([0.0, 0.0]);
         assert!((tl[0] + 1.0).abs() < 1e-12 && (tl[1] + 2.0).abs() < 1e-12, "{tl:?}");
-        // The eight edge points have four corners and four midpoints.
-        let edges = u.edge_points_pixels();
-        assert_eq!(edges[0], [0.0, 0.0]);
-        assert_eq!(edges[2], [4.0, 2.0]);
-        assert_eq!((edges[4], edges[6]), ([2.0, 0.0], [2.0, 2.0]));
+        // The nine anchors are four corners, four side midpoints and the centre.
+        let anchors = u.anchor_points_pixels();
+        assert_eq!(anchors[0], [0.0, 0.0]);
+        assert_eq!(anchors[2], [4.0, 2.0]);
+        assert_eq!((anchors[4], anchors[6]), ([2.0, 0.0], [2.0, 2.0]));
+        assert_eq!(anchors[8], [u.width_px as f64 / 2.0, u.height_px as f64 / 2.0]);
+        // Shifting the centre anchor puts the centre exactly on the target and keeps the rest.
+        let target = [-7.5, 12.25];
+        let shifted = u.shifted_to_anchor(8, target);
+        let centre = shifted.anchor_points_world()[8];
+        assert!((shifted.center[0] - target[0]).abs() < 1e-12 && (shifted.center[1] - target[1]).abs() < 1e-12);
+        assert!((centre[0] - target[0]).abs() < 1e-12 && (centre[1] - target[1]).abs() < 1e-12);
+        assert_eq!((shifted.scale, shifted.rotation_deg), (u.scale, u.rotation_deg));
     }
 
     #[test]
