@@ -650,6 +650,12 @@ impl Editor {
         }
         painter.rect_stroke(corner(self.cursor), 0.0, Stroke::new(2.0, v.selection.stroke.color), StrokeKind::Inside);
     }
+
+    /// The font generation of the galleys the editor's text painter holds.
+    #[cfg(test)]
+    pub(crate) fn text_cache_epoch(&self) -> u64 {
+        self.text_painter.cache_epoch()
+    }
 }
 
 /// The rows of `table` the filter keeps: the header (row 0) always, then every row with a cell

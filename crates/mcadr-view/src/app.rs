@@ -28797,6 +28797,7 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
         let before_size = h.ctx.style_of(egui::Theme::Dark).text_styles.get(&egui::TextStyle::Body).map_or(0.0, |f| f.size);
+        let stale_cache_epoch = h.state().settings_editor.as_ref().expect("the settings editor is open").text_cache_epoch();
         // Row 4, the font: a double click offers the fonts, click one.
         let at = settings_cell(&h, &path, SettingsSection::Interface, 4);
         settings_double_click(&mut h, at);
@@ -28804,7 +28805,11 @@ mod tests {
         let font = "GOST2.304-81TypeB-Bold.ttf";
         h.get_by_label(font).click();
         h.run();
+        h.run();
         assert_eq!(h.state().ui_font.as_deref(), Some(font));
+        let fresh_cache_epoch = h.state().settings_editor.as_ref().expect("the settings editor is open").text_cache_epoch();
+        assert_ne!(fresh_cache_epoch, stale_cache_epoch, "changing the font drops the table's cached galleys");
+        assert!(h.query_by_label("Fraction").is_some(), "the table still draws after the font change");
         // Row 7, the size: down to it, Enter offers the sizes, click 16.
         h.key_press(egui::Key::ArrowDown);
         h.run();
