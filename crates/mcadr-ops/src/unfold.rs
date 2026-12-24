@@ -262,7 +262,7 @@ impl Centre {
             return (radius > 0.0).then_some(Self::Arc { a, b, center, radius, ccw, length: radius * turn });
         }
         let length = libm::hypot(b.x - a.x, b.y - a.y);
-        (length > 0.0).then(|| Self::Line { a, b, ux: (b.x - a.x) / length, uy: (b.y - a.y) / length, length })
+        if length > 0.0 { Some(Self::Line { a, b, ux: (b.x - a.x) / length, uy: (b.y - a.y) / length, length }) } else { None }
     }
 
     fn length(self) -> f64 {
