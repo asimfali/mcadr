@@ -1393,6 +1393,7 @@ const COMMANDS: &[Command] = &[
                     "profile_path": {"type": "string"},
                     "profile_name": {"type": "string"},
                     "settings_path": {"type": "string"},
+                    "dxf_dir": {"type": "string"},
                     "counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
                     "out": {"type": "string"},
                     "report": {"type": "string"}

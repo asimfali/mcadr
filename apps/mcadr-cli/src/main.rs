@@ -26,8 +26,8 @@ const USAGE: &str = "usage:
                                                         flat blank of an unfold feature as DXF (R2000);
                                                         --approximate: curves with no exact entity
                                                         (a trim's cut) as polylines (D147, D211)
-  mcadr nest <model.json> (--profile <profile.json> | --profile-name <name>) [--out <dir>] [--report <file>] [--counts <json>]
-                                                        nesting of sheet-metal bodies with DXF and JSON report;
+  mcadr nest <model.json|dxf_dir> (--profile <profile.json> | --profile-name <name>) [--out <dir>] [--report <file>] [--counts <json>]
+                                                        nesting of sheet-metal bodies or a folder of DXF files;
                                                         --profile-name: named profile from settings.json (empty = active);
                                                         --out: DXF directory; --counts: JSON object of counts
   mcadr pdf <drawing.json|model.json>... --out <file.pdf> [--monochrome|--color] [--thin-lines|--standard-lines]
@@ -344,7 +344,11 @@ fn cmd_nest(args: &[String], level: Option<&str>) -> Result<(), String> {
         params.insert("level".into(), serde_json::json!(level));
     }
     let mut session = mcadr_model::Session::default();
-    session.execute("open", &serde_json::json!({"path": model}))?;
+    if std::path::Path::new(model).is_dir() {
+        params.insert("dxf_dir".into(), serde_json::json!(model));
+    } else {
+        session.execute("open", &serde_json::json!({"path": model}))?;
+    }
     let value = session.execute("nest", &serde_json::Value::Object(params))?;
     println!("{}", serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
     Ok(())

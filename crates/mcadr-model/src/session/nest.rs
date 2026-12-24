@@ -83,7 +83,14 @@ impl Session {
             Some(value) => Some(value.as_str().ok_or("`report` must be a string")?),
         };
 
-        let parts = self.nest_parts()?;
+        let (parts, warnings) = match p.get("dxf_dir") {
+            None => (self.nest_parts()?, Vec::new()),
+            Some(value) => {
+                let dir = value.as_str().ok_or("`dxf_dir` must be a string")?;
+                let loaded = mcadr_nest::load_dxf_folder(Path::new(dir), "DXF", 1.0, &profile.dxf.layers.bend)?;
+                (loaded.parts, loaded.warnings)
+            }
+        };
         if parts.is_empty() {
             return Err("no sheet-metal bodies to nest".into());
         }
@@ -113,7 +120,7 @@ impl Session {
                 "dxf": dxf_paths,
             }));
         }
-        let result = json!({"groups": group_reports});
+        let result = if warnings.is_empty() { json!({"groups": group_reports}) } else { json!({"groups": group_reports, "warnings": warnings}) };
         if let Some(report_path) = report_path {
             let path = Path::new(report_path);
             let text = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())? + "\n";

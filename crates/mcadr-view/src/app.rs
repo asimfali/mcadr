@@ -784,8 +784,12 @@ fn compute_nest_preview(
     session: &mut Session,
     profile: &mcadr_nest::NestProfile,
     counts: &BTreeMap<String, u32>,
+    external_parts: Option<Vec<mcadr_nest::PartBlank>>,
 ) -> Result<Vec<nest_preview::NestPreviewGroup>, String> {
-    let parts = session.nest_parts()?;
+    let parts = match external_parts {
+        Some(parts) => parts,
+        None => session.nest_parts()?,
+    };
     if parts.is_empty() {
         return Err("no sheet-metal bodies to nest".into());
     }
@@ -985,7 +989,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
             let _ = reply.send(session.document().clone());
         }
         for job in nest_jobs {
-            let res = compute_nest_preview(&mut session, &job.profile, &job.counts);
+            let res = compute_nest_preview(&mut session, &job.profile, &job.counts, job.external_parts);
             let _ = job.reply.send(res);
             ctx.request_repaint();
         }
@@ -8187,10 +8191,9 @@ impl Viewer {
         ui.separator();
         self.material_and_rule(ui);
         self.selection_mode_menu(ui);
-        let has_flats = self.docs.get(self.active).and_then(|d| d.model.as_ref()).is_some_and(|m| !m.flats.is_empty());
         let label = self.i18n.t("nest-dialog-open", "DXF nesting…");
         let hint = self.i18n.t("nest-dialog-open-about", "Automatically nest sheet-metal bodies onto sheets with common cuts and cassettes");
-        if ui.add_enabled(has_flats, egui::Button::new(label)).on_hover_text(hint).clicked() {
+        if ui.button(label).on_hover_text(hint).clicked() {
             if !crate::dock::is_open(&self.dock, crate::dock::Pane::Flat) {
                 crate::dock::open(&mut self.dock, crate::dock::Pane::Flat);
             }
@@ -16121,43 +16124,40 @@ impl Viewer {
     /// lines as guides.
     fn flat_pane(&mut self, ui: &mut egui::Ui) {
         let (mut set_back, mut export, mut sketch) = (None, false, false);
-        let has_flats = self.docs.get(self.active).and_then(|d| d.model.as_ref()).is_some_and(|m| !m.flats.is_empty());
-        if has_flats {
-            let mut switched_to_nest = false;
-            ui.horizontal(|ui| {
-                let nest_mode = &mut self.docs[self.active].flat_nest_mode;
-                if ui.selectable_label(!*nest_mode, self.i18n.t("flat-tab-blank", "Flat pattern")).clicked() {
-                    *nest_mode = false;
-                }
-                if ui.selectable_label(*nest_mode, self.i18n.t("flat-tab-nest", "DXF nesting")).clicked() && !*nest_mode {
-                    *nest_mode = true;
-                    switched_to_nest = true;
-                }
-            });
-            ui.separator();
-            if switched_to_nest {
-                self.docs[self.active].nest_preview.trigger_compute();
+        let mut switched_to_nest = false;
+        ui.horizontal(|ui| {
+            let nest_mode = &mut self.docs[self.active].flat_nest_mode;
+            if ui.selectable_label(!*nest_mode, self.i18n.t("flat-tab-blank", "Flat pattern")).clicked() {
+                *nest_mode = false;
             }
-            if self.docs[self.active].flat_nest_mode {
-                let flat_names: Vec<String> = self
-                    .docs
-                    .get(self.active)
-                    .and_then(|d| d.model.as_ref())
-                    .map(|m| m.flats.iter().map(|(name, _)| name.clone()).collect())
-                    .unwrap_or_default();
-                let doc_path = self.docs[self.active].path.clone();
-                let actions = self.docs[self.active].nest_preview.show(ui, &self.i18n, &self.nesting, &flat_names, doc_path.as_deref());
-                if let Some(job) = actions.compute {
-                    self.send(Request::NestPreview(job));
-                }
-                if actions.open_settings {
-                    self.settings_tab = crate::table::SettingsSection::Part;
-                    if self.settings_editor.is_none() {
-                        self.settings_editor = Some(Default::default());
-                    }
-                }
-                return;
+            if ui.selectable_label(*nest_mode, self.i18n.t("flat-tab-nest", "DXF nesting")).clicked() && !*nest_mode {
+                *nest_mode = true;
+                switched_to_nest = true;
             }
+        });
+        ui.separator();
+        if switched_to_nest {
+            self.docs[self.active].nest_preview.trigger_compute();
+        }
+        if self.docs[self.active].flat_nest_mode {
+            let flat_names: Vec<String> = self
+                .docs
+                .get(self.active)
+                .and_then(|d| d.model.as_ref())
+                .map(|m| m.flats.iter().map(|(name, _)| name.clone()).collect())
+                .unwrap_or_default();
+            let doc_path = self.docs[self.active].path.clone();
+            let actions = self.docs[self.active].nest_preview.show(ui, &self.i18n, &self.nesting, &flat_names, doc_path.as_deref());
+            if let Some(job) = actions.compute {
+                self.send(Request::NestPreview(job));
+            }
+            if actions.open_settings {
+                self.settings_tab = crate::table::SettingsSection::Part;
+                if self.settings_editor.is_none() {
+                    self.settings_editor = Some(Default::default());
+                }
+            }
+            return;
         }
         let (chosen, back) = {
             let d = &mut self.docs[self.active];

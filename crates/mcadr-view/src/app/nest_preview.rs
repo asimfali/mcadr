@@ -41,6 +41,7 @@ pub(crate) type NestPreviewReply = Sender<Result<Vec<NestPreviewGroup>, String>>
 pub(crate) struct NestPreviewJob {
     pub profile: Box<NestProfile>,
     pub counts: BTreeMap<String, u32>,
+    pub external_parts: Option<Vec<PartBlank>>,
     pub reply: NestPreviewReply,
 }
 
@@ -72,6 +73,8 @@ pub(super) struct NestPreview {
     computed_profile: Option<NestProfile>,
     want_compute: bool,
     auto_triggered: bool,
+    dxf_folder: Option<(PathBuf, Vec<PartBlank>, Vec<String>)>,
+    load_error: Option<String>,
     export_status: Option<Result<PathBuf, String>>,
     open_error: Option<String>,
 }
@@ -98,21 +101,28 @@ impl NestPreview {
         if self.profile_name.is_empty() || !nesting.profiles.contains_key(&self.profile_name) {
             self.profile_name = nesting.active.clone();
         }
+        let selected_profile = nesting.profiles.get(&self.profile_name).cloned().unwrap_or_else(|| nesting.active_profile());
 
-        // Sync part counts with the current flat patterns.
+        // Active part names come either from an imported DXF folder or from the open 3D model.
+        let active_names: Vec<String> = match &self.dxf_folder {
+            Some((_, parts, _)) => parts.iter().map(|p| p.id.clone()).collect(),
+            None => flat_names.to_vec(),
+        };
+
+        // Sync part counts with the active parts list.
         let mut counts_changed = false;
         let before_len = self.counts.len();
-        self.counts.retain(|name, _| flat_names.iter().any(|n| n == name));
+        self.counts.retain(|name, _| active_names.iter().any(|n| n == name));
         if self.counts.len() != before_len {
             counts_changed = true;
         }
-        for name in flat_names {
+        for name in &active_names {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.counts.entry(name.clone()) {
                 entry.insert(1);
                 counts_changed = true;
             }
         }
-        if counts_changed && self.auto_triggered {
+        if counts_changed && self.auto_triggered && !active_names.is_empty() {
             self.want_compute = true;
         }
 
@@ -140,24 +150,49 @@ impl NestPreview {
             }
         }
 
-        if flat_names.is_empty() {
-            ui.centered_and_justified(|ui| {
+        let mut pick_dxf_folder = false;
+        let mut switch_to_model = false;
+
+        if active_names.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
                 ui.label(i18n.t("nest-preview-no-parts", "No sheet-metal flat patterns to nest."));
+                ui.add_space(8.0);
+                if ui.button(i18n.t("nest-preview-load-folder", "DXF folder…")).clicked() {
+                    pick_dxf_folder = true;
+                }
+                if let Some(err) = &self.load_error {
+                    ui.add_space(6.0);
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
             });
+            if pick_dxf_folder {
+                self.pick_and_load_dxf_folder(&selected_profile, doc_path);
+            }
             return actions;
         }
 
-        // Auto-trigger once when first shown with flat patterns.
+        // Auto-trigger once when first shown with available parts.
         if !self.auto_triggered && self.computed.is_none() && self.pending.is_none() {
             self.auto_triggered = true;
             self.want_compute = true;
         }
 
-        let selected_profile = nesting.profiles.get(&self.profile_name).cloned().unwrap_or_else(|| nesting.active_profile());
-
         // Top toolbar.
         let mut run_now = false;
         ui.horizontal_wrapped(|ui| {
+            if ui.button(i18n.t("nest-preview-load-folder", "DXF folder…")).clicked() {
+                pick_dxf_folder = true;
+            }
+            if let Some((dir, _, _)) = &self.dxf_folder {
+                if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                    ui.weak(name);
+                }
+                if !flat_names.is_empty() && ui.button(i18n.t("nest-preview-from-model", "From model")).clicked() {
+                    switch_to_model = true;
+                }
+            }
+
             egui::ComboBox::from_id_salt("nest_preview_profile").selected_text(&self.profile_name).show_ui(ui, |ui| {
                 for name in nesting.profiles.keys() {
                     if ui.selectable_label(&self.profile_name == name, name).clicked() && &self.profile_name != name {
@@ -177,7 +212,7 @@ impl NestPreview {
                     ui.label(i18n.t("nest-preview-fill-hint", "In Fill sheet mode quantities are chosen automatically."));
                 } else {
                     egui::Grid::new("nest_preview_counts").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                        for name in flat_names {
+                        for name in &active_names {
                             let count = self.counts.entry(name.clone()).or_insert(1);
                             ui.label(name);
                             if ui.add(egui::DragValue::new(count).range(0..=100_000)).changed() {
@@ -267,13 +302,36 @@ impl NestPreview {
             }
         });
 
+        if pick_dxf_folder {
+            self.pick_and_load_dxf_folder(&selected_profile, doc_path);
+        }
+        if switch_to_model {
+            self.dxf_folder = None;
+            self.load_error = None;
+            self.counts.clear();
+            for name in flat_names {
+                self.counts.insert(name.clone(), 1);
+            }
+            self.want_compute = true;
+        }
+        if let Some(err) = &self.load_error {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+        if let Some((_, _, warnings)) = &self.dxf_folder
+            && !warnings.is_empty()
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, warnings.join(" | "));
+        }
+
         // Dispatch pending computation if requested.
         if (run_now || self.want_compute) && self.pending.is_none() {
             let (tx, rx) = channel();
             self.pending = Some(rx);
             self.in_flight_profile = Some(selected_profile.clone());
             self.want_compute = false;
-            actions.compute = Some(NestPreviewJob { profile: Box::new(selected_profile.clone()), counts: self.counts.clone(), reply: tx });
+            let external_parts = self.dxf_folder.as_ref().map(|(_, parts, _)| parts.clone());
+            actions.compute =
+                Some(NestPreviewJob { profile: Box::new(selected_profile.clone()), counts: self.counts.clone(), external_parts, reply: tx });
         }
 
         // Errors.
@@ -468,6 +526,33 @@ impl NestPreview {
         }
 
         actions
+    }
+
+    fn pick_and_load_dxf_folder(&mut self, profile: &NestProfile, doc_path: Option<&Path>) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some((dir, _, _)) = &self.dxf_folder {
+            dialog = dialog.set_directory(dir);
+        } else if let Some(parent) = doc_path.and_then(Path::parent) {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(folder) = dialog.pick_folder() else {
+            return;
+        };
+        match mcadr_nest::load_dxf_folder(&folder, "DXF", 1.0, &profile.dxf.layers.bend) {
+            Ok(loaded) => {
+                self.counts.clear();
+                for part in &loaded.parts {
+                    self.counts.insert(part.id.clone(), 1);
+                }
+                self.dxf_folder = Some((folder, loaded.parts, loaded.warnings));
+                self.load_error = None;
+                self.auto_triggered = true;
+                self.want_compute = true;
+            }
+            Err(err) => {
+                self.load_error = Some(err);
+            }
+        }
     }
 }
 
