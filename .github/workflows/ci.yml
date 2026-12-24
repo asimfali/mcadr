@@ -32,9 +32,9 @@ jobs:
       - name: Restore git commit timestamps
         shell: bash
         run: if command -v python3 >/dev/null 2>&1; then python3 .github/scripts/restore-git-mtime.py; else python .github/scripts/restore-git-mtime.py; fi
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           key: v2-${{ hashFiles('Cargo.toml') }}
@@ -58,9 +58,9 @@ jobs:
       - name: Restore git commit timestamps
         shell: bash
         run: if command -v python3 >/dev/null 2>&1; then python3 .github/scripts/restore-git-mtime.py; else python .github/scripts/restore-git-mtime.py; fi
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           # rust-cache keys on the dependencies only; a profile change (opt-level of the

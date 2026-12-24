@@ -3,6 +3,7 @@ name = "mcadr-sketch"
 description = "2D sketches and their constraint solver for the Datum kernel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

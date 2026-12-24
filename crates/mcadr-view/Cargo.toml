@@ -3,6 +3,7 @@ name = "mcadr-view"
 description = "Viewer of Datum models: egui + wgpu window, headless pictures"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

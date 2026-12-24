@@ -3,6 +3,7 @@ name = "mcadr-math"
 description = "Vectors, rigid transforms and exact geometric predicates for the Datum kernel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

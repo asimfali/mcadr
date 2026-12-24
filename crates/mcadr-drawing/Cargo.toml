@@ -3,6 +3,7 @@ name = "mcadr-drawing"
 description = "Drawings of the Datum kernel: fonts, text metrics, sheets and deterministic PDF export"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

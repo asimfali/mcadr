@@ -1029,186 +1029,6 @@ pub(super) fn clip_segment_to_circle(a: Vec2, b: Vec2, center: Vec2, radius: f64
     (p0 != p1).then_some([p0, p1])
 }
 
-#[cfg(test)]
-mod hole_pattern_tests {
-    use super::*;
-
-    #[test]
-    fn a_square_grid_needs_a_concentric_contour_to_be_a_circular_row() {
-        let holes = [[1., 1.], [-1., 1.], [-1., -1.], [1., -1.]].map(|p| {
-            let id = TopoId::derive("test.hole").index(f64::to_bits(p[0])).index(f64::to_bits(p[1])).finish();
-            (None, id, Vec2::from(p), 0.1)
-        });
-        let grid = HolePatterns::detect(holes.into_iter(), &[], &[]);
-        assert_eq!(grid.grids.len(), 1);
-        assert!(grid.rings.is_empty());
-        let circular = HolePatterns::detect(holes.into_iter(), &[(Vec2::default(), 3.)], &[]);
-        assert_eq!(circular.rings.len(), 1);
-        assert!(circular.grids.is_empty());
-    }
-
-    #[test]
-    fn concentric_hole_rows_and_different_faces_stay_distinct() {
-        use std::f64::consts::TAU;
-        let face_a = TopoId::derive("face.a").finish();
-        let face_b = TopoId::derive("face.b").finish();
-        let mut holes = Vec::new();
-        // Inner ring: 6 holes of diameter 10 on R = 15 (face A).
-        for k in 0..6 {
-            let (s, c) = libm::sincos(k as f64 * TAU / 6.0);
-            let id = TopoId::derive("inner").index(k).finish();
-            holes.push((Some(face_a), id, Vec2::new(15.0 * c, 15.0 * s), 5.0));
-        }
-        // Outer ring: 8 holes of diameter 10 on R = 24 (face A).
-        for k in 0..8 {
-            let (s, c) = libm::sincos(k as f64 * TAU / 8.0);
-            let id = TopoId::derive("outer").index(k).finish();
-            holes.push((Some(face_a), id, Vec2::new(24.0 * c, 24.0 * s), 5.0));
-        }
-        // Separate ring on face B: 4 holes of diameter 10 on R = 24.
-        for k in 0..4 {
-            let (s, c) = libm::sincos(k as f64 * TAU / 4.0);
-            let id = TopoId::derive("face_b").index(k).finish();
-            holes.push((Some(face_b), id, Vec2::new(24.0 * c, 24.0 * s), 5.0));
-        }
-        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
-        assert_eq!(patterns.groups.len(), 3);
-        let inner_id = TopoId::derive("inner").index(0).finish();
-        let outer_id = TopoId::derive("outer").index(0).finish();
-        let face_b_id = TopoId::derive("face_b").index(0).finish();
-        assert_eq!(patterns.counts.get(&inner_id), Some(&6));
-        assert_eq!(patterns.counts.get(&outer_id), Some(&8));
-        assert_eq!(patterns.counts.get(&face_b_id), Some(&4));
-        assert_ne!(patterns.member_groups[&inner_id], patterns.member_groups[&outer_id]);
-        assert_ne!(patterns.member_groups[&outer_id], patterns.member_groups[&face_b_id]);
-    }
-
-    fn test_hole(face: Option<TopoId>, name: &str, point: [f64; 2], radius: f64) -> (Option<TopoId>, TopoId, Vec2, f64) {
-        let id = TopoId::derive("test.hole").id(TopoId::derive(name).finish()).finish();
-        (face, id, Vec2::from(point), radius)
-    }
-
-    #[test]
-    fn partial_circular_row_accepts_equal_steps_and_rejects_unequal() {
-        use std::f64::consts::TAU;
-        let ring_holes = |angles: &[f64]| -> Vec<_> {
-            angles
-                .iter()
-                .enumerate()
-                .map(|(k, &deg)| {
-                    let (s, c) = libm::sincos(deg.to_radians());
-                    test_hole(None, &format!("p{k}"), [12.0 * c, 12.0 * s], 2.0)
-                })
-                .collect()
-        };
-        let angles: Vec<f64> = (0..6).map(|k| 15.0 * k as f64).collect();
-        let patterns = HolePatterns::detect(ring_holes(&angles).into_iter(), &[], &[]);
-        assert_eq!(patterns.rings.len(), 1);
-        let ring = patterns.rings.values().next().unwrap();
-        assert!(ring.partial);
-        assert_eq!(ring.angles.len(), 6);
-        assert!(mcadr_ops::within_rounding(ring.step - (15.0_f64).to_radians(), TAU));
-        assert_eq!(patterns.groups.len(), 1);
-        assert_eq!(patterns.counts.len(), 6);
-        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::CircularRow && g.count == 6));
-
-        let mut unequal = angles.clone();
-        unequal[3] = 47.0;
-        let broken = HolePatterns::detect(ring_holes(&unequal).into_iter(), &[], &[]);
-        assert!(broken.rings.is_empty());
-        assert!(broken.groups.is_empty());
-    }
-
-    #[test]
-    fn multiple_circular_rows_with_different_centres_stay_distinct() {
-        use std::f64::consts::TAU;
-        let mut holes = Vec::new();
-        for k in 0..6 {
-            let (s, c) = libm::sincos(k as f64 * TAU / 6.0);
-            holes.push(test_hole(None, &format!("a{k}"), [-30.0 + 10.0 * c, 10.0 * s], 2.0));
-        }
-        for k in 0..6 {
-            let (s, c) = libm::sincos((15.0 * k as f64).to_radians());
-            holes.push(test_hole(None, &format!("b{k}"), [30.0 + 12.0 * c, 12.0 * s], 2.0));
-        }
-        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
-        assert_eq!(patterns.rings.len(), 2);
-        assert_eq!(patterns.groups.len(), 2);
-        assert_eq!(patterns.counts.len(), 12);
-        assert_eq!(patterns.counts.values().filter(|&&count| count == 6).count(), 12);
-        let rings: Vec<_> = patterns.rings.values().collect();
-        assert!(rings.iter().any(|r| !r.partial && r.angles.len() == 6 && (r.circle.center.x + 30.).abs() < 1e-9));
-        assert!(rings.iter().any(|r| r.partial && r.angles.len() == 6 && (r.circle.center.x - 30.).abs() < 1e-9));
-        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::CircularRow && g.count == 6));
-    }
-
-    #[test]
-    fn incomplete_grid_and_pitch_require_intermediate_nodes() {
-        let mut holes = Vec::new();
-        for x in [0., 10., 20.] {
-            for y in [0., 10., 20.] {
-                if x == 10. && y == 10. {
-                    continue;
-                }
-                holes.push(test_hole(None, &format!("h{}_{}", x as i32, y as i32), [x, y], 3.0));
-            }
-        }
-        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
-        assert_eq!(patterns.groups.len(), 1);
-        let group = patterns.groups.values().next().unwrap();
-        assert_eq!(group.kind, HoleGroupKind::Grid);
-        assert_eq!(group.count, 8);
-        assert_eq!(patterns.counts.len(), 8);
-        assert_eq!(patterns.pitch([[0., 0.], [20., 0.]], LinearDirection::Horizontal), Some((2, 10.)));
-        assert_eq!(patterns.pitch([[0., 10.], [20., 10.]], LinearDirection::Horizontal), None);
-        assert_eq!(patterns.pitch([[0., 0.], [0., 20.]], LinearDirection::Vertical), Some((2, 10.)));
-        assert_eq!(patterns.pitch([[10., 0.], [10., 20.]], LinearDirection::Vertical), None);
-    }
-
-    #[test]
-    fn separate_groups_of_one_diameter_stay_distinct() {
-        let mut holes = Vec::new();
-        // Two separate 2x2 grids and one single hole, all the same diameter.
-        for x in [0., 10.] {
-            for y in [0., 10.] {
-                holes.push(test_hole(None, &format!("g1_{}_{}", x as i32, y as i32), [x, y], 3.0));
-                holes.push(test_hole(None, &format!("g2_{}_{}", x as i32, y as i32), [50. + x, y], 3.0));
-            }
-        }
-        holes.push(test_hole(None, "single", [100., 0.], 3.0));
-        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
-        assert_eq!(patterns.groups.len(), 2);
-        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::Grid && g.count == 4));
-        assert_eq!(patterns.counts.len(), 8);
-        assert!(!patterns.counts.contains_key(&TopoId::derive("test.hole").id(TopoId::derive("single").finish()).finish()));
-
-        // Two linear rows with different steps and offsets do not merge into a grid.
-        let mut rows = Vec::new();
-        for k in 0..3 {
-            rows.push(test_hole(None, &format!("r1_{k}"), [10. * k as f64, 0.], 3.0));
-            rows.push(test_hole(None, &format!("r2_{k}"), [5. + 12. * k as f64, 30.], 3.0));
-        }
-        let patterns = HolePatterns::detect(rows.into_iter(), &[], &[]);
-        assert_eq!(patterns.groups.len(), 2);
-        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::LinearRow && g.count == 3));
-        assert_eq!(patterns.counts.len(), 6);
-    }
-
-    #[test]
-    fn section_edge_ids_are_undirected_and_normalize_negative_zero() {
-        let a = Vec2::new(0.0, -0.0);
-        let b = Vec2::new(10.0, 5.0);
-        let (id, endpoints) = section_edge_line([a, b]).unwrap();
-        let (reversed_id, reversed_endpoints) = section_edge_line([b, a]).unwrap();
-        let (zero_id, _) = section_edge_line([Vec2::new(0.0, 0.0), b]).unwrap();
-        assert_eq!(id, reversed_id);
-        assert_eq!(id, zero_id);
-        assert_eq!(endpoints, reversed_endpoints);
-        assert_ne!(id, section_edge_line([a, Vec2::new(11.0, 5.0)]).unwrap().0);
-        assert!(section_edge_line([a, Vec2::new(0.0, 0.0)]).is_none());
-    }
-}
-
 // Instances of one projection share model-space references and visible fragments.
 #[derive(Default)]
 pub(super) struct ProjectionTargets {
@@ -3858,4 +3678,184 @@ pub(super) fn analyze_part_break_impact(
         })
         .count();
     super::PartBreakImpact { hidden_holes, partial_holes, lost_dimensions }
+}
+
+#[cfg(test)]
+mod hole_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn a_square_grid_needs_a_concentric_contour_to_be_a_circular_row() {
+        let holes = [[1., 1.], [-1., 1.], [-1., -1.], [1., -1.]].map(|p| {
+            let id = TopoId::derive("test.hole").index(f64::to_bits(p[0])).index(f64::to_bits(p[1])).finish();
+            (None, id, Vec2::from(p), 0.1)
+        });
+        let grid = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(grid.grids.len(), 1);
+        assert!(grid.rings.is_empty());
+        let circular = HolePatterns::detect(holes.into_iter(), &[(Vec2::default(), 3.)], &[]);
+        assert_eq!(circular.rings.len(), 1);
+        assert!(circular.grids.is_empty());
+    }
+
+    #[test]
+    fn concentric_hole_rows_and_different_faces_stay_distinct() {
+        use std::f64::consts::TAU;
+        let face_a = TopoId::derive("face.a").finish();
+        let face_b = TopoId::derive("face.b").finish();
+        let mut holes = Vec::new();
+        // Inner ring: 6 holes of diameter 10 on R = 15 (face A).
+        for k in 0..6 {
+            let (s, c) = libm::sincos(k as f64 * TAU / 6.0);
+            let id = TopoId::derive("inner").index(k).finish();
+            holes.push((Some(face_a), id, Vec2::new(15.0 * c, 15.0 * s), 5.0));
+        }
+        // Outer ring: 8 holes of diameter 10 on R = 24 (face A).
+        for k in 0..8 {
+            let (s, c) = libm::sincos(k as f64 * TAU / 8.0);
+            let id = TopoId::derive("outer").index(k).finish();
+            holes.push((Some(face_a), id, Vec2::new(24.0 * c, 24.0 * s), 5.0));
+        }
+        // Separate ring on face B: 4 holes of diameter 10 on R = 24.
+        for k in 0..4 {
+            let (s, c) = libm::sincos(k as f64 * TAU / 4.0);
+            let id = TopoId::derive("face_b").index(k).finish();
+            holes.push((Some(face_b), id, Vec2::new(24.0 * c, 24.0 * s), 5.0));
+        }
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(patterns.groups.len(), 3);
+        let inner_id = TopoId::derive("inner").index(0).finish();
+        let outer_id = TopoId::derive("outer").index(0).finish();
+        let face_b_id = TopoId::derive("face_b").index(0).finish();
+        assert_eq!(patterns.counts.get(&inner_id), Some(&6));
+        assert_eq!(patterns.counts.get(&outer_id), Some(&8));
+        assert_eq!(patterns.counts.get(&face_b_id), Some(&4));
+        assert_ne!(patterns.member_groups[&inner_id], patterns.member_groups[&outer_id]);
+        assert_ne!(patterns.member_groups[&outer_id], patterns.member_groups[&face_b_id]);
+    }
+
+    fn test_hole(face: Option<TopoId>, name: &str, point: [f64; 2], radius: f64) -> (Option<TopoId>, TopoId, Vec2, f64) {
+        let id = TopoId::derive("test.hole").id(TopoId::derive(name).finish()).finish();
+        (face, id, Vec2::from(point), radius)
+    }
+
+    #[test]
+    fn partial_circular_row_accepts_equal_steps_and_rejects_unequal() {
+        use std::f64::consts::TAU;
+        let ring_holes = |angles: &[f64]| -> Vec<_> {
+            angles
+                .iter()
+                .enumerate()
+                .map(|(k, &deg)| {
+                    let (s, c) = libm::sincos(deg.to_radians());
+                    test_hole(None, &format!("p{k}"), [12.0 * c, 12.0 * s], 2.0)
+                })
+                .collect()
+        };
+        let angles: Vec<f64> = (0..6).map(|k| 15.0 * k as f64).collect();
+        let patterns = HolePatterns::detect(ring_holes(&angles).into_iter(), &[], &[]);
+        assert_eq!(patterns.rings.len(), 1);
+        let ring = patterns.rings.values().next().unwrap();
+        assert!(ring.partial);
+        assert_eq!(ring.angles.len(), 6);
+        assert!(mcadr_ops::within_rounding(ring.step - (15.0_f64).to_radians(), TAU));
+        assert_eq!(patterns.groups.len(), 1);
+        assert_eq!(patterns.counts.len(), 6);
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::CircularRow && g.count == 6));
+
+        let mut unequal = angles.clone();
+        unequal[3] = 47.0;
+        let broken = HolePatterns::detect(ring_holes(&unequal).into_iter(), &[], &[]);
+        assert!(broken.rings.is_empty());
+        assert!(broken.groups.is_empty());
+    }
+
+    #[test]
+    fn multiple_circular_rows_with_different_centres_stay_distinct() {
+        use std::f64::consts::TAU;
+        let mut holes = Vec::new();
+        for k in 0..6 {
+            let (s, c) = libm::sincos(k as f64 * TAU / 6.0);
+            holes.push(test_hole(None, &format!("a{k}"), [-30.0 + 10.0 * c, 10.0 * s], 2.0));
+        }
+        for k in 0..6 {
+            let (s, c) = libm::sincos((15.0 * k as f64).to_radians());
+            holes.push(test_hole(None, &format!("b{k}"), [30.0 + 12.0 * c, 12.0 * s], 2.0));
+        }
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(patterns.rings.len(), 2);
+        assert_eq!(patterns.groups.len(), 2);
+        assert_eq!(patterns.counts.len(), 12);
+        assert_eq!(patterns.counts.values().filter(|&&count| count == 6).count(), 12);
+        let rings: Vec<_> = patterns.rings.values().collect();
+        assert!(rings.iter().any(|r| !r.partial && r.angles.len() == 6 && (r.circle.center.x + 30.).abs() < 1e-9));
+        assert!(rings.iter().any(|r| r.partial && r.angles.len() == 6 && (r.circle.center.x - 30.).abs() < 1e-9));
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::CircularRow && g.count == 6));
+    }
+
+    #[test]
+    fn incomplete_grid_and_pitch_require_intermediate_nodes() {
+        let mut holes = Vec::new();
+        for x in [0., 10., 20.] {
+            for y in [0., 10., 20.] {
+                if x == 10. && y == 10. {
+                    continue;
+                }
+                holes.push(test_hole(None, &format!("h{}_{}", x as i32, y as i32), [x, y], 3.0));
+            }
+        }
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(patterns.groups.len(), 1);
+        let group = patterns.groups.values().next().unwrap();
+        assert_eq!(group.kind, HoleGroupKind::Grid);
+        assert_eq!(group.count, 8);
+        assert_eq!(patterns.counts.len(), 8);
+        assert_eq!(patterns.pitch([[0., 0.], [20., 0.]], LinearDirection::Horizontal), Some((2, 10.)));
+        assert_eq!(patterns.pitch([[0., 10.], [20., 10.]], LinearDirection::Horizontal), None);
+        assert_eq!(patterns.pitch([[0., 0.], [0., 20.]], LinearDirection::Vertical), Some((2, 10.)));
+        assert_eq!(patterns.pitch([[10., 0.], [10., 20.]], LinearDirection::Vertical), None);
+    }
+
+    #[test]
+    fn separate_groups_of_one_diameter_stay_distinct() {
+        let mut holes = Vec::new();
+        // Two separate 2x2 grids and one single hole, all the same diameter.
+        for x in [0., 10.] {
+            for y in [0., 10.] {
+                holes.push(test_hole(None, &format!("g1_{}_{}", x as i32, y as i32), [x, y], 3.0));
+                holes.push(test_hole(None, &format!("g2_{}_{}", x as i32, y as i32), [50. + x, y], 3.0));
+            }
+        }
+        holes.push(test_hole(None, "single", [100., 0.], 3.0));
+        let patterns = HolePatterns::detect(holes.into_iter(), &[], &[]);
+        assert_eq!(patterns.groups.len(), 2);
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::Grid && g.count == 4));
+        assert_eq!(patterns.counts.len(), 8);
+        assert!(!patterns.counts.contains_key(&TopoId::derive("test.hole").id(TopoId::derive("single").finish()).finish()));
+
+        // Two linear rows with different steps and offsets do not merge into a grid.
+        let mut rows = Vec::new();
+        for k in 0..3 {
+            rows.push(test_hole(None, &format!("r1_{k}"), [10. * k as f64, 0.], 3.0));
+            rows.push(test_hole(None, &format!("r2_{k}"), [5. + 12. * k as f64, 30.], 3.0));
+        }
+        let patterns = HolePatterns::detect(rows.into_iter(), &[], &[]);
+        assert_eq!(patterns.groups.len(), 2);
+        assert!(patterns.groups.values().all(|g| g.kind == HoleGroupKind::LinearRow && g.count == 3));
+        assert_eq!(patterns.counts.len(), 6);
+    }
+
+    #[test]
+    fn section_edge_ids_are_undirected_and_normalize_negative_zero() {
+        let a = Vec2::new(0.0, -0.0);
+        let b = Vec2::new(10.0, 5.0);
+        let (id, endpoints) = section_edge_line([a, b]).unwrap();
+        let (reversed_id, reversed_endpoints) = section_edge_line([b, a]).unwrap();
+        let (zero_id, _) = section_edge_line([Vec2::new(0.0, 0.0), b]).unwrap();
+        assert_eq!(id, reversed_id);
+        assert_eq!(id, zero_id);
+        assert_eq!(endpoints, reversed_endpoints);
+        assert_ne!(id, section_edge_line([a, Vec2::new(11.0, 5.0)]).unwrap().0);
+        assert!(section_edge_line([a, Vec2::new(0.0, 0.0)]).is_none());
+    }
 }
