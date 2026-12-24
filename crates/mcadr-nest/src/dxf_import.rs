@@ -27,6 +27,44 @@ const IGNORED_LAYERS: &[&str] = &["DEFPOINTS", "SHEET", "TEXT", "MARKER", "TITLE
 /// Standard bend layer names recognized during DXF import (matched uppercase).
 const BEND_LAYERS: &[&str] = &["BEND", "BEND_UP", "BEND_DOWN", "IV_BEND", "IV_BEND_DOWN", "ГИБ"];
 
+/// Windows-1251 (CP1251) decoding table for bytes `0x80..=0xFF`.
+const CP1251_HIGH: [char; 128] = [
+    // 0x80..=0x8F
+    '\u{0402}', '\u{0403}', '\u{201A}', '\u{0453}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{20AC}', '\u{2030}', '\u{0409}', '\u{2039}',
+    '\u{040A}', '\u{040C}', '\u{040B}', '\u{040F}', // 0x90..=0x9F
+    '\u{0452}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{FFFD}', '\u{2122}', '\u{0459}', '\u{203A}',
+    '\u{045A}', '\u{045C}', '\u{045B}', '\u{045F}', // 0xA0..=0xAF
+    '\u{00A0}', '\u{040E}', '\u{045E}', '\u{0408}', '\u{00A4}', '\u{0490}', '\u{00A6}', '\u{00A7}', '\u{0401}', '\u{00A9}', '\u{0404}', '\u{00AB}',
+    '\u{00AC}', '\u{00AD}', '\u{00AE}', '\u{0407}', // 0xB0..=0xBF
+    '\u{00B0}', '\u{00B1}', '\u{0406}', '\u{0456}', '\u{0491}', '\u{00B5}', '\u{00B6}', '\u{00B7}', '\u{0451}', '\u{2116}', '\u{0454}', '\u{00BB}',
+    '\u{0458}', '\u{0405}', '\u{0455}', '\u{0457}', // 0xC0..=0xCF (А..П)
+    '\u{0410}', '\u{0411}', '\u{0412}', '\u{0413}', '\u{0414}', '\u{0415}', '\u{0416}', '\u{0417}', '\u{0418}', '\u{0419}', '\u{041A}', '\u{041B}',
+    '\u{041C}', '\u{041D}', '\u{041E}', '\u{041F}', // 0xD0..=0xDF (Р..Я)
+    '\u{0420}', '\u{0421}', '\u{0422}', '\u{0423}', '\u{0424}', '\u{0425}', '\u{0426}', '\u{0427}', '\u{0428}', '\u{0429}', '\u{042A}', '\u{042B}',
+    '\u{042C}', '\u{042D}', '\u{042E}', '\u{042F}', // 0xE0..=0xEF (а..п)
+    '\u{0430}', '\u{0431}', '\u{0432}', '\u{0433}', '\u{0434}', '\u{0435}', '\u{0436}', '\u{0437}', '\u{0438}', '\u{0439}', '\u{043A}', '\u{043B}',
+    '\u{043C}', '\u{043D}', '\u{043E}', '\u{043F}', // 0xF0..=0xFF (р..я)
+    '\u{0440}', '\u{0441}', '\u{0442}', '\u{0443}', '\u{0444}', '\u{0445}', '\u{0446}', '\u{0447}', '\u{0448}', '\u{0449}', '\u{044A}', '\u{044B}',
+    '\u{044C}', '\u{044D}', '\u{044E}', '\u{044F}',
+];
+
+/// Decodes raw DXF bytes as UTF-8 (stripping an optional leading UTF-8 BOM), falling back to
+/// Windows-1251 (CP1251) for legacy Russian CAD exports.
+fn decode_dxf_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.strip_prefix('\u{feff}').unwrap_or(s).to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b < 0x80 {
+            out.push(b as char);
+        } else {
+            out.push(CP1251_HIGH[(b - 0x80) as usize]);
+        }
+    }
+    out
+}
+
 /// Result of loading a folder of DXF files.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadedDxfFolder {
@@ -87,7 +125,8 @@ pub fn load_dxf_file(path: &Path, material: impl Into<String>, thickness: f64, b
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("missing file stem for DXF path `{}`", path.display()))?;
-    let text = fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let text = decode_dxf_bytes(&bytes);
     parse_dxf_blank(id, material, thickness, &text, bend_layer)
 }
 
@@ -262,6 +301,12 @@ fn extract_pieces<'a>(pairs: &[Pair<'a>]) -> Vec<(&'a str, Vec<FlatPiece>)> {
             }
             "LWPOLYLINE" => {
                 let (layer, pieces) = parse_lwpolyline(body);
+                if !pieces.is_empty() {
+                    out.push((layer, pieces));
+                }
+            }
+            "SPLINE" => {
+                let (layer, pieces) = parse_spline(body);
                 if !pieces.is_empty() {
                     out.push((layer, pieces));
                 }
@@ -484,6 +529,173 @@ fn segment_from_bulge(v0: PolyVertex, v1: PolyVertex) -> Option<FlatPiece> {
     // FlatPiece::Arc is always CCW from start to end.
     let (start, end) = if b > 0.0 { (a0, a1) } else { (a1, a0) };
     Some(FlatPiece::Arc { center, radius, start, end })
+}
+
+fn parse_spline<'a>(body: &[Pair<'a>]) -> (&'a str, Vec<FlatPiece>) {
+    let mut layer = "0";
+    let mut flags = 0i32;
+    let mut degree = 3usize;
+    let mut knots: Vec<f64> = Vec::new();
+    let mut control_points: Vec<Vec2> = Vec::new();
+    let mut fit_points: Vec<Vec2> = Vec::new();
+    let mut pending_ctrl: Option<Vec2> = None;
+    let mut pending_fit: Option<Vec2> = None;
+
+    for &(code, val) in body {
+        match code {
+            8 => layer = val,
+            70 => flags = val.parse::<i32>().unwrap_or(0),
+            71 => {
+                if let Ok(d) = val.parse::<i32>()
+                    && d > 0
+                {
+                    degree = d as usize;
+                }
+            }
+            40 => {
+                if let Some(k) = parse_f64(val) {
+                    knots.push(k);
+                }
+            }
+            10 => {
+                if let Some(p) = pending_ctrl.take() {
+                    control_points.push(p);
+                }
+                if let Some(x) = parse_f64(val) {
+                    pending_ctrl = Some(Vec2::new(x, 0.0));
+                }
+            }
+            20 => {
+                if let (Some(p), Some(y)) = (pending_ctrl.as_mut(), parse_f64(val)) {
+                    p.y = y;
+                }
+            }
+            11 => {
+                if let Some(p) = pending_fit.take() {
+                    fit_points.push(p);
+                }
+                if let Some(x) = parse_f64(val) {
+                    pending_fit = Some(Vec2::new(x, 0.0));
+                }
+            }
+            21 => {
+                if let (Some(p), Some(y)) = (pending_fit.as_mut(), parse_f64(val)) {
+                    p.y = y;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = pending_ctrl {
+        control_points.push(p);
+    }
+    if let Some(p) = pending_fit {
+        fit_points.push(p);
+    }
+
+    let closed = flags & 1 != 0;
+    let pieces =
+        if !control_points.is_empty() { sample_bspline(&control_points, degree, &knots, closed) } else { points_to_lines(&fit_points, closed) };
+    (layer, pieces)
+}
+
+fn points_to_lines(points: &[Vec2], closed: bool) -> Vec<FlatPiece> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let mut pieces = Vec::with_capacity(points.len());
+    for pair in points.windows(2) {
+        if dist(pair[0], pair[1]) > EPS {
+            pieces.push(FlatPiece::Line(pair[0], pair[1]));
+        }
+    }
+    if closed
+        && let (Some(&last), Some(&first)) = (points.last(), points.first())
+        && dist(last, first) > EPS
+    {
+        pieces.push(FlatPiece::Line(last, first));
+    }
+    pieces
+}
+
+/// Samples a B-spline into line segments using de Boor's algorithm.
+fn sample_bspline(control_points: &[Vec2], degree: usize, raw_knots: &[f64], closed: bool) -> Vec<FlatPiece> {
+    let n = control_points.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let p = degree.min(n - 1);
+    if p == 0 {
+        return Vec::new();
+    }
+
+    let expected_knots = n + p + 1;
+    let raw_valid = raw_knots.len() == expected_knots && raw_knots.windows(2).all(|w| w[0] <= w[1]) && raw_knots[n] > raw_knots[p];
+
+    let owned_knots: Vec<f64>;
+    let knots: &[f64] = if raw_valid {
+        raw_knots
+    } else {
+        let spans = (n - p) as f64;
+        let mut k = Vec::with_capacity(expected_knots);
+        k.resize(p + 1, 0.0);
+        for i in 1..(n - p) {
+            k.push(i as f64);
+        }
+        k.resize(expected_knots, spans);
+        owned_knots = k;
+        &owned_knots
+    };
+
+    let t_min = knots[p];
+    let t_max = knots[n];
+    let spans = (n - p).max(1);
+    let segments = (spans * 8).clamp(8, 64);
+
+    let mut buf = Vec::with_capacity(p + 1);
+    let mut points = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let t = if i == 0 {
+            t_min
+        } else if i == segments {
+            t_max
+        } else {
+            t_min + (t_max - t_min) * (i as f64 / segments as f64)
+        };
+        points.push(eval_bspline(control_points, p, knots, t, &mut buf));
+    }
+
+    points_to_lines(&points, closed)
+}
+
+/// Evaluates a B-spline at parameter `t` in `[knots[degree], knots[n]]` via de Boor's algorithm.
+fn eval_bspline(ctrl: &[Vec2], degree: usize, knots: &[f64], t: f64, buf: &mut Vec<Vec2>) -> Vec2 {
+    let n = ctrl.len();
+    let t_min = knots[degree];
+    let t_max = knots[n];
+    if t <= t_min && (knots[0] - t_min).abs() <= EPS {
+        return ctrl[0];
+    }
+    if t >= t_max && (knots[n + degree] - t_max).abs() <= EPS {
+        return ctrl[n - 1];
+    }
+
+    let mut k = degree;
+    while k + 1 < n && knots[k + 1] <= t {
+        k += 1;
+    }
+
+    buf.clear();
+    buf.extend_from_slice(&ctrl[(k - degree)..=k]);
+    for r in 1..=degree {
+        for j in (r..=degree).rev() {
+            let i = k - degree + j;
+            let denom = knots[i + degree + 1 - r] - knots[i];
+            let alpha = if denom.abs() <= EPS { 0.0 } else { (t - knots[i]) / denom };
+            buf[j] = Vec2::new((1.0 - alpha) * buf[j - 1].x + alpha * buf[j].x, (1.0 - alpha) * buf[j - 1].y + alpha * buf[j].y);
+        }
+    }
+    buf[degree]
 }
 
 struct Chain {
@@ -852,5 +1064,53 @@ mod tests {
         assert_eq!(ids, vec!["a_part", "b_part"]);
         assert_eq!(loaded.warnings.len(), 1);
         assert!(loaded.warnings[0].starts_with("broken.dxf: "), "unexpected warning: {}", loaded.warnings[0]);
+    }
+
+    #[test]
+    fn decode_dxf_bytes_utf8_bom_and_cp1251() {
+        let plain = "  0\nSECTION\n  2\nENTITIES\n";
+        assert_eq!(decode_dxf_bytes(plain.as_bytes()), plain);
+
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(plain.as_bytes());
+        assert_eq!(decode_dxf_bytes(&with_bom), plain);
+
+        // CP1251 bytes for "ГИБ" (0xC3, 0xC8, 0xC1)
+        let gib_cp1251: &[u8] = &[0xC3, 0xC8, 0xC1];
+        assert_eq!(decode_dxf_bytes(gib_cp1251), "ГИБ");
+
+        // CP1251 bytes for "Основная" (О=CE, с=F1, н=ED, о=EE, в=E2, н=ED, а=E0, я=FF)
+        let main_cp1251: &[u8] = &[0xCE, 0xF1, 0xED, 0xEE, 0xE2, 0xED, 0xE0, 0xFF];
+        assert_eq!(decode_dxf_bytes(main_cp1251), "Основная");
+
+        // Check special CP1251 characters: Ё (0xA8), ё (0xB8), № (0xB9)
+        let special_cp1251: &[u8] = &[0xA8, 0xB8, 0xB9];
+        assert_eq!(decode_dxf_bytes(special_cp1251), "Ёё№");
+    }
+
+    #[test]
+    fn spline_entity_forms_closed_contour_with_lines() {
+        // Rectangle-like closed contour: bottom/right/left as LINEs, top edge as a cubic B-spline.
+        let dxf = "\
+  0\nSECTION\n  2\nENTITIES\n\
+  0\nLINE\n  8\n0\n 10\n0.0\n 20\n0.0\n 11\n100.0\n 21\n0.0\n\
+  0\nLINE\n  8\n0\n 10\n100.0\n 20\n0.0\n 11\n100.0\n 21\n40.0\n\
+  0\nSPLINE\n  8\n0\n 70\n8\n 71\n3\n\
+ 40\n0.0\n 40\n0.0\n 40\n0.0\n 40\n0.0\n 40\n1.0\n 40\n1.0\n 40\n1.0\n 40\n1.0\n\
+ 10\n100.0\n 20\n40.0\n\
+ 10\n70.0\n 20\n60.0\n\
+ 10\n30.0\n 20\n60.0\n\
+ 10\n0.0\n 20\n40.0\n\
+  0\nLINE\n  8\n0\n 10\n0.0\n 20\n40.0\n 11\n0.0\n 21\n0.0\n\
+  0\nENDSEC\n  0\nEOF\n";
+
+        let part = parse_dxf_blank("spline_part", "steel", 2.0, dxf, "BEND").expect("parse spline DXF");
+        // 3 LINEs + 8 sampled segments from the single-span cubic spline.
+        assert_eq!(part.outer.len(), 3 + 8);
+        assert!(part.inner.is_empty());
+
+        let area = directed_chain_area(&part.outer, &vec![true; part.outer.len()]);
+        // Exact area under cubic Bezier arch above y=40: 100*40 + (3/4)*20*... > 4000 and < 6000.
+        assert!(area > 4000.0 && area < 6000.0, "unexpected area {area}");
     }
 }

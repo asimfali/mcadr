@@ -2546,3 +2546,33 @@ fn outer_contour_bridges_respect_max_outer_part_size() {
     assert!(out.bridges.iter().any(|b| b.parts == vec![0]), "small part gets outer bridges");
     assert!(out.bridges.iter().all(|b| b.parts != vec![1]), "big part is skipped by max_outer_part_size");
 }
+
+#[test]
+fn compaction_tucks_part_into_l_shape_recess() {
+    // L-shaped blank: 200x100 base with a 40x80 protruding tab on the right (total AABB 200x180).
+    let l_pts = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(200.0, 0.0),
+        Vec2::new(200.0, 180.0),
+        Vec2::new(160.0, 180.0),
+        Vec2::new(160.0, 100.0),
+        Vec2::new(0.0, 100.0),
+    ];
+    let l_outer: Vec<FlatPiece> = (0..l_pts.len()).map(|i| FlatPiece::Line(l_pts[i], l_pts[(i + 1) % l_pts.len()])).collect();
+    let l_part = PartBlank { id: "l_part".into(), material: "Steel".into(), thickness: 1.0, outer: l_outer, inner: Vec::new(), bends: Vec::new() };
+    // A 120x60 rectangle fits cleanly into the 160x80 recess above the base without exceeding height 180.
+    let small = rect_blank("small", 120.0, 60.0);
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 220.0, height: 200.0, margin: 5.0 };
+    profile.gap = 5.0;
+    profile.kerf = 0.0;
+    let result = nest(&[l_part.clone(), small.clone()], &[1, 1], &profile).unwrap();
+    assert_eq!(result.sheets.len(), 1, "small part must tuck into the L-shape recess and fit on one 220x200 sheet");
+    let parts = [l_part, small];
+    let mut max_y = 0.0f64;
+    for placed in &result.sheets[0].parts {
+        let [_, hi] = (PlacedBlank { blank: &parts[placed.part], pose: placed.pose }).bounds().unwrap();
+        max_y = max_y.max(hi.y);
+    }
+    assert!(max_y <= 190.0, "expected tucked height <= 190 mm, got {max_y}");
+}

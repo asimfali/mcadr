@@ -22,6 +22,12 @@ const CIRCLE_SEGMENTS: usize = 24;
 const MAX_SNAP_EDGES: usize = 8;
 /// Cosine threshold for antiparallel unit normals (`dot <= -1 + 1e-6`).
 const ANTIPARALLEL_COS: f64 = -1.0 + 1e-6;
+/// Maximum binary-search iterations for polygon compaction sliding.
+const SLIDE_ITERS: usize = 14;
+/// Stop binary-search sliding once the bracket is within this tolerance (mm).
+const SLIDE_STOP_MM: f64 = 0.1;
+/// Number of top valid candidates per orientation refined via polygon compaction.
+const COMPACT_TOP_K: usize = 6;
 
 /// A copy of a part placed on a sheet.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +115,7 @@ pub fn nest(parts: &[PartBlank], counts: &[u32], profile: &NestProfile) -> Resul
         let net_area = net_areas[repr.part] * repr.local_poses.len() as f64;
         types.push(BlockType { orientations, geometries, min_height, min_width, net_area });
     }
+    prune_useless_windows(&mut types, profile.gap);
     let type_index_of = type_index;
     let block_types: Vec<usize> = blocks
         .iter()
@@ -118,10 +125,15 @@ pub fn nest(parts: &[PartBlank], counts: &[u32], profile: &NestProfile) -> Resul
     let min_heights: Vec<usize> = types.iter().map(|t| t.min_height).collect();
     let min_widths: Vec<usize> = types.iter().map(|t| t.min_width).collect();
     let mut specs = vec![
-        Spec { strategy: 0, fixed_orientations: None },
-        Spec { strategy: 1, fixed_orientations: None },
-        Spec { strategy: 2, fixed_orientations: None },
-        Spec { strategy: 3, fixed_orientations: None },
+        Spec { strategy: 0, mode: PlacementMode::Compact, fixed_orientations: None },
+        Spec { strategy: 1, mode: PlacementMode::Compact, fixed_orientations: None },
+        Spec { strategy: 2, mode: PlacementMode::Compact, fixed_orientations: None },
+        Spec { strategy: 3, mode: PlacementMode::Compact, fixed_orientations: None },
+        Spec { strategy: 0, mode: PlacementMode::Balanced, fixed_orientations: None },
+        Spec { strategy: 1, mode: PlacementMode::Balanced, fixed_orientations: None },
+        Spec { strategy: 2, mode: PlacementMode::Balanced, fixed_orientations: None },
+        Spec { strategy: 0, mode: PlacementMode::CommonCut, fixed_orientations: None },
+        Spec { strategy: 1, mode: PlacementMode::CommonCut, fixed_orientations: None },
     ];
     let mut fixed_unique = BTreeSet::new();
     fixed_unique.insert(min_heights);
@@ -137,7 +149,8 @@ pub fn nest(parts: &[PartBlank], counts: &[u32], profile: &NestProfile) -> Resul
         }
     }
     for fixed in fixed_unique {
-        specs.push(Spec { strategy: 0, fixed_orientations: Some(fixed) });
+        specs.push(Spec { strategy: 0, mode: PlacementMode::Compact, fixed_orientations: Some(fixed.clone()) });
+        specs.push(Spec { strategy: 0, mode: PlacementMode::CommonCut, fixed_orientations: Some(fixed) });
     }
 
     let evaluated: Vec<Result<Variant, String>> =
@@ -308,8 +321,21 @@ struct BlockType {
 /// When `outward` is false, vertices lie on the circle so chords stay strictly inside the arc.
 fn sample_arc_points(center: Vec2, radius: f64, start_angle: f64, sweep: f64, ccw: bool, outward: bool, out: &mut Vec<Vec2>) {
     let dir = if ccw { 1.0 } else { -1.0 };
-    let segs = ((sweep / TAU) * CIRCLE_SEGMENTS as f64).ceil() as usize;
-    let segs = segs.clamp(2, CIRCLE_SEGMENTS);
+    let segs = if outward && radius > 0.0 {
+        // Circumscribed sampling: small fillets (e.g. R2 90° corners) need only 1-2 tangent
+        // vertices to stay strictly outside the arc, drastically reducing polygon vertex count.
+        let max_sagitta = (radius * 0.025).clamp(0.2, 1.0);
+        if radius <= max_sagitta {
+            if sweep <= PI * 0.55 { 1 } else { 2 }
+        } else {
+            let half_angle = libm::acos((1.0 - max_sagitta / radius).clamp(-1.0, 1.0));
+            let s = if half_angle > 0.0 { (sweep / (2.0 * half_angle)).ceil() as usize } else { CIRCLE_SEGMENTS };
+            let min_segs = if sweep <= PI * 0.55 { 1 } else { 2 };
+            s.clamp(min_segs, CIRCLE_SEGMENTS)
+        }
+    } else {
+        (((sweep / TAU) * CIRCLE_SEGMENTS as f64).ceil() as usize).clamp(2, CIRCLE_SEGMENTS)
+    };
     let step = sweep / segs as f64;
     if outward {
         let half_cos = libm::cos(step * 0.5);
@@ -773,9 +799,48 @@ fn min_orientation(geometries: &[BlockGeometry], by_height: bool) -> usize {
     best
 }
 
+/// Drops inner windows that are too small to hold even the smallest block in `types`.
+fn prune_useless_windows(types: &mut [BlockType], gap: f64) {
+    let mut min_short = f64::INFINITY;
+    let mut min_long = f64::INFINITY;
+    for bt in types.iter() {
+        for g in &bt.geometries {
+            let w = g.bounds.width();
+            let h = g.bounds.height();
+            min_short = min_short.min(w.min(h));
+            min_long = min_long.min(w.max(h));
+        }
+    }
+    if !min_short.is_finite() || !min_long.is_finite() {
+        return;
+    }
+    let need_short = min_short + 2.0 * gap - 1e-6;
+    let need_long = min_long + 2.0 * gap - 1e-6;
+    for bt in types.iter_mut() {
+        for g in &mut bt.geometries {
+            g.windows.retain(|win| {
+                let ww = win.bounds.width();
+                let wh = win.bounds.height();
+                ww.min(wh) >= need_short && ww.max(wh) >= need_long
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacementMode {
+    /// Minimize sheet bounding-box growth (`max_y`), then bottom-left `(y, x)`, using common cut as tie-breaker.
+    Compact,
+    /// Balance bounding-box height and bottom-left position with common-cut length.
+    Balanced,
+    /// Maximize common-cut contact first, then bottom-left `(y, x)`.
+    CommonCut,
+}
+
 #[derive(Clone, Debug)]
 struct Spec {
     strategy: u8,
+    mode: PlacementMode,
     /// `None` = choose best orientation per block (enables 0°/180° interlocking);
     /// `Some(vec)` = fixed orientation index per block type.
     fixed_orientations: Option<Vec<usize>>,
@@ -850,6 +915,7 @@ fn evaluate(
 
     let mut result = NestResult::default();
     let mut sheet = SheetBuilder::default();
+    let mut last_bounds = (inner.x0, inner.y0);
     let mut cand_buf = Vec::new();
     for block_index in order {
         let block = &blocks[block_index];
@@ -857,7 +923,7 @@ fn evaluate(
         let block_type = &types[type_index];
 
         let fixed_ori = spec.fixed_orientations.as_ref().map(|v| v[type_index]);
-        let choice = find_best_orientation_and_position(block_type, fixed_ori, &sheet, types, inner, profile, scale, &mut cand_buf);
+        let choice = find_best_orientation_and_position(block_type, fixed_ori, spec.mode, &sheet, types, inner, profile, scale, &mut cand_buf);
         let (orientation_index, x, y) = match choice {
             Some((_, ori, x, y)) => (ori, x, y),
             None => {
@@ -869,7 +935,7 @@ fn evaluate(
                 }
                 sheet = SheetBuilder::default();
                 let Some((_, ori, x, y)) =
-                    find_best_orientation_and_position(block_type, fixed_ori, &sheet, types, inner, profile, scale, &mut cand_buf)
+                    find_best_orientation_and_position(block_type, fixed_ori, spec.mode, &sheet, types, inner, profile, scale, &mut cand_buf)
                 else {
                     return Err(format!("part `{}`: block does not fit on the sheet", parts[block.part].id));
                 };
@@ -885,6 +951,9 @@ fn evaluate(
             (x, y),
             &mut sheet,
         );
+    }
+    if !sheet.placed.is_empty() {
+        last_bounds = (sheet.max_x, sheet.max_y);
     }
     if let Some(finished) = sheet.finish() {
         result.sheets.push(finished);
@@ -903,9 +972,18 @@ fn evaluate(
             total_insertions += layout_insertions(&layout, scale);
         }
     }
-    let cost = profile.weights.sheet_area * result.sheets.len() as f64 * (profile.sheet.width * profile.sheet.height)
-        + profile.weights.insertions * total_insertions as f64
-        - profile.weights.cut_length * common_len;
+    let sheet_area = profile.sheet.width * profile.sheet.height;
+    let inner_w = (inner.x1 - inner.x0).max(1.0);
+    let inner_h = (inner.y1 - inner.y0).max(1.0);
+    let used_w_ratio = ((last_bounds.0 - inner.x0) / inner_w).clamp(0.0, 1.0);
+    let used_h_ratio = ((last_bounds.1 - inner.y0) / inner_h).clamp(0.0, 1.0);
+    let long_axis_ratio = if profile.sheet.height >= profile.sheet.width { used_h_ratio } else { used_w_ratio };
+    // Reward compacting the last sheet along its longer axis (leaving a usable full-width remnant)
+    // and minimizing the occupied bounding box, while strictly preferring fewer sheets.
+    let last_sheet_area = sheet_area * (0.5 * long_axis_ratio + 0.5 * used_h_ratio * used_w_ratio);
+    let effective_area = if result.sheets.is_empty() { 0.0 } else { (result.sheets.len() - 1) as f64 * sheet_area + last_sheet_area };
+    let cost =
+        profile.weights.sheet_area * effective_area + profile.weights.insertions * total_insertions as f64 - profile.weights.cut_length * common_len;
     Ok(Variant { result, cost })
 }
 
@@ -915,6 +993,44 @@ fn position_better(contact: f64, x: f64, y: f64, best: (f64, f64, f64)) -> bool 
     contact.total_cmp(&best_contact) == Ordering::Greater
         || (contact.total_cmp(&best_contact) == Ordering::Equal
             && (y.total_cmp(&best_y) == Ordering::Less || (y.total_cmp(&best_y) == Ordering::Equal && x.total_cmp(&best_x) == Ordering::Less)))
+}
+
+#[inline]
+fn position_better_for_mode(mode: PlacementMode, sheet_max_y: f64, h: f64, contact: f64, x: f64, y: f64, best: (f64, f64, f64)) -> bool {
+    let (best_contact, best_x, best_y) = best;
+    match mode {
+        PlacementMode::CommonCut => position_better(contact, x, y, best),
+        PlacementMode::Compact => {
+            let new_top = sheet_max_y.max(y + h);
+            let best_top = sheet_max_y.max(best_y + h);
+            match new_top.total_cmp(&best_top) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => match y.total_cmp(&best_y) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => match contact.total_cmp(&best_contact) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => x.total_cmp(&best_x) == Ordering::Less,
+                    },
+                },
+            }
+        }
+        PlacementMode::Balanced => {
+            let score = |c: f64, px: f64, py: f64| {
+                let top = sheet_max_y.max(py + h);
+                top * 2.0 + py + 0.25 * px - 0.5 * c
+            };
+            let s = score(contact, x, y);
+            let bs = score(best_contact, best_x, best_y);
+            match s.total_cmp(&bs) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => position_better(contact, x, y, best),
+            }
+        }
+    }
 }
 
 fn nest_fill(parts: &[PartBlank], profile: &NestProfile) -> Result<NestResult, String> {
@@ -970,6 +1086,7 @@ fn nest_fill(parts: &[PartBlank], profile: &NestProfile) -> Result<NestResult, S
     if types.is_empty() {
         return Err("no part fits the sheet".into());
     }
+    prune_useless_windows(&mut types, profile.gap);
 
     let mut candidates = Vec::new();
     for (type_index, block_type) in types.iter().enumerate() {
@@ -1028,7 +1145,9 @@ fn fill_solo_block(
     let block_type = &types[type_index];
     let mut sheet = SheetBuilder::default();
     let mut cand_buf = Vec::new();
-    while let Some((_, ori, x, y)) = find_best_orientation_and_position(block_type, fixed_ori, &sheet, types, inner, profile, scale, &mut cand_buf) {
+    while let Some((_, ori, x, y)) =
+        find_best_orientation_and_position(block_type, fixed_ori, PlacementMode::CommonCut, &sheet, types, inner, profile, scale, &mut cand_buf)
+    {
         place_block(block, type_index, ori, &block_type.geometries[ori], block_type.orientations[ori], (x, y), &mut sheet);
     }
     sheet.finish().ok_or_else(|| format!("part `{}`: block does not fit on the sheet", parts[block.part].id))
@@ -1054,9 +1173,17 @@ fn fill_mixed(
         for &type_index in &order {
             let block_type = &types[type_index];
             let fixed_ori = fixed_orientations.map(|v| v[type_index]);
-            let Some((contact, ori, x, y)) =
-                find_best_orientation_and_position(block_type, fixed_ori, &sheet, types, inner, profile, scale, &mut cand_buf)
-            else {
+            let Some((contact, ori, x, y)) = find_best_orientation_and_position(
+                block_type,
+                fixed_ori,
+                PlacementMode::CommonCut,
+                &sheet,
+                types,
+                inner,
+                profile,
+                scale,
+                &mut cand_buf,
+            ) else {
                 continue;
             };
             let replace = match chosen {
@@ -1115,6 +1242,8 @@ struct PlacedRef {
 struct SheetBuilder {
     placed: Vec<PlacedRef>,
     nest: SheetNest,
+    max_x: f64,
+    max_y: f64,
 }
 
 impl SheetBuilder {
@@ -1148,12 +1277,44 @@ fn candidate_positions(
     let x_max = inner.x1 - w;
     let y_max = inner.y1 - h;
 
+    let mut xs = Vec::with_capacity(placed.len() * 2 + 1);
+    let mut ys = Vec::with_capacity(placed.len() * 2 + 1);
+    xs.push(inner.x0);
+    ys.push(inner.y0);
+
     for rect in placed {
         for &sep in &seps[..sep_count] {
-            candidates.push((rect.x1 + sep, rect.y0));
-            candidates.push((rect.x0, rect.y1 + sep));
-            candidates.push((rect.x1 + sep, inner.y0));
-            candidates.push((inner.x0, rect.y1 + sep));
+            let rx1 = rect.x1 + sep;
+            let ry1 = rect.y1 + sep;
+            candidates.push((rx1, rect.y0));
+            candidates.push((rect.x0, ry1));
+            candidates.push((rx1, inner.y0));
+            candidates.push((inner.x0, ry1));
+            if le_within(rx1, x_max, scale) {
+                xs.push(rx1);
+            }
+            if le_within(ry1, y_max, scale) {
+                ys.push(ry1);
+            }
+            // Pocket anchors to the left/below/aligned-right/aligned-top of placed parts.
+            let lx = rect.x0 - w - sep;
+            if ge_within(lx, inner.x0, scale) && le_within(lx, x_max, scale) {
+                candidates.push((lx, rect.y0));
+                candidates.push((lx, inner.y0));
+            }
+            let by = rect.y0 - h - sep;
+            if ge_within(by, inner.y0, scale) && le_within(by, y_max, scale) {
+                candidates.push((rect.x0, by));
+                candidates.push((inner.x0, by));
+            }
+            let align_r = rect.x1 - w;
+            if ge_within(align_r, inner.x0, scale) && le_within(align_r, x_max, scale) && le_within(ry1, y_max, scale) {
+                candidates.push((align_r, ry1));
+            }
+            let align_t = rect.y1 - h;
+            if ge_within(align_t, inner.y0, scale) && le_within(align_t, y_max, scale) && le_within(rx1, x_max, scale) {
+                candidates.push((rx1, align_t));
+            }
         }
         let rect_geo = &types[rect.type_index].geometries[rect.orientation_index];
         for window in &rect_geo.windows {
@@ -1168,7 +1329,7 @@ fn candidate_positions(
             }
             candidates.push((0.5 * (wx0 + wx1) - 0.5 * w, 0.5 * (wy0 + wy1) - 0.5 * h));
         }
-        if do_snap {
+        if do_snap || !rect.is_rect {
             let kerf = profile.kerf;
             for &ni in &geometry.snap_edge_indices {
                 let en = geometry.straight_edges[ni];
@@ -1202,6 +1363,20 @@ fn candidate_positions(
             }
         }
     }
+
+    // Cross-pocket candidates from lowest y-levels and x-coordinates of placed parts.
+    if placed.len() >= 2 {
+        xs.sort_by(f64::total_cmp);
+        xs.dedup_by(|a, b| (*a - *b).abs() <= 0.5);
+        ys.sort_by(f64::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() <= 0.5);
+        for &y in ys.iter().take(12) {
+            for &x in xs.iter().take(12) {
+                candidates.push((x, y));
+            }
+        }
+    }
+
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     candidates.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 }
@@ -1210,6 +1385,7 @@ fn candidate_positions(
 fn find_best_orientation_and_position(
     block_type: &BlockType,
     fixed_ori: Option<usize>,
+    mode: PlacementMode,
     sheet: &SheetBuilder,
     types: &[BlockType],
     inner: InnerSheet,
@@ -1217,29 +1393,63 @@ fn find_best_orientation_and_position(
     scale: f64,
     cand_buf: &mut Vec<(f64, f64)>,
 ) -> Option<(f64, usize, f64, f64)> {
-    let mut best: Option<(f64, usize, f64, f64)> = None;
+    let mut best: Option<(f64, usize, f64, f64, f64)> = None;
     let range = match fixed_ori {
         Some(ori) => ori..ori + 1,
         None => 0..block_type.orientations.len(),
     };
     for ori in range {
         let geometry = &block_type.geometries[ori];
-        let Some((contact, x, y)) = find_best_position(geometry, sheet, types, inner, profile, scale, cand_buf) else {
+        let Some((contact, x, y)) = find_best_position(geometry, mode, sheet, types, inner, profile, scale, cand_buf) else {
             continue;
         };
+        let h = geometry.bounds.height();
         let replace = match best {
             None => true,
-            Some((best_contact, _, best_x, best_y)) => position_better(contact, x, y, (best_contact, best_x, best_y)),
+            Some((best_contact, _, best_x, best_y, best_h)) => {
+                // Compare across orientations with each orientation's own height.
+                match mode {
+                    PlacementMode::CommonCut => position_better(contact, x, y, (best_contact, best_x, best_y)),
+                    PlacementMode::Compact => {
+                        let new_top = sheet.max_y.max(y + h);
+                        let best_top = sheet.max_y.max(best_y + best_h);
+                        match new_top.total_cmp(&best_top) {
+                            Ordering::Less => true,
+                            Ordering::Greater => false,
+                            Ordering::Equal => match y.total_cmp(&best_y) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => match contact.total_cmp(&best_contact) {
+                                    Ordering::Greater => true,
+                                    Ordering::Less => false,
+                                    Ordering::Equal => x.total_cmp(&best_x) == Ordering::Less,
+                                },
+                            },
+                        }
+                    }
+                    PlacementMode::Balanced => {
+                        let s = sheet.max_y.max(y + h) * 2.0 + y + 0.25 * x - 0.5 * contact;
+                        let bs = sheet.max_y.max(best_y + best_h) * 2.0 + best_y + 0.25 * best_x - 0.5 * best_contact;
+                        match s.total_cmp(&bs) {
+                            Ordering::Less => true,
+                            Ordering::Greater => false,
+                            Ordering::Equal => position_better(contact, x, y, (best_contact, best_x, best_y)),
+                        }
+                    }
+                }
+            }
         };
         if replace {
-            best = Some((contact, ori, x, y));
+            best = Some((contact, ori, x, y, h));
         }
     }
-    best
+    best.map(|(c, ori, x, y, _)| (c, ori, x, y))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_best_position(
     geometry: &BlockGeometry,
+    mode: PlacementMode,
     sheet: &SheetBuilder,
     types: &[BlockType],
     inner: InnerSheet,
@@ -1248,22 +1458,186 @@ fn find_best_position(
     cand_buf: &mut Vec<(f64, f64)>,
 ) -> Option<(f64, f64, f64)> {
     candidate_positions(geometry, &sheet.placed, types, inner, profile, scale, cand_buf);
-    let mut best: Option<(f64, f64, f64)> = None;
+    let h = geometry.bounds.height();
+    let mut top: Vec<(f64, f64, f64)> = Vec::with_capacity(COMPACT_TOP_K + 1);
     for &(x, y) in cand_buf.iter() {
         let dx = x - geometry.bounds.min_x;
         let dy = y - geometry.bounds.min_y;
         let Some(contact) = check_position(geometry, dx, dy, &sheet.placed, types, inner, profile, scale) else {
             continue;
         };
+        if sheet.placed.is_empty() {
+            return Some((contact, x, y));
+        }
+        // Maintain top COMPACT_TOP_K valid candidates sorted best-first according to `mode`.
+        let pos = top.iter().position(|&existing| position_better_for_mode(mode, sheet.max_y, h, contact, x, y, existing)).unwrap_or(top.len());
+        if pos < COMPACT_TOP_K {
+            top.insert(pos, (contact, x, y));
+            if top.len() > COMPACT_TOP_K {
+                top.pop();
+            }
+        }
+    }
+    if top.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(f64, f64, f64)> = None;
+    for (contact, x, y) in top {
+        let (cc, cx, cy) = compact_position(geometry, (contact, x, y), &sheet.placed, types, inner, profile, scale);
         let replace = match best {
             None => true,
-            Some((best_contact, best_x, best_y)) => position_better(contact, x, y, (best_contact, best_x, best_y)),
+            Some(cur) => position_better_for_mode(mode, sheet.max_y, h, cc, cx, cy, cur),
         };
         if replace {
-            best = Some((contact, x, y));
+            best = Some((cc, cx, cy));
         }
     }
     best
+}
+
+/// Deterministically slides a valid placement down (`-Y`), left (`-X`), and down (`-Y`) again
+/// using binary search so parts tuck past AABB tabs/notches into real polygon contact.
+#[allow(clippy::too_many_arguments)]
+fn compact_position(
+    geometry: &BlockGeometry,
+    start: (f64, f64, f64),
+    placed: &[PlacedRef],
+    types: &[BlockType],
+    inner: InnerSheet,
+    profile: &NestProfile,
+    scale: f64,
+) -> (f64, f64, f64) {
+    let (mut best_contact, mut cx, mut cy) = start;
+    // Pass 1: slide down (-Y)
+    let (c1, y1) = slide_axis_down(geometry, cx, cy, best_contact, placed, types, inner, profile, scale);
+    cy = y1;
+    best_contact = c1;
+    // Pass 2: slide left (-X)
+    let (c2, x2) = slide_axis_left(geometry, cx, cy, best_contact, placed, types, inner, profile, scale);
+    let moved_x = x2 < cx;
+    cx = x2;
+    best_contact = c2;
+    // Pass 3: if X moved left, a protrusion may have cleared — slide down (-Y) again.
+    if moved_x {
+        let (c3, y3) = slide_axis_down(geometry, cx, cy, best_contact, placed, types, inner, profile, scale);
+        cy = y3;
+        best_contact = c3;
+    }
+    (best_contact, cx, cy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slide_axis_down(
+    geometry: &BlockGeometry,
+    x: f64,
+    start_y: f64,
+    start_contact: f64,
+    placed: &[PlacedRef],
+    types: &[BlockType],
+    inner: InnerSheet,
+    profile: &NestProfile,
+    scale: f64,
+) -> (f64, f64) {
+    if start_y <= inner.y0 + SLIDE_STOP_MM {
+        return (start_contact, start_y);
+    }
+    let dx = x - geometry.bounds.min_x;
+    // Fast check: can we drop all the way to the sheet bottom?
+    if let Some(c) = check_position(geometry, dx, inner.y0 - geometry.bounds.min_y, placed, types, inner, profile, scale) {
+        return (c, inner.y0);
+    }
+    // Quick check: if stepping down by SLIDE_STOP_MM is already blocked, don't binary-search.
+    let probe_y = (start_y - SLIDE_STOP_MM).max(inner.y0);
+    let Some(mut best_c) = check_position(geometry, dx, probe_y - geometry.bounds.min_y, placed, types, inner, profile, scale) else {
+        return (start_contact, start_y);
+    };
+    let mut hi = probe_y;
+    let mut lo = inner.y0;
+    for _ in 0..SLIDE_ITERS {
+        if hi - lo <= SLIDE_STOP_MM {
+            break;
+        }
+        let mid = 0.5 * (lo + hi);
+        if let Some(c) = check_position(geometry, dx, mid - geometry.bounds.min_y, placed, types, inner, profile, scale) {
+            hi = mid;
+            best_c = c;
+        } else {
+            lo = mid;
+        }
+    }
+    // Try snapping to exact `kerf` distance against nearby horizontal edges below `hi`.
+    let snap_lo = (hi - profile.gap - 1.0).max(inner.y0);
+    for rect in placed {
+        if rect.x1 < x - profile.gap || rect.x0 > x + geometry.bounds.width() + profile.gap {
+            continue;
+        }
+        let snap_y = rect.y1 + profile.kerf;
+        if snap_y >= snap_lo
+            && snap_y < hi
+            && let Some(c) = check_position(geometry, dx, snap_y - geometry.bounds.min_y, placed, types, inner, profile, scale)
+            && c > 0.0
+        {
+            hi = snap_y;
+            best_c = c;
+        }
+    }
+    (best_c, hi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slide_axis_left(
+    geometry: &BlockGeometry,
+    start_x: f64,
+    y: f64,
+    start_contact: f64,
+    placed: &[PlacedRef],
+    types: &[BlockType],
+    inner: InnerSheet,
+    profile: &NestProfile,
+    scale: f64,
+) -> (f64, f64) {
+    if start_x <= inner.x0 + SLIDE_STOP_MM {
+        return (start_contact, start_x);
+    }
+    let dy = y - geometry.bounds.min_y;
+    if let Some(c) = check_position(geometry, inner.x0 - geometry.bounds.min_x, dy, placed, types, inner, profile, scale) {
+        return (c, inner.x0);
+    }
+    let probe_x = (start_x - SLIDE_STOP_MM).max(inner.x0);
+    let Some(mut best_c) = check_position(geometry, probe_x - geometry.bounds.min_x, dy, placed, types, inner, profile, scale) else {
+        return (start_contact, start_x);
+    };
+    let mut hi = probe_x;
+    let mut lo = inner.x0;
+    for _ in 0..SLIDE_ITERS {
+        if hi - lo <= SLIDE_STOP_MM {
+            break;
+        }
+        let mid = 0.5 * (lo + hi);
+        if let Some(c) = check_position(geometry, mid - geometry.bounds.min_x, dy, placed, types, inner, profile, scale) {
+            hi = mid;
+            best_c = c;
+        } else {
+            lo = mid;
+        }
+    }
+    let snap_lo = (hi - profile.gap - 1.0).max(inner.x0);
+    for rect in placed {
+        if rect.y1 < y - profile.gap || rect.y0 > y + geometry.bounds.height() + profile.gap {
+            continue;
+        }
+        let snap_x = rect.x1 + profile.kerf;
+        if snap_x >= snap_lo
+            && snap_x < hi
+            && let Some(c) = check_position(geometry, snap_x - geometry.bounds.min_x, dy, placed, types, inner, profile, scale)
+            && c > 0.0
+        {
+            hi = snap_x;
+            best_c = c;
+        }
+    }
+    (best_c, hi)
 }
 
 /// Zero-allocation placement validity and shared-cut contact check.
@@ -1444,9 +1818,16 @@ fn polygons_overlap(poly_a: &[Vec2], ax: f64, ay: f64, poly_b: &[Vec2], bx: f64,
     for i in 0..na {
         let a0 = shift_pt(poly_a[i], ax, ay);
         let a1 = shift_pt(poly_a[(i + 1) % na], ax, ay);
+        let a_min_x = a0.x.min(a1.x);
+        let a_max_x = a0.x.max(a1.x);
+        let a_min_y = a0.y.min(a1.y);
+        let a_max_y = a0.y.max(a1.y);
         for j in 0..nb {
             let b0 = shift_pt(poly_b[j], bx, by);
             let b1 = shift_pt(poly_b[(j + 1) % nb], bx, by);
+            if b0.x.max(b1.x) < a_min_x || b0.x.min(b1.x) > a_max_x || b0.y.max(b1.y) < a_min_y || b0.y.min(b1.y) > a_max_y {
+                continue;
+            }
             if segments_properly_cross(a0, a1, b0, b1) {
                 return true;
             }
@@ -1515,13 +1896,14 @@ fn point_to_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 fn polys_separated_by(poly_a: &[Vec2], ax: f64, ay: f64, poly_b: &[Vec2], bx: f64, by: f64, gap: f64, scale: f64) -> bool {
     let na = poly_a.len();
     let nb = poly_b.len();
+    let gap_sq = gap * gap;
     for &pt in poly_a {
         let p = shift_pt(pt, ax, ay);
         for j in 0..nb {
             let b0 = shift_pt(poly_b[j], bx, by);
             let b1 = shift_pt(poly_b[(j + 1) % nb], bx, by);
-            let d = libm::sqrt(point_to_segment_dist_sq(p, b0, b1));
-            if !ge_within(d, gap, scale) {
+            let d_sq = point_to_segment_dist_sq(p, b0, b1);
+            if d_sq < gap_sq && !ge_within(libm::sqrt(d_sq), gap, scale) {
                 return false;
             }
         }
@@ -1531,8 +1913,8 @@ fn polys_separated_by(poly_a: &[Vec2], ax: f64, ay: f64, poly_b: &[Vec2], bx: f6
         for i in 0..na {
             let a0 = shift_pt(poly_a[i], ax, ay);
             let a1 = shift_pt(poly_a[(i + 1) % na], ax, ay);
-            let d = libm::sqrt(point_to_segment_dist_sq(p, a0, a1));
-            if !ge_within(d, gap, scale) {
+            let d_sq = point_to_segment_dist_sq(p, a0, a1);
+            if d_sq < gap_sq && !ge_within(libm::sqrt(d_sq), gap, scale) {
                 return false;
             }
         }
@@ -1667,17 +2049,11 @@ fn place_block(
             parts: bridge.parts.iter().map(|&index| start + index).collect(),
         });
     }
-    sheet.placed.push(PlacedRef {
-        type_index,
-        orientation_index,
-        x0: x,
-        x1: x + geometry.bounds.width(),
-        y0: y,
-        y1: y + geometry.bounds.height(),
-        dx,
-        dy,
-        is_rect: geometry.is_rect,
-    });
+    let x1 = x + geometry.bounds.width();
+    let y1 = y + geometry.bounds.height();
+    sheet.max_x = sheet.max_x.max(x1);
+    sheet.max_y = sheet.max_y.max(y1);
+    sheet.placed.push(PlacedRef { type_index, orientation_index, x0: x, x1, y0: y, y1, dx, dy, is_rect: geometry.is_rect });
 }
 
 fn compare_results(a: &NestResult, b: &NestResult) -> Ordering {
