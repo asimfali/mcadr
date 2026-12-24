@@ -52,6 +52,10 @@ jobs:
         run: cargo build --release -p mcadr-cli
       - if: matrix.win7
         shell: bash
+        env:
+          # rust-toolchain.toml pins the stable toolchain for the repository; the Windows 7 build
+          # needs nightly for -Z build-std.
+          RUSTUP_TOOLCHAIN: nightly-2026-12-15
         run: cargo build --release -p mcadr-cli --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --config "patch.crates-io.windows-link.path='vendor/windows-link'"
       - name: Package
         shell: bash
