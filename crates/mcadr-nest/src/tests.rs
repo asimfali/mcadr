@@ -2216,6 +2216,7 @@ fn nest_report_matches_exact_lengths_utilization_and_insertions() {
         sheets: vec![SheetNest {
             parts: vec![PlacedPart { part: 0, pose: at(0.0, 0.0) }, PlacedPart { part: 1, pose: at(200.0, 0.0) }],
             bridges: Vec::new(),
+            suppressed_bridges: Vec::new(),
         }],
     };
     let report = nest_report(&apart, &parts, &profile).unwrap();
@@ -2241,6 +2242,7 @@ fn nest_report_matches_exact_lengths_utilization_and_insertions() {
         sheets: vec![SheetNest {
             parts: vec![PlacedPart { part: 0, pose: at(0.0, 0.0) }, PlacedPart { part: 1, pose: at(100.0, 0.0) }],
             bridges: Vec::new(),
+            suppressed_bridges: Vec::new(),
         }],
     };
     let report = nest_report(&touching, &parts, &profile).unwrap();
@@ -2251,7 +2253,9 @@ fn nest_report_matches_exact_lengths_utilization_and_insertions() {
     assert_eq!(report.insertions, 1);
 
     let hole = windowed_blank("hole", 100.0, 50.0, vec![FlatPiece::Circle { center: Vec2::new(50.0, 25.0), radius: 10.0 }]);
-    let hole_result = NestResult { sheets: vec![SheetNest { parts: vec![PlacedPart { part: 0, pose: at(0.0, 0.0) }], bridges: Vec::new() }] };
+    let hole_result = NestResult {
+        sheets: vec![SheetNest { parts: vec![PlacedPart { part: 0, pose: at(0.0, 0.0) }], bridges: Vec::new(), suppressed_bridges: Vec::new() }],
+    };
     let report = nest_report(&hole_result, std::slice::from_ref(&hole), &profile).unwrap();
     let expected_before = (300.0 + std::f64::consts::TAU * 10.0) / 1000.0;
     close(report.cut_length_before_m, expected_before);
@@ -2575,4 +2579,319 @@ fn compaction_tucks_part_into_l_shape_recess() {
         max_y = max_y.max(hi.y);
     }
     assert!(max_y <= 190.0, "expected tucked height <= 190 mm, got {max_y}");
+}
+
+#[test]
+fn shallow_cw_arc_with_rounding_gap_keeps_tight_bounds_and_no_overlap() {
+    use crate::edit::sheet_overlaps;
+    // Large-radius shallow concave CW scallop on the top edge of a 200x50 plate (CCW outer loop).
+    // Center at (100, 50 + sqrt(500^2 - 100^2)), radius 500: passes through (0, 50) and (200, 50),
+    // dipping down to y ≈ 39.9 at x=100.
+    // DXF stores arcs CCW, so start is at (0, 50) (-101.5°) and end is at (200, 50) (-78.5°).
+    // Perturb both angles slightly to introduce a ~1e-3 mm endpoint gap (simulating DXF angle rounding).
+    let r = 500.0;
+    let cx = 100.0;
+    let y_edge = 50.0;
+    let cy = y_edge + (r * r - 100.0 * 100.0f64).sqrt();
+    let y_mid = cy - r;
+    let start_angle = libm::atan2(y_edge - cy, 0.0 - cx);
+    let end_angle = libm::atan2(y_edge - cy, 200.0 - cx);
+    let d_theta = 1e-3 / r;
+    let arc_part = PartBlank {
+        id: "shallow_arc".into(),
+        material: "Steel".into(),
+        thickness: 1.0,
+        outer: vec![
+            line((0.0, 0.0), (200.0, 0.0)),
+            line((200.0, 0.0), (200.0, y_edge)),
+            FlatPiece::Arc { center: Vec2::new(cx, cy), radius: r, start: start_angle + d_theta, end: end_angle + d_theta },
+            line((0.0, y_edge), (0.0, 0.0)),
+        ],
+        inner: Vec::new(),
+        bends: Vec::new(),
+    };
+    let loop_ = outline_loop(&arc_part, &Pose::identity()).unwrap();
+    let arc_seg = loop_.arc(2).expect("arc must be preserved at index 2");
+    assert!(!arc_seg.ccw, "shallow CW arc must stay oriented CW, got ccw={}", arc_seg.ccw);
+    // Verify the arc bulge dips down near y_mid ≈ 39.9 rather than wrapping the full circle up to y ≈ 1040.
+    let mid_inside = loop_.winding(Vec2::new(100.0, y_mid - 1.0)) != 0;
+    let mid_outside = loop_.winding(Vec2::new(100.0, y_mid + 1.0)) == 0;
+    assert!(mid_inside && mid_outside, "concave CW arc bulge must be preserved (y_mid={y_mid:.3})");
+
+    let [lo, hi] = (PlacedBlank { blank: &arc_part, pose: Pose::identity() }).bounds().unwrap();
+    assert!((lo.x - 0.0).abs() < 0.01 && (hi.x - 200.0).abs() < 0.01, "x bounds: {lo:?}..{hi:?}");
+    assert!((lo.y - 0.0).abs() < 0.01, "y min: {lo:?}");
+    assert!((hi.y - y_edge).abs() < 0.05, "tight y max should be ~50 (not ~1040), got {}", hi.y);
+
+    let neighbor = rect_blank("neighbor", 100.0, 50.0);
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 500.0, height: 300.0, margin: 10.0 };
+    profile.gap = 5.0;
+    profile.kerf = 0.0;
+    let parts = [arc_part, neighbor];
+    let result = nest(&parts, &[1, 1], &profile).unwrap();
+    assert_eq!(result.sheets.len(), 1);
+    assert!(sheet_overlaps(&result.sheets[0], &parts, &profile).is_empty());
+}
+
+#[test]
+fn hit_test_and_sheet_overlaps_respect_windows_and_margins() {
+    use crate::edit::{hit_test_part, sheet_overlaps};
+    let frame = windowed_blank("frame", 200.0, 200.0, vec![FlatPiece::Circle { center: Vec2::new(100.0, 100.0), radius: 60.0 }]);
+    let insert = rect_blank("insert", 40.0, 40.0);
+    let parts = [frame, insert];
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 400.0, height: 400.0, margin: 10.0 };
+    let at = |x: f64, y: f64| Pose { offset: Vec2::new(x, y), angle_deg: 0.0, mirror: false };
+
+    let sheet = SheetNest {
+        parts: vec![PlacedPart { part: 0, pose: at(20.0, 20.0) }, PlacedPart { part: 1, pose: at(100.0, 100.0) }],
+        bridges: Vec::new(),
+        suppressed_bridges: Vec::new(),
+    };
+    assert_eq!(hit_test_part(&sheet, &parts, Vec2::new(120.0, 120.0)), Some(1));
+    assert_eq!(hit_test_part(&sheet, &parts, Vec2::new(30.0, 30.0)), Some(0));
+    assert_eq!(hit_test_part(&sheet, &parts, Vec2::new(350.0, 350.0)), None);
+    assert!(sheet_overlaps(&sheet, &parts, &profile).is_empty(), "part strictly inside window must not overlap");
+
+    // Out-of-margin detection.
+    let outside = SheetNest { parts: vec![PlacedPart { part: 1, pose: at(5.0, 50.0) }], bridges: Vec::new(), suppressed_bridges: Vec::new() };
+    assert_eq!(sheet_overlaps(&outside, &parts, &profile), vec![0]);
+
+    // Overlapping parts.
+    let overlapping = SheetNest {
+        parts: vec![PlacedPart { part: 1, pose: at(50.0, 50.0) }, PlacedPart { part: 1, pose: at(70.0, 60.0) }],
+        bridges: Vec::new(),
+        suppressed_bridges: Vec::new(),
+    };
+    assert_eq!(sheet_overlaps(&overlapping, &parts, &profile), vec![0, 1]);
+
+    // Touching parts do not overlap.
+    let touching = SheetNest {
+        parts: vec![PlacedPart { part: 1, pose: at(50.0, 50.0) }, PlacedPart { part: 1, pose: at(90.0, 50.0) }],
+        bridges: Vec::new(),
+        suppressed_bridges: Vec::new(),
+    };
+    assert!(sheet_overlaps(&touching, &parts, &profile).is_empty());
+}
+
+#[test]
+fn snap_drag_offset_snaps_to_margin_gap_and_kerf() {
+    use crate::edit::snap_drag_offset;
+    let r = rect_blank("r", 100.0, 50.0);
+    let parts = [r];
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 500.0, height: 300.0, margin: 10.0 };
+    profile.gap = 5.0;
+    profile.kerf = 0.2;
+    let at = |x: f64, y: f64| Pose { offset: Vec2::new(x, y), angle_deg: 0.0, mirror: false };
+
+    let sheet = SheetNest {
+        parts: vec![PlacedPart { part: 0, pose: at(20.0, 20.0) }, PlacedPart { part: 0, pose: at(200.0, 20.0) }],
+        bridges: Vec::new(),
+        suppressed_bridges: Vec::new(),
+    };
+    // Snap moving part (index 1) left edge to sheet margin x=10 and bottom edge to margin y=10.
+    let snapped_margin = snap_drag_offset(&sheet, &parts, &profile, 1, Vec2::new(11.5, 11.2), 3.0);
+    close(snapped_margin.x, 10.0);
+    close(snapped_margin.y, 10.0);
+
+    // Snap moving part left edge to neighbor right edge (120) + gap (5) = 125.
+    let snapped_gap = snap_drag_offset(&sheet, &parts, &profile, 1, Vec2::new(126.5, 22.0), 3.0);
+    close(snapped_gap.x, 125.0);
+
+    // Snap moving part left edge to neighbor right edge (120) + kerf (0.2) = 120.2.
+    let snapped_kerf = snap_drag_offset(&sheet, &parts, &profile, 1, Vec2::new(120.5, 20.0), 2.0);
+    close(snapped_kerf.x, 120.2);
+
+    // Snap moving part bottom edge to neighbor top edge (70) + kerf (0.2) = 70.2.
+    let snapped_kerf_y = snap_drag_offset(&sheet, &parts, &profile, 1, Vec2::new(20.0, 70.5), 2.0);
+    close(snapped_kerf_y.y, 70.2);
+}
+
+#[test]
+fn rotate_mirror_and_remove_part_preserve_invariants() {
+    use crate::edit::{clear_part_bridges, mirror_part_in_place, remove_part_from_sheet, rotate_part_in_place};
+    // Asymmetric L-ish triangle so rotation and mirror move the origin significantly.
+    let tri = PartBlank {
+        id: "tri".into(),
+        material: "Steel".into(),
+        thickness: 1.0,
+        outer: vec![line((0.0, 0.0), (100.0, 0.0)), line((100.0, 0.0), (20.0, 60.0)), line((20.0, 60.0), (0.0, 0.0))],
+        inner: Vec::new(),
+        bends: Vec::new(),
+    };
+    let pose = Pose { offset: Vec2::new(50.0, 30.0), angle_deg: 10.0, mirror: false };
+    let center = |p: Pose| {
+        let [lo, hi] = (PlacedBlank { blank: &tri, pose: p }).bounds().unwrap();
+        Vec2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y))
+    };
+    let c0 = center(pose);
+
+    let rot = rotate_part_in_place(&tri, pose, -30.0).unwrap();
+    close(rot.angle_deg, 340.0);
+    let c_rot = center(rot);
+    close(c_rot.x, c0.x);
+    close(c_rot.y, c0.y);
+
+    let mir = mirror_part_in_place(&tri, pose).unwrap();
+    assert!(mir.mirror);
+    let c_mir = center(mir);
+    close(c_mir.x, c0.x);
+    close(c_mir.y, c0.y);
+
+    let mut sheet = SheetNest {
+        parts: vec![PlacedPart { part: 0, pose }, PlacedPart { part: 0, pose }, PlacedPart { part: 0, pose }],
+        bridges: vec![
+            Bridge { from: Vec2::new(0.0, 0.0), to: Vec2::new(2.0, 0.0), parts: vec![0, 1] },
+            Bridge { from: Vec2::new(10.0, 0.0), to: Vec2::new(12.0, 0.0), parts: vec![0, 2] },
+            Bridge { from: Vec2::new(20.0, 0.0), to: Vec2::new(22.0, 0.0), parts: vec![2] },
+        ],
+        suppressed_bridges: vec![
+            Bridge { from: Vec2::new(5.0, 0.0), to: Vec2::new(7.0, 0.0), parts: vec![1] },
+            Bridge { from: Vec2::new(15.0, 0.0), to: Vec2::new(17.0, 0.0), parts: vec![2] },
+        ],
+    };
+    assert!(remove_part_from_sheet(&mut sheet, 1).is_some());
+    assert_eq!(sheet.parts.len(), 2);
+    assert_eq!(sheet.bridges.len(), 2);
+    assert_eq!(sheet.bridges[0].parts, vec![0, 1]);
+    assert_eq!(sheet.bridges[1].parts, vec![1]);
+    assert_eq!(sheet.suppressed_bridges.len(), 1);
+    assert_eq!(sheet.suppressed_bridges[0].parts, vec![1]);
+
+    clear_part_bridges(&mut sheet, 1);
+    assert!(sheet.bridges.is_empty());
+    assert!(sheet.suppressed_bridges.is_empty());
+}
+
+#[test]
+fn manual_bridges_and_suppressed_auto_bridges_round_trip() {
+    use crate::edit::{find_bridge_at, recompute_sheet_edit, remove_bridge_from_sheet, try_add_manual_bridge};
+    let mut blank = rect_blank("bent", 100.0, 60.0);
+    blank.bends = vec![bend_line((50.0, 0.0), (50.0, 60.0))];
+    let parts = [blank];
+    let mut profile = minimal();
+    profile.sheet = SheetProfile { width: 300.0, height: 200.0, margin: 10.0 };
+    profile.gap = 0.0;
+    profile.kerf = 0.0;
+    profile.bridges = BridgesProfile {
+        width: 2.0,
+        spacing: 200.0,
+        count: None,
+        corner_clearance: 10.0,
+        bend_clearance: 5.0,
+        outer_contour: true,
+        max_outer_part_size: None,
+    };
+    let at = |x: f64, y: f64| Pose { offset: Vec2::new(x, y), angle_deg: 0.0, mirror: false };
+
+    let mut result = NestResult {
+        sheets: vec![SheetNest { parts: vec![PlacedPart { part: 0, pose: at(10.0, 10.0) }], bridges: Vec::new(), suppressed_bridges: Vec::new() }],
+    };
+    let (layout0, report0) = recompute_sheet_edit(&result, &parts, &profile, 0).unwrap();
+    assert!(!layout0.bridges.is_empty());
+    assert_eq!(report0.bridges, layout0.bridges.len());
+
+    // Reject manual bridge violating corner clearance (near x=10).
+    let err_corner = try_add_manual_bridge(&result.sheets[0], &parts, &profile, &layout0, Vec2::new(15.0, 10.0), 5.0).unwrap_err();
+    assert!(err_corner.contains("corner"), "{err_corner}");
+
+    // Reject manual bridge violating bend clearance (near x=60).
+    let err_bend = try_add_manual_bridge(&result.sheets[0], &parts, &profile, &layout0, Vec2::new(62.0, 10.0), 5.0).unwrap_err();
+    assert!(err_bend.contains("bend"), "{err_bend}");
+
+    // Suppress all auto bridges on the bottom edge and verify the continuous 100 mm cut line is restored.
+    let bottom_autos: Vec<Bridge> =
+        layout0.bridges.iter().filter(|b| (b.from.y - 10.0).abs() < 1e-6 && (b.to.y - 10.0).abs() < 1e-6).cloned().collect();
+    assert!(!bottom_autos.is_empty(), "bottom edge must have at least one auto bridge");
+    let first_idx = layout0.bridges.iter().position(|b| (b.from.y - 10.0).abs() < 1e-6 && (b.to.y - 10.0).abs() < 1e-6).unwrap();
+    let mid_auto = Vec2::new(0.5 * (bottom_autos[0].from.x + bottom_autos[0].to.x), 0.5 * (bottom_autos[0].from.y + bottom_autos[0].to.y));
+    assert_eq!(find_bridge_at(&layout0, mid_auto, 2.0), Some(first_idx));
+
+    for auto in &bottom_autos {
+        remove_bridge_from_sheet(&mut result.sheets[0], auto);
+    }
+    assert_eq!(result.sheets[0].suppressed_bridges.len(), bottom_autos.len());
+    let (layout1, _) = recompute_sheet_edit(&result, &parts, &profile, 0).unwrap();
+    for auto in &bottom_autos {
+        assert!(
+            layout1.bridges.iter().all(|b| libm::hypot(b.from.x - auto.from.x, b.from.y - auto.from.y) > 1.0),
+            "suppressed auto bridge must not be emitted"
+        );
+    }
+    let bottom_cut_len: f64 = layout1.parts[0]
+        .outer
+        .iter()
+        .filter_map(|p| match p {
+            FlatPiece::Line(a, b) if (a.y - 10.0).abs() < 1e-6 && (b.y - 10.0).abs() < 1e-6 => Some(libm::hypot(b.x - a.x, b.y - a.y)),
+            _ => None,
+        })
+        .sum();
+    close(bottom_cut_len, 100.0);
+
+    // Add a valid manual bridge on the bottom edge (at x=35, well away from corner x=10 and bend x=60).
+    let manual = try_add_manual_bridge(&result.sheets[0], &parts, &profile, &layout1, Vec2::new(35.0, 10.0), 5.0).unwrap();
+    assert_eq!(manual.parts, vec![0]);
+    close(0.5 * (manual.from.x + manual.to.x), 35.0);
+    result.sheets[0].bridges.push(manual.clone());
+
+    let (layout2, report2) = recompute_sheet_edit(&result, &parts, &profile, 0).unwrap();
+    assert!(find_bridge_at(&layout2, Vec2::new(35.0, 10.0), 1.0).is_some());
+    assert_eq!(report2.bridges, layout2.bridges.len());
+    let bottom_cut_len_with_manual: f64 = layout2.parts[0]
+        .outer
+        .iter()
+        .filter_map(|p| match p {
+            FlatPiece::Line(a, b) if (a.y - 10.0).abs() < 1e-6 && (b.y - 10.0).abs() < 1e-6 => Some(libm::hypot(b.x - a.x, b.y - a.y)),
+            _ => None,
+        })
+        .sum();
+    close(bottom_cut_len_with_manual, 98.0);
+
+    // Removing the manual bridge removes it from `sheet.bridges` and restores the cut line.
+    remove_bridge_from_sheet(&mut result.sheets[0], &manual);
+    assert!(result.sheets[0].bridges.is_empty());
+    let (layout3, _) = recompute_sheet_edit(&result, &parts, &profile, 0).unwrap();
+    let bottom_cut_len_restored: f64 = layout3.parts[0]
+        .outer
+        .iter()
+        .filter_map(|p| match p {
+            FlatPiece::Line(a, b) if (a.y - 10.0).abs() < 1e-6 && (b.y - 10.0).abs() < 1e-6 => Some(libm::hypot(b.x - a.x, b.y - a.y)),
+            _ => None,
+        })
+        .sum();
+    close(bottom_cut_len_restored, 100.0);
+
+    // Explicit 1-part manual bridge works even when auto bridges are disabled (`width = 0.0`, `outer_contour = false`).
+    let mut manual_only_profile = profile.clone();
+    manual_only_profile.bridges.width = 0.0;
+    manual_only_profile.bridges.outer_contour = false;
+    let mut manual_only_sheet =
+        SheetNest { parts: vec![PlacedPart { part: 0, pose: at(10.0, 10.0) }], bridges: vec![manual.clone()], suppressed_bridges: Vec::new() };
+    let manual_only_layout = sheet_cut_layout(&manual_only_sheet, &parts, &manual_only_profile).unwrap();
+    assert_eq!(manual_only_layout.bridges.len(), 1);
+    let bottom_cut_len_manual_only: f64 = manual_only_layout.parts[0]
+        .outer
+        .iter()
+        .filter_map(|p| match p {
+            FlatPiece::Line(a, b) if (a.y - 10.0).abs() < 1e-6 && (b.y - 10.0).abs() < 1e-6 => Some(libm::hypot(b.x - a.x, b.y - a.y)),
+            _ => None,
+        })
+        .sum();
+    close(bottom_cut_len_manual_only, 98.0);
+
+    // Explicit manual bridge overlapping an auto bridge position prevents a duplicate auto bridge.
+    manual_only_sheet.bridges = vec![bottom_autos[0].clone()];
+    let dedup_layout = sheet_cut_layout(&manual_only_sheet, &parts, &profile).unwrap();
+    let mid_first = Vec2::new(0.5 * (bottom_autos[0].from.x + bottom_autos[0].to.x), 0.5 * (bottom_autos[0].from.y + bottom_autos[0].to.y));
+    let matching_at_mid = dedup_layout
+        .bridges
+        .iter()
+        .filter(|b| {
+            let m = Vec2::new(0.5 * (b.from.x + b.to.x), 0.5 * (b.from.y + b.to.y));
+            libm::hypot(m.x - mid_first.x, m.y - mid_first.y) < 0.5
+        })
+        .count();
+    assert_eq!(matching_at_mid, 1, "explicit bridge must suppress duplicate auto bridge on the same span");
 }

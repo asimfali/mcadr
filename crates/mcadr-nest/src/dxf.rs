@@ -4,13 +4,15 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use mcadr_math::{Vec2, within_rounding};
+use mcadr_math::Vec2;
 use mcadr_ops::{DxfText, FlatPiece, dxf_from_layers_with_texts};
 
-use crate::{Bridge, CutLayout, MultiSheet, NestProfile, NestResult, PartBlank, PlacedBlank, SharedCut, SheetNest, apply_bridges, common_cuts};
+use crate::bridges::{LineParams, apply_bridges_with_overrides, bridge_interval_on_line, cut_segment_by_intervals};
+use crate::{Bridge, CutLayout, MultiSheet, NestProfile, NestResult, PartBlank, PlacedBlank, SharedCut, SheetNest, common_cuts};
 
-/// Final cut curves of a sheet: individual outer (with shared segments and shared bridges cut
-/// out), inner curves, shared cut lines (with cassette bridge gaps cut out) and all bridges.
+/// Final cut curves of a sheet: individual outer (with shared segments and shared/manual bridges
+/// cut out), inner curves, shared cut lines (with cassette/manual/auto bridge gaps cut out) and
+/// all bridges.
 pub fn sheet_cut_layout(sheet: &SheetNest, parts: &[PartBlank], profile: &NestProfile) -> Result<CutLayout, String> {
     let placed: Vec<PlacedBlank<'_>> = sheet
         .parts
@@ -45,7 +47,7 @@ pub fn sheet_cut_layout(sheet: &SheetNest, parts: &[PartBlank], profile: &NestPr
     }
 
     let temp = CutLayout { shared: other_shared, parts: layout.parts, bridges: Vec::new() };
-    let after = apply_bridges(&temp, &placed, &profile.bridges)?;
+    let after = apply_bridges_with_overrides(&temp, &placed, &profile.bridges, &sheet.bridges, &sheet.suppressed_bridges)?;
     let mut shared = cassette_shared;
     shared.extend(after.shared);
     shared.sort_by(|a, b| {
@@ -69,57 +71,14 @@ fn bridge_pair(bridge: &Bridge) -> Option<(usize, usize)> {
 }
 
 fn split_cassette_shared(cut: &SharedCut, bridges: &[Bridge], pair: (usize, usize), out: &mut Vec<SharedCut>) {
-    let (dx, dy) = (cut.to.x - cut.from.x, cut.to.y - cut.from.y);
-    let len = libm::hypot(dx, dy);
-    if len <= 0.0 || !len.is_finite() {
+    let Some(line) = LineParams::new(cut.from, cut.to) else {
         out.push(cut.clone());
         return;
-    }
-    let (ux, uy) = (dx / len, dy / len);
-    let scale = 1.0f64.max(cut.from.x.abs()).max(cut.from.y.abs()).max(cut.to.x.abs()).max(cut.to.y.abs()).max(len);
-    let mut intervals = Vec::new();
-    for bridge in bridges {
-        if bridge_pair(bridge) != Some(pair) {
-            continue;
-        }
-        let t0 = (bridge.from.x - cut.from.x) * ux + (bridge.from.y - cut.from.y) * uy;
-        let t1 = (bridge.to.x - cut.from.x) * ux + (bridge.to.y - cut.from.y) * uy;
-        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-        let (lo, hi) = (lo.max(0.0), hi.min(len));
-        if hi > lo {
-            intervals.push((lo, hi));
-        }
-    }
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
-    for (lo, hi) in intervals {
-        if let Some(last) = merged.last_mut()
-            && (lo <= last.1 || within_rounding(lo - last.1, scale))
-        {
-            if hi > last.1 {
-                last.1 = hi;
-            }
-            continue;
-        }
-        merged.push((lo, hi));
-    }
-    let mut gaps = Vec::new();
-    let mut cursor = 0.0;
-    for (lo, hi) in merged {
-        if lo > cursor && !within_rounding(lo - cursor, scale) {
-            gaps.push((cursor, lo));
-        }
-        if hi > cursor {
-            cursor = hi;
-        }
-    }
-    if len > cursor && !within_rounding(len - cursor, scale) {
-        gaps.push((cursor, len));
-    }
-    for (t0, t1) in gaps {
-        let from = if t0 == 0.0 { cut.from } else { Vec2::new(cut.from.x + ux * t0, cut.from.y + uy * t0) };
-        let to = if t1 == len { cut.to } else { Vec2::new(cut.from.x + ux * t1, cut.from.y + uy * t1) };
-        out.push(SharedCut { from, to, parts: cut.parts });
+    };
+    let intervals: Vec<(f64, f64)> =
+        bridges.iter().filter(|bridge| bridge_pair(bridge) == Some(pair)).filter_map(|bridge| bridge_interval_on_line(&line, bridge)).collect();
+    for (t0, t1) in cut_segment_by_intervals(line.len, line.scale, &intervals) {
+        out.push(SharedCut { from: line.point(t0), to: line.point(t1), parts: cut.parts });
     }
 }
 

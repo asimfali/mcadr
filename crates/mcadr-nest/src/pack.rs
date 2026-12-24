@@ -43,8 +43,11 @@ pub struct PlacedPart {
 pub struct SheetNest {
     /// The placed copies of the sheet (for a cassette, all of its copies in a row).
     pub parts: Vec<PlacedPart>,
-    /// Cassette bridges in sheet coordinates; `parts` are indices into `self.parts` of this sheet.
+    /// Cassette and manual bridges in sheet coordinates; `parts` are indices into `self.parts` of
+    /// this sheet.
     pub bridges: Vec<Bridge>,
+    /// Auto-generated bridges suppressed by the user (matched by sorted `parts` and midpoint).
+    pub suppressed_bridges: Vec<Bridge>,
 }
 
 /// The result of nesting one pair (material, thickness).
@@ -276,7 +279,7 @@ struct LocalEdge {
 }
 
 #[derive(Clone, Debug)]
-struct LocalWindow {
+pub(crate) struct LocalWindow {
     /// Exact axis-aligned bounding box of the window.
     bounds: Bounds,
     /// Inner anchor box inset by `gap` for quick candidate generation.
@@ -356,7 +359,7 @@ fn sample_arc_points(center: Vec2, radius: f64, start_angle: f64, sweep: f64, cc
 /// When `enclose_outer` is true, convex arcs are circumscribed outward so the real curve is
 /// strictly inside the polygon. When false (for inner windows), convex arcs are inscribed so
 /// the polygon stays strictly inside the real window.
-fn loop_to_polygon(loop_: &mcadr_brep::ProfileLoop, enclose_outer: bool) -> Vec<Vec2> {
+pub(crate) fn loop_to_polygon(loop_: &mcadr_brep::ProfileLoop, enclose_outer: bool) -> Vec<Vec2> {
     let n = loop_.points.len();
     if n == 0 {
         return Vec::new();
@@ -591,7 +594,7 @@ fn circle_local_window(center: Vec2, radius: f64, gap: f64) -> Option<LocalWindo
     Some(LocalWindow { bounds, inset_bounds, circle: Some((center, radius)), poly })
 }
 
-fn inner_windows(pieces: &[FlatPiece], pose: &Pose, gap: f64) -> Vec<LocalWindow> {
+pub(crate) fn inner_windows(pieces: &[FlatPiece], pose: &Pose, gap: f64) -> Vec<LocalWindow> {
     let mut windows = Vec::new();
     let mut edges = Vec::new();
     for piece in pieces {
@@ -1809,7 +1812,7 @@ fn point_in_poly_shifted(p: Vec2, poly: &[Vec2], dx: f64, dy: f64) -> Option<boo
     Some(inside)
 }
 
-fn polygons_overlap(poly_a: &[Vec2], ax: f64, ay: f64, poly_b: &[Vec2], bx: f64, by: f64) -> bool {
+pub(crate) fn polygons_overlap(poly_a: &[Vec2], ax: f64, ay: f64, poly_b: &[Vec2], bx: f64, by: f64) -> bool {
     let na = poly_a.len();
     let nb = poly_b.len();
     if na < 3 || nb < 3 {
@@ -1915,6 +1918,38 @@ fn polys_separated_by(poly_a: &[Vec2], ax: f64, ay: f64, poly_b: &[Vec2], bx: f6
             let a1 = shift_pt(poly_a[(i + 1) % na], ax, ay);
             let d_sq = point_to_segment_dist_sq(p, a0, a1);
             if d_sq < gap_sq && !ge_within(libm::sqrt(d_sq), gap, scale) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when `poly` lies strictly inside `window` (respecting exact circular windows).
+pub(crate) fn poly_inside_window(poly: &[Vec2], window: &LocalWindow, scale: f64) -> bool {
+    if poly.is_empty() {
+        return false;
+    }
+    if let Some((center, radius)) = window.circle {
+        return poly.iter().all(|v| le_within(libm::hypot(v.x - center.x, v.y - center.y), radius, scale));
+    }
+    let nw = window.poly.len();
+    if nw < 3 {
+        return false;
+    }
+    for &p in poly {
+        if point_in_poly_shifted(p, &window.poly, 0.0, 0.0) != Some(true) {
+            return false;
+        }
+    }
+    let na = poly.len();
+    for i in 0..na {
+        let a0 = poly[i];
+        let a1 = poly[(i + 1) % na];
+        for j in 0..nw {
+            let b0 = window.poly[j];
+            let b1 = window.poly[(j + 1) % nw];
+            if segments_properly_cross(a0, a1, b0, b1) {
                 return false;
             }
         }
