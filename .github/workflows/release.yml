@@ -39,9 +39,20 @@ jobs:
         with:
           toolchain: nightly-2026-12-15
           components: rust-src
+      - name: Hash Cargo profiles
+        id: cargo-profile
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then python=python3; else python=python; fi
+          hash=$("$python" .github/scripts/cargo-profile-hash.py)
+          test -n "$hash"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.win7 && 'win7-' || '' }}${{ hashFiles('Cargo.toml') }}
+          # Same key scheme as ci.yml: hash the [profile.*] sections only, so a tag restores the
+          # dev cache saved on main instead of rebuilding everything after a version bump.
+          key: v3-${{ matrix.win7 && 'win7-nightly-2026-12-15-' || '' }}${{ steps.cargo-profile.outputs.hash }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # check.sh reads STEP back with OpenCASCADE on Linux, as in CI (D146).
       - if: runner.os == 'Linux'
         run: pip install --user cadquery-ocp
