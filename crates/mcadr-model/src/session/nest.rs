@@ -53,15 +53,26 @@ impl Session {
     /// The `nest` command (status/dxf-nesting.md, stage 5): nests the sheet-metal bodies of the
     /// level worked in by the profile, writes DXF files under `out` and a JSON report to `report`.
     pub(super) fn nest_command(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
-        let profile = match (p.get("profile"), p.get("profile_path")) {
-            (Some(_), Some(_)) => return Err("give either `profile` or `profile_path`, not both".into()),
-            (None, None) => return Err("one of `profile` or `profile_path` is required".into()),
-            (Some(profile), None) => serde_json::from_value::<NestProfile>(profile.clone()).map_err(|e| format!("`profile`: {e}"))?,
-            (None, Some(path)) => {
-                let path = path.as_str().ok_or("`profile_path` must be a string")?;
-                let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-                serde_json::from_str::<NestProfile>(&text).map_err(|e| format!("{path}: {e}"))?
-            }
+        let sources = [p.contains_key("profile"), p.contains_key("profile_path"), p.contains_key("profile_name")].into_iter().filter(|&b| b).count();
+        if sources == 0 {
+            return Err("one of `profile`, `profile_path` or `profile_name` is required".into());
+        }
+        if sources > 1 {
+            return Err("give either `profile`, `profile_path` or `profile_name`, not both".into());
+        }
+        let profile = if let Some(profile) = p.get("profile") {
+            serde_json::from_value::<NestProfile>(profile.clone()).map_err(|e| format!("`profile`: {e}"))?
+        } else if let Some(path) = p.get("profile_path") {
+            let path = path.as_str().ok_or("`profile_path` must be a string")?;
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            serde_json::from_str::<NestProfile>(&text).map_err(|e| format!("{path}: {e}"))?
+        } else {
+            let name = p.get("profile_name").and_then(Value::as_str).ok_or("`profile_name` must be a string")?;
+            let settings_path = match p.get("settings_path") {
+                Some(v) => Path::new(v.as_str().ok_or("`settings_path` must be a string")?).to_path_buf(),
+                None => crate::workspace::settings_path().ok_or("settings file is not found")?,
+            };
+            load_profile_from_settings(&settings_path, name)?
         };
         let out = match p.get("out") {
             None => None,
@@ -115,6 +126,20 @@ impl Session {
         }
         Ok(result)
     }
+}
+
+fn load_profile_from_settings(path: &Path, name: &str) -> Result<NestProfile, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let json: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let nesting = json.get("nesting").and_then(Value::as_object).ok_or_else(|| format!("{}: no `nesting` section", path.display()))?;
+    let profiles = nesting.get("profiles").and_then(Value::as_object).ok_or_else(|| format!("{}: no `nesting.profiles` object", path.display()))?;
+    let key = if name.trim().is_empty() {
+        nesting.get("active").and_then(Value::as_str).ok_or_else(|| format!("{}: no active nesting profile", path.display()))?
+    } else {
+        name.trim()
+    };
+    let raw = profiles.get(key).ok_or_else(|| format!("unknown nesting profile `{key}` in `{}`", path.display()))?;
+    serde_json::from_value::<NestProfile>(raw.clone()).map_err(|e| format!("`nesting.profiles.{key}`: {e}"))
 }
 
 fn parse_counts(value: Option<&Value>, parts: &[PartBlank]) -> Result<BTreeMap<String, u32>, String> {

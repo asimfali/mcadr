@@ -7,8 +7,10 @@ use mcadr_math::{Vec2, within_rounding};
 use mcadr_ops::FlatPiece;
 use serde::{Deserialize, Serialize};
 
+use crate::cut::CutLayout;
 use crate::dxf::sheet_cut_layout;
-use crate::{NestProfile, NestResult, PartBlank, PlacedBlank, Pose, outline_loop};
+use crate::geom::blank_net_area;
+use crate::{NestProfile, NestResult, PartBlank, PlacedBlank};
 
 /// The count of one part on a sheet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,8 +36,8 @@ pub struct SheetReport {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NestReport {
     pub sheets: usize,
-    /// The sheet utilization in percent: the sum of the outer contour areas of all placed copies
-    /// divided by the total sheet area (outer contour only, inner windows are not subtracted).
+    /// The sheet utilization in percent: the sum of the net material areas (outer contour minus
+    /// inner cutouts) of all placed copies divided by the total sheet area.
     pub utilization_percent: f64,
     pub cut_length_before_m: f64,
     pub cut_length_after_m: f64,
@@ -124,6 +126,18 @@ fn insertions(curves: &[FlatPiece], scale: f64) -> usize {
     (0..count).filter(|&index| find(&mut parent, index) == index).count()
 }
 
+pub(crate) fn layout_insertions(layout: &CutLayout, scale: f64) -> usize {
+    let mut curves = Vec::new();
+    for part in &layout.parts {
+        curves.extend(part.outer.iter().cloned());
+        curves.extend(part.inner.iter().cloned());
+    }
+    for cut in &layout.shared {
+        curves.push(FlatPiece::Line(cut.from, cut.to));
+    }
+    insertions(&curves, scale)
+}
+
 /// Builds the nesting report for `result`.
 pub fn nest_report(result: &NestResult, parts: &[PartBlank], profile: &NestProfile) -> Result<NestReport, String> {
     let sheet_area = profile.sheet.width * profile.sheet.height;
@@ -151,7 +165,7 @@ pub fn nest_report(result: &NestResult, parts: &[PartBlank], profile: &NestProfi
         let mut used_area = 0.0;
         let mut before = 0.0;
         for blank in &placed {
-            used_area += outline_loop(blank.blank, &Pose::identity())?.area().abs();
+            used_area += blank_net_area(blank.blank)?;
             for piece in blank.outer() {
                 before += curve_length(&piece);
             }
@@ -161,23 +175,18 @@ pub fn nest_report(result: &NestResult, parts: &[PartBlank], profile: &NestProfi
         }
 
         let mut after = 0.0;
-        let mut curves = Vec::new();
         for part in &layout.parts {
             for piece in &part.outer {
                 after += curve_length(piece);
-                curves.push(piece.clone());
             }
             for piece in &part.inner {
                 after += curve_length(piece);
-                curves.push(piece.clone());
             }
         }
         for cut in &layout.shared {
-            let piece = FlatPiece::Line(cut.from, cut.to);
-            after += curve_length(&piece);
-            curves.push(piece);
+            after += curve_length(&FlatPiece::Line(cut.from, cut.to));
         }
-        let sheet_insertions = insertions(&curves, scale);
+        let sheet_insertions = layout_insertions(&layout, scale);
         let utilization_percent = if sheet_area > 0.0 { 100.0 * used_area / sheet_area } else { 0.0 };
         let mut counts = vec![0usize; parts.len()];
         for placed in &sheet.parts {

@@ -26,8 +26,9 @@ const USAGE: &str = "usage:
                                                         flat blank of an unfold feature as DXF (R2000);
                                                         --approximate: curves with no exact entity
                                                         (a trim's cut) as polylines (D147, D211)
-  mcadr nest <model.json> --profile <profile.json> [--out <dir>] [--report <file>] [--counts <json>]
+  mcadr nest <model.json> (--profile <profile.json> | --profile-name <name>) [--out <dir>] [--report <file>] [--counts <json>]
                                                         nesting of sheet-metal bodies with DXF and JSON report;
+                                                        --profile-name: named profile from settings.json (empty = active);
                                                         --out: DXF directory; --counts: JSON object of counts
   mcadr pdf <drawing.json|model.json>... --out <file.pdf> [--monochrome|--color] [--thin-lines|--standard-lines]
                                                         vector PDF, one row per drawing or legacy model
@@ -301,7 +302,7 @@ fn cmd_nest(args: &[String], level: Option<&str>) -> Result<(), String> {
     let [model, rest @ ..] = args else {
         return Err(USAGE.into());
     };
-    let (mut profile, mut out, mut report, mut counts) = (None, None, None, None);
+    let (mut profile, mut profile_name, mut out, mut report, mut counts) = (None, None, None, None, None);
     let mut index = 0;
     while index < rest.len() {
         let flag = rest[index].as_str();
@@ -310,6 +311,7 @@ fn cmd_nest(args: &[String], level: Option<&str>) -> Result<(), String> {
         };
         match flag {
             "--profile" if profile.is_none() => profile = Some(value.as_str()),
+            "--profile-name" if profile_name.is_none() => profile_name = Some(value.as_str()),
             "--out" if out.is_none() => out = Some(value.as_str()),
             "--report" if report.is_none() => report = Some(value.as_str()),
             "--counts" if counts.is_none() => {
@@ -319,9 +321,16 @@ fn cmd_nest(args: &[String], level: Option<&str>) -> Result<(), String> {
         }
         index += 2;
     }
-    let profile = profile.ok_or(USAGE)?;
     let mut params = serde_json::Map::new();
-    params.insert("profile_path".into(), serde_json::json!(profile));
+    match (profile, profile_name) {
+        (Some(profile), None) => {
+            params.insert("profile_path".into(), serde_json::json!(profile));
+        }
+        (None, Some(name)) => {
+            params.insert("profile_name".into(), serde_json::json!(name));
+        }
+        _ => return Err(USAGE.into()),
+    }
     if let Some(out) = out {
         params.insert("out".into(), serde_json::json!(out));
     }

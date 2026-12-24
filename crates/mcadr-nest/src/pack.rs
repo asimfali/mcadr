@@ -8,7 +8,9 @@ use mcadr_math::{Vec2, within_rounding};
 use mcadr_ops::FlatPiece;
 use rayon::prelude::*;
 
-use crate::geom::PlacedBlank;
+use crate::cassette::max_cassette;
+use crate::geom::{PlacedBlank, blank_net_area};
+use crate::report::layout_insertions;
 use crate::{Bridge, FillMode, NestProfile, PartBlank, Pose, common_cuts};
 use crate::{RotationMode, RotationProfile, build_cassettes};
 
@@ -102,7 +104,6 @@ pub fn nest(parts: &[PartBlank], counts: &[u32], profile: &NestProfile) -> Resul
         .collect::<Result<_, _>>()?;
 
     let orientation_specs = orientation_specs(&types);
-    let total_blocks = blocks.len();
     let mut specs = Vec::new();
     for strategy in 0..3 {
         for orientations in &orientation_specs {
@@ -110,11 +111,8 @@ pub fn nest(parts: &[PartBlank], counts: &[u32], profile: &NestProfile) -> Resul
         }
     }
 
-    let evaluated: Vec<Result<Variant, String>> = specs
-        .par_iter()
-        .enumerate()
-        .map(|(_, spec)| evaluate(spec, &blocks, &block_types, &types, parts, profile, inner, scale, total_blocks))
-        .collect();
+    let evaluated: Vec<Result<Variant, String>> =
+        specs.par_iter().enumerate().map(|(_, spec)| evaluate(spec, &blocks, &block_types, &types, parts, profile, inner, scale)).collect();
 
     let mut best: Option<Variant> = None;
     for result in evaluated {
@@ -150,18 +148,22 @@ fn build_blocks(parts: &[PartBlank], copies: &[u32], profile: &NestProfile) -> R
         if count == 0 {
             continue;
         }
-        if profile.cassette.enabled && !part.bends.is_empty() {
-            for cassette in build_cassettes(part, count, profile)? {
+        if profile.cassette.enabled
+            && !part.bends.is_empty()
+            && count > 1
+            && let Ok(cassettes) = build_cassettes(part, count, profile)
+        {
+            for cassette in cassettes {
                 let key = (part_index, cassette.poses.len());
                 blocks.push(Block { part: part_index, key, local_poses: cassette.poses, local_bridges: cassette.bridges, seq });
                 seq += 1;
             }
-        } else {
-            for _ in 0..count {
-                let key = (part_index, 1);
-                blocks.push(Block { part: part_index, key, local_poses: vec![Pose::identity()], local_bridges: Vec::new(), seq });
-                seq += 1;
-            }
+            continue;
+        }
+        for _ in 0..count {
+            let key = (part_index, 1);
+            blocks.push(Block { part: part_index, key, local_poses: vec![Pose::identity()], local_bridges: Vec::new(), seq });
+            seq += 1;
         }
     }
     Ok(blocks)
@@ -591,7 +593,6 @@ fn evaluate(
     profile: &NestProfile,
     inner: InnerSheet,
     scale: f64,
-    total_blocks: usize,
 ) -> Result<Variant, String> {
     let geometry_of = |block_index: usize| -> &BlockGeometry {
         let type_index = block_types[block_index];
@@ -651,15 +652,20 @@ fn evaluate(
     }
 
     let mut common_len = 0.0;
+    let mut total_insertions = 0usize;
+    let compute_insertions = profile.weights.insertions > 0.0;
     for sheet in &result.sheets {
         let placed: Vec<PlacedBlank<'_>> = sheet.parts.iter().map(|placed| PlacedBlank { blank: &parts[placed.part], pose: placed.pose }).collect();
         let layout = common_cuts(&placed, profile.kerf)?;
-        for cut in layout.shared {
+        for cut in &layout.shared {
             common_len += libm::hypot(cut.to.x - cut.from.x, cut.to.y - cut.from.y);
+        }
+        if compute_insertions {
+            total_insertions += layout_insertions(&layout, scale);
         }
     }
     let cost = profile.weights.sheet_area * result.sheets.len() as f64 * (profile.sheet.width * profile.sheet.height)
-        + profile.weights.insertions * total_blocks as f64
+        + profile.weights.insertions * total_insertions as f64
         - profile.weights.cut_length * common_len;
     Ok(Variant { result, cost })
 }
@@ -672,8 +678,10 @@ fn position_better(contact: f64, x: f64, y: f64, best: (f64, f64, f64)) -> bool 
 }
 
 fn nest_fill(parts: &[PartBlank], profile: &NestProfile) -> Result<NestResult, String> {
+    let mut net_areas = Vec::with_capacity(parts.len());
     for part in parts {
         part.validate()?;
+        net_areas.push(blank_net_area(part)?);
     }
     let rotations = orientation_poses(&profile.rotation);
     let scale = sheet_scale(profile);
@@ -682,6 +690,26 @@ fn nest_fill(parts: &[PartBlank], profile: &NestProfile) -> Result<NestResult, S
     let mut blocks = Vec::new();
     let mut types = Vec::new();
     for (part_index, part) in parts.iter().enumerate() {
+        if profile.cassette.enabled
+            && !part.bends.is_empty()
+            && let Ok(cassette) = max_cassette(part, profile)
+            && cassette.poses.len() >= 2
+        {
+            let (orientations, geometries) = fitting_orientations(part, &cassette.poses, &rotations, profile.gap, inner, scale, true)?;
+            if !orientations.is_empty() {
+                let min_height = min_orientation(&geometries, true);
+                let min_width = min_orientation(&geometries, false);
+                blocks.push(Block {
+                    part: part_index,
+                    key: (part_index, cassette.poses.len()),
+                    local_poses: cassette.poses,
+                    local_bridges: cassette.bridges,
+                    seq: blocks.len(),
+                });
+                types.push(BlockType { orientations, geometries, min_height, min_width });
+                continue;
+            }
+        }
         let local_poses = [Pose::identity()];
         let (orientations, geometries) = fitting_orientations(part, &local_poses, &rotations, profile.gap, inner, scale, true)?;
         if orientations.is_empty() {
@@ -694,7 +722,7 @@ fn nest_fill(parts: &[PartBlank], profile: &NestProfile) -> Result<NestResult, S
             key: (part_index, 1),
             local_poses: vec![Pose::identity()],
             local_bridges: Vec::new(),
-            seq: part_index,
+            seq: blocks.len(),
         });
         types.push(BlockType { orientations, geometries, min_height, min_width });
     }
@@ -720,13 +748,12 @@ fn nest_fill(parts: &[PartBlank], profile: &NestProfile) -> Result<NestResult, S
         .enumerate()
         .map(|(_, candidate)| match candidate {
             FillCandidate::Solo { type_index, orientation_index } => {
-                let (sheet, used_area) =
-                    fill_solo_block(&blocks[*type_index], &types[*type_index], *orientation_index, inner, profile, scale, parts)?;
-                evaluate_fill_sheet(sheet, used_area, parts, profile)
+                let sheet = fill_solo_block(&blocks[*type_index], &types[*type_index], *orientation_index, inner, profile, scale, parts)?;
+                evaluate_fill_sheet(sheet, &net_areas, parts, profile)
             }
             FillCandidate::Mixed { strategy, orientations } => {
-                let (sheet, used_area) = fill_mixed(&blocks, &types, *strategy, orientations, inner, profile, scale)?;
-                evaluate_fill_sheet(sheet, used_area, parts, profile)
+                let sheet = fill_mixed(&blocks, &types, *strategy, orientations, inner, profile, scale)?;
+                evaluate_fill_sheet(sheet, &net_areas, parts, profile)
             }
         })
         .collect();
@@ -762,16 +789,14 @@ fn fill_solo_block(
     profile: &NestProfile,
     scale: f64,
     parts: &[PartBlank],
-) -> Result<(SheetNest, f64), String> {
+) -> Result<SheetNest, String> {
     let orientation = block_type.orientations[orientation_index];
     let geometry = &block_type.geometries[orientation_index];
     let mut sheet = SheetBuilder::default();
     while let Some((_, x, y)) = find_best_position(geometry, &sheet, inner, profile, scale) {
         place_block(block, geometry, orientation, (x, y), &mut sheet);
     }
-    let used_area = sheet.used_area;
-    let finished = sheet.finish().ok_or_else(|| format!("part `{}`: block does not fit on the sheet", parts[block.part].id))?;
-    Ok((finished, used_area))
+    sheet.finish().ok_or_else(|| format!("part `{}`: block does not fit on the sheet", parts[block.part].id))
 }
 
 fn fill_mixed(
@@ -782,7 +807,7 @@ fn fill_mixed(
     inner: InnerSheet,
     profile: &NestProfile,
     scale: f64,
-) -> Result<(SheetNest, f64), String> {
+) -> Result<SheetNest, String> {
     let geometry_of = |type_index: usize| -> &BlockGeometry { &types[type_index].geometries[orientations[type_index]] };
     let mut order: Vec<usize> = (0..types.len()).collect();
     match strategy {
@@ -830,17 +855,19 @@ fn fill_mixed(
         let geometry = &types[type_index].geometries[orientation_index];
         place_block(&blocks[type_index], geometry, orientation, (x, y), &mut sheet);
     }
-    let used_area = sheet.used_area;
-    let finished = sheet.finish().ok_or_else(|| "no part fits on the sheet".to_string())?;
-    Ok((finished, used_area))
+    sheet.finish().ok_or_else(|| "no part fits on the sheet".to_string())
 }
 
-fn evaluate_fill_sheet(sheet: SheetNest, used_area: f64, parts: &[PartBlank], profile: &NestProfile) -> Result<Variant, String> {
+fn evaluate_fill_sheet(sheet: SheetNest, net_areas: &[f64], parts: &[PartBlank], profile: &NestProfile) -> Result<Variant, String> {
     let placed: Vec<PlacedBlank<'_>> = sheet.parts.iter().map(|placed| PlacedBlank { blank: &parts[placed.part], pose: placed.pose }).collect();
     let layout = common_cuts(&placed, profile.kerf)?;
     let mut common_len = 0.0;
     for cut in layout.shared {
         common_len += libm::hypot(cut.to.x - cut.from.x, cut.to.y - cut.from.y);
+    }
+    let mut used_area = 0.0;
+    for placed_part in &sheet.parts {
+        used_area += net_areas[placed_part.part];
     }
     let blocks = sheet.parts.len() as f64;
     let sheet_area = profile.sheet.width * profile.sheet.height;
@@ -888,7 +915,6 @@ fn new_rect(geometry: &BlockGeometry, x: f64, y: f64) -> PackedRect {
 struct SheetBuilder {
     placed: Vec<PackedRect>,
     nest: SheetNest,
-    used_area: f64,
 }
 
 impl SheetBuilder {
@@ -1033,7 +1059,6 @@ fn place_block(block: &Block, geometry: &BlockGeometry, orientation: Pose, xy: (
             parts: bridge.parts.iter().map(|&index| start + index).collect(),
         });
     }
-    sheet.used_area += geometry.bounds.area();
     sheet.placed.push(new_rect(geometry, x, y));
 }
 

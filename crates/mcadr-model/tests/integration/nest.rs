@@ -307,3 +307,51 @@ fn nest_reference_model_is_deterministic_on_threads() {
     let _ = std::fs::remove_dir_all(&out);
     let _ = std::fs::remove_file(&report);
 }
+
+#[test]
+fn nest_command_loads_named_and_active_profile_from_settings() {
+    let mut s = project("nest_profile_from_settings");
+    run(&mut s, "add", rectangle("strip_sketch", 120.0, 40.0));
+    run(&mut s, "plate", json!({"name": "strip", "sketch": "strip_sketch", "rule": "Лист 2 мм"}));
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("nest_profile_settings_dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        serde_json::to_string_pretty(&json!({
+            "nesting": {
+                "active": "Laser 500x300",
+                "profiles": {
+                    "Laser 500x300": {
+                        "sheet": {"width": 500, "height": 300, "margin": 10},
+                        "gap": 5,
+                        "kerf": 0.2
+                    },
+                    "Small": {
+                        "sheet": {"width": 200, "height": 100, "margin": 5},
+                        "gap": 2,
+                        "kerf": 0.0
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Active profile (empty `profile_name`).
+    let active_res = run(&mut s, "nest", json!({"profile_name": "", "settings_path": settings, "counts": {"strip": 2}}));
+    assert_eq!(active_res["groups"][0]["report"]["sheets"], 1);
+
+    // Explicit profile by name.
+    let named_res = run(&mut s, "nest", json!({"profile_name": "Small", "settings_path": settings, "counts": {"strip": 2}}));
+    assert_eq!(named_res["groups"][0]["report"]["sheets"], 1);
+
+    // Unknown profile name -> clear error.
+    let err = s.execute("nest", &json!({"profile_name": "Missing", "settings_path": settings})).unwrap_err();
+    assert!(err.contains("Missing"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
