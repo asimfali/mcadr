@@ -6,6 +6,7 @@
 mod drawing_settings;
 mod forms;
 mod native_windows;
+mod part_settings;
 mod stamp_placement;
 mod stamp_preview;
 mod table_fill;
@@ -1984,6 +1985,8 @@ struct Viewer {
     default_view_mm: f64,
     /// The sketch grid: step, snap and whether its mode is on (F5).
     grid: crate::settings::PartGrid,
+    /// Named DXF nesting profiles and the active profile name.
+    nesting: crate::settings::NestSettings,
     /// The side bar's width in pixels (`ui.side_width`).
     side_width: f32,
     /// The side bar's edge is being dragged; its width is written once the button is let go.
@@ -1995,6 +1998,7 @@ struct Viewer {
     tab_colors_dirty: bool,
     tab_colors_error: Option<String>,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
+    part_settings: Option<part_settings::PartSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
     /// shows the window.
@@ -3229,6 +3233,7 @@ impl Viewer {
             default_view_mm,
             side_width,
             part_grid,
+            nesting,
             screen_colors,
             tab_colors,
             fillet_presets,
@@ -3322,6 +3327,7 @@ impl Viewer {
             icon_scale,
             default_view_mm,
             grid: part_grid,
+            nesting,
             side_width,
             side_width_dragging: false,
             screen_colors,
@@ -3329,6 +3335,7 @@ impl Viewer {
             tab_colors_dirty: false,
             tab_colors_error: None,
             drawing_settings: None,
+            part_settings: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -10894,15 +10901,21 @@ impl Viewer {
             self.settings_capture = None;
         }
         let title = self.i18n.t("settings-title", "Settings…");
-        let table =
-            (section != SettingsSection::Drawings).then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
+        let table = (!matches!(section, SettingsSection::Drawings | SettingsSection::Part))
+            .then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
         let width = table.as_ref().map_or(780.0, |table| mcadr_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
         let drawing_settings = &mut self.drawing_settings;
+        let part_settings = &mut self.part_settings;
+        let grid = &mut self.grid;
+        let fillet_presets = &mut self.fillet_presets;
+        let chamfer_presets = &mut self.chamfer_presets;
+        let nesting = &mut self.nesting;
         let tab_colors = &mut self.tab_colors;
         let tab_colors_dirty = &mut self.tab_colors_dirty;
         let tab_colors_error = &mut self.tab_colors_error;
         let mut drawing_saved = false;
+        let mut part_result = part_settings::PartSettingsResult::default();
         let (keys, i18n) = (&self.keys, &self.i18n);
         let hover = |row: usize, column: usize| -> String {
             match row.checked_sub(1).and_then(|k| ACTIONS.get(k)) {
@@ -10920,17 +10933,14 @@ impl Viewer {
             match (section, column, row) {
                 (SettingsSection::Interface, 1, 1) => crate::i18n::languages().into_iter().map(|(code, _)| code.to_string()).collect(),
                 (SettingsSection::Interface, 1, 2) => crate::settings::THEMES.iter().map(|(word, _)| (*word).to_string()).collect(),
-                (SettingsSection::Interface, 1, 6) => {
+                (SettingsSection::Interface, 1, 4) => {
                     let mut opts = vec!["auto".to_string()];
                     opts.extend(crate::fonts::available_ui_fonts());
                     opts
                 }
-                (SettingsSection::Interface, 1, 7) => ["12", "13", "14", "15", "16", "18", "20"].into_iter().map(str::to_string).collect(),
-                (SettingsSection::Interface, 1, 8) => ["0.5", "1", "1.5", "2", "2.5", "3"].into_iter().map(str::to_string).collect(),
-                (SettingsSection::Interface, 1, 9) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
-                (SettingsSection::Part, 1, 2) => {
-                    vec![i18n.t("settings-yes", "yes").to_string(), i18n.t("settings-no", "no").to_string()]
-                }
+                (SettingsSection::Interface, 1, 5) => ["12", "13", "14", "15", "16", "18", "20"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Interface, 1, 6) => ["0.5", "1", "1.5", "2", "2.5", "3"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Interface, 1, 7) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
                 _ => Vec::new(),
             }
         };
@@ -10943,9 +10953,8 @@ impl Viewer {
         let exists = path.is_some_and(|p| p.exists());
         let (mut open, mut create, mut tab, mut out) = (false, false, None, Default::default());
         let default_size = match section {
-            SettingsSection::Drawings => egui::vec2(width, 560.0),
+            SettingsSection::Drawings | SettingsSection::Part => egui::vec2(width, 560.0),
             SettingsSection::Interface => egui::vec2(width, 640.0),
-            SettingsSection::Part => egui::vec2(width, 260.0),
             SettingsSection::Keys => egui::vec2(width, 500.0),
         };
         let closed = self.native_windows.show(
@@ -10988,6 +10997,9 @@ impl Viewer {
                     }
                     if let Some(table) = &table {
                         out = ed.show(ui, table, &editable, self.table_zoom, i18n, &extra);
+                    } else if section == SettingsSection::Part {
+                        part_result =
+                            part_settings::PartSettings::show(part_settings, ui, i18n, grid, fillet_presets, chamfer_presets, nesting, path);
                     } else {
                         drawing_saved =
                             drawing_settings::DrawingSettings::show(drawing_settings, ui, project.as_deref(), i18n, &mut self.screen_colors, path);
@@ -11013,6 +11025,12 @@ impl Viewer {
                 self.send_to(index, Request::RefreshDrawing);
             }
         }
+        if part_result.grid_changed {
+            self.sync_grid();
+        }
+        if part_result.presets_changed {
+            self.sync_preset_drafts();
+        }
         let acted = !out.edits.is_empty() || open || create;
         if acted {
             ed.error = self.settings_commands(ctx, path, section, &out.edits, open, create);
@@ -11021,6 +11039,7 @@ impl Viewer {
         if closed {
             self.settings_capture = None;
             self.drawing_settings = None;
+            self.part_settings = None;
         }
     }
 
@@ -11078,10 +11097,6 @@ impl Viewer {
             ui_font_size: self.ui_font_size,
             icon_scale: self.icon_scale,
             default_view_mm: self.default_view_mm,
-            grid_step_mm: self.grid.step_mm,
-            grid_snap: self.grid.snap,
-            fillet_presets: &self.fillet_presets,
-            chamfer_presets: &self.chamfer_presets,
             file,
         }
     }
@@ -11158,16 +11173,6 @@ impl Viewer {
                     self.table_zoom = zoom;
                     touched.insert("table");
                 }
-                Change::Fillet(presets) => {
-                    self.fillet_presets = presets;
-                    self.sync_preset_drafts();
-                    touched.insert("fillet_presets");
-                }
-                Change::Chamfer(presets) => {
-                    self.chamfer_presets = presets;
-                    self.sync_preset_drafts();
-                    touched.insert("chamfer_presets");
-                }
                 Change::UiFont(font) => {
                     self.ui_font = font;
                     crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
@@ -11195,16 +11200,6 @@ impl Viewer {
                             Camera { perspective: self.docs[self.active].camera.perspective, ..Camera::with_view_height(view_mm) };
                     }
                     touched.insert("ui");
-                }
-                Change::GridStep(step) => {
-                    self.grid.step_mm = step;
-                    self.sync_grid();
-                    touched.insert("part_grid");
-                }
-                Change::GridSnap(snap) => {
-                    self.grid.snap = snap;
-                    self.sync_grid();
-                    touched.insert("part_grid");
                 }
             }
         }
@@ -11235,6 +11230,7 @@ impl Viewer {
                 "side_width": self.side_width,
             }),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
+            "nesting" => crate::settings::nesting_json(&self.nesting),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
             _ => unreachable!("a section the window does not write"),
@@ -16623,6 +16619,7 @@ mod tests {
             icon_scale: 1.0,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
             grid: crate::settings::PartGrid::default(),
+            nesting: crate::settings::NestSettings::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
             side_width_dragging: false,
             screen_colors: BTreeMap::new(),
@@ -16630,6 +16627,7 @@ mod tests {
             tab_colors_dirty: false,
             tab_colors_error: None,
             drawing_settings: None,
+            part_settings: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -24627,9 +24625,9 @@ mod tests {
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Part);
         assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
-        let table = crate::table::settings(&h.ctx, &h.state().keys, &h.state().settings_state(Some(&path)), SettingsSection::Part, &h.state().i18n);
-        assert_eq!(table.cell(1, 0), "Grid step, mm");
-        assert_eq!(table.cell(2, 0), "Snap to grid");
+        assert!(h.query_all_by_label("Sketch grid").next().is_some(), "the part settings tree is shown");
+        assert!(h.query_by_label("Fillets & chamfers").is_some());
+        assert!(h.query_by_label("DXF nesting").is_some());
         h.get_by_label("Hotkeys").click();
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Keys);
@@ -25668,7 +25666,7 @@ mod tests {
         h.run();
         let small = h.get_by_label("Add sheet").rect();
         let ctx = h.ctx.clone();
-        let edits = vec![(8, 1, "2.0".to_string())];
+        let edits = vec![(6, 1, "2.0".to_string())];
         assert_eq!(h.state_mut().settings_apply(&ctx, Some(&settings_path), crate::table::SettingsSection::Interface, &edits), None);
         assert_eq!(h.state().icon_scale, 2.0);
         h.run();
@@ -27913,8 +27911,8 @@ mod tests {
         drop(h);
         let _ = std::fs::remove_dir_all(&root);
     }
-    /// The settings window's Part tab edits the grid's step and snap, writes `part_grid`, keeps
-    /// the open sketch in step, and says what a bad value cannot take.
+    /// The settings window's Part tab edits the grid, fillet/chamfer presets and DXF nesting
+    /// profiles via its tree, writes `settings.json`, and keeps the open sketch in sync.
     #[test]
     fn the_settings_part_tab_edits_the_grid_and_writes_part_grid() {
         use crate::table::SettingsSection;
@@ -27932,39 +27930,41 @@ mod tests {
             .with_step_dt(1.0 / 60.0)
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
-        // Row 1, the value: type the step.
-        h.key_press(egui::Key::ArrowDown);
-        h.run();
-        h.key_press(egui::Key::ArrowRight);
-        h.run();
-        h.event(egui::Event::Text("0,5".into()));
-        h.run();
-        h.key_press(egui::Key::Enter);
-        h.run();
-        assert_eq!(h.state().grid.step_mm, 0.5);
-        assert_eq!(h.state().docs[0].sketch.as_ref().unwrap().grid.step_mm, 0.5, "the open sketch follows");
-        let read = crate::settings::load(Some(&path));
-        assert!(read.problems.is_empty(), "{:?}", read.problems);
-        assert_eq!(read.part_grid, crate::settings::PartGrid { step_mm: 0.5, snap: true, enabled: false });
-        // Row 2, the snap: choose "no" from the offered values.
-        h.event(egui::Event::Text("no".into()));
-        h.run();
-        h.get_by_label("no").click();
+        // Grid section is open by default: toggle snap and verify persistence + open sketch sync.
+        h.get_by_label("Snap to grid").click();
         h.run();
         assert!(!h.state().grid.snap);
-        assert!(!h.state().docs[0].sketch.as_ref().unwrap().grid.snap);
+        assert!(!h.state().docs[0].sketch.as_ref().unwrap().grid.snap, "the open sketch follows");
         let read = crate::settings::load(Some(&path));
-        assert_eq!(read.part_grid, crate::settings::PartGrid { step_mm: 0.5, snap: false, enabled: false });
-        // A step the file cannot take changes nothing and is said under the table.
-        h.key_press(egui::Key::ArrowUp);
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.part_grid, crate::settings::PartGrid { step_mm: 1.0, snap: false, enabled: false });
+
+        // Switch to Fillets & chamfers section in the tree.
+        h.get_by_label("Fillets & chamfers").click();
         h.run();
-        h.event(egui::Event::Text("0".into()));
+        assert!(h.query_by_label("Fillet presets").is_some());
+        assert!(h.query_by_label("Chamfer presets").is_some());
+
+        // Switch to DXF nesting -> Sheet & clearances, apply 1500×3000 preset, create new profile and save.
+        h.get_by_label("Sheet & clearances").click();
         h.run();
-        h.key_press(egui::Key::Enter);
+        h.get_by_label("1500×3000").click();
         h.run();
-        assert_eq!(h.state().grid.step_mm, 0.5);
-        let said = h.state().settings_editor.as_ref().unwrap().error.clone().unwrap_or_default();
-        assert!(said.contains("`part_grid`: `step_mm`"), "{said}");
+        h.get_by_label("New").click();
+        h.run();
+        assert_eq!(h.state().nesting.profiles.len(), 2);
+        assert_eq!(h.state().nesting.active_profile().sheet.width, 1500.0);
+        assert_eq!(h.state().nesting.active_profile().sheet.height, 3000.0);
+        let read = crate::settings::load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.nesting.profiles.len(), 2);
+        assert_eq!(read.nesting.active_profile().sheet.width, 1500.0);
+
+        // Delete the newly created profile -> back to the default profile.
+        h.get_by_label("Delete").click();
+        h.run();
+        assert_eq!(h.state().nesting.profiles.len(), 1);
+        assert_eq!(h.state().nesting.active, crate::settings::DEFAULT_NEST_PROFILE_NAME);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -28042,7 +28042,7 @@ mod tests {
         v.persist_section("ui");
         assert_eq!(crate::settings::load(Some(&path)).side_width, 300.0, "saved");
         let ctx = egui::Context::default();
-        assert_eq!(v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(7, 1, "16".into())]), None);
+        assert_eq!(v.settings_apply(&ctx, Some(&path), SettingsSection::Interface, &[(5, 1, "16".into())]), None);
         let read = crate::settings::load(Some(&path));
         assert_eq!(read.ui_font_size, 16.0);
         assert_eq!(read.side_width, 300.0, "kept when another ui setting is written");
@@ -28089,8 +28089,8 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
         let before_size = h.ctx.style_of(egui::Theme::Dark).text_styles.get(&egui::TextStyle::Body).map_or(0.0, |f| f.size);
-        // Row 6, the font: a double click offers the fonts, click one.
-        let at = settings_cell(&h, &path, SettingsSection::Interface, 6);
+        // Row 4, the font: a double click offers the fonts, click one.
+        let at = settings_cell(&h, &path, SettingsSection::Interface, 4);
         settings_double_click(&mut h, at);
         assert!(h.query_by_label("auto").is_some(), "the fonts are offered");
         let font = "GOST2.304-81TypeB-Bold.ttf";

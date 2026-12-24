@@ -1339,10 +1339,6 @@ pub struct SettingsState<'a> {
     pub ui_font_size: f32,
     pub icon_scale: f32,
     pub default_view_mm: f64,
-    pub grid_step_mm: f64,
-    pub grid_snap: bool,
-    pub fillet_presets: &'a [f64],
-    pub chamfer_presets: &'a [crate::presets::ChamferPreset],
     /// The settings file; none: there is none yet.
     pub file: Option<&'a std::path::Path>,
 }
@@ -1366,7 +1362,7 @@ pub enum SettingsSection {
     /// The interface's own settings and the settings file.
     #[default]
     Interface,
-    /// The sketch grid's step and snap.
+    /// The part settings tree (sketch grid, fillet/chamfer presets, DXF nesting profiles).
     Part,
     /// The drawing standard editor.
     Drawings,
@@ -1389,7 +1385,7 @@ pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, section: 
     match section {
         SettingsSection::Keys => settings_keys(ctx, keys, i18n),
         SettingsSection::Interface => settings_interface(cur, i18n),
-        SettingsSection::Part => settings_part(cur, i18n),
+        SettingsSection::Part => unreachable!("the part settings tree has no settings table"),
         SettingsSection::Drawings => unreachable!("the drawing standard editor has no settings table"),
     }
 }
@@ -1410,23 +1406,12 @@ fn settings_keys(ctx: &egui::Context, keys: &Keys, i18n: &I18n) -> Table {
 
 /// A row for each of the interface's own settings, and the settings file.
 fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
-    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 11);
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 9);
     settings_header(&mut t, i18n);
-    let fillet: Vec<String> = cur.fillet_presets.iter().map(|r| crate::settings::point(*r)).collect();
-    let chamfer: Vec<String> = cur
-        .chamfer_presets
-        .iter()
-        .map(|(a, b)| match b {
-            Some(b) => format!("{}x{}", crate::settings::point(*a), b.label()),
-            None => crate::settings::point(*a),
-        })
-        .collect();
     let rows = [
         (i18n.t("settings-language", "Language"), cur.language.to_string(), "language"),
         (i18n.t("settings-theme", "Theme"), cur.theme.to_string(), "theme"),
         (i18n.t("settings-zoom", "Table zoom"), crate::settings::point(f64::from(cur.table_zoom)), "table.zoom"),
-        (i18n.t("settings-fillet-presets", "Fillet presets"), fillet.join("; "), "fillet_presets"),
-        (i18n.t("settings-chamfer-presets", "Chamfer presets"), chamfer.join("; "), "chamfer_presets"),
         (i18n.t("settings-ui-font", "Interface font"), cur.ui_font.unwrap_or("auto").to_string(), "ui.font"),
         (i18n.t("settings-ui-font-size", "Interface font size"), crate::settings::point(f64::from(cur.ui_font_size)), "ui.font_size"),
         (i18n.t("settings-ui-icon-scale", "Icon scale"), crate::settings::point(f64::from(cur.icon_scale)), "ui.icon_scale"),
@@ -1438,7 +1423,7 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         t.set(r, 1, value);
         t.set(r, 3, name);
     }
-    let file = 10;
+    let file = 8;
     t.set(file, 0, i18n.t("settings-file", "File"));
     t.set(
         file,
@@ -1448,33 +1433,14 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
     t
 }
 
-/// The part's own settings: the sketch grid's step and snap.
-fn settings_part(cur: &SettingsState, i18n: &I18n) -> Table {
-    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 3);
-    settings_header(&mut t, i18n);
-    let snap = i18n.t(if cur.grid_snap { "settings-yes" } else { "settings-no" }, if cur.grid_snap { "yes" } else { "no" });
-    let rows = [
-        (i18n.t("settings-grid-step", "Grid step, mm"), crate::settings::point(cur.grid_step_mm), "part_grid.step_mm"),
-        (i18n.t("settings-grid-snap", "Snap to grid"), snap.to_string(), "part_grid.snap"),
-    ];
-    for (k, (label, value, name)) in rows.into_iter().enumerate() {
-        let r = 1 + k;
-        t.set(r, 0, label);
-        t.set(r, 1, value);
-        t.set(r, 3, name);
-    }
-    t
-}
-
 /// The cells of the settings table that can be edited (D376): the value column of the actions on
 /// the keys tab and of the interface's own rows, not the header's, not the file's.
 pub fn editable_settings(section: SettingsSection, row: usize, column: usize) -> bool {
     column == 1
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
-            SettingsSection::Interface => (1..=9).contains(&row),
-            SettingsSection::Part => (1..=2).contains(&row),
-            SettingsSection::Drawings => false,
+            SettingsSection::Interface => (1..=7).contains(&row),
+            SettingsSection::Part | SettingsSection::Drawings => false,
         }
 }
 
@@ -1485,46 +1451,18 @@ pub enum Change {
     Language(String),
     Theme(String),
     Zoom(f32),
-    Fillet(Vec<f64>),
-    Chamfer(Vec<crate::presets::ChamferPreset>),
     UiFont(Option<String>),
     UiFontSize(f32),
     IconScale(f32),
     DefaultViewMm(f64),
-    GridStep(f64),
-    GridSnap(bool),
-}
-
-/// Prefer a single decimal value. Keep reading comma-separated lists from older settings.
-fn preset_list<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, usize> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    if let Some(single) = parse(text) {
-        return Ok(vec![single]);
-    }
-    let separator = if text.contains(';') { ';' } else { ',' };
-    text.split(separator).enumerate().map(|(i, part)| parse(part).ok_or(i)).collect()
-}
-
-/// A chamfer size of a settings cell: a number, or a pair `2x4` (D376).
-fn chamfer_pair(part: &str) -> Option<crate::presets::ChamferPreset> {
-    use crate::presets::{Dimension, positive};
-    match part.split_once(['x', 'X', '\u{00d7}']) {
-        Some((a, b)) => Some((positive(a)?, Some(Dimension::parse(b)?))),
-        None => Some((positive(part)?, None)),
-    }
 }
 
 /// What the edits do (D376, D377): a change for each cell that stands, and the last error: a key,
 /// a word, a number or a list the settings file cannot take. An edit of an unchanged value changes
 /// nothing; only the value column of the section's table is read. The edits come in that table's
 /// rows.
-pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], i18n: &I18n) -> (Vec<Change>, Option<String>) {
-    use crate::settings::{
-        DEFAULT_VIEW_PROBLEM, GRID_SNAP_PROBLEM, GRID_STEP_PROBLEM, ICON_SCALE_PROBLEM, MAX_GRID_STEP_MM, MIN_GRID_STEP_MM, THEME_PROBLEM,
-        UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM,
-    };
+pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &I18n) -> (Vec<Change>, Option<String>) {
+    use crate::settings::{DEFAULT_VIEW_PROBLEM, ICON_SCALE_PROBLEM, THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM};
     let mut changes = Vec::new();
     let mut error = None;
     for (row, column, text) in edits {
@@ -1533,34 +1471,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
         }
         let text = text.trim();
         let change = match section {
-            SettingsSection::Drawings => continue,
-            SettingsSection::Part => match *row {
-                1 => {
-                    let step = crate::number::parse(text).filter(|v| v.is_finite() && (MIN_GRID_STEP_MM..=MAX_GRID_STEP_MM).contains(v));
-                    match step {
-                        Some(v) => (v != cur.grid_step_mm).then_some(Change::GridStep(v)),
-                        None => {
-                            error = Some(GRID_STEP_PROBLEM.to_string());
-                            None
-                        }
-                    }
-                }
-                2 => {
-                    let snap = match text.to_ascii_lowercase().as_str() {
-                        "yes" | "да" | "true" | "on" | "1" => Some(true),
-                        "no" | "нет" | "false" | "off" | "0" => Some(false),
-                        _ => None,
-                    };
-                    match snap {
-                        Some(v) => (v != cur.grid_snap).then_some(Change::GridSnap(v)),
-                        None => {
-                            error = Some(GRID_SNAP_PROBLEM.to_string());
-                            None
-                        }
-                    }
-                }
-                _ => continue,
-            },
+            SettingsSection::Drawings | SettingsSection::Part => continue,
             SettingsSection::Keys => {
                 let Some(act) = row.checked_sub(1).and_then(|k| ACTIONS.get(k)).map(|a| a.act) else { continue };
                 let key = if text.is_empty() || text == "\u{2014}" {
@@ -1601,27 +1512,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
-                4 => match preset_list(text, |s| crate::number::parse(s).filter(|n| *n > 0.0)) {
-                    Ok(v) => {
-                        let v = crate::settings::sorted_fillet(v);
-                        (v != cur.fillet_presets).then_some(Change::Fillet(v))
-                    }
-                    Err(i) => {
-                        error = Some(crate::settings::fillet_problem(i));
-                        None
-                    }
-                },
-                5 => match preset_list(text, chamfer_pair) {
-                    Ok(v) => {
-                        let v = crate::settings::sorted_chamfer(v);
-                        (v != cur.chamfer_presets).then_some(Change::Chamfer(v))
-                    }
-                    Err(i) => {
-                        error = Some(crate::presets::chamfer_error(i18n, i));
-                        None
-                    }
-                },
-                6 => {
+                4 => {
                     if text.is_empty() || text == "auto" {
                         cur.ui_font.is_some().then_some(Change::UiFont(None))
                     } else {
@@ -1634,7 +1525,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
-                7 => {
+                5 => {
                     let size = crate::number::parse(text).filter(|s| (10.0..=28.0).contains(s));
                     match size {
                         Some(s) => ((s as f32) != cur.ui_font_size).then_some(Change::UiFontSize(s as f32)),
@@ -1644,7 +1535,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
-                8 => {
+                6 => {
                     let scale = crate::number::parse(text).filter(|s| s.is_finite() && (0.5..=3.0).contains(s));
                     match scale {
                         Some(s) => ((s as f32) != cur.icon_scale).then_some(Change::IconScale(s as f32)),
@@ -1654,7 +1545,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
-                9 => {
+                7 => {
                     let view_mm = crate::number::parse(text).filter(|v| (1.0..=1_000_000.0).contains(v));
                     match view_mm {
                         Some(v) => (v != cur.default_view_mm).then_some(Change::DefaultViewMm(v)),
@@ -1698,10 +1589,6 @@ mod tests {
             ui_font_size: 14.0,
             icon_scale: 1.0,
             default_view_mm: 100.0,
-            grid_step_mm: 1.0,
-            grid_snap: true,
-            fillet_presets: &[2.0, 5.0],
-            chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
         }
     }
@@ -1770,10 +1657,6 @@ mod tests {
             ui_font_size: 14.0,
             icon_scale: 1.0,
             default_view_mm: 100.0,
-            grid_step_mm: 1.0,
-            grid_snap: true,
-            fillet_presets: &[2.0, 5.0],
-            chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
         };
         let row = |t: &Table, r: usize| (0..4).map(|c| t.cell(r, c).to_string()).collect::<Vec<_>>();
@@ -1788,34 +1671,22 @@ mod tests {
         assert!(editable_settings(SettingsSection::Keys, 1, 1) && editable_settings(SettingsSection::Keys, ACTIONS.len(), 1));
         assert!(!editable_settings(SettingsSection::Keys, 0, 1) && !editable_settings(SettingsSection::Keys, save, 0));
         let interface = settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default());
-        assert_eq!(interface.rows().len(), 11);
+        assert_eq!(interface.rows().len(), 9);
         assert_eq!(row(&interface, 0), ["Action", "Key", "Where", "Name in file"]);
         assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
         assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
         assert_eq!(row(&interface, 3), ["Table zoom", "1.5", "", "table.zoom"]);
-        assert_eq!(row(&interface, 4), ["Fillet presets", "2; 5", "", "fillet_presets"]);
-        assert_eq!(row(&interface, 5), ["Chamfer presets", "2; 2x4", "", "chamfer_presets"]);
-        assert_eq!(row(&interface, 6), ["Interface font", "auto", "", "ui.font"]);
-        assert_eq!(row(&interface, 7), ["Interface font size", "14", "", "ui.font_size"]);
-        assert_eq!(row(&interface, 8), ["Icon scale", "1", "", "ui.icon_scale"]);
-        assert_eq!(row(&interface, 9), ["Default view span, mm", "100", "", "ui.default_view_mm"]);
-        assert_eq!(row(&interface, 10), ["File", "no file yet, one is made at the first edit", "", ""]);
-        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 9, 1));
-        assert!(!editable_settings(SettingsSection::Interface, 10, 1), "the file's row is not edited");
+        assert_eq!(row(&interface, 4), ["Interface font", "auto", "", "ui.font"]);
+        assert_eq!(row(&interface, 5), ["Interface font size", "14", "", "ui.font_size"]);
+        assert_eq!(row(&interface, 6), ["Icon scale", "1", "", "ui.icon_scale"]);
+        assert_eq!(row(&interface, 7), ["Default view span, mm", "100", "", "ui.default_view_mm"]);
+        assert_eq!(row(&interface, 8), ["File", "no file yet, one is made at the first edit", "", ""]);
+        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 7, 1));
+        assert!(!editable_settings(SettingsSection::Interface, 8, 1), "the file's row is not edited");
         let file = std::path::Path::new("/tmp/settings.json");
         let state = SettingsState { file: Some(file), ..state };
-        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(10, 1), "/tmp/settings.json");
-        let part = settings(&ctx, &keys, &state, SettingsSection::Part, &I18n::default());
-        assert_eq!(part.rows().len(), 3);
-        assert_eq!(row(&part, 0), ["Action", "Key", "Where", "Name in file"]);
-        assert_eq!(row(&part, 1), ["Grid step, mm", "1", "", "part_grid.step_mm"]);
-        assert_eq!(row(&part, 2), ["Snap to grid", "yes", "", "part_grid.snap"]);
-        assert!(editable_settings(SettingsSection::Part, 1, 1) && editable_settings(SettingsSection::Part, 2, 1));
-        assert!(
-            !editable_settings(SettingsSection::Part, 0, 1)
-                && !editable_settings(SettingsSection::Part, 3, 1)
-                && !editable_settings(SettingsSection::Part, 1, 0)
-        );
+        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(8, 1), "/tmp/settings.json");
+        assert!(!editable_settings(SettingsSection::Part, 1, 1));
     }
 
     /// The search filters the rows of its own tab only (D377): an action's name is not in the
@@ -1851,14 +1722,14 @@ mod tests {
         let (changes, error) = run(SettingsSection::Keys, &[(save, 1, "Hyper+Q")]);
         assert!(changes.is_empty() && error.unwrap().contains("is not a key"));
         assert_eq!(run(SettingsSection::Keys, &[(save, 0, "x"), (0, 1, "x")]).0, [], "only the value column of the action rows");
-        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "x")]).0, [], "the file's row is not edited");
-        assert_eq!(run(SettingsSection::Interface, &[(7, 1, "16")]).0, [Change::UiFontSize(16.0)]);
-        assert!(run(SettingsSection::Interface, &[(7, 1, "50")]).1.unwrap().contains("10 to 28"));
-        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "2.5")]).0, [Change::IconScale(2.5)]);
-        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "1")]).0, [], "the scale it has changes nothing");
-        assert!(run(SettingsSection::Interface, &[(8, 1, "4")]).1.unwrap().contains("0.5 to 3"));
-        assert_eq!(run(SettingsSection::Interface, &[(9, 1, "5000")]).0, [Change::DefaultViewMm(5000.0)]);
-        assert!(run(SettingsSection::Interface, &[(9, 1, "0")]).1.unwrap().contains("1 to 1000000"));
+        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "x")]).0, [], "the file's row is not edited");
+        assert_eq!(run(SettingsSection::Interface, &[(5, 1, "16")]).0, [Change::UiFontSize(16.0)]);
+        assert!(run(SettingsSection::Interface, &[(5, 1, "50")]).1.unwrap().contains("10 to 28"));
+        assert_eq!(run(SettingsSection::Interface, &[(6, 1, "2.5")]).0, [Change::IconScale(2.5)]);
+        assert_eq!(run(SettingsSection::Interface, &[(6, 1, "1")]).0, [], "the scale it has changes nothing");
+        assert!(run(SettingsSection::Interface, &[(6, 1, "4")]).1.unwrap().contains("0.5 to 3"));
+        assert_eq!(run(SettingsSection::Interface, &[(7, 1, "5000")]).0, [Change::DefaultViewMm(5000.0)]);
+        assert!(run(SettingsSection::Interface, &[(7, 1, "0")]).1.unwrap().contains("1 to 1000000"));
         let interface = SettingsSection::Interface;
         assert_eq!(run(interface, &[(1, 1, "en")]).0, [Change::Language("en".into())]);
         assert!(run(interface, &[(1, 1, "klingon")]).1.unwrap().contains("`language`: one of"));
@@ -1869,27 +1740,6 @@ mod tests {
         assert_eq!(run(interface, &[(3, 1, "0.5")]).0, [Change::Zoom(0.5)]);
         assert_eq!(run(interface, &[(3, 1, "4")]).0, [Change::Zoom(4.0)]);
         assert!(run(interface, &[(3, 1, "4.5")]).1.unwrap().contains("0.5 to 4"));
-        assert_eq!(run(interface, &[(4, 1, "0,8")]).0, [Change::Fillet(vec![0.8])]);
-        assert_eq!(run(interface, &[(4, 1, "1,5; 0.8")]).0, [Change::Fillet(vec![0.8, 1.5])]);
-        assert_eq!(
-            run(interface, &[(5, 1, "1,5x2,5; 3")]).0,
-            [Change::Chamfer(vec![(1.5, Some(crate::presets::Dimension::Length(2.5))), (3.0, None)])]
-        );
-        assert_eq!(run(interface, &[(4, 1, "3, 2.5")]).0, [Change::Fillet(vec![2.5, 3.0])], "a list, sorted");
-        assert_eq!(run(interface, &[(4, 1, "")]).0, [Change::Fillet(Vec::new())], "none");
-        assert!(run(interface, &[(4, 1, "2, big")]).1.unwrap().contains("positive numbers"));
-        assert_eq!(run(interface, &[(5, 1, "2x30d, 2×30°")]).0, [Change::Chamfer(vec![(2., Some(crate::presets::Dimension::Angle(30.)))])]);
-        assert_eq!(run(interface, &[(5, 1, "2x4, 3")]).0, [Change::Chamfer(vec![(2.0, Some(crate::presets::Dimension::Length(4.0))), (3.0, None)])]);
-        assert!(run(interface, &[(5, 1, "2x")]).1.unwrap().contains("Chamfer 1"));
-        let part = SettingsSection::Part;
-        assert_eq!(run(part, &[(1, 1, "0,5")]).0, [Change::GridStep(0.5)], "a comma is a point");
-        assert_eq!(run(part, &[(1, 1, "1")]).0, [], "the step it has changes nothing");
-        assert!(run(part, &[(1, 1, "0")]).1.unwrap().contains("`part_grid`: `step_mm`"));
-        assert!(run(part, &[(1, 1, "20000")]).1.unwrap().contains("`part_grid`: `step_mm`"));
-        assert_eq!(run(part, &[(2, 1, "no")]).0, [Change::GridSnap(false)]);
-        assert_eq!(run(part, &[(2, 1, "нет")]).0, [Change::GridSnap(false)], "Russian too");
-        assert_eq!(run(part, &[(2, 1, "yes")]).0, [], "the snap it has changes nothing");
-        assert!(run(part, &[(2, 1, "maybe")]).1.unwrap().contains("`part_grid`: `snap`"));
     }
 
     /// A cell too narrow for its text is cut off and says so; one that fits is not (D377).
