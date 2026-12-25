@@ -13,8 +13,14 @@ theme-light = Светлая
 theme-dark = Тёмная
 menu-open-recent = Недавние модели
 menu-recent-projects = Недавние проекты
-help-log = Проблемы пишутся в { $path }
-help-settings = Клавиши и другие настройки: { $path }
+help-about = О программе…
+about-title = О программе MCADR
+about-description = Открытый параметрический 3D CAD
+about-lead-dev = Главный разработчик: simfali
+about-log-label = Журнал проблем:
+about-settings-label = Клавиши и настройки:
+about-copy = Копировать
+about-close = Закрыть
 
 act-file-new = Создать
 act-file-new-about = Пустая модель

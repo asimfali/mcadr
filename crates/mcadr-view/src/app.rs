@@ -2030,6 +2030,7 @@ struct Viewer {
     i18n: crate::i18n::I18n,
     settings: Option<PathBuf>,
     settings_problems: Vec<String>,
+    about_open: bool,
     /// The table editor's zoom, from `settings.json`.
     table_zoom: f32,
     /// The fillet tool's presets (D283), from `settings.json`: the radiuses, and the chamfers'
@@ -3398,6 +3399,7 @@ impl Viewer {
             scene_dark,
             settings,
             settings_problems,
+            about_open: false,
             table_zoom,
             fillet_presets,
             chamfer_presets,
@@ -16471,15 +16473,70 @@ impl Viewer {
                     ui.close();
                 }
             });
-            if open_link(ui, format!("MCADR {}", env!("CARGO_PKG_VERSION")), env!("CARGO_PKG_REPOSITORY")).clicked() {
+            ui.separator();
+            if ui.button(self.i18n.t("help-about", "About…")).clicked() {
+                self.about_open = true;
                 ui.close();
-            }
-            ui.weak(self.i18n.f("help-log", "Problems are logged to { $path }", &[("path", &crate::log::path().display().to_string())]));
-            if let Some(p) = &self.settings {
-                ui.weak(self.i18n.f("help-settings", "Keys and other settings: { $path }", &[("path", &p.display().to_string())]));
             }
         });
         self.spots.insert("menu.help", r.response.rect);
+    }
+
+    /// About MCADR dialog: version link, description, developer credit, and paths to log/settings.
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open = self.about_open;
+        let mut close_clicked = false;
+        let log_path = crate::log::path().display().to_string();
+        let settings_path = self.settings.as_ref().map(|p| p.display().to_string());
+        egui::Window::new(self.i18n.t("about-title", "About MCADR").to_string())
+            .id(egui::Id::new("mcadr_about"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(440.0)
+            .max_width(520.0)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                open_link(ui, egui::RichText::new(format!("MCADR {}", env!("CARGO_PKG_VERSION"))).heading().strong(), env!("CARGO_PKG_REPOSITORY"));
+                ui.label(self.i18n.t("about-description", "Open parametric 3D CAD"));
+                ui.label(self.i18n.t("about-lead-dev", "Lead developer: simfali"));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong(self.i18n.t("about-log-label", "Problems are logged to:"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(self.i18n.t("about-copy", "Copy")).clicked() {
+                            ctx.copy_text(log_path.clone());
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(egui::RichText::new(&log_path).monospace().small().weak()).wrap().selectable(true));
+                if let Some(path) = &settings_path {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.strong(self.i18n.t("about-settings-label", "Keys and other settings:"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(self.i18n.t("about-copy", "Copy")).clicked() {
+                                ctx.copy_text(path.clone());
+                            }
+                        });
+                    });
+                    ui.add(egui::Label::new(egui::RichText::new(path).monospace().small().weak()).wrap().selectable(true));
+                }
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(self.i18n.t("about-close", "Close")).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if !open || escape || close_clicked {
+            self.about_open = false;
+        }
     }
 
     /// What in the settings file could not be applied, until dismissed.
@@ -17342,6 +17399,7 @@ impl Viewer {
             self.remember_drawing();
         }
         self.link_dialog(ui.ctx());
+        self.about_dialog(ui.ctx());
         self.underlay_window(ui.ctx());
         self.edge_finish_ui(ui.ctx());
         // The flat pattern pane closed on a sketch on the blank finishes the sketch, as Done does.
@@ -17545,6 +17603,7 @@ mod tests {
             i18n: crate::i18n::I18n::default(),
             settings: None,
             settings_problems: Vec::new(),
+            about_open: false,
             table_zoom: 1.0,
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
@@ -30414,5 +30473,35 @@ mod tests {
         let drawing_after = egui::containers::panel::PanelState::load(&h.ctx, drawing_id).expect("drawing panel state").outer_rect.width();
         assert!((drawing_after - 210.0).abs() < 2.0, "drawing width preserved after visiting model: {drawing_after}");
         drop(h);
+    }
+
+    #[test]
+    fn help_menu_opens_and_closes_about_dialog() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.settings = Some(PathBuf::from("/tmp/mcadr-test/settings.json"));
+        let mut h =
+            egui_kittest::Harness::builder().with_size([1280.0, 800.0]).with_max_steps(32).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        h.get_by_label("Help").click();
+        h.run();
+        assert!(h.query_by_label_contains("Lessons").is_some());
+        assert!(h.query_by_label("About…").is_some());
+        assert!(h.query_by_label_contains("Problems are logged to").is_none());
+        h.get_by_label("About…").click();
+        h.run();
+        assert!(h.state().about_open);
+        assert!(h.query_by_label_contains(&format!("MCADR {}", env!("CARGO_PKG_VERSION"))).is_some());
+        assert!(h.query_by_label("Open parametric 3D CAD").is_some());
+        assert!(h.query_by_label("Lead developer: simfali").is_some());
+        assert!(h.query_by_label_contains("settings.json").is_some());
+        h.get_by_label("Close").click();
+        h.run();
+        assert!(!h.state().about_open);
+        // Escape also closes the dialog.
+        h.state_mut().about_open = true;
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().about_open);
     }
 }
