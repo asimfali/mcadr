@@ -9919,6 +9919,7 @@ impl Viewer {
         // Removed by its row's menu, or by Delete on the row selected (no sketch open, nothing
         // typed): the model refuses one another feature uses, and says which.
         let delete = tree.additional.is_empty()
+            && !self.drawing_environment_active()
             && !self.part_library_focused(ui.ctx())
             && self.removing_part.is_none()
             && !self.keeping.as_ref().is_some_and(|keep| keep.replacing.is_some())

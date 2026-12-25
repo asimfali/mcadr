@@ -760,12 +760,18 @@ impl DrawingDocument {
                 idx += 1;
                 retain
             });
+            if arr.is_empty() {
+                metadata.remove(VIEWS_KEY);
+            }
         }
         if let Some(dims) = metadata.get_mut(super::dimensions::METADATA_KEY).and_then(Value::as_array_mut) {
             dims.retain(|entry| match serde_json::from_value::<super::DrawingAnnotation>(entry.clone()) {
                 Ok(ann) => !keys.contains(&ann.view()),
                 Err(_) => true,
             });
+            if dims.is_empty() {
+                metadata.remove(super::dimensions::METADATA_KEY);
+            }
         }
         Ok(())
     }

@@ -1923,6 +1923,31 @@ impl Standalone {
         self.view.white_sheet_in_dark_theme = white;
     }
 
+    fn delete_selected_view_shortcut(&mut self, ui: &mut egui::Ui) {
+        if !self.preview_ready()
+            || self.view.dimension.is_some()
+            || self.view.placement.is_some()
+            || self.view.creation.is_some()
+            || self.view.view_tool.is_some()
+            || self.rename.is_some()
+            || ui.ctx().text_edit_focused()
+        {
+            return;
+        }
+        let Some((page_index, key)) = self.selection() else { return };
+        if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            return;
+        }
+        let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone()) else { return };
+        let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == page_name)) else { return };
+        let commit = if key == DimensionView::Flat {
+            view_tools::ToolCommit::SetSheetFlat { sheet, flat: None }
+        } else {
+            view_tools::ToolCommit::DeleteView { sheet, view: key }
+        };
+        self.apply_view_tool_commit(commit);
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, mut sources: impl FnMut() -> OpenModels) {
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
@@ -1952,6 +1977,7 @@ impl Standalone {
             return;
         }
         self.arrow_projection(ui);
+        self.delete_selected_view_shortcut(ui);
         match &self.loaded {
             Some(Ok(drawing)) => {
                 let ready = self.preview_ready();

@@ -5127,4 +5127,61 @@ mod tests {
         assert_eq!(h.state().selected_sheet(), 0, "clicking first sheet frame selects sheet 1");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn delete_key_removes_selected_view_and_supports_undo() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-delete-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/symmetric_plate.json"), &model).unwrap();
+        let path = dir.join("delete.mdw");
+        DrawingSession::new_empty(&path).unwrap().save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        let lang = I18n::of("en");
+        let model_pick = model.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            move |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| Some(model_pick.clone()), OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("Create view").click();
+        h.run();
+        h.get_by_label("Choose model…").click();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().view.creation.as_ref().and_then(|c| c.draft.as_ref()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "source did not load");
+            h.step();
+            std::thread::yield_now();
+        }
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let size = h.state().pages()[0].sheet.size_mm;
+        let target = sheet_screen(paper, size, [size[0] * 0.5, size[1] * 0.55]);
+        h.hover_at(target);
+        h.run();
+        click_at(&mut h, target);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages()[0].views.len(), 1);
+        assert!(h.state().selection().is_some(), "placed view should be selected");
+
+        h.key_press(egui::Key::Delete);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert!(h.state().pages()[0].views.is_empty(), "Delete key should remove selected view");
+        assert!(h.state().selection().is_none(), "selection should be cleared after deletion");
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages()[0].views.len(), 1, "Undo should restore the deleted view");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
