@@ -158,6 +158,14 @@ struct BadgeCache {
     value: Rc<Vec<Badge>>,
 }
 
+/// Flattened outline loops of one sketch text block and the anchor coordinates they were
+/// flattened at, so dragging the anchor translates the outlines live without re-flattening.
+pub struct TextOutline {
+    pub anchor: String,
+    pub origin: [f64; 2],
+    pub loops: Vec<Vec<[f64; 2]>>,
+}
+
 pub struct SketchEdit {
     pub feature: String,
     pub context: Context,
@@ -170,7 +178,8 @@ pub struct SketchEdit {
     /// open, so a hole pushed out of its outline shows as the disc it becomes.
     pub fill: Vec<[[f64; 2]; 3]>,
     /// Cached flattened text outline loops for fast 2D rendering in the sketch editor.
-    pub text_loops: Vec<Vec<[f64; 2]>>,
+    /// Flattened text outlines grouped by text block, with anchor origin for live drag shift.
+    pub text_loops: Vec<TextOutline>,
     /// Warnings produced while building text stencil bridges.
     pub text_warnings: Vec<String>,
     /// Export options for sketch DXF (bridges, engraving hatch, curve mode).
@@ -772,6 +781,7 @@ impl SketchEdit {
                     match mcadr_sketch::text_outlines(text, anchor) {
                         Ok(out) => {
                             self.text_warnings.extend(out.warnings);
+                            let mut loops = Vec::with_capacity(out.loops.len());
                             for lp in out.loops {
                                 let mut pts = Vec::with_capacity(lp.len() * 4);
                                 if let Some(first) = lp.first() {
@@ -787,8 +797,11 @@ impl SketchEdit {
                                     }
                                 }
                                 if pts.len() >= 2 {
-                                    self.text_loops.push(pts);
+                                    loops.push(pts);
                                 }
+                            }
+                            if !loops.is_empty() {
+                                self.text_loops.push(TextOutline { anchor: text.at.clone(), origin: [anchor.x, anchor.y], loops });
                             }
                         }
                         Err(e) => self.text_warnings.push(format!("{name}: {e}")),
@@ -2448,13 +2461,20 @@ impl SketchEdit {
         // Text outlines (with stencil bridges applied when configured).
         if !self.text_loops.is_empty() {
             let stroke = egui::Stroke::new(1.4, defined);
-            for lp in &self.text_loops {
-                let (l_lo, l_hi) = points_aabb(lp);
-                if !aabb_intersects(l_lo, l_hi, view_lo, view_hi) {
-                    continue;
+            for block in &self.text_loops {
+                let shift = p.solved.points.get(&block.anchor).map_or([0.0, 0.0], |cur| [cur.x - block.origin[0], cur.y - block.origin[1]]);
+                for lp in &block.loops {
+                    let (mut l_lo, mut l_hi) = points_aabb(lp);
+                    l_lo[0] += shift[0];
+                    l_lo[1] += shift[1];
+                    l_hi[0] += shift[0];
+                    l_hi[1] += shift[1];
+                    if !aabb_intersects(l_lo, l_hi, view_lo, view_hi) {
+                        continue;
+                    }
+                    let pts: Vec<egui::Pos2> = lp.iter().map(|&[x, y]| screen([x + shift[0], y + shift[1]])).collect();
+                    painter.add(egui::Shape::line(pts, stroke));
                 }
-                let pts: Vec<egui::Pos2> = lp.iter().copied().map(screen).collect();
-                painter.add(egui::Shape::line(pts, stroke));
             }
         }
         // The copies of patterns: each one's outline while few, the selected and the one under
