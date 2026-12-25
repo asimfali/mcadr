@@ -4145,13 +4145,18 @@ impl Viewer {
     fn new_drawing_stem(&self, doc: &Document, model_path: &Path) -> String {
         let bodies = self.part_bodies(doc);
         let picked = doc.model.as_ref().and_then(|model| {
+            // Single-body parts name their drawing after the part file (`test16.json` -> `test16.mdw`),
+            // not the last feature name (`extrude2`). Use the body name only when picking one body in a multi-body model.
+            if model.bodies.len() <= 1 {
+                return None;
+            }
             let has_selection = doc.model_selection.iter().any(|selection| {
                 matches!(
                     selection,
                     ModelSelection::Body(_) | ModelSelection::Element(_) | ModelSelection::Edge(_, _) | ModelSelection::CylinderFace(_, _)
                 )
             });
-            let has_explicit = !bodies.is_empty() && (bodies.len() < model.bodies.len() || model.bodies.len() == 1);
+            let has_explicit = !bodies.is_empty() && bodies.len() < model.bodies.len();
             (has_selection || has_explicit).then(|| bodies.first().map(String::as_str)).flatten()
         });
         let raw = picked.or_else(|| model_path.file_stem().and_then(std::ffi::OsStr::to_str)).unwrap_or("drawing");
@@ -30409,6 +30414,30 @@ mod tests {
         v.create_drawing_for_active_model(&ctx).unwrap();
         assert_eq!(v.drawings.len(), 1);
         assert!(v.drawing_active());
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_drawing_for_single_body_part_uses_file_stem_not_last_feature_name() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-ctrl-d-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts_dir = dir.join("part");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"drawing"}}"#).unwrap();
+        let model_path = parts_dir.join("test16.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path.clone());
+        let model = v.docs[0].model.as_mut().unwrap();
+        model.bodies = vec!["extrude2".into()];
+        // Even if the sole body is selected, a single-body part's drawing is named after its file (`test16.mdw`).
+        v.docs[0].model_selection = vec![ModelSelection::Body("extrude2".into())];
+        let ctx = egui::Context::default();
+        v.create_drawing_for_active_model(&ctx).unwrap();
+        let expected = dir.join("drawing").join("test16.mdw");
+        assert!(expected.exists(), "created {expected:?}");
+        assert_eq!(v.shown_drawing().unwrap().path(), expected.as_path());
         drop(v);
         let _ = std::fs::remove_dir_all(&dir);
     }

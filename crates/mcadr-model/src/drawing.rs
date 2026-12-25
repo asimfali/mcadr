@@ -1344,16 +1344,25 @@ fn layout_sources(
         }
         if let Some(flat_entry) = models.flat(&node.name) {
             let source = &flat_entry.graph.nodes()[flat_entry.output as usize];
-            let value = flat_entry.evaluation.results[flat_entry.output as usize]
-                .as_ref()
-                .map_err(|e| format!("sheet `{}`, flat `{}`: {e}", node.name, source.name))?;
-            let Feature::Flat(flat) = value.as_ref() else {
-                return Err(format!("sheet `{}`: flat source `{}` is not an unfold", node.name, source.name));
-            };
             page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
-            page.unfold = source.inputs.first().map(|&body| (source.name.clone(), flat_entry.graph.nodes()[body as usize].name.clone()));
-            layout_flat(flat, page.view_area, flat_entry.origin, flat_entry.scale, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
-                .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            let body_name = if matches!(source.op, Op::Unfold { .. }) {
+                source.inputs.first().map(|&body| flat_entry.graph.nodes()[body as usize].name.clone()).unwrap_or_else(|| source.name.clone())
+            } else {
+                source.name.clone()
+            };
+            page.unfold = Some((source.name.clone(), body_name));
+            layout_flat(
+                flat_entry.flat,
+                page.view_area,
+                flat_entry.origin,
+                flat_entry.scale,
+                template,
+                fonts,
+                &mut page,
+                has_scale_cell,
+                &mut sheet_scale,
+            )
+            .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
         if has_scale_cell
             && explicit_scale.is_none()

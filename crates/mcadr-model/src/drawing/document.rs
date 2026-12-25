@@ -1952,6 +1952,7 @@ pub(super) struct LinkedSketch {
 struct FlatEntry {
     model: ModelKey,
     output: u32,
+    flat: std::sync::Arc<mcadr_ops::Flat>,
     origin: Option<[f64; 2]>,
     scale: Option<f64>,
 }
@@ -1977,8 +1978,8 @@ struct Group {
 
 pub(super) struct ResolvedFlat<'a> {
     pub(super) graph: &'a Graph,
-    pub(super) evaluation: &'a Evaluation,
     pub(super) output: u32,
+    pub(super) flat: &'a mcadr_ops::Flat,
     pub(super) origin: Option<[f64; 2]>,
     pub(super) scale: Option<f64>,
 }
@@ -1993,8 +1994,8 @@ impl Models {
 
     pub(super) fn flat(&self, name: &str) -> Option<ResolvedFlat<'_>> {
         self.flats.get(name).map(|entry| {
-            let (graph, evaluation) = &self.loaded[&entry.model];
-            ResolvedFlat { graph, evaluation, output: entry.output, origin: entry.origin, scale: entry.scale }
+            let (graph, _) = &self.loaded[&entry.model];
+            ResolvedFlat { graph, output: entry.output, flat: &entry.flat, origin: entry.origin, scale: entry.scale }
         })
     }
 
@@ -2047,6 +2048,20 @@ impl Models {
 }
 
 pub type Lookup<'a> = dyn Fn(&Path) -> Option<&'a crate::levels::Doc> + 'a;
+
+fn load_model_doc<'a>(path: &Path, lookup: &Lookup<'a>) -> Result<std::borrow::Cow<'a, crate::levels::Doc>, String> {
+    if let Some(doc) = lookup(path) {
+        return Ok(std::borrow::Cow::Borrowed(doc));
+    }
+    let text = read(path)?;
+    crate::parse_doc(&text).map(std::borrow::Cow::Owned).map_err(|error| {
+        if serde_json::from_str::<DrawingFile>(&text).is_ok() {
+            format!("{}: drawing-to-drawing references are unsupported", path.display())
+        } else {
+            format!("{}: {error}", path.display())
+        }
+    })
+}
 
 fn model_graph(path: &Path, level: Option<&str>, lookup: &Lookup<'_>) -> Result<Graph, String> {
     if let Some(doc) = lookup(path) {
@@ -2113,19 +2128,31 @@ impl ViewSource {
         Ok(sketches)
     }
 
-    /// Enabled unfold (`Op::Unfold`) features of one configuration offered for a flat pattern view.
+    /// Sheet-metal body outputs and enabled unfold (`Op::Unfold`) features of one configuration
+    /// offered for a flat pattern view.
     pub fn flat_choices(drawing: &Path, model: &Path, doc: &crate::levels::Doc, level: Option<&str>) -> Result<Vec<FlatChoice>, String> {
         let document = relative_path(drawing, model)?;
         check_path(drawing, &document)?;
         let graph = crate::build_doc(model, level, doc)?;
         let evaluation = Evaluator::default().evaluate(&graph);
-        let mut flats = Vec::new();
-        for (node, result) in graph.nodes().iter().zip(evaluation.results) {
+        let project = crate::workspace::project_root(model);
+        let mut names = crate::session::output_of(doc, level, &graph);
+        for (ix, node) in graph.nodes().iter().enumerate() {
             if !matches!(node.op, Op::Unfold { .. }) {
                 continue;
             }
-            let Ok(value) = result else { continue };
-            let mcadr_ops::Value::Flat(flat) = value.as_ref() else { continue };
+            if !matches!(evaluation.results[ix].as_ref(), Ok(value) if matches!(value.as_ref(), mcadr_ops::Value::Flat(_))) {
+                continue;
+            }
+            if !names.iter().any(|n| n == &node.name) {
+                names.push(node.name.clone());
+            }
+        }
+        let mut flats = Vec::new();
+        for name in names {
+            let Some(ix) = graph.find(&name) else { continue };
+            let Ok(flat) = crate::session::flat_of_in_graph(doc, level, project.as_deref(), &graph, &evaluation, ix, None) else { continue };
+            let node = &graph.nodes()[ix as usize];
             let source =
                 Self { document: document.clone(), level: level.map(str::to_owned), output: ViewReference(node.id), occurrences: Vec::new() };
             flats.push(FlatChoice { name: node.name.clone(), source, size: [flat.size.x, flat.size.y] });
@@ -2296,26 +2323,38 @@ impl Models {
         Ok(output as u32)
     }
 
-    fn resolve_flat(&mut self, model: &ModelKey, id: mcadr_brep::TopoId, evaluator: &Evaluator, lookup: &Lookup<'_>) -> Result<u32, String> {
+    fn resolve_flat(
+        &mut self,
+        model: &ModelKey,
+        id: mcadr_brep::TopoId,
+        evaluator: &Evaluator,
+        lookup: &Lookup<'_>,
+    ) -> Result<(u32, std::sync::Arc<mcadr_ops::Flat>), String> {
+        let project = crate::workspace::project_root(&model.0);
+        let doc = load_model_doc(&model.0, lookup)?;
         let (graph, evaluation) = match self.loaded.entry(model.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let graph = self.sketch_graphs.remove(model).unwrap_or_else(|| model_graph(&model.0, model.1.as_deref(), lookup))?;
+                let graph = match self.sketch_graphs.remove(model) {
+                    Some(result) => result?,
+                    None => crate::build_doc(&model.0, model.1.as_deref(), &doc)?,
+                };
                 let evaluation = evaluator.evaluate(&graph);
                 entry.insert((graph, evaluation))
             }
         };
         let output =
-            graph.nodes().iter().position(|node| node.id == id).ok_or_else(|| format!("{}: missing unfold output {id:?}", model.0.display()))?;
+            graph.nodes().iter().position(|node| node.id == id).ok_or_else(|| format!("{}: missing flat output {id:?}", model.0.display()))?;
         let node = &graph.nodes()[output];
-        if !matches!(node.op, Op::Unfold { .. }) {
-            return Err(format!("{}: `{}` is not an unfold feature", model.0.display(), node.name));
+        if matches!(node.op, Op::Unfold { .. }) {
+            let value = evaluation.results[output].as_ref().map_err(|e| format!("{}: {e}", model.0.display()))?;
+            if !matches!(value.as_ref(), mcadr_ops::Value::Flat(_)) {
+                return Err(format!("{}: expected enabled unfold `{}`", model.0.display(), node.name));
+            }
         }
-        let value = evaluation.results[output].as_ref().map_err(|e| format!("{}: {e}", model.0.display()))?;
-        if !matches!(value.as_ref(), mcadr_ops::Value::Flat(_)) {
-            return Err(format!("{}: expected enabled unfold `{}`", model.0.display(), node.name));
-        }
-        Ok(output as u32)
+        let flat = crate::session::flat_of_in_graph(&doc, model.1.as_deref(), project.as_deref(), graph, evaluation, output as u32, None)
+            .map_err(|e| format!("{}: {e}", model.0.display()))?;
+        Ok((output as u32, flat))
     }
 
     pub(super) fn has_sheet(&self, name: &str) -> bool {
@@ -2434,8 +2473,8 @@ fn resolve_sheet_flat(
     check_path(drawing, &flat.source.document).and_then(|()| flat.validate()).map_err(|e| format!("sheets[{index}]: flat view: {e}"))?;
     let key = (drawing.with_file_name(&flat.source.document), flat.source.level.clone());
     match flat.source.check_pdf(level).and_then(|()| models.resolve_flat(&key, flat.source.output.0, evaluator, lookup)) {
-        Ok(output) => {
-            models.flats.insert(name.to_owned(), FlatEntry { model: key, output, origin: flat.origin, scale: flat.scale });
+        Ok((output, computed)) => {
+            models.flats.insert(name.to_owned(), FlatEntry { model: key, output, flat: computed, origin: flat.origin, scale: flat.scale });
         }
         Err(reason) => {
             if let Some(errors) = issues.as_deref_mut() {
@@ -4185,6 +4224,61 @@ mod tests {
         assert_eq!(page_count, 2);
         let pdf_bytes = fs::read(&pdf_path).unwrap();
         assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sheet_flat_discovers_and_renders_sheet_metal_body_without_unfold_feature() {
+        let dir = temp_dir("sheet-flat-no-unfold");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_flange.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_flange.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let model_text = fs::read_to_string(&model_path).unwrap();
+        let doc = crate::parse_doc(&model_text).unwrap();
+        assert!(!doc.root.nodes().iter().any(|node| matches!(node.op, Op::Unfold { .. })), "fixture must not contain an explicit Op::Unfold node");
+
+        let drawing_path = drawings.join("sheet_flange.drawing.json");
+        let flats = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap();
+        assert_eq!(flats.len(), 1, "expected the sheet-metal body output to be offered as a flat choice");
+        let choice = &flats[0];
+        assert_eq!(choice.name, "flanged");
+        assert!(choice.size[0] > 0.0 && choice.size[1] > 0.0);
+
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        session.set_sheet_flat(0, Some(FlatView { source: choice.source.clone(), origin: None, scale: None })).unwrap();
+        session.save().unwrap();
+
+        let mut preview = DrawingPreview::default();
+        let rendered = preview.render(session.doc()).unwrap();
+        assert_eq!(rendered.pages.len(), 1);
+        assert!(rendered.unavailable.is_empty(), "{:?}", rendered.unavailable);
+        let page = &rendered.pages[0];
+        assert_eq!(page.unfold, Some(("flanged".to_owned(), "flanged".to_owned())));
+        assert!(page.dimension_views.contains_key(&DimensionView::Flat));
+        assert!(
+            page.strokes.iter().any(|stroke| matches!(
+                stroke.element,
+                mcadr_drawing::sheet::DrawingElement::BendUp | mcadr_drawing::sheet::DrawingElement::BendDown
+            )),
+            "expected bend lines on the rendered flat pattern page"
+        );
+
+        let pdf_a = drawings.join("a.pdf");
+        let pdf_b = drawings.join("b.pdf");
+        let count_a = crate::drawing::write_pdf_files([drawing_path.as_path()], None, None, &pdf_a, Default::default()).unwrap();
+        let count_b = crate::drawing::write_pdf_files([drawing_path.as_path()], None, None, &pdf_b, Default::default()).unwrap();
+        assert_eq!(count_a, 1);
+        assert_eq!(count_b, 1);
+        let bytes_a = fs::read(&pdf_a).unwrap();
+        let bytes_b = fs::read(&pdf_b).unwrap();
+        assert!(bytes_a.starts_with(b"%PDF-"));
+        assert_eq!(bytes_a, bytes_b, "PDF export for body-derived flat pattern must be deterministic");
 
         fs::remove_dir_all(dir).unwrap();
     }

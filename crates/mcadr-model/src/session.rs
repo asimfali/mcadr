@@ -55,7 +55,7 @@ pub struct Session {
     redo: Vec<(Doc, Option<String>)>,
     /// Bodies laid flat (D164), by the body's hash and the settings: a perforated sheet is not
     /// unfolded again for an edit that leaves it as it was.
-    flat_memo: BTreeMap<[u8; 32], Arc<Result<Flat, String>>>,
+    flat_memo: FlatMemo,
     /// Body drawing projections reused across previews and edits (В1.5 §5, D452).
     drawing_cache: RefCell<crate::drawing::ProjectionCache>,
 }
@@ -2692,19 +2692,7 @@ impl Session {
     /// The parts level `level` (none: the root; graph `g`) makes, by their final features: the
     /// root, every part; a variant, its part.
     fn output_of(&self, level: Option<&str>, g: &Graph) -> Vec<String> {
-        let parts = match level {
-            None => self.doc.parts(),
-            Some(l) => self.doc.part_of(l).into_iter().collect(),
-        };
-        crate::levels::bodies(g).into_iter().filter(|(begun, _)| parts.contains(begun)).map(|(_, last)| last).collect()
-    }
-
-    /// The K-factor the sheet rule of the part of feature `ix` gives, if it does (D197): the
-    /// rule's is the only one then, as for thickness (D193).
-    fn rule_k(&self, ix: NodeIx) -> Option<f64> {
-        let begun = *crate::levels::body_history(&self.graph, ix).last()?;
-        let rule = self.doc.rule(&self.graph.nodes()[begun as usize].name, self.active.as_deref())?;
-        crate::library::load("rule", self.project().as_deref()).get(&rule)?.element["k_factor"].as_f64()
+        output_of(&self.doc, level, g)
     }
 
     /// The K-factor feature `ix`'s body is laid flat at: its rule's (D197); without one, its saved
@@ -2712,30 +2700,7 @@ impl Session {
     /// trim: their cuts lie on the blank as they were made, never apart), else the setting's
     /// default.
     fn flat_k(&self, ix: NodeIx, name: &str, lookup: &impl Fn(&str) -> Result<f64, ExprError>) -> Result<f64, String> {
-        if let Some(k) = self.rule_k(ix) {
-            return Ok(k);
-        }
-        let made = || {
-            crate::levels::body_chain(&self.graph, ix).find_map(|n| match &self.graph.nodes()[n as usize].op {
-                Op::Flange { k_factor: Some(k), .. }
-                | Op::Bend { k_factor: Some(k), .. }
-                | Op::Trim { k_factor: Some(k), .. }
-                | Op::Saddle { k_factor: Some(k) }
-                | Op::Component { k_factor: Some(k), .. }
-                | Op::BranchHole { k_factor: Some(k) } => k.resolve(lookup).ok(),
-                _ => None,
-            })
-        };
-        let setting = self.doc.flats.get(name).or_else(|| {
-            crate::levels::body_chain(&self.graph, ix).find_map(|n| {
-                let node = &self.graph.nodes()[n as usize];
-                if matches!(node.op, Op::Flange { path: true, .. }) { self.doc.flats.get(&node.name) } else { None }
-            })
-        });
-        match (setting, made()) {
-            (None, Some(k)) => Ok(k),
-            (set, _) => set.cloned().unwrap_or_default().k_factor.resolve(lookup).map_err(|e| format!("k_factor: {e}")),
-        }
+        flat_k_in_graph(&self.doc, self.active.as_deref(), self.project().as_deref(), &self.graph, ix, name, lookup)
     }
 
     /// The blank of feature `name` of the level worked in: an `unfold` feature's, or a sheet
@@ -2743,94 +2708,8 @@ impl Session {
     /// (D226) made first, in the order of its features.
     pub fn flat_of(&mut self, name: &str) -> Result<Arc<Flat>, String> {
         let ix = self.find(name)?;
-        let value = self.last.results[ix as usize].as_ref().map_err(|e| format!("`{name}` failed: {e}"))?.clone();
-        // A mirror reflects the body; its cuts on the blank are in the sketches of what it mirrors.
-        for &m in crate::levels::body_history(&self.graph, ix).iter().filter(|&&n| matches!(self.graph.nodes()[n as usize].op, Op::Mirror { .. })) {
-            let source = self.graph.nodes()[m as usize].inputs[0];
-            let on_blank = crate::levels::body_chain(&self.graph, source)
-                .any(|n| matches!(self.graph.nodes()[n as usize].op, Op::Extrude { blank_only: true, .. }));
-            if on_blank || !self.line_cuts_of(source)?.is_empty() {
-                return Err(format!("`{name}` mirrors sheet metal with cuts on its blank only or along lines: its blank cannot be made yet"));
-            }
-        }
-        let closed = self.line_cuts_of(ix)?;
-        if let Some(f) = value.flat() {
-            return Ok(Arc::new(f.with_lines_closed(&closed)));
-        }
-        let body = value.blank().ok_or_else(|| format!("`{name}` is no body"))?;
-        let settings = self.doc.flats.get(name).cloned().unwrap_or_default();
-        let values = parameter_values(self.graph.parameters());
-        let lookup = |n: &str| values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
-        let k = self.flat_k(ix, name, &lookup)?;
-        // The cuts on the blank only of the body, first to last: each its feature, ID, op and sketch.
-        let mut blank_only: Vec<(&str, mcadr_brep::TopoId, &Op, &mcadr_graph::Value)> = Vec::new();
-        for n in crate::levels::body_chain(&self.graph, ix).collect::<Vec<_>>().into_iter().rev() {
-            let node = &self.graph.nodes()[n as usize];
-            if let (Op::Extrude { blank_only: true, .. }, Some(&s)) = (&node.op, node.inputs.get(1)) {
-                let sketch = self.last.results[s as usize].as_ref().map_err(|e| format!("`{}`: its sketch failed: {e}", node.name))?;
-                blank_only.push((&node.name, node.id, &node.op, sketch));
-            }
-        }
-        if value.has_stamp() && !blank_only.is_empty() {
-            return Err(format!("`{name}` has a tongue and cuts on its blank only: their combined blank cannot be made yet"));
-        }
-        if matches!(value.as_ref(), Feature::PathFlange(_)) && !blank_only.is_empty() {
-            return Err(format!("`{name}` has blank-only cuts on a path flange: its blank cannot be made yet"));
-        }
-        let mut h = blake3::Hasher::new();
-        h.update(&value.hash());
-        h.update(&[u8::from(settings.back)]);
-        h.update(&k.to_bits().to_le_bytes());
-        for l in &closed {
-            for x in l.ends[0].to_array().into_iter().chain(l.ends[1].to_array()).chain(l.normal.to_array()).chain([l.kerf]) {
-                h.update(&x.to_bits().to_le_bytes());
-            }
-        }
-        for (_, id, op, sketch) in &blank_only {
-            h.update(&id.0.to_le_bytes());
-            h.update(&serde_json::to_vec(op).unwrap_or_default());
-            h.update(&sketch.hash());
-        }
-        let key = *h.finalize().as_bytes();
-        if self.flat_memo.len() > 64 {
-            self.flat_memo.clear();
-        }
-        let made = self.flat_memo.entry(key).or_insert_with(|| {
-            let mut cut = std::borrow::Cow::Borrowed(body);
-            for (name, id, op, sketch) in &blank_only {
-                match mcadr_ops::blank_cut(*id, &cut, sketch, op) {
-                    Ok(b) => cut = std::borrow::Cow::Owned(b),
-                    Err(e) => return Arc::new(Err(format!("`{name}` on the blank: {e}"))),
-                }
-            }
-            let flat = if blank_only.is_empty() { value.unfold_sheet(settings.back, k) } else { mcadr_ops::unfold_side(&cut, settings.back, k) };
-            Arc::new(flat.and_then(|f| value.with_stamp_cuts(f.with_lines_closed(&closed))).map_err(|e| e.to_string()))
-        });
-        match made.as_ref() {
-            Ok(f) => Ok(Arc::new(f.clone())),
-            Err(e) => Err(e.clone()),
-        }
-    }
-
-    /// The cuts along lines (D235) of the body feature `ix` is on, first to last: ends and width.
-    fn line_cuts_of(&self, ix: NodeIx) -> Result<Vec<mcadr_ops::LineCut>, String> {
-        // Building reads the library: not for a body with no cut of sheet metal, at every model.
-        if !crate::levels::body_chain(&self.graph, ix).any(|n| matches!(self.graph.nodes()[n as usize].op, Op::Extrude { wall: true, .. })) {
-            return Ok(Vec::new());
-        }
-        let values = parameter_values(self.graph.parameters());
-        let lookup = |n: &str| values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
-        // As it was evaluated: the rule's width in it.
-        let built = self.doc.built(&self.graph, self.active.as_deref(), self.project().as_deref());
-        let mut out = Vec::new();
-        for n in crate::levels::body_chain(&built, ix).collect::<Vec<_>>().into_iter().rev() {
-            let node = &built.nodes()[n as usize];
-            let (Op::Extrude { kerf: Some(kerf), .. }, Some(&s)) = (&node.op, node.inputs.get(1)) else { continue };
-            let Ok(sketch) = self.last.results[s as usize].as_ref() else { continue };
-            let kerf = kerf.resolve(&lookup).map_err(|e| e.to_string())?;
-            out.extend(mcadr_ops::line_cuts(&node.op, sketch, kerf));
-        }
-        Ok(out)
+        let project = self.project();
+        flat_of_in_graph(&self.doc, self.active.as_deref(), project.as_deref(), &self.graph, &self.last, ix, Some(&mut self.flat_memo))
     }
 
     /// The blanks of what the level worked in makes, by feature: the bodies' (settings as saved)
@@ -4025,6 +3904,179 @@ pub(crate) fn metadata_properties(what: &str, v: &Value) -> Result<Map<String, V
         return Err(format!("{what}: an empty property name"));
     }
     Ok(props.clone())
+}
+
+/// The parts level `level` (none: the root; graph `g`) makes, by their final features: the
+/// root, every part; a variant, its part.
+pub(crate) fn output_of(doc: &crate::levels::Doc, level: Option<&str>, g: &Graph) -> Vec<String> {
+    let parts = match level {
+        None => doc.parts(),
+        Some(l) => doc.part_of(l).into_iter().collect(),
+    };
+    crate::levels::bodies(g).into_iter().filter(|(begun, _)| parts.contains(begun)).map(|(_, last)| last).collect()
+}
+
+/// The K-factor the sheet rule of the part of feature `ix` gives, if it does (D197): the
+/// rule's is the only one then, as for thickness (D193).
+fn rule_k(doc: &crate::levels::Doc, active: Option<&str>, project: Option<&Path>, graph: &Graph, ix: NodeIx) -> Option<f64> {
+    let begun = *crate::levels::body_history(graph, ix).last()?;
+    let rule = doc.rule(&graph.nodes()[begun as usize].name, active)?;
+    crate::library::load("rule", project).get(&rule)?.element["k_factor"].as_f64()
+}
+
+/// The K-factor feature `ix`'s body is laid flat at: its rule's (D197); without one, its saved
+/// setting (D164); with neither, the K its own features were made with (a flange's relief, a
+/// trim: their cuts lie on the blank as they were made, never apart), else the setting's
+/// default.
+pub(crate) fn flat_k_in_graph(
+    doc: &crate::levels::Doc,
+    active: Option<&str>,
+    project: Option<&Path>,
+    graph: &Graph,
+    ix: NodeIx,
+    name: &str,
+    lookup: &impl Fn(&str) -> Result<f64, ExprError>,
+) -> Result<f64, String> {
+    if let Some(k) = rule_k(doc, active, project, graph, ix) {
+        return Ok(k);
+    }
+    let made = || {
+        crate::levels::body_chain(graph, ix).find_map(|n| match &graph.nodes()[n as usize].op {
+            Op::Flange { k_factor: Some(k), .. }
+            | Op::Bend { k_factor: Some(k), .. }
+            | Op::Trim { k_factor: Some(k), .. }
+            | Op::Saddle { k_factor: Some(k) }
+            | Op::Component { k_factor: Some(k), .. }
+            | Op::BranchHole { k_factor: Some(k) } => k.resolve(lookup).ok(),
+            _ => None,
+        })
+    };
+    let setting = doc.flats.get(name).or_else(|| {
+        crate::levels::body_chain(graph, ix).find_map(|n| {
+            let node = &graph.nodes()[n as usize];
+            if matches!(node.op, Op::Flange { path: true, .. }) { doc.flats.get(&node.name) } else { None }
+        })
+    });
+    match (setting, made()) {
+        (None, Some(k)) => Ok(k),
+        (set, _) => set.cloned().unwrap_or_default().k_factor.resolve(lookup).map_err(|e| format!("k_factor: {e}")),
+    }
+}
+
+/// The cuts along lines (D235) of the body feature `ix` is on, first to last: ends and width.
+fn line_cuts_of(
+    doc: &crate::levels::Doc,
+    active: Option<&str>,
+    project: Option<&Path>,
+    graph: &Graph,
+    evaluation: &mcadr_graph::Evaluation,
+    ix: NodeIx,
+) -> Result<Vec<mcadr_ops::LineCut>, String> {
+    // Building reads the library: not for a body with no cut of sheet metal, at every model.
+    if !crate::levels::body_chain(graph, ix).any(|n| matches!(graph.nodes()[n as usize].op, Op::Extrude { wall: true, .. })) {
+        return Ok(Vec::new());
+    }
+    let values = parameter_values(graph.parameters());
+    let lookup = |n: &str| values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
+    // As it was evaluated: the rule's width in it.
+    let built = doc.built(graph, active, project);
+    let mut out = Vec::new();
+    for n in crate::levels::body_chain(&built, ix).collect::<Vec<_>>().into_iter().rev() {
+        let node = &built.nodes()[n as usize];
+        let (Op::Extrude { kerf: Some(kerf), .. }, Some(&s)) = (&node.op, node.inputs.get(1)) else { continue };
+        let Ok(sketch) = evaluation.results[s as usize].as_ref() else { continue };
+        let kerf = kerf.resolve(&lookup).map_err(|e| e.to_string())?;
+        out.extend(mcadr_ops::line_cuts(&node.op, sketch, kerf));
+    }
+    Ok(out)
+}
+
+pub(crate) type FlatMemo = BTreeMap<[u8; 32], Arc<Result<Flat, String>>>;
+
+/// The blank of feature `ix` of `graph`: an `unfold` feature's, or a sheet or plate body's laid
+/// flat as its settings say (D164), with the cuts on its blank only (D226) made first, in the
+/// order of its features.
+pub(crate) fn flat_of_in_graph(
+    doc: &crate::levels::Doc,
+    active: Option<&str>,
+    project: Option<&Path>,
+    graph: &Graph,
+    evaluation: &mcadr_graph::Evaluation,
+    ix: NodeIx,
+    memo: Option<&mut FlatMemo>,
+) -> Result<Arc<Flat>, String> {
+    let name = &graph.nodes()[ix as usize].name;
+    let value = evaluation.results[ix as usize].as_ref().map_err(|e| format!("`{name}` failed: {e}"))?.clone();
+    // A mirror reflects the body; its cuts on the blank are in the sketches of what it mirrors.
+    for &m in crate::levels::body_history(graph, ix).iter().filter(|&&n| matches!(graph.nodes()[n as usize].op, Op::Mirror { .. })) {
+        let source = graph.nodes()[m as usize].inputs[0];
+        let on_blank = crate::levels::body_chain(graph, source).any(|n| matches!(graph.nodes()[n as usize].op, Op::Extrude { blank_only: true, .. }));
+        if on_blank || !line_cuts_of(doc, active, project, graph, evaluation, source)?.is_empty() {
+            return Err(format!("`{name}` mirrors sheet metal with cuts on its blank only or along lines: its blank cannot be made yet"));
+        }
+    }
+    let closed = line_cuts_of(doc, active, project, graph, evaluation, ix)?;
+    if let Some(f) = value.flat() {
+        return Ok(Arc::new(f.with_lines_closed(&closed)));
+    }
+    let body = value.blank().ok_or_else(|| format!("`{name}` is no body"))?;
+    let settings = doc.flats.get(name).cloned().unwrap_or_default();
+    let values = parameter_values(graph.parameters());
+    let lookup = |n: &str| values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
+    let k = flat_k_in_graph(doc, active, project, graph, ix, name, &lookup)?;
+    // The cuts on the blank only of the body, first to last: each its feature, ID, op and sketch.
+    let mut blank_only: Vec<(&str, mcadr_brep::TopoId, &Op, &mcadr_graph::Value)> = Vec::new();
+    for n in crate::levels::body_chain(graph, ix).collect::<Vec<_>>().into_iter().rev() {
+        let node = &graph.nodes()[n as usize];
+        if let (Op::Extrude { blank_only: true, .. }, Some(&s)) = (&node.op, node.inputs.get(1)) {
+            let sketch = evaluation.results[s as usize].as_ref().map_err(|e| format!("`{}`: its sketch failed: {e}", node.name))?;
+            blank_only.push((&node.name, node.id, &node.op, sketch));
+        }
+    }
+    if value.has_stamp() && !blank_only.is_empty() {
+        return Err(format!("`{name}` has a tongue and cuts on its blank only: their combined blank cannot be made yet"));
+    }
+    if matches!(value.as_ref(), Feature::PathFlange(_)) && !blank_only.is_empty() {
+        return Err(format!("`{name}` has blank-only cuts on a path flange: its blank cannot be made yet"));
+    }
+    let compute = || {
+        let mut cut = std::borrow::Cow::Borrowed(body);
+        for (cut_name, id, op, sketch) in &blank_only {
+            match mcadr_ops::blank_cut(*id, &cut, sketch, op) {
+                Ok(b) => cut = std::borrow::Cow::Owned(b),
+                Err(e) => return Arc::new(Err(format!("`{cut_name}` on the blank: {e}"))),
+            }
+        }
+        let flat = if blank_only.is_empty() { value.unfold_sheet(settings.back, k) } else { mcadr_ops::unfold_side(&cut, settings.back, k) };
+        Arc::new(flat.and_then(|f| value.with_stamp_cuts(f.with_lines_closed(&closed))).map_err(|e| e.to_string()))
+    };
+    let made = if let Some(flat_memo) = memo {
+        let mut h = blake3::Hasher::new();
+        h.update(&value.hash());
+        h.update(&[u8::from(settings.back)]);
+        h.update(&k.to_bits().to_le_bytes());
+        for l in &closed {
+            for x in l.ends[0].to_array().into_iter().chain(l.ends[1].to_array()).chain(l.normal.to_array()).chain([l.kerf]) {
+                h.update(&x.to_bits().to_le_bytes());
+            }
+        }
+        for (_, id, op, sketch) in &blank_only {
+            h.update(&id.0.to_le_bytes());
+            h.update(&serde_json::to_vec(op).unwrap_or_default());
+            h.update(&sketch.hash());
+        }
+        let key = *h.finalize().as_bytes();
+        if flat_memo.len() > 64 {
+            flat_memo.clear();
+        }
+        flat_memo.entry(key).or_insert_with(compute).clone()
+    } else {
+        compute()
+    };
+    match made.as_ref() {
+        Ok(f) => Ok(Arc::new(f.clone())),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 /// Applies an `edit_sketch` patch to a sketch feature's JSON (`op` and its fields): element maps
