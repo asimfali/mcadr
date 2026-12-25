@@ -10,6 +10,20 @@ use crate::{Arc, Body, Box2, BrepError, Ix, Surface, TopoId, Torus, edge_points,
 type Segment = [Vec2; 2];
 type EdgeSegment = (TopoId, Segment);
 
+/// Angular alignment tolerance (`sin θ <= 1e-6`, ~0.00006°) for classifying projected unit axes
+/// as parallel or perpendicular to an inclined view direction after floating-point frame math.
+const AXIS_ALIGN_TOL_SQ: f64 = 1e-12;
+
+fn axis_parallel_to_view(axis: Vec3) -> bool {
+    let len_sq = axis.dot(axis);
+    len_sq > 0.0 && axis.x * axis.x + axis.y * axis.y <= AXIS_ALIGN_TOL_SQ * len_sq && axis.z != 0.0
+}
+
+fn axis_perpendicular_to_view(axis: Vec3) -> bool {
+    let len_sq = axis.dot(axis);
+    len_sq > 0.0 && axis.z * axis.z <= AXIS_ALIGN_TOL_SQ * len_sq
+}
+
 /// One body as it appears in an orthographic view: a rigid placement and a stable identity.
 #[derive(Clone, Copy)]
 pub struct ViewBody<'a> {
@@ -470,7 +484,7 @@ impl TorusSector {
 
     fn outline(self, project: impl Fn(Vec3) -> Vec3 + Copy, chord: f64) -> Option<Vec<[Vec3; 2]>> {
         let axis = project(self.surface.axis);
-        if axis.z != 0.0 {
+        if !axis_perpendicular_to_view(axis) {
             return None;
         }
         let center = project(self.surface.center);
@@ -688,8 +702,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         let view = prepared.bodies[body_index].view;
         let face = &view.body.faces()[local_face as usize];
         let Surface::Cylinder(cylinder) = view.surface(face.surface) else { return false };
-        let axis = project(view.vector(cylinder.axis));
-        axis.x == 0.0 && axis.y == 0.0 && axis.z != 0.0
+        axis_parallel_to_view(project(view.vector(cylinder.axis)))
     };
     candidates.extend(prepared.sides.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1).filter_map(|group| {
         let (_, ends, first) = group[0];
@@ -746,7 +759,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
                     let source = &view.body.edges()[local as usize];
                     if let Some(arc) = view.body.edge_arc(source) {
                         let axis = project(view.vector(arc.axis));
-                        if axis.x == 0.0 && axis.y == 0.0 {
+                        if axis_parallel_to_view(axis) {
                             let extrema = arc_tangencies.entry(view.id(source.id)).or_insert([None; 4]);
                             visible_tangencies(xy(project(view.point(arc.center))), arc.radius, points, extrema);
                         }
@@ -766,7 +779,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
                     let source = &body.edges()[local as usize];
                     if let Some(arc) = body.edge_arc(source) {
                         let axis = project(view.vector(arc.axis));
-                        if axis.x == 0.0 && axis.y == 0.0 {
+                        if axis_parallel_to_view(axis) {
                             let half = &body.half_edges()[source.half as usize];
                             let target = arcs.entry(view.id(source.id)).or_insert_with(|| {
                                 let from_local = body.point(half.origin);
@@ -848,8 +861,8 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         let Some(arc) = body.edge_arc(edge) else { continue };
         let axis = project(view.vector(arc.axis));
         let center3 = view.point(arc.center);
-        if axis.x != 0.0 || axis.y != 0.0 {
-            if axis.z != 0.0 {
+        if !axis_parallel_to_view(axis) {
+            if !axis_perpendicular_to_view(axis) {
                 continue;
             }
             let ids: BTreeSet<TopoId> = body
@@ -966,7 +979,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
                 let index = body.half_edges()[i as usize].edge;
                 let part = body.edge_arc(&body.edges()[index as usize])?;
                 let axis = project(view.vector(part.axis));
-                (part.center == arc.center && axis.x == 0.0 && axis.y == 0.0).then_some(radius.max(part.radius))
+                (part.center == arc.center && axis_parallel_to_view(axis)).then_some(radius.max(part.radius))
             });
             if let Some(radius) = radius {
                 let edges = body.loop_half_edges(loop_ix).map(|i| body.half_edges()[i as usize].edge);
@@ -1069,7 +1082,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         let face = &body.faces()[local_face as usize];
         let Surface::Cylinder(cyl) = view.surface(face.surface) else { continue };
         let axis = project(cyl.axis);
-        if axis.z != 0.0 {
+        if !axis_perpendicular_to_view(axis) {
             continue;
         }
         let axis_len = libm::hypot(axis.x, axis.y);
@@ -1201,7 +1214,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         let face = &body.faces()[local_face as usize];
         let Surface::Cone(cone) = view.surface(face.surface) else { continue };
         let axis = project(cone.axis);
-        if axis.z != 0.0 || (axis.x == 0.0 && axis.y == 0.0) {
+        if !axis_perpendicular_to_view(axis) {
             continue;
         }
         let axis_dir = Vec2::new(axis.x, axis.y);
@@ -1947,5 +1960,26 @@ mod tests {
         assert_eq!(hidden_interval(&edge, &face, &[]), None);
         face.face = 1;
         assert_eq!(hidden_interval(&edge, &face, &[]), Some([0.375, 0.625]));
+    }
+
+    #[test]
+    fn inclined_view_recognizes_parallel_circles_with_fp_rounding() {
+        let body = washer();
+        // Rotate washer so its cylinder axis is along the 3-4-5 slope normal (0.6, 0, 0.8),
+        // then view along a slightly FP-perturbed inclined frame (simulating edge-picked auxiliary view).
+        let x = Vec3::new(0.8, 0.0, -0.6);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let n = Vec3::new(0.6, 0.0, 0.8);
+        let rotation = Rigid::frame(Vec3::ZERO, x, y, n);
+        let placed = ViewBody::placed(&body, rotation, occurrence("inclined"));
+        let unit = |v: Vec3| v * (1.0 / libm::sqrt(v.dot(v)));
+        let view_n = unit(Vec3::new(0.6 + 1e-12, -1e-12, 0.8));
+        let view_x = unit(Vec3::new(0.8, 1e-12, -0.6));
+        let view_y = unit(view_n.cross(view_x));
+        let view_x = unit(view_y.cross(view_n));
+        let view = projections_of_bodies_in_frames(&[placed], &[[view_x, view_y, view_n]]).unwrap().pop().unwrap();
+        assert!(view.projected_circles.values().any(|circle| (circle.radius - 8.0).abs() < 1e-9), "outer circle must be recognized");
+        assert!(view.projected_circles.values().any(|circle| (circle.radius - 2.0).abs() < 1e-9), "inner circle must be recognized");
+        assert_eq!(view.contour_arcs.len(), view.projected_circles.len(), "exact arcs must replace polygonal chords");
     }
 }
