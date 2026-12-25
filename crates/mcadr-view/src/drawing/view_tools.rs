@@ -2802,6 +2802,10 @@ impl super::Standalone {
         };
         let prev_page = self.selection().map(|(page, _)| page);
         let close_tool = matches!(&commit, ToolCommit::AddView { .. } | ToolCommit::SetSheetFlat { .. });
+        let flat_target_sheet = match &commit {
+            ToolCommit::SetSheetFlat { sheet, flat: Some(_) } => Some(*sheet),
+            _ => None,
+        };
         let result = match commit {
             ToolCommit::AddView { sheet, view } => self.session_edit(|session| session.add_view(sheet, *view, None)),
             ToolCommit::SetAuxiliary { sheet, view, auxiliary, detached } => {
@@ -2823,6 +2827,10 @@ impl super::Standalone {
             ToolCommit::SetSheetFlat { sheet, flat } => self.session_edit(|session| session.set_sheet_flat(sheet, flat)),
         };
         if result.is_ok() {
+            if let Some(sheet) = flat_target_sheet {
+                self.selected_sheet = sheet;
+                self.clamp_selected_sheet();
+            }
             if close_tool {
                 self.view.view_tool = None;
                 if let Some(new_key) = added_key

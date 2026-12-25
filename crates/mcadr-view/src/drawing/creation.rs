@@ -803,12 +803,12 @@ impl Command {
         let parent_side = parent.as_ref().and_then(|p| p.direction.side_of(direction));
         let scale_for = |projection: &ProjectionPreview| parent.as_ref().map(|p| p.scale).or(scale).unwrap_or_else(|| projection.initial_scale(page));
         if let Some(draft) = &mut self.draft
-            && draft.sheet == page.name
             && Arc::ptr_eq(output, &draft.output)
             && draft.view.direction == direction
             && draft.view.parent == parent_key
             && draft.source.as_ref() == source
         {
+            draft.sheet = page.name.clone();
             draft.view.id = Some(id);
             draft.view.scale = scale_for(&draft.projection);
             draft.view.support = self.support;
@@ -864,6 +864,13 @@ impl Command {
                 return None;
             }
             return self.show(page, painter, fonts, screen_colors, point, at, canvas_scale);
+        }
+        if self.source.is_some()
+            && let Some(draft) = &mut self.draft
+            && draft.sheet != page.name
+        {
+            draft.sheet = page.name.clone();
+            draft.view.scale = scale.unwrap_or_else(|| draft.projection.initial_scale(page));
         }
         let result = self.instance.map_or(Ok(()), |id| self.auto_prepare(page, parent, id, scale, at));
         match result {
@@ -1671,6 +1678,10 @@ impl Standalone {
         let (sheet, source) = (sheet.clone(), source.clone());
         let index = self.doc().and_then(|doc| doc.sheets().iter().position(|s| s["name"] == sheet)).ok_or("missing sheet")?;
         let page = self.pages().iter().position(|p| p.name == sheet).ok_or("missing sheet")?;
+        let mut view = view;
+        if !derived {
+            view.id = Some(self.doc().ok_or("missing drawing")?.next_view_id(index)?);
+        }
         let key = view.key();
         let parent = view.parent;
         self.session_edit(|session| session.add_view(index, view, source.as_ref()))?;
@@ -1681,6 +1692,7 @@ impl Standalone {
             }
         } else {
             self.view.creation = None;
+            self.selected_sheet = index;
             self.view.selected_view = Some((page, key));
         }
         Ok(())
@@ -5014,6 +5026,58 @@ mod tests {
         let pdf = dir.join("linked.pdf");
         mcadr_model::drawing::write_pdf_files([path.as_path()], None, None, &pdf, Default::default()).unwrap();
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn creating_base_view_auto_targets_sheet_under_cursor() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-hover-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/symmetric_plate.json"), &model).unwrap();
+        let path = dir.join("multi.mdw");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.add_sheet("ESKD", "A4").unwrap();
+        session.save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert_eq!(drawing.pages().len(), 2);
+        // Select the second sheet in the tree, then start Create view and click on the first sheet.
+        drawing.select_sheet(1);
+        assert_eq!(drawing.selected_sheet(), 1);
+        let lang = I18n::of("en");
+        let model_pick = model.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            move |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| Some(model_pick.clone()), OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("Create view").click();
+        h.run();
+        h.get_by_label("Choose model…").click();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().view.creation.as_ref().and_then(|c| c.draft.as_ref()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "source did not load");
+            h.step();
+            std::thread::yield_now();
+        }
+        h.run();
+        let first_paper = paper_rect(&h, 0);
+        let first_size = h.state().pages()[0].sheet.size_mm;
+        let target = sheet_screen(first_paper, first_size, [first_size[0] * 0.5, first_size[1] * 0.55]);
+        h.hover_at(target);
+        h.run();
+        click_at(&mut h, target);
+        h.run();
+        let mut drawing = h.into_state();
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        assert_eq!(drawing.pages()[0].views.len(), 1, "view should be placed on sheet 1 under cursor");
+        assert_eq!(drawing.pages()[1].views.len(), 0, "sheet 2 should remain empty");
+        assert_eq!(drawing.selected_sheet(), 0, "selected sheet should follow the placed view");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

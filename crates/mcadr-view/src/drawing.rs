@@ -1931,6 +1931,8 @@ impl Standalone {
                     let scale = self.view_scale().unwrap_or(1.0);
                     if let Err(error) = self.place_local_fragment(sheet, &sketch, origin, scale) {
                         self.error = Some(error);
+                    } else {
+                        self.selected_sheet = sheet;
                     }
                 } else if let Some(DrawingAction::PlaceSketchView(page, origin)) = action {
                     let name = page.name.clone();
@@ -1943,6 +1945,8 @@ impl Standalone {
                     view.scale = self.view_scale().unwrap_or(1.0);
                     if let Err(error) = self.place_sketch_view(sheet, view) {
                         self.error = Some(error);
+                    } else {
+                        self.selected_sheet = sheet;
                     }
                 } else if let Some(DrawingAction::ViewTool(page, commit)) = action {
                     let name = page.name.clone();
