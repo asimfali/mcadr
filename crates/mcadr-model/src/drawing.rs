@@ -6478,11 +6478,12 @@ fn layout_body(
         page.dimension_views.insert(view, geometry);
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
         if let Some(aux) = &placement.auxiliary {
-            let needs_mark = placement.detached || aux.rotation_deg != 0.0;
+            let inclined = matches!(placement.direction, ProjectionDirection::Inclined { .. });
+            let needs_mark = placement.detached || aux.rotation_deg != 0.0 || inclined;
             if needs_mark && let Some(face) = page.label_face.clone() {
                 let letter = aux.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
                 let main = section_main_scale(page, &placement);
-                let base = if aux.rotation_deg != 0.0 { format!("{letter} \u{21BA}") } else { letter.clone() };
+                let base = if aux.rotation_deg != 0.0 || inclined { format!("{letter} \u{21BA}") } else { letter.clone() };
                 let text = if placement.scale == main { base } else { format!("{base} ({})", scale_label(placement.scale)) };
                 let label_style = section_mark_text_style(&style, &page.section_mark);
                 let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
@@ -6500,7 +6501,7 @@ fn layout_body(
                 if let Some(parent_key) = placement.parent
                     && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
                 {
-                    emit_view_arrow_mark(page, &parent_view, &letter, 0, template, &face);
+                    emit_view_arrow_mark(page, &parent_view, &letter, 0, Some(placement.direction), template, &face);
                 }
             }
         } else if let Some(local) = &placement.local {
@@ -6524,7 +6525,7 @@ fn layout_body(
                 if let Some(parent_key) = placement.parent
                     && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
                 {
-                    emit_view_arrow_mark(page, &parent_view, &letter, 1, template, &face);
+                    emit_view_arrow_mark(page, &parent_view, &letter, 1, None, template, &face);
                 }
             }
         } else if (data.is_some() || view == DimensionView::Left) && suppressed_scale != Some(scale_label(placement.scale).as_str()) {
@@ -7605,13 +7606,53 @@ fn emit_complex_section_mark(
     geometry
 }
 
-fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, letter: &str, slot: usize, template: &StandardTemplate, face: &FontFace) {
+fn emit_view_arrow_mark(
+    page: &mut DrawingPage,
+    parent_view: &DrawingView,
+    letter: &str,
+    slot: usize,
+    direction: Option<ProjectionDirection>,
+    template: &StandardTemplate,
+    face: &FontFace,
+) {
     let mark = &page.section_mark;
     let thick = template.resolved_layer(DrawingElement::Contour);
-    let tip = [parent_view.origin[0], parent_view.origin[1] + 20.0 + slot as f64 * 16.0];
-    let tail = [tip[0] - mark.arrow_length_mm - mark.arrow_stem_mm, tip[1]];
-    let base = [tip[0] - mark.arrow_length_mm, tip[1]];
     let hw = mark.arrow_width_mm * 0.5;
+    let letter_style = section_mark_text_style(&page.label_style, mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    let oriented = direction.and_then(|child_dir| {
+        let [right, up] = parent_view.direction.camera_frame().ok()?;
+        let [_, _, child_normal] = child_dir.frame().ok()?;
+        let n2 = [child_normal.dot(right), child_normal.dot(up)];
+        let len = libm::hypot(n2[0], n2[1]);
+        (len.is_finite() && len > 1e-4).then_some([n2[0] / len, n2[1] / len])
+    });
+    let (tip, base, tail, perp, anchor) = if let Some(u) = oriented {
+        let [w, h] = page.view_size(parent_view).unwrap_or([0.0, 0.0]);
+        let hw_v = w * 0.5;
+        let hh_v = h * 0.5;
+        let cx = parent_view.origin[0] + hw_v;
+        let cy = parent_view.origin[1] + hh_v;
+        let tx = if u[0].abs() > 1e-9 { hw_v / u[0].abs() } else { f64::INFINITY };
+        let ty = if u[1].abs() > 1e-9 { hh_v / u[1].abs() } else { f64::INFINITY };
+        let t = tx.min(ty);
+        let t = if t.is_finite() { t } else { 0.0 };
+        let tip = [cx + u[0] * (t + 2.0), cy + u[1] * (t + 2.0)];
+        let base = [tip[0] + u[0] * mark.arrow_length_mm, tip[1] + u[1] * mark.arrow_length_mm];
+        let tail = [tip[0] + u[0] * (mark.arrow_length_mm + mark.arrow_stem_mm), tip[1] + u[1] * (mark.arrow_length_mm + mark.arrow_stem_mm)];
+        let perp = [-u[1], u[0]];
+        let support = lw * 0.5 * u[0].abs() + letter_style.height_mm * 0.5 * u[1].abs() + 1.5;
+        let text_center = [tail[0] + u[0] * support, tail[1] + u[1] * support];
+        let anchor = [text_center[0] - lw * 0.5, text_center[1] - letter_style.height_mm * 0.5];
+        (tip, base, tail, perp, anchor)
+    } else {
+        let tip = [parent_view.origin[0], parent_view.origin[1] + 20.0 + slot as f64 * 16.0];
+        let tail = [tip[0] - mark.arrow_length_mm - mark.arrow_stem_mm, tip[1]];
+        let base = [tip[0] - mark.arrow_length_mm, tip[1]];
+        let perp = [0.0, 1.0];
+        let anchor = [tail[0] - lw - 1.5, tail[1] - letter_style.height_mm * 0.5];
+        (tip, base, tail, perp, anchor)
+    };
     page.dimensions.masked_lines.push((
         Stroke {
             element: DrawingElement::Contour,
@@ -7626,7 +7667,9 @@ fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, lette
     page.dimensions.masked_lines.push((
         Stroke {
             element: DrawingElement::Contour,
-            geometry: Geometry::Triangle { points: [tip, [base[0], base[1] + hw], [base[0], base[1] - hw]] },
+            geometry: Geometry::Triangle {
+                points: [tip, [base[0] + perp[0] * hw, base[1] + perp[1] * hw], [base[0] - perp[0] * hw, base[1] - perp[1] * hw]],
+            },
             width_mm: thick.width_mm,
             dash_mm: &[],
             dash_phase_mm: 0.0,
@@ -7634,12 +7677,10 @@ fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, lette
         },
         None,
     ));
-    let letter_style = section_mark_text_style(&page.label_style, mark);
-    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
     page.sheet.texts.push(PlacedText {
         element: DrawingElement::Text,
         text: letter.to_owned(),
-        anchor: [tail[0] - lw - 1.5, tail[1] - letter_style.height_mm * 0.5],
+        anchor,
         width_mm: lw,
         style: letter_style,
         align: Align::Left,

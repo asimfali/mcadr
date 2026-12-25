@@ -471,11 +471,8 @@ pub(crate) struct AuxiliaryTool {
     loaded_for: Option<(usize, DimensionView)>,
     loaded_gen: u64,
     direction: ProjectionDirection,
-    custom_direction: bool,
     picked_edge: Option<([f64; 2], [f64; 2], [f64; 2])>,
-    manual_direction: bool,
-    azimuth_deg: f64,
-    elevation_deg: f64,
+    edge_flipped: bool,
     side: ProjectionSide,
     detached: bool,
     letter: String,
@@ -491,7 +488,7 @@ impl std::fmt::Debug for AuxiliaryTool {
         f.debug_struct("AuxiliaryTool")
             .field("direction", &self.direction)
             .field("picked_edge", &self.picked_edge)
-            .field("manual_direction", &self.manual_direction)
+            .field("edge_flipped", &self.edge_flipped)
             .field("side", &self.side)
             .field("detached", &self.detached)
             .field("letter", &self.letter)
@@ -506,11 +503,8 @@ impl Default for AuxiliaryTool {
             loaded_for: None,
             loaded_gen: 0,
             direction: ProjectionDirection::Top,
-            custom_direction: false,
             picked_edge: None,
-            manual_direction: false,
-            azimuth_deg: 45.0,
-            elevation_deg: 30.0,
+            edge_flipped: false,
             side: ProjectionSide::Below,
             detached: false,
             letter: String::new(),
@@ -529,7 +523,8 @@ impl AuxiliaryTool {
             && self.auto_letter != next_letter
         {
             self.auto_letter = next_letter;
-            if !self.letter_edited && (self.detached || self.rotation_deg != 0.0) {
+            let is_inclined = matches!(self.direction, ProjectionDirection::Inclined { .. });
+            if !self.letter_edited && (self.detached || self.rotation_deg != 0.0 || is_inclined) {
                 self.letter = self.auto_letter.clone();
             }
         }
@@ -542,9 +537,8 @@ impl AuxiliaryTool {
         self.loaded_gen = generation;
         if !same_parent {
             self.direction = parent.direction.projected(self.side).unwrap_or(ProjectionDirection::Top);
-            self.custom_direction = false;
             self.picked_edge = None;
-            self.manual_direction = false;
+            self.edge_flipped = false;
             self.cached_proj = None;
             self.error = None;
             if !self.letter_edited && !self.auto_letter.is_empty() && (self.detached || self.rotation_deg != 0.0) {
@@ -585,6 +579,25 @@ impl AuxiliaryTool {
         }
     }
 
+    fn apply_picked_edge(&mut self, parent: &ModelView, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2]) -> bool {
+        let Some(dir) = direction_from_edge(parent, p0, p1, n2d) else {
+            return false;
+        };
+        self.direction = dir;
+        if let Some(side) = parent.direction.side_of(dir) {
+            self.side = side;
+        }
+        self.picked_edge = Some((p0, p1, n2d));
+        self.edge_flipped = false;
+        self.cached_proj = None;
+        self.error = None;
+        let is_inclined = matches!(dir, ProjectionDirection::Inclined { .. });
+        if is_inclined && self.letter.trim().is_empty() && !self.auto_letter.is_empty() {
+            self.letter = self.auto_letter.clone();
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn preview_and_interact(
         &mut self,
@@ -598,36 +611,40 @@ impl AuxiliaryTool {
         hover_paper: Option<[f64; 2]>,
         click_paper: Option<[f64; 2]>,
     ) -> Option<ToolCommit> {
-        if self.picked_edge.is_none() && !self.manual_direction {
-            let cursor = click_paper.or(hover_paper)?;
-            if let Some((p0, p1, n2d)) = pick_parent_edge(page, parent, cursor) {
+        let cursor = click_paper.or(hover_paper)?;
+        let Some((ep0, ep1, base_n2d)) = self.picked_edge else {
+            if let Some((p0, p1, n2d)) = pick_parent_edge_within(page, parent, cursor, AUX_EDGE_PICK_MM) {
                 paint_edge_normal_arrow(painter, p0, p1, n2d, &point, SELECTED);
-                if click_paper.is_some()
-                    && let Some(dir) = direction_from_edge(parent, p0, p1, n2d)
-                {
-                    self.direction = dir;
-                    if let Some(side) = parent.direction.side_of(dir) {
-                        self.side = side;
-                    }
-                    self.picked_edge = Some((p0, p1, n2d));
-                    self.custom_direction = matches!(dir, ProjectionDirection::Inclined { .. });
-                    self.cached_proj = None;
-                    self.error = None;
-                    if self.letter.trim().is_empty() && !self.auto_letter.is_empty() {
-                        self.letter = self.auto_letter.clone();
-                    }
+                if click_paper.is_some() {
+                    self.apply_picked_edge(parent, p0, p1, n2d);
                 }
             }
             return None;
-        }
+        };
 
-        let cursor = click_paper.or(hover_paper)?;
+        let mid = [f64::midpoint(ep0[0], ep1[0]), f64::midpoint(ep0[1], ep1[1])];
+        let signed = (cursor[0] - mid[0]) * base_n2d[0] + (cursor[1] - mid[1]) * base_n2d[1];
+        let next_flipped = if self.detached { self.edge_flipped } else { signed < -1.0 };
+        if next_flipped != self.edge_flipped {
+            let flipped_n2d = if next_flipped { [-base_n2d[0], -base_n2d[1]] } else { base_n2d };
+            if let Some(dir) = direction_from_edge(parent, ep0, ep1, flipped_n2d) {
+                self.edge_flipped = next_flipped;
+                self.direction = dir;
+                if let Some(side) = parent.direction.side_of(dir) {
+                    self.side = side;
+                }
+                self.cached_proj = None;
+                self.error = None;
+            }
+        }
+        let active_n2d = if self.edge_flipped { [-base_n2d[0], -base_n2d[1]] } else { base_n2d };
+
         let projection = self.resolve_projection(page, generation)?;
         let scale = default_scale.unwrap_or(parent.scale);
         let next_id = super::placement::next_instance(page.views.iter().filter_map(|v| v.id))?;
-        let needs_mark = self.detached || self.rotation_deg != 0.0;
-        let letter = self.resolved_letter(needs_mark);
         let is_inclined = matches!(self.direction, ProjectionDirection::Inclined { .. });
+        let needs_mark = self.detached || self.rotation_deg != 0.0 || is_inclined;
+        let letter = self.resolved_letter(needs_mark);
         let mut candidate = ModelView {
             support: None,
             plane: None,
@@ -651,19 +668,26 @@ impl AuxiliaryTool {
         let size = projection.view_size(&candidate);
         let mut origin = [cursor[0] - size[0] * 0.5, cursor[1] - size[1] * 0.5];
         if !self.detached {
-            if let Some((p0, p1, n2d)) = self.picked_edge {
-                let mid = [f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])];
-                let t = (cursor[0] - mid[0]) * n2d[0] + (cursor[1] - mid[1]) * n2d[1];
-                let projected_center = [mid[0] + n2d[0] * t, mid[1] + n2d[1] * t];
-                origin = [projected_center[0] - size[0] * 0.5, projected_center[1] - size[1] * 0.5];
-            } else if let Some(p_center) = page.view_center(parent) {
-                let axis = self.side.axis();
-                origin[axis] = p_center[axis] - size[axis] * 0.5;
-            }
+            let t = (cursor[0] - mid[0]) * active_n2d[0] + (cursor[1] - mid[1]) * active_n2d[1];
+            let projected_center = [mid[0] + active_n2d[0] * t, mid[1] + active_n2d[1] * t];
+            origin = [projected_center[0] - size[0] * 0.5, projected_center[1] - size[1] * 0.5];
         }
         candidate.origin = origin;
 
         let valid = projection.fits_placement(page, &candidate);
+
+        // Allow interactively re-picking a different parent edge when cursor is on the parent view.
+        if !valid
+            && let Some((np0, np1, nn2d)) = pick_parent_edge_within(page, parent, cursor, AUX_EDGE_REPICK_MM)
+            && !same_edge(ep0, ep1, np0, np1)
+        {
+            paint_edge_normal_arrow(painter, np0, np1, nn2d, &point, SELECTED);
+            if click_paper.is_some() {
+                self.apply_picked_edge(parent, np0, np1, nn2d);
+            }
+            return None;
+        }
+
         let stroke = super::placement::preview_stroke(valid);
 
         let p0 = [origin[0], origin[1]];
@@ -686,30 +710,18 @@ impl AuxiliaryTool {
             }
         }
 
-        if let Some((ep0, ep1, n2d)) = self.picked_edge {
-            paint_edge_normal_arrow(painter, ep0, ep1, n2d, &point, stroke.color);
-            if !self.detached {
-                let mid = [f64::midpoint(ep0[0], ep1[0]), f64::midpoint(ep0[1], ep1[1])];
-                painter.add(egui::Shape::dashed_line(&[point(mid), point(center)], Stroke::new(1.0, stroke.color), 4.0, 3.0));
-            }
-        } else if !self.detached
-            && let Some(p_center) = page.view_center(parent)
-        {
-            painter.add(egui::Shape::dashed_line(&[point(p_center), point(center)], Stroke::new(1.0, stroke.color), 4.0, 3.0));
+        paint_edge_normal_arrow(painter, ep0, ep1, active_n2d, &point, stroke.color);
+        if !self.detached {
+            painter.add(egui::Shape::dashed_line(&[point(mid), point(center)], Stroke::new(1.0, stroke.color), 4.0, 3.0));
         }
 
         if needs_mark {
             let display_letter = letter.as_deref().unwrap_or("А");
-            let label = if self.rotation_deg != 0.0 { format!("{display_letter} \u{21BA}") } else { display_letter.to_owned() };
+            let label = if self.rotation_deg != 0.0 || is_inclined { format!("{display_letter} \u{21BA}") } else { display_letter.to_owned() };
             let label_pos = point([origin[0] + size[0] * 0.5, origin[1] + size[1] + 4.0]);
             painter.text(label_pos, egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(13.0), stroke.color);
-            if let Some((ep0, ep1, n2d)) = self.picked_edge {
-                let mid = [f64::midpoint(ep0[0], ep1[0]), f64::midpoint(ep0[1], ep1[1])];
-                let text_pos = point([mid[0] + n2d[0] * 14.5, mid[1] + n2d[1] * 14.5]);
-                painter.text(text_pos, egui::Align2::CENTER_CENTER, display_letter, egui::FontId::proportional(13.0), stroke.color);
-            } else {
-                paint_arrow_on_parent(painter, parent, display_letter, 0, &point, stroke.color);
-            }
+            let text_pos = point([mid[0] + active_n2d[0] * 14.5, mid[1] + active_n2d[1] * 14.5]);
+            painter.text(text_pos, egui::Align2::CENTER_CENTER, display_letter, egui::FontId::proportional(13.0), stroke.color);
         }
 
         if click_paper.is_some() && valid {
@@ -718,40 +730,12 @@ impl AuxiliaryTool {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn panel(&mut self, ui: &mut egui::Ui, lang: &I18n, parent: &ModelView, camera_dir: Option<ProjectionDirection>) {
-        let has_direction = self.picked_edge.is_some() || self.manual_direction;
-        if has_direction {
-            ui.label(lang.t("drawing-view-auxiliary-place-hint", "Click on the sheet to place the auxiliary view · Esc to cancel"));
+    fn panel(&mut self, ui: &mut egui::Ui, lang: &I18n) {
+        if self.picked_edge.is_some() {
+            ui.label(lang.t("drawing-view-auxiliary-place-hint", "Move cursor to the desired side and click on the sheet to place · Esc to cancel"));
         } else {
-            ui.label(lang.t("drawing-view-auxiliary-hint", "Click an edge on the parent view (or choose a direction below) · Esc to cancel"));
+            ui.label(lang.t("drawing-view-auxiliary-hint", "Click an edge on the parent view · Esc to cancel"));
         }
-
-        ui.horizontal_wrapped(|ui| {
-            let pick_label = lang.t("drawing-view-auxiliary-pick-edge", "Pick edge");
-            if icons::tile(ui, pick_label, pick_label, !has_direction, true, |p, c, col| icons::paint(p, c, Icon::Select, col)).clicked() {
-                self.picked_edge = None;
-                self.manual_direction = false;
-                self.cached_proj = None;
-                self.error = None;
-            }
-            let flip_label = lang.t("drawing-view-auxiliary-flip", "Flip direction");
-            if icons::tile(ui, flip_label, flip_label, false, self.picked_edge.is_some(), paint_flip_arrows).clicked()
-                && let Some((p0, p1, n2d)) = self.picked_edge
-            {
-                let flipped = [-n2d[0], -n2d[1]];
-                if let Some(dir) = direction_from_edge(parent, p0, p1, flipped) {
-                    self.picked_edge = Some((p0, p1, flipped));
-                    self.direction = dir;
-                    if let Some(side) = parent.direction.side_of(dir) {
-                        self.side = side;
-                    }
-                    self.custom_direction = matches!(dir, ProjectionDirection::Inclined { .. });
-                    self.cached_proj = None;
-                    self.error = None;
-                }
-            }
-        });
 
         ui.horizontal_wrapped(|ui| {
             let linked_label = lang.t("drawing-view-param-linked", "Linked to parent");
@@ -767,90 +751,20 @@ impl AuxiliaryTool {
             }
         });
 
-        if !self.detached {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.t("drawing-view-param-side", "Projection side"));
-                for (side, key, fallback) in [
-                    (ProjectionSide::Left, "drawing-project-left", "To the left"),
-                    (ProjectionSide::Right, "drawing-project-right", "To the right"),
-                    (ProjectionSide::Above, "drawing-project-above", "Above"),
-                    (ProjectionSide::Below, "drawing-project-below", "Below"),
-                ] {
-                    let label = lang.t(key, fallback);
-                    if icons::tile(ui, label, label, has_direction && self.side == side, true, |p, c, col| paint_projection_side(p, c, side, col))
-                        .clicked()
-                    {
-                        self.manual_direction = true;
-                        self.picked_edge = None;
-                        self.side = side;
-                        if !self.custom_direction
-                            && let Ok(dir) = parent.direction.projected(side)
-                        {
-                            self.direction = dir;
-                        }
-                        self.cached_proj = None;
-                    }
-                }
-            });
-        }
-
         ui.horizontal_wrapped(|ui| {
-            if let Some(cam_dir) = camera_dir {
-                let cam_label = lang.t("drawing-orient-camera", "Use model camera");
-                if icons::tile(ui, cam_label, cam_label, has_direction && self.direction == cam_dir, true, |p, c, col| {
-                    icons::paint(p, c, Icon::LookAt, col)
-                })
-                .clicked()
-                {
-                    self.manual_direction = true;
-                    self.picked_edge = None;
-                    self.direction = cam_dir;
-                    self.custom_direction = true;
-                    self.cached_proj = None;
-                }
+            ui.label(lang.t("drawing-view-param-letter", "Letter"));
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.letter).id_salt("drawing-aux-letter").desired_width(48.0));
+            if resp.changed() {
+                self.letter_edited = true;
             }
-            for dir in ProjectionDirection::STANDARD {
-                let label = super::direction_label(lang, dir);
-                if icons::tile(ui, label, label, has_direction && !self.custom_direction && self.direction == dir, true, |p, c, col| {
-                    super::creation::paint_direction(p, c, dir, col)
-                })
-                .clicked()
-                {
-                    self.manual_direction = true;
-                    self.picked_edge = None;
-                    self.direction = dir;
-                    self.custom_direction = false;
-                    self.cached_proj = None;
+            let is_inclined = matches!(self.direction, ProjectionDirection::Inclined { .. });
+            if self.detached || self.rotation_deg != 0.0 || is_inclined {
+                let shown = self.resolved_letter(true).unwrap_or_default();
+                if (self.rotation_deg != 0.0 || is_inclined) && !shown.is_empty() {
+                    ui.label(format!("{shown} \u{21BA}"));
                 }
-            }
-            let inclined_label = lang.t("drawing-orient-iso", "Inclined");
-            if icons::tile(ui, inclined_label, inclined_label, has_direction && self.custom_direction, true, |p, c, col| {
-                icons::paint(p, c, Icon::Orientation, col)
-            })
-            .clicked()
-            {
-                self.manual_direction = true;
-                self.picked_edge = None;
-                self.custom_direction = true;
-                self.direction = inclined_direction(self.azimuth_deg, self.elevation_deg);
-                self.cached_proj = None;
             }
         });
-
-        if self.custom_direction {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.t("drawing-view-param-azimuth", "Azimuth, °"));
-                let az = ui.add(egui::DragValue::new(&mut self.azimuth_deg).speed(1.0).range(-180.0..=180.0).max_decimals(1));
-                ui.label(lang.t("drawing-view-param-elevation", "Elevation, °"));
-                let el = ui.add(egui::DragValue::new(&mut self.elevation_deg).speed(1.0).range(-90.0..=90.0).max_decimals(1));
-                if az.changed() || el.changed() {
-                    self.manual_direction = true;
-                    self.picked_edge = None;
-                    self.direction = inclined_direction(self.azimuth_deg, self.elevation_deg);
-                    self.cached_proj = None;
-                }
-            });
-        }
 
         ui.horizontal_wrapped(|ui| {
             ui.label(lang.t("drawing-view-param-rotation", "Rotation, °"));
@@ -863,20 +777,6 @@ impl AuxiliaryTool {
             }
             if ui.small_button("0°").clicked() {
                 self.rotation_deg = 0.0;
-            }
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(lang.t("drawing-view-param-letter", "Letter"));
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.letter).id_salt("drawing-aux-letter").desired_width(48.0));
-            if resp.changed() {
-                self.letter_edited = true;
-            }
-            if self.detached || self.rotation_deg != 0.0 {
-                let shown = self.resolved_letter(true).unwrap_or_default();
-                if self.rotation_deg != 0.0 && !shown.is_empty() {
-                    ui.label(format!("{shown} \u{21BA}"));
-                }
             }
         });
 
@@ -3079,23 +2979,12 @@ impl super::Standalone {
             let sheet = self.doc()?.sheets().iter().position(|s| s["name"] == page.name)?;
             let bounds = page.view_local_bounds(key);
             let auto_letter = self.doc()?.next_section_letter(sheet).ok();
-            let camera_dir = if tool_kind == ViewToolKind::Auxiliary {
-                let doc = self.doc()?;
-                let src = doc.view_source(sheet, key).ok().flatten();
-                let path = src.as_ref().map(|s| s.document.as_path()).or(doc.source());
-                path.and_then(|p| {
-                    let captured = sources();
-                    captured.find_open(&doc.path().with_file_name(p)).map(|m| super::creation::camera_direction(&m.camera))
-                })
-            } else {
-                None
-            };
-            Some((page_index, sheet, key, model_view, bounds, auto_letter, camera_dir))
+            Some((page_index, sheet, key, model_view, bounds, auto_letter))
         });
 
         let mut commit = None;
         egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
-            let Some((page_index, sheet, view_key, model_view, bounds, auto_letter, camera_dir)) = sheet_and_bounds else {
+            let Some((page_index, sheet, view_key, model_view, bounds, auto_letter)) = sheet_and_bounds else {
                 ui.weak(lang.t("drawing-view-select", "Select a view on the sheet"));
                 return;
             };
@@ -3106,7 +2995,7 @@ impl super::Standalone {
                 commit = match tool {
                     ViewTool::Auxiliary(t) => {
                         t.sync_from(page_index, &model_view, pages_generation, auto_letter);
-                        t.panel(ui, lang, &model_view, camera_dir);
+                        t.panel(ui, lang);
                         None
                     }
                     ViewTool::Local(t) => {
@@ -3798,15 +3687,6 @@ fn paint_break_axis(painter: &Painter, c: Pos2, axis: BreakAxis, col: Color32) {
     }
 }
 
-fn inclined_direction(azimuth_deg: f64, elevation_deg: f64) -> ProjectionDirection {
-    let (sin_az, cos_az) = libm::sincos(azimuth_deg.to_radians());
-    let (sin_el, cos_el) = libm::sincos(elevation_deg.to_radians());
-    let normal = mcadr_math::Vec3::new(cos_el * cos_az, cos_el * sin_az, sin_el);
-    let x_axis = if cos_el.abs() > 1e-6 { mcadr_math::Vec3::new(-sin_az, cos_az, 0.0) } else { mcadr_math::Vec3::new(1.0, 0.0, 0.0) };
-    let y_axis = normal.cross(x_axis);
-    ProjectionDirection::from_frame([x_axis, y_axis, normal])
-}
-
 fn rotate_2d(p: [f64; 2], center: [f64; 2], sin_a: f64, cos_a: f64) -> [f64; 2] {
     let dx = p[0] - center[0];
     let dy = p[1] - center[1];
@@ -3942,6 +3822,12 @@ fn perp_unit(p0: [f64; 2], p1: [f64; 2]) -> Option<[f64; 2]> {
 }
 
 const AUX_EDGE_PICK_MM: f64 = 6.0;
+const AUX_EDGE_REPICK_MM: f64 = 4.0;
+
+fn same_edge(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> bool {
+    let near = |p: [f64; 2], q: [f64; 2]| libm::hypot(p[0] - q[0], p[1] - q[1]) < 0.1;
+    (near(a0, b0) && near(a1, b1)) || (near(a0, b1) && near(a1, b0))
+}
 
 fn point_to_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
@@ -3953,7 +3839,7 @@ fn point_to_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     libm::hypot(p[0] - (a[0] + ab[0] * t), p[1] - (a[1] + ab[1] * t))
 }
 
-fn pick_parent_edge(page: &DrawingPage, parent: &ModelView, cursor: [f64; 2]) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
+fn pick_parent_edge_within(page: &DrawingPage, parent: &ModelView, cursor: [f64; 2], max_dist_mm: f64) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
     let parent_center = page.view_center(parent)?;
     let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
     page.for_each_view_segment(parent, |[p0, p1]| {
@@ -3961,7 +3847,7 @@ fn pick_parent_edge(page: &DrawingPage, parent: &ModelView, cursor: [f64; 2]) ->
             return;
         }
         let dist = point_to_segment_distance(cursor, p0, p1);
-        if dist <= AUX_EDGE_PICK_MM && best.is_none_or(|(best_d, _, _)| dist < best_d) {
+        if dist <= max_dist_mm && best.is_none_or(|(best_d, _, _)| dist < best_d) {
             best = Some((dist, p0, p1));
         }
     });
@@ -3976,17 +3862,15 @@ fn pick_parent_edge(page: &DrawingPage, parent: &ModelView, cursor: [f64; 2]) ->
 }
 
 fn direction_from_edge(parent: &ModelView, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2]) -> Option<ProjectionDirection> {
-    let d2d = unit_2d([p1[0] - p0[0], p1[1] - p0[1]])?;
+    let mut d2d = unit_2d([p1[0] - p0[0], p1[1] - p0[1]])?;
+    if !(d2d[0] > 1e-6 || (d2d[0].abs() <= 1e-6 && d2d[1] > 0.0)) {
+        d2d = [-d2d[0], -d2d[1]];
+    }
     let n2d = unit_2d(n2d)?;
     let [right, up] = parent.direction.camera_frame().ok()?;
-    let parent_normal = right.cross(up);
     let aux_normal = unit_3d(right * n2d[0] + up * n2d[1])?;
-    let mut x_axis = unit_3d(right * d2d[0] + up * d2d[1])?;
-    let mut y_axis = unit_3d(aux_normal.cross(x_axis))?;
-    if y_axis.dot(parent_normal) < 0.0 {
-        x_axis = -x_axis;
-        y_axis = unit_3d(aux_normal.cross(x_axis))?;
-    }
+    let x_axis = unit_3d(right * d2d[0] + up * d2d[1])?;
+    let y_axis = unit_3d(aux_normal.cross(x_axis))?;
     Some(ProjectionDirection::from_frame([x_axis, y_axis, aux_normal]))
 }
 
@@ -4359,6 +4243,20 @@ mod tests {
         page
     }
 
+    fn bottom_edge_mid(page: &DrawingPage, key: DimensionView) -> [f64; 2] {
+        let parent = page.views.iter().find(|v| v.key() == key).unwrap();
+        let mut best: Option<(f64, [f64; 2])> = None;
+        page.for_each_view_segment(parent, |[p0, p1]| {
+            if (p1[1] - p0[1]).abs() < 0.5 && (p1[0] - p0[0]).abs() > 0.5 {
+                let y = f64::midpoint(p0[1], p1[1]);
+                if best.is_none_or(|(best_y, _)| y < best_y) {
+                    best = Some((y, [f64::midpoint(p0[0], p1[0]), y]));
+                }
+            }
+        });
+        best.expect("expected horizontal bottom edge on parent view").1
+    }
+
     fn view_center_paper(page: &DrawingPage, key: DimensionView) -> [f64; 2] {
         let view = page.views.iter().find(|v| v.key() == key).expect("view missing on page");
         if let Some(c) = page.view_center(view) {
@@ -4629,17 +4527,22 @@ mod tests {
             dir.path(),
             "auxiliary",
             serde_json::json!([
-                {"id": 1, "direction": "front", "origin": [60.0, 120.0], "scale": 2.0}
+                {"id": 1, "direction": "top", "origin": [60.0, 120.0], "scale": 2.0}
             ]),
         );
         let mut h = drawing_harness(path.clone());
         let parent_key = DimensionView::Instance(1);
         select_view_by_click(&mut h, parent_key);
         click_tile(&mut h, "Auxiliary view");
-        click_tile(&mut h, "Below");
 
         let size = h.state().pages()[0].sheet.size_mm;
-        let place_paper = [60.0, 50.0];
+        let edge_mid = bottom_edge_mid(&h.state().pages()[0], parent_key);
+        let edge_screen = screen_on(&h, 0, size, edge_mid);
+        hover_at(&mut h, edge_screen);
+        click_at(&mut h, edge_screen);
+        h.run();
+
+        let place_paper = [edge_mid[0], 50.0];
         let place_screen = screen_on(&h, 0, size, place_paper);
         hover_at(&mut h, place_screen);
         assert!(color_shapes_count(&h, preview_section_fill()) > 0, "auxiliary preview should render on hover");
@@ -4804,10 +4707,11 @@ mod tests {
             }
             other => panic!("expected AuxiliaryTool, got {other:?}"),
         };
-        let ProjectionDirection::Inclined { normal, .. } = picked_dir else {
+        let ProjectionDirection::Inclined { x_axis, normal } = picked_dir else {
             panic!("expected Inclined direction for 3-4-5 edge, got {picked_dir:?}");
         };
         assert!((normal[0] - 0.6).abs() < 1e-4 && normal[1].abs() < 1e-4 && (normal[2] - 0.8).abs() < 1e-4, "unexpected inclined normal: {normal:?}");
+        assert!(x_axis[0] > 0.5, "expected x_axis oriented left-to-right, got {x_axis:?}");
 
         // Step 2: click out along the outward normal to place the auxiliary view.
         let place_paper = [slope_mid[0] + 0.6 * 75.0, slope_mid[1] + 0.8 * 75.0];
@@ -4819,9 +4723,17 @@ mod tests {
         assert_no_render_errors(&h);
         assert!(!h.state().command_active(), "placing auxiliary view should close tool");
 
-        let aux = h.state().pages()[0].views.iter().find(|v| v.auxiliary.is_some()).expect("auxiliary view should be added");
+        let page = &h.state().pages()[0];
+        let aux = page.views.iter().find(|v| v.auxiliary.is_some()).expect("auxiliary view should be added");
         assert!(matches!(aux.direction, ProjectionDirection::Inclined { .. }), "expected Inclined direction on placed view: {:?}", aux.direction);
         assert!(aux.side.is_none(), "inclined auxiliary view must not claim an orthogonal ProjectionSide");
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains('\u{21BA}') && t.contains('А')), "expected ESKD rotated auxiliary label А ↺, got {texts:?}");
+        assert!(texts.contains(&"А"), "expected ESKD viewing arrow letter А on parent, got {texts:?}");
+        assert!(
+            page.strokes.iter().any(|s| matches!(s.geometry, mcadr_drawing::pdf::Geometry::Triangle { .. })),
+            "expected viewing arrow head triangle on parent view"
+        );
     }
 
     #[test]
@@ -5126,7 +5038,7 @@ mod tests {
             dir.path(),
             "pdf-det",
             serde_json::json!([
-                {"id": 1, "direction": "front", "origin": [45.0, 125.0], "scale": 2.0}
+                {"id": 1, "direction": "top", "origin": [45.0, 125.0], "scale": 2.0}
             ]),
         );
         let mut h = drawing_harness(path.clone());
@@ -5145,11 +5057,14 @@ mod tests {
         click_tile(&mut h, "Apply");
         wait_ready(&mut h);
 
-        // 2) Add Auxiliary view.
+        // 2) Add Auxiliary view interactively via bottom edge pick.
         select_view_by_click(&mut h, parent_key);
         click_tile(&mut h, "Auxiliary view");
-        click_tile(&mut h, "Below");
-        let aux_pos = screen_on(&h, 0, size, [45.0, 50.0]);
+        let edge_mid = bottom_edge_mid(&h.state().pages()[0], parent_key);
+        let edge_screen = screen_on(&h, 0, size, edge_mid);
+        click_at(&mut h, edge_screen);
+        h.run();
+        let aux_pos = screen_on(&h, 0, size, [edge_mid[0], 50.0]);
         click_at(&mut h, aux_pos);
         wait_ready(&mut h);
 
