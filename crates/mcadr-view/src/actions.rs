@@ -700,11 +700,16 @@ impl Keys {
 }
 
 /// Whether `key` was pressed with exactly its modifiers, taking the press: Ctrl+Shift+S is not
-/// Ctrl+S, and Shift+S is not S.
+/// Ctrl+S, and Shift+S is not S. Matches `physical_key` first so shortcuts work on non-Latin
+/// keyboard layouts (e.g. Russian `ы` for `S`).
 pub fn pressed(input: &mut egui::InputState, key: &KeyboardShortcut) -> bool {
     let before = input.events.len();
     input.events.retain(|e| {
-        !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key.logical_key && modifiers.matches_exact(key.modifiers))
+        !matches!(
+            e,
+            egui::Event::Key { key: k, physical_key, pressed: true, modifiers, .. }
+                if physical_key.unwrap_or(*k) == key.logical_key && modifiers.matches_exact(key.modifiers)
+        )
     });
     input.events.len() < before
 }
@@ -823,5 +828,16 @@ mod tests {
         assert!(run(Modifiers::CTRL | Modifiers::COMMAND, save));
         assert!(!run(Modifiers::SHIFT, sketch), "Shift+S is not S");
         assert!(run(Modifiers::NONE, sketch));
+    }
+
+    #[test]
+    fn pressed_matches_physical_key_on_non_latin_layouts() {
+        let s = plain(Key::S).unwrap();
+        let mut input = egui::InputState::default();
+        // Simulates pressing Russian `ы` where `physical_key` is `Key::S`.
+        input.events =
+            vec![egui::Event::Key { key: Key::Questionmark, physical_key: Some(Key::S), pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        assert!(pressed(&mut input, &s), "shortcut should match physical_key on non-Latin layout");
+        assert!(input.events.is_empty(), "matched key event should be consumed");
     }
 }
