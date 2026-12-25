@@ -9,10 +9,10 @@ use mcadr_brep::TopoId;
 use mcadr_drawing::sheet::PartBreakStyle;
 use mcadr_model::drawing::dimensions::DimensionView;
 use mcadr_model::drawing::{
-    AuxiliaryView, BreakAxis, BreakLineStyle, ComplexSection, ComplexSectionPath, CropSide, DRAWING_SCALES, DetailView, DrawingPage,
-    DrawingView as ModelView, FlatChoice, FlatView, HalfSectionSide, LocalBoundary, LocalSection, LocalSectionDepth, LocalView, PartBreak,
-    ProjectionDirection, ProjectionPreview, ProjectionSide, SectionKind, SectionSupports, SectionView, SupportError, UnhatchedExclusion, ViewBreak,
-    ViewReference, ViewSource,
+    AuxiliaryView, BreakAxis, BreakLineStyle, ComplexSection, ComplexSectionPath, CropSide, DETAIL_SHELF_MIN_CLEARANCE_MM, DRAWING_SCALES,
+    DetailView, DrawingPage, DrawingView as ModelView, FlatChoice, FlatView, HalfSectionSide, LocalBoundary, LocalSection, LocalSectionDepth,
+    LocalView, PartBreak, ProjectionDirection, ProjectionPreview, ProjectionSide, SectionKind, SectionSupports, SectionView, SupportError,
+    UnhatchedExclusion, ViewBreak, ViewReference, ViewSource, detail_callout_leader,
 };
 
 use super::SELECTED;
@@ -72,6 +72,7 @@ pub(crate) enum ToolCommit {
     SetLocal { sheet: usize, view: DimensionView, local: Option<LocalView>, detached: Option<bool> },
     SetDetail { sheet: usize, view: DimensionView, detail: Option<DetailView>, scale: Option<f64> },
     SetComplexSection { sheet: usize, view: DimensionView, complex_section: Option<ComplexSection> },
+    SetViewCallout { sheet: usize, view: DimensionView, label_note: Option<String>, label_offset: Option<[f64; 2]>, arrow_offset: Option<[f64; 2]> },
     DeleteView { sheet: usize, view: DimensionView },
     SetCrop { sheet: usize, view: DimensionView, crop: Option<ViewBreak> },
     SetPartBreaks { sheet: usize, view: DimensionView, breaks: Vec<PartBreak> },
@@ -88,6 +89,9 @@ impl ToolCommit {
             Self::SetLocal { view, local, detached, .. } => Self::SetLocal { sheet, view, local, detached },
             Self::SetDetail { view, detail, scale, .. } => Self::SetDetail { sheet, view, detail, scale },
             Self::SetComplexSection { view, complex_section, .. } => Self::SetComplexSection { sheet, view, complex_section },
+            Self::SetViewCallout { view, label_note, label_offset, arrow_offset, .. } => {
+                Self::SetViewCallout { sheet, view, label_note, label_offset, arrow_offset }
+            }
             Self::DeleteView { view, .. } => Self::DeleteView { sheet, view },
             Self::SetCrop { view, crop, .. } => Self::SetCrop { sheet, view, crop },
             Self::SetPartBreaks { view, breaks, .. } => Self::SetPartBreaks { sheet, view, breaks },
@@ -471,9 +475,8 @@ pub(crate) struct AuxiliaryTool {
     loaded_for: Option<(usize, DimensionView)>,
     loaded_gen: u64,
     direction: ProjectionDirection,
-    custom_direction: bool,
-    azimuth_deg: f64,
-    elevation_deg: f64,
+    picked_edge: Option<([f64; 2], [f64; 2], [f64; 2])>,
+    edge_flipped: bool,
     side: ProjectionSide,
     detached: bool,
     letter: String,
@@ -488,6 +491,8 @@ impl std::fmt::Debug for AuxiliaryTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuxiliaryTool")
             .field("direction", &self.direction)
+            .field("picked_edge", &self.picked_edge)
+            .field("edge_flipped", &self.edge_flipped)
             .field("side", &self.side)
             .field("detached", &self.detached)
             .field("letter", &self.letter)
@@ -502,9 +507,8 @@ impl Default for AuxiliaryTool {
             loaded_for: None,
             loaded_gen: 0,
             direction: ProjectionDirection::Top,
-            custom_direction: false,
-            azimuth_deg: 45.0,
-            elevation_deg: 30.0,
+            picked_edge: None,
+            edge_flipped: false,
             side: ProjectionSide::Below,
             detached: false,
             letter: String::new(),
@@ -523,7 +527,8 @@ impl AuxiliaryTool {
             && self.auto_letter != next_letter
         {
             self.auto_letter = next_letter;
-            if !self.letter_edited && (self.detached || self.rotation_deg != 0.0) {
+            let is_inclined = matches!(self.direction, ProjectionDirection::Inclined { .. });
+            if !self.letter_edited && (self.detached || self.rotation_deg != 0.0 || is_inclined) {
                 self.letter = self.auto_letter.clone();
             }
         }
@@ -536,7 +541,8 @@ impl AuxiliaryTool {
         self.loaded_gen = generation;
         if !same_parent {
             self.direction = parent.direction.projected(self.side).unwrap_or(ProjectionDirection::Top);
-            self.custom_direction = false;
+            self.picked_edge = None;
+            self.edge_flipped = false;
             self.cached_proj = None;
             self.error = None;
             if !self.letter_edited && !self.auto_letter.is_empty() && (self.detached || self.rotation_deg != 0.0) {
@@ -577,6 +583,25 @@ impl AuxiliaryTool {
         }
     }
 
+    fn apply_picked_edge(&mut self, parent: &ModelView, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2]) -> bool {
+        let Some(dir) = direction_from_edge(parent, p0, p1, n2d) else {
+            return false;
+        };
+        self.direction = dir;
+        if let Some(side) = parent.direction.side_of(dir) {
+            self.side = side;
+        }
+        self.picked_edge = Some((p0, p1, n2d));
+        self.edge_flipped = false;
+        self.cached_proj = None;
+        self.error = None;
+        let is_inclined = matches!(dir, ProjectionDirection::Inclined { .. });
+        if is_inclined && self.letter.trim().is_empty() && !self.auto_letter.is_empty() {
+            self.letter = self.auto_letter.clone();
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn preview_and_interact(
         &mut self,
@@ -591,10 +616,38 @@ impl AuxiliaryTool {
         click_paper: Option<[f64; 2]>,
     ) -> Option<ToolCommit> {
         let cursor = click_paper.or(hover_paper)?;
+        let Some((ep0, ep1, base_n2d)) = self.picked_edge else {
+            if let Some((p0, p1, n2d)) = pick_parent_edge_within(page, parent, cursor, AUX_EDGE_PICK_MM) {
+                paint_edge_normal_arrow(painter, p0, p1, n2d, &point, SELECTED);
+                if click_paper.is_some() {
+                    self.apply_picked_edge(parent, p0, p1, n2d);
+                }
+            }
+            return None;
+        };
+
+        let mid = [f64::midpoint(ep0[0], ep1[0]), f64::midpoint(ep0[1], ep1[1])];
+        let signed = (cursor[0] - mid[0]) * base_n2d[0] + (cursor[1] - mid[1]) * base_n2d[1];
+        let next_flipped = if self.detached { self.edge_flipped } else { signed < -1.0 };
+        if next_flipped != self.edge_flipped {
+            let flipped_n2d = if next_flipped { [-base_n2d[0], -base_n2d[1]] } else { base_n2d };
+            if let Some(dir) = direction_from_edge(parent, ep0, ep1, flipped_n2d) {
+                self.edge_flipped = next_flipped;
+                self.direction = dir;
+                if let Some(side) = parent.direction.side_of(dir) {
+                    self.side = side;
+                }
+                self.cached_proj = None;
+                self.error = None;
+            }
+        }
+        let active_n2d = if self.edge_flipped { [-base_n2d[0], -base_n2d[1]] } else { base_n2d };
+
         let projection = self.resolve_projection(page, generation)?;
         let scale = default_scale.unwrap_or(parent.scale);
         let next_id = super::placement::next_instance(page.views.iter().filter_map(|v| v.id))?;
-        let needs_mark = self.detached || self.rotation_deg != 0.0;
+        let is_inclined = matches!(self.direction, ProjectionDirection::Inclined { .. });
+        let needs_mark = self.detached || self.rotation_deg != 0.0 || is_inclined;
         let letter = self.resolved_letter(needs_mark);
         let mut candidate = ModelView {
             support: None,
@@ -608,25 +661,40 @@ impl AuxiliaryTool {
             crop: None,
             local_sections: Vec::new(),
             breaks: Vec::new(),
-            side: (!self.detached).then_some(self.side),
+            side: (!self.detached && !is_inclined).then_some(self.side),
             legacy_key: None,
             detached: self.detached,
             id: Some(next_id),
             direction: self.direction,
             origin: [0.0, 0.0],
             scale,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         let size = projection.view_size(&candidate);
         let mut origin = [cursor[0] - size[0] * 0.5, cursor[1] - size[1] * 0.5];
-        if !self.detached
-            && let Some(p_center) = page.view_center(parent)
-        {
-            let axis = self.side.axis();
-            origin[axis] = p_center[axis] - size[axis] * 0.5;
+        if !self.detached {
+            let t = (cursor[0] - mid[0]) * active_n2d[0] + (cursor[1] - mid[1]) * active_n2d[1];
+            let projected_center = [mid[0] + active_n2d[0] * t, mid[1] + active_n2d[1] * t];
+            origin = [projected_center[0] - size[0] * 0.5, projected_center[1] - size[1] * 0.5];
         }
         candidate.origin = origin;
 
         let valid = projection.fits_placement(page, &candidate);
+
+        // Allow interactively re-picking a different parent edge when cursor is on the parent view.
+        if !valid
+            && let Some((np0, np1, nn2d)) = pick_parent_edge_within(page, parent, cursor, AUX_EDGE_REPICK_MM)
+            && !same_edge(ep0, ep1, np0, np1)
+        {
+            paint_edge_normal_arrow(painter, np0, np1, nn2d, &point, SELECTED);
+            if click_paper.is_some() {
+                self.apply_picked_edge(parent, np0, np1, nn2d);
+            }
+            return None;
+        }
+
         let stroke = super::placement::preview_stroke(valid);
 
         let p0 = [origin[0], origin[1]];
@@ -649,18 +717,18 @@ impl AuxiliaryTool {
             }
         }
 
-        if !self.detached
-            && let Some(p_center) = page.view_center(parent)
-        {
-            painter.add(egui::Shape::dashed_line(&[point(p_center), point(center)], Stroke::new(1.0, stroke.color), 4.0, 3.0));
+        paint_edge_normal_arrow(painter, ep0, ep1, active_n2d, &point, stroke.color);
+        if !self.detached {
+            painter.add(egui::Shape::dashed_line(&[point(mid), point(center)], Stroke::new(1.0, stroke.color), 4.0, 3.0));
         }
 
         if needs_mark {
             let display_letter = letter.as_deref().unwrap_or("А");
-            let label = if self.rotation_deg != 0.0 { format!("{display_letter} \u{21BA}") } else { display_letter.to_owned() };
+            let label = if self.rotation_deg != 0.0 || is_inclined { format!("{display_letter} \u{21BA}") } else { display_letter.to_owned() };
             let label_pos = point([origin[0] + size[0] * 0.5, origin[1] + size[1] + 4.0]);
             painter.text(label_pos, egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(13.0), stroke.color);
-            paint_arrow_on_parent(painter, parent, display_letter, 0, &point, stroke.color);
+            let text_pos = point([mid[0] + active_n2d[0] * 14.5, mid[1] + active_n2d[1] * 14.5]);
+            painter.text(text_pos, egui::Align2::CENTER_CENTER, display_letter, egui::FontId::proportional(13.0), stroke.color);
         }
 
         if click_paper.is_some() && valid {
@@ -669,9 +737,12 @@ impl AuxiliaryTool {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn panel(&mut self, ui: &mut egui::Ui, lang: &I18n, parent: &ModelView, camera_dir: Option<ProjectionDirection>) {
-        ui.label(lang.t("drawing-view-auxiliary-hint", "Choose viewing direction and click on the sheet · Esc to cancel"));
+    fn panel(&mut self, ui: &mut egui::Ui, lang: &I18n) {
+        if self.picked_edge.is_some() {
+            ui.label(lang.t("drawing-view-auxiliary-place-hint", "Move cursor to the desired side and click on the sheet to place · Esc to cancel"));
+        } else {
+            ui.label(lang.t("drawing-view-auxiliary-hint", "Click an edge on the parent view · Esc to cancel"));
+        }
 
         ui.horizontal_wrapped(|ui| {
             let linked_label = lang.t("drawing-view-param-linked", "Linked to parent");
@@ -687,70 +758,20 @@ impl AuxiliaryTool {
             }
         });
 
-        if !self.detached {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.t("drawing-view-param-side", "Projection side"));
-                for (side, key, fallback) in [
-                    (ProjectionSide::Left, "drawing-project-left", "To the left"),
-                    (ProjectionSide::Right, "drawing-project-right", "To the right"),
-                    (ProjectionSide::Above, "drawing-project-above", "Above"),
-                    (ProjectionSide::Below, "drawing-project-below", "Below"),
-                ] {
-                    let label = lang.t(key, fallback);
-                    if icons::tile(ui, label, label, self.side == side, true, |p, c, col| paint_projection_side(p, c, side, col)).clicked()
-                        && self.side != side
-                    {
-                        self.side = side;
-                        if !self.custom_direction
-                            && let Ok(dir) = parent.direction.projected(side)
-                        {
-                            self.direction = dir;
-                        }
-                    }
-                }
-            });
-        }
-
         ui.horizontal_wrapped(|ui| {
-            if let Some(cam_dir) = camera_dir {
-                let cam_label = lang.t("drawing-orient-camera", "Use model camera");
-                if icons::tile(ui, cam_label, cam_label, self.direction == cam_dir, true, |p, c, col| icons::paint(p, c, Icon::LookAt, col)).clicked()
-                {
-                    self.direction = cam_dir;
-                    self.custom_direction = true;
-                }
+            ui.label(lang.t("drawing-view-param-letter", "Letter"));
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.letter).id_salt("drawing-aux-letter").desired_width(48.0));
+            if resp.changed() {
+                self.letter_edited = true;
             }
-            for dir in ProjectionDirection::STANDARD {
-                let label = super::direction_label(lang, dir);
-                if icons::tile(ui, label, label, !self.custom_direction && self.direction == dir, true, |p, c, col| {
-                    super::creation::paint_direction(p, c, dir, col)
-                })
-                .clicked()
-                {
-                    self.direction = dir;
-                    self.custom_direction = false;
+            let is_inclined = matches!(self.direction, ProjectionDirection::Inclined { .. });
+            if self.detached || self.rotation_deg != 0.0 || is_inclined {
+                let shown = self.resolved_letter(true).unwrap_or_default();
+                if (self.rotation_deg != 0.0 || is_inclined) && !shown.is_empty() {
+                    ui.label(format!("{shown} \u{21BA}"));
                 }
-            }
-            let inclined_label = lang.t("drawing-orient-iso", "Inclined");
-            if icons::tile(ui, inclined_label, inclined_label, self.custom_direction, true, |p, c, col| icons::paint(p, c, Icon::Orientation, col))
-                .clicked()
-            {
-                self.custom_direction = true;
-                self.direction = inclined_direction(self.azimuth_deg, self.elevation_deg);
             }
         });
-
-        if self.custom_direction {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.t("drawing-view-param-azimuth", "Azimuth, °"));
-                let az = ui.add(egui::DragValue::new(&mut self.azimuth_deg).speed(1.0).range(-180.0..=180.0).max_decimals(1));
-                ui.label(lang.t("drawing-view-param-elevation", "Elevation, °"));
-                let el = ui.add(egui::DragValue::new(&mut self.elevation_deg).speed(1.0).range(-90.0..=90.0).max_decimals(1));
-                if az.changed() || el.changed() {
-                    self.direction = inclined_direction(self.azimuth_deg, self.elevation_deg);
-                }
-            });
-        }
 
         ui.horizontal_wrapped(|ui| {
             ui.label(lang.t("drawing-view-param-rotation", "Rotation, °"));
@@ -766,24 +787,9 @@ impl AuxiliaryTool {
             }
         });
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(lang.t("drawing-view-param-letter", "Letter"));
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.letter).id_salt("drawing-aux-letter").desired_width(48.0));
-            if resp.changed() {
-                self.letter_edited = true;
-            }
-            if self.detached || self.rotation_deg != 0.0 {
-                let shown = self.resolved_letter(true).unwrap_or_default();
-                if self.rotation_deg != 0.0 && !shown.is_empty() {
-                    ui.label(format!("{shown} \u{21BA}"));
-                }
-            }
-        });
-
         if let Some(err) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
-        ui.weak(lang.t("drawing-view-place", "Click to place · Esc to cancel"));
     }
 }
 
@@ -980,6 +986,9 @@ impl LocalTool {
             direction: parent.direction,
             origin,
             scale,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
 
         let valid = local_view_fits(page, origin, d_mm);
@@ -1365,6 +1374,9 @@ impl DetailTool {
                 direction: if self.as_section { self.section_dir } else { parent.direction },
                 origin,
                 scale: self.scale,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
             };
             return Some(ToolCommit::AddView { sheet: page_index, view: Box::new(candidate) });
         }
@@ -1787,6 +1799,9 @@ impl ComplexSectionTool {
                 direction: parent.direction,
                 origin,
                 scale,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
             };
             return Some(ToolCommit::AddView { sheet: page_index, view: Box::new(candidate) });
         }
@@ -1900,6 +1915,7 @@ pub(crate) struct AuxiliaryEditState {
     key: (usize, DimensionView),
     loaded_gen: u64,
     letter: String,
+    label_note: String,
     rotation_deg: f64,
     detached: bool,
 }
@@ -1912,6 +1928,7 @@ pub(crate) struct LocalEditState {
     radius: f64,
     boundary: LocalBoundary,
     letter: String,
+    label_note: String,
     detached: bool,
 }
 
@@ -1923,8 +1940,12 @@ pub(crate) struct DetailEditState {
     radius: f64,
     scale: f64,
     letter: String,
+    label_note: String,
     custom_shelf: bool,
     shelf_offset: [f64; 2],
+    shelf_angle_deg: f64,
+    shelf_length_mm: f64,
+    callout_radius_mm: f64,
     as_section: bool,
     section_kind: SectionKind,
     section_offset: f64,
@@ -1933,12 +1954,26 @@ pub(crate) struct DetailEditState {
     section_half_side: HalfSectionSide,
 }
 
+fn shelf_polar(offset: [f64; 2], radius_mm: f64) -> (f64, f64) {
+    let min_len = radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM;
+    let raw_len = libm::hypot(offset[0], offset[1]);
+    let angle_deg = if raw_len > 1e-12 { libm::atan2(offset[1], offset[0]).to_degrees() } else { 45.0 };
+    (angle_deg, raw_len.max(min_len))
+}
+
+fn shelf_offset_from_polar(angle_deg: f64, length_mm: f64, radius_mm: f64) -> [f64; 2] {
+    let len = length_mm.max(radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM);
+    let (sin, cos) = libm::sincos(angle_deg.to_radians());
+    [len * cos, len * sin]
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ComplexSectionEditState {
     key: (usize, DimensionView),
     loaded_gen: u64,
     path: ComplexSectionPath,
     letter: String,
+    label_note: String,
     auto_unhatch_ribs: bool,
     max_rib_thickness_mm: f64,
     unhatched: Vec<UnhatchedExclusion>,
@@ -2802,6 +2837,10 @@ impl super::Standalone {
         };
         let prev_page = self.selection().map(|(page, _)| page);
         let close_tool = matches!(&commit, ToolCommit::AddView { .. } | ToolCommit::SetSheetFlat { .. });
+        let flat_target_sheet = match &commit {
+            ToolCommit::SetSheetFlat { sheet, flat: Some(_) } => Some(*sheet),
+            _ => None,
+        };
         let result = match commit {
             ToolCommit::AddView { sheet, view } => self.session_edit(|session| session.add_view(sheet, *view, None)),
             ToolCommit::SetAuxiliary { sheet, view, auxiliary, detached } => {
@@ -2814,6 +2853,9 @@ impl super::Standalone {
             ToolCommit::SetComplexSection { sheet, view, complex_section } => {
                 self.session_edit(|session| session.set_view_complex_section(sheet, view, complex_section))
             }
+            ToolCommit::SetViewCallout { sheet, view, label_note, label_offset, arrow_offset } => {
+                self.session_edit(|session| session.set_view_callout(sheet, view, label_note, label_offset, arrow_offset))
+            }
             ToolCommit::DeleteView { sheet, view } => self.session_edit(|session| session.delete_view(sheet, view)),
             ToolCommit::SetCrop { sheet, view, crop } => self.session_edit(|session| session.set_view_crop(sheet, view, crop)),
             ToolCommit::SetPartBreaks { sheet, view, breaks } => self.session_edit(|session| session.set_view_breaks(sheet, view, breaks)),
@@ -2823,6 +2865,10 @@ impl super::Standalone {
             ToolCommit::SetSheetFlat { sheet, flat } => self.session_edit(|session| session.set_sheet_flat(sheet, flat)),
         };
         if result.is_ok() {
+            if let Some(sheet) = flat_target_sheet {
+                self.selected_sheet = sheet;
+                self.clamp_selected_sheet();
+            }
             if close_tool {
                 self.view.view_tool = None;
                 if let Some(new_key) = added_key
@@ -2972,23 +3018,12 @@ impl super::Standalone {
             let sheet = self.doc()?.sheets().iter().position(|s| s["name"] == page.name)?;
             let bounds = page.view_local_bounds(key);
             let auto_letter = self.doc()?.next_section_letter(sheet).ok();
-            let camera_dir = if tool_kind == ViewToolKind::Auxiliary {
-                let doc = self.doc()?;
-                let src = doc.view_source(sheet, key).ok().flatten();
-                let path = src.as_ref().map(|s| s.document.as_path()).or(doc.source());
-                path.and_then(|p| {
-                    let captured = sources();
-                    captured.find_open(&doc.path().with_file_name(p)).map(|m| super::creation::camera_direction(&m.camera))
-                })
-            } else {
-                None
-            };
-            Some((page_index, sheet, key, model_view, bounds, auto_letter, camera_dir))
+            Some((page_index, sheet, key, model_view, bounds, auto_letter))
         });
 
         let mut commit = None;
         egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
-            let Some((page_index, sheet, view_key, model_view, bounds, auto_letter, camera_dir)) = sheet_and_bounds else {
+            let Some((page_index, sheet, view_key, model_view, bounds, auto_letter)) = sheet_and_bounds else {
                 ui.weak(lang.t("drawing-view-select", "Select a view on the sheet"));
                 return;
             };
@@ -2999,7 +3034,7 @@ impl super::Standalone {
                 commit = match tool {
                     ViewTool::Auxiliary(t) => {
                         t.sync_from(page_index, &model_view, pages_generation, auto_letter);
-                        t.panel(ui, lang, &model_view, camera_dir);
+                        t.panel(ui, lang);
                         None
                     }
                     ViewTool::Local(t) => {
@@ -3043,22 +3078,24 @@ impl super::Standalone {
             return;
         }
         let Some((page_index, key)) = self.selection() else { return };
-        let Some((sheet, view)) = (|| {
+        let Some((sheet, view, callout_info)) = (|| {
             let page = self.pages().get(page_index)?;
             let view = page.views.iter().find(|v| v.key() == key)?.clone();
             let sheet = self.doc()?.sheets().iter().position(|s| s["name"] == page.name)?;
-            Some((sheet, view))
+            let callout_info = page.detail_callout(key).map(|c| (c.radius_mm, [c.knee[0] - c.center[0], c.knee[1] - c.center[1]]));
+            Some((sheet, view, callout_info))
         })() else {
             return;
         };
         let generation = self.pages_generation;
-        let mut commit = None;
+        let mut commits: Vec<ToolCommit> = Vec::new();
 
         if let Some(aux) = &view.auxiliary {
             let state = self.view.aux_edit.get_or_insert_with(|| AuxiliaryEditState {
                 key: (page_index, key),
                 loaded_gen: generation,
                 letter: aux.letter.clone().unwrap_or_default(),
+                label_note: view.label_note.clone().unwrap_or_default(),
                 rotation_deg: aux.rotation_deg,
                 detached: view.detached,
             });
@@ -3067,6 +3104,7 @@ impl super::Standalone {
                     key: (page_index, key),
                     loaded_gen: generation,
                     letter: aux.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     rotation_deg: aux.rotation_deg,
                     detached: view.detached,
                 };
@@ -3087,6 +3125,7 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-aux-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-aux-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(lang.t("drawing-view-param-rotation", "Rotation, °"));
                     ui.add(egui::DragValue::new(&mut state.rotation_deg).speed(1.0).range(-180.0..=180.0).max_decimals(1));
@@ -3099,7 +3138,7 @@ impl super::Standalone {
                     if icons::button(ui, Icon::Done, apply_label, apply_label, true).clicked() {
                         let trimmed = state.letter.trim();
                         let letter = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        commit = Some(ToolCommit::SetAuxiliary {
+                        commits.push(ToolCommit::SetAuxiliary {
                             sheet,
                             view: key,
                             auxiliary: Some(AuxiliaryView { letter, rotation_deg: state.rotation_deg }),
@@ -3108,7 +3147,7 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
@@ -3120,6 +3159,7 @@ impl super::Standalone {
                 radius: local.radius,
                 boundary: local.boundary,
                 letter: local.letter.clone().unwrap_or_default(),
+                label_note: view.label_note.clone().unwrap_or_default(),
                 detached: view.detached,
             });
             if state.key != (page_index, key) || state.loaded_gen != generation {
@@ -3130,6 +3170,7 @@ impl super::Standalone {
                     radius: local.radius,
                     boundary: local.boundary,
                     letter: local.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     detached: view.detached,
                 };
             }
@@ -3173,12 +3214,13 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-local-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-local-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
                 ui.horizontal_wrapped(|ui| {
                     let apply_label = lang.t("drawing-view-apply", "Apply");
                     if icons::button(ui, Icon::Done, apply_label, apply_label, true).clicked() {
                         let trimmed = state.letter.trim();
                         let letter = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        commit = Some(ToolCommit::SetLocal {
+                        commits.push(ToolCommit::SetLocal {
                             sheet,
                             view: key,
                             local: Some(LocalView { center: state.center, radius: state.radius, boundary: state.boundary, letter }),
@@ -3187,44 +3229,43 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
         } else if let Some(detail) = &view.detail {
-            let state = self.view.detail_edit.get_or_insert_with(|| DetailEditState {
-                key: (page_index, key),
-                loaded_gen: generation,
-                center: detail.center,
-                radius: detail.radius,
-                scale: view.scale,
-                letter: detail.letter.clone().unwrap_or_default(),
-                custom_shelf: detail.shelf_offset.is_some(),
-                shelf_offset: detail.shelf_offset.unwrap_or([detail.radius * 0.9, detail.radius * 0.9]),
-                as_section: detail.as_section.is_some(),
-                section_kind: detail.as_section.as_ref().map_or(SectionKind::Full, |s| s.kind),
-                section_offset: detail.as_section.as_ref().map_or(0.0, |s| s.offset),
-                section_supports: detail.as_section.as_ref().map_or(SectionSupports::Axis, |s| s.supports.clone()),
-                section_rotation_deg: detail.as_section.as_ref().map_or(0.0, |s| s.rotation_deg),
-                section_half_side: detail.as_section.as_ref().map_or(HalfSectionSide::Right, |s| s.half_side),
-            });
-            if state.key != (page_index, key) || state.loaded_gen != generation {
-                *state = DetailEditState {
+            let make_detail_state = || {
+                let callout_radius_mm = callout_info.map_or(detail.radius, |(r, _)| r);
+                let raw_offset = detail
+                    .shelf_offset
+                    .or_else(|| callout_info.map(|(_, offset)| offset))
+                    .unwrap_or([callout_radius_mm + 8.0, callout_radius_mm + 8.0]);
+                let (_, _, shelf_offset) = detail_callout_leader([0.0, 0.0], callout_radius_mm, raw_offset);
+                let (shelf_angle_deg, shelf_length_mm) = shelf_polar(shelf_offset, callout_radius_mm);
+                DetailEditState {
                     key: (page_index, key),
                     loaded_gen: generation,
                     center: detail.center,
                     radius: detail.radius,
                     scale: view.scale,
                     letter: detail.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     custom_shelf: detail.shelf_offset.is_some(),
-                    shelf_offset: detail.shelf_offset.unwrap_or([detail.radius * 0.9, detail.radius * 0.9]),
+                    shelf_offset,
+                    shelf_angle_deg,
+                    shelf_length_mm,
+                    callout_radius_mm,
                     as_section: detail.as_section.is_some(),
                     section_kind: detail.as_section.as_ref().map_or(SectionKind::Full, |s| s.kind),
                     section_offset: detail.as_section.as_ref().map_or(0.0, |s| s.offset),
                     section_supports: detail.as_section.as_ref().map_or(SectionSupports::Axis, |s| s.supports.clone()),
                     section_rotation_deg: detail.as_section.as_ref().map_or(0.0, |s| s.rotation_deg),
                     section_half_side: detail.as_section.as_ref().map_or(HalfSectionSide::Right, |s| s.half_side),
-                };
+                }
+            };
+            let state = self.view.detail_edit.get_or_insert_with(make_detail_state);
+            if state.key != (page_index, key) || state.loaded_gen != generation {
+                *state = make_detail_state();
             }
             let title = lang.t("drawing-view-detail-title", "Detail view");
             egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
@@ -3253,14 +3294,34 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-detail-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-detail-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
+                let min_len = state.callout_radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM;
                 ui.horizontal_wrapped(|ui| {
-                    let shelf_label = lang.t("drawing-view-param-shelf-offset", "Shelf offset, mm");
-                    ui.toggle_value(&mut state.custom_shelf, shelf_label);
-                    if state.custom_shelf {
-                        ui.label("X");
-                        ui.add(egui::DragValue::new(&mut state.shelf_offset[0]).speed(0.5).max_decimals(1));
-                        ui.label("Y");
-                        ui.add(egui::DragValue::new(&mut state.shelf_offset[1]).speed(0.5).max_decimals(1));
+                    let auto_label = lang.t("drawing-view-param-callout-auto", "Auto");
+                    if ui.selectable_label(!state.custom_shelf, auto_label).clicked() && state.custom_shelf {
+                        state.custom_shelf = false;
+                        let mut next = detail.clone();
+                        next.shelf_offset = None;
+                        commits.push(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
+                    }
+                    ui.label(lang.t("drawing-view-param-callout-angle", "Callout angle, °"));
+                    let angle_resp = ui.add(egui::DragValue::new(&mut state.shelf_angle_deg).speed(5.0).range(-180.0..=180.0).max_decimals(1));
+                    ui.label(lang.t("drawing-view-param-callout-length", "Callout length, mm"));
+                    let len_resp = ui.add(egui::DragValue::new(&mut state.shelf_length_mm).speed(0.5).range(min_len..=200.0).max_decimals(1));
+                    if angle_resp.changed() || len_resp.changed() {
+                        state.custom_shelf = true;
+                        state.shelf_offset = shelf_offset_from_polar(state.shelf_angle_deg, state.shelf_length_mm, state.callout_radius_mm);
+                    }
+                    let should_commit_shelf = angle_resp.drag_stopped()
+                        || len_resp.drag_stopped()
+                        || (angle_resp.changed() && !angle_resp.dragged())
+                        || (len_resp.changed() && !len_resp.dragged());
+                    if should_commit_shelf {
+                        state.custom_shelf = true;
+                        state.shelf_offset = shelf_offset_from_polar(state.shelf_angle_deg, state.shelf_length_mm, state.callout_radius_mm);
+                        let mut next = detail.clone();
+                        next.shelf_offset = Some(state.shelf_offset);
+                        commits.push(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -3309,7 +3370,7 @@ impl super::Standalone {
                             rotation_deg: state.section_rotation_deg,
                             half_side: state.section_half_side,
                         });
-                        commit = Some(ToolCommit::SetDetail {
+                        commits.push(ToolCommit::SetDetail {
                             sheet,
                             view: key,
                             detail: Some(DetailView {
@@ -3324,7 +3385,7 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
@@ -3334,6 +3395,7 @@ impl super::Standalone {
                 loaded_gen: generation,
                 path: cs.path.clone(),
                 letter: cs.letter.clone().unwrap_or_default(),
+                label_note: view.label_note.clone().unwrap_or_default(),
                 auto_unhatch_ribs: cs.auto_unhatch_ribs,
                 max_rib_thickness_mm: cs.max_rib_thickness_mm,
                 unhatched: cs.unhatched.clone(),
@@ -3344,6 +3406,7 @@ impl super::Standalone {
                     loaded_gen: generation,
                     path: cs.path.clone(),
                     letter: cs.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     auto_unhatch_ribs: cs.auto_unhatch_ribs,
                     max_rib_thickness_mm: cs.max_rib_thickness_mm,
                     unhatched: cs.unhatched.clone(),
@@ -3365,6 +3428,7 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-complex-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-complex-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
                 ui.horizontal_wrapped(|ui| {
                     let ribs_label = lang.t("drawing-view-param-auto-unhatch-ribs", "Auto unhatch ribs");
                     ui.toggle_value(&mut state.auto_unhatch_ribs, ribs_label);
@@ -3382,7 +3446,7 @@ impl super::Standalone {
                     if icons::button(ui, Icon::Done, apply_label, apply_label, true).clicked() {
                         let trimmed = state.letter.trim();
                         let letter = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        commit = Some(ToolCommit::SetComplexSection {
+                        commits.push(ToolCommit::SetComplexSection {
                             sheet,
                             view: key,
                             complex_section: Some(ComplexSection {
@@ -3396,16 +3460,59 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
         }
 
-        if let Some(commit) = commit {
+        for commit in commits {
             self.apply_view_tool_commit(commit);
         }
     }
+}
+
+/// Shared UI row for editing a view's extra label note (e.g. "2 места") and resetting moved arrow/label offsets.
+fn view_callout_note_ui(
+    ui: &mut egui::Ui,
+    lang: &I18n,
+    id_salt: &str,
+    sheet: usize,
+    view: &ModelView,
+    note: &mut String,
+    commits: &mut Vec<ToolCommit>,
+) {
+    let has_offset = view.label_offset.is_some() || view.arrow_offset.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(lang.t("drawing-view-param-label-note", "Label note"));
+        let resp = ui.add(
+            egui::TextEdit::singleline(note).id_salt(id_salt).hint_text(lang.t("drawing-view-param-label-note-hint", "2 places")).desired_width(96.0),
+        );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let changed_on_blur = resp.lost_focus() && note.trim() != view.label_note.as_deref().unwrap_or("");
+        if enter || changed_on_blur {
+            let trimmed = note.trim();
+            let label_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            if label_note != view.label_note {
+                commits.push(ToolCommit::SetViewCallout {
+                    sheet,
+                    view: view.key(),
+                    label_note,
+                    label_offset: view.label_offset,
+                    arrow_offset: view.arrow_offset,
+                });
+            }
+        }
+        if has_offset && ui.small_button(lang.t("drawing-view-param-reset-positions", "Reset positions")).clicked() {
+            commits.push(ToolCommit::SetViewCallout {
+                sheet,
+                view: view.key(),
+                label_note: view.label_note.clone(),
+                label_offset: None,
+                arrow_offset: None,
+            });
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -3691,15 +3798,6 @@ fn paint_break_axis(painter: &Painter, c: Pos2, axis: BreakAxis, col: Color32) {
     }
 }
 
-fn inclined_direction(azimuth_deg: f64, elevation_deg: f64) -> ProjectionDirection {
-    let (sin_az, cos_az) = libm::sincos(azimuth_deg.to_radians());
-    let (sin_el, cos_el) = libm::sincos(elevation_deg.to_radians());
-    let normal = mcadr_math::Vec3::new(cos_el * cos_az, cos_el * sin_az, sin_el);
-    let x_axis = if cos_el.abs() > 1e-6 { mcadr_math::Vec3::new(-sin_az, cos_az, 0.0) } else { mcadr_math::Vec3::new(1.0, 0.0, 0.0) };
-    let y_axis = normal.cross(x_axis);
-    ProjectionDirection::from_frame([x_axis, y_axis, normal])
-}
-
 fn rotate_2d(p: [f64; 2], center: [f64; 2], sin_a: f64, cos_a: f64) -> [f64; 2] {
     let dx = p[0] - center[0];
     let dy = p[1] - center[1];
@@ -3825,8 +3923,78 @@ fn unit_2d(v: [f64; 2]) -> Option<[f64; 2]> {
     (len.is_finite() && len > 1e-9).then_some([v[0] / len, v[1] / len])
 }
 
+fn unit_3d(v: mcadr_math::Vec3) -> Option<mcadr_math::Vec3> {
+    let len = libm::sqrt(v.dot(v));
+    (len.is_finite() && len > 1e-9).then_some(v * (1.0 / len))
+}
+
 fn perp_unit(p0: [f64; 2], p1: [f64; 2]) -> Option<[f64; 2]> {
     unit_2d([-(p1[1] - p0[1]), p1[0] - p0[0]])
+}
+
+const AUX_EDGE_PICK_MM: f64 = 6.0;
+const AUX_EDGE_REPICK_MM: f64 = 4.0;
+
+fn same_edge(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> bool {
+    let near = |p: [f64; 2], q: [f64; 2]| libm::hypot(p[0] - q[0], p[1] - q[1]) < 0.1;
+    (near(a0, b0) && near(a1, b1)) || (near(a0, b1) && near(a1, b0))
+}
+
+fn point_to_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len_sq = ab[0] * ab[0] + ab[1] * ab[1];
+    if len_sq <= 1e-12 {
+        return libm::hypot(p[0] - a[0], p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len_sq).clamp(0.0, 1.0);
+    libm::hypot(p[0] - (a[0] + ab[0] * t), p[1] - (a[1] + ab[1] * t))
+}
+
+fn pick_parent_edge_within(page: &DrawingPage, parent: &ModelView, cursor: [f64; 2], max_dist_mm: f64) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
+    let parent_center = page.view_center(parent)?;
+    let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+    page.for_each_view_segment(parent, |[p0, p1]| {
+        if libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) < 0.5 {
+            return;
+        }
+        let dist = point_to_segment_distance(cursor, p0, p1);
+        if dist <= max_dist_mm && best.is_none_or(|(best_d, _, _)| dist < best_d) {
+            best = Some((dist, p0, p1));
+        }
+    });
+    let (_, p0, p1) = best?;
+    let mut n2d = perp_unit(p0, p1)?;
+    let mid = [f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])];
+    let out_dot = (mid[0] - parent_center[0]) * n2d[0] + (mid[1] - parent_center[1]) * n2d[1];
+    if out_dot < 0.0 {
+        n2d = [-n2d[0], -n2d[1]];
+    }
+    Some((p0, p1, n2d))
+}
+
+fn direction_from_edge(parent: &ModelView, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2]) -> Option<ProjectionDirection> {
+    let mut d2d = unit_2d([p1[0] - p0[0], p1[1] - p0[1]])?;
+    if !(d2d[0] > 1e-6 || (d2d[0].abs() <= 1e-6 && d2d[1] > 0.0)) {
+        d2d = [-d2d[0], -d2d[1]];
+    }
+    let n2d = unit_2d(n2d)?;
+    let [right, up] = parent.direction.camera_frame().ok()?;
+    let aux_normal = unit_3d(right * n2d[0] + up * n2d[1])?;
+    let x_axis = unit_3d(right * d2d[0] + up * d2d[1])?;
+    let y_axis = unit_3d(aux_normal.cross(x_axis))?;
+    Some(ProjectionDirection::from_frame([x_axis, y_axis, aux_normal]))
+}
+
+fn paint_edge_normal_arrow(painter: &Painter, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2], point: &impl Fn([f64; 2]) -> Pos2, color: Color32) {
+    painter.line_segment([point(p0), point(p1)], Stroke::new(3.0, color));
+    let mid = [f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])];
+    let tail = mid;
+    let tip = [mid[0] + n2d[0] * 12.0, mid[1] + n2d[1] * 12.0];
+    let base = [mid[0] + n2d[0] * 8.0, mid[1] + n2d[1] * 8.0];
+    let perp = [-n2d[1], n2d[0]];
+    painter.line_segment([point(tail), point(base)], Stroke::new(1.8, color));
+    let head = vec![point(tip), point([base[0] + perp[0] * 1.6, base[1] + perp[1] * 1.6]), point([base[0] - perp[0] * 1.6, base[1] - perp[1] * 1.6])];
+    painter.add(egui::Shape::convex_polygon(head, color, Stroke::NONE));
 }
 
 fn rect_fits_sheet(page: &DrawingPage, origin: [f64; 2], size: [f64; 2]) -> bool {
@@ -3897,10 +4065,7 @@ fn paint_detail_callout_on_parent(
     };
     let r_mm = radius / parent_scale.max(1e-6);
     let offset = shelf_offset.unwrap_or([r_mm * 0.9, r_mm * 0.9]);
-    let angle = libm::atan2(offset[1], offset[0]);
-    let (sin_a, cos_a) = libm::sincos(angle);
-    let start = [p_center[0] + r_mm * cos_a, p_center[1] + r_mm * sin_a];
-    let knee = [p_center[0] + offset[0] + r_mm * 0.5, p_center[1] + offset[1] + r_mm * 0.5];
+    let (start, knee, _) = detail_callout_leader(p_center, r_mm, offset);
     let dir_x = if knee[0] >= p_center[0] { 1.0 } else { -1.0 };
     let shelf_end = [knee[0] + dir_x * 9.0, knee[1]];
     let stroke = Stroke::new(1.4, color);
@@ -4078,11 +4243,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == Color32::WHITE && rect.stroke.color == Color32::from_gray(128) && rect.rect.width() > 100.0 =>
-                {
-                    Some(rect.rect)
-                }
+                egui::Shape::Rect(rect) if crate::drawing::is_paper_rect(rect) && rect.rect.width() > 100.0 => Some(rect.rect),
                 _ => None,
             })
             .collect();
@@ -4188,6 +4349,20 @@ mod tests {
         let page = rendered.pages.into_iter().next().expect("reopened drawing has no pages");
         assert_page_clean(&page);
         page
+    }
+
+    fn bottom_edge_mid(page: &DrawingPage, key: DimensionView) -> [f64; 2] {
+        let parent = page.views.iter().find(|v| v.key() == key).unwrap();
+        let mut best: Option<(f64, [f64; 2])> = None;
+        page.for_each_view_segment(parent, |[p0, p1]| {
+            if (p1[1] - p0[1]).abs() < 0.5 && (p1[0] - p0[0]).abs() > 0.5 {
+                let y = f64::midpoint(p0[1], p1[1]);
+                if best.is_none_or(|(best_y, _)| y < best_y) {
+                    best = Some((y, [f64::midpoint(p0[0], p1[0]), y]));
+                }
+            }
+        });
+        best.expect("expected horizontal bottom edge on parent view").1
     }
 
     fn view_center_paper(page: &DrawingPage, key: DimensionView) -> [f64; 2] {
@@ -4460,7 +4635,7 @@ mod tests {
             dir.path(),
             "auxiliary",
             serde_json::json!([
-                {"id": 1, "direction": "front", "origin": [60.0, 120.0], "scale": 2.0}
+                {"id": 1, "direction": "top", "origin": [60.0, 120.0], "scale": 2.0}
             ]),
         );
         let mut h = drawing_harness(path.clone());
@@ -4469,7 +4644,13 @@ mod tests {
         click_tile(&mut h, "Auxiliary view");
 
         let size = h.state().pages()[0].sheet.size_mm;
-        let place_paper = [60.0, 50.0];
+        let edge_mid = bottom_edge_mid(&h.state().pages()[0], parent_key);
+        let edge_screen = screen_on(&h, 0, size, edge_mid);
+        hover_at(&mut h, edge_screen);
+        click_at(&mut h, edge_screen);
+        h.run();
+
+        let place_paper = [edge_mid[0], 50.0];
         let place_screen = screen_on(&h, 0, size, place_paper);
         hover_at(&mut h, place_screen);
         assert!(color_shapes_count(&h, preview_section_fill()) > 0, "auxiliary preview should render on hover");
@@ -4540,6 +4721,127 @@ mod tests {
         h.state_mut().undo().unwrap();
         wait_ready(&mut h);
         assert!(h.state().pages()[0].views.iter().any(|v| v.key() == aux_key));
+    }
+
+    #[test]
+    fn auxiliary_view_tool_picks_inclined_edge_and_places_normal_view() {
+        let dir = TempDir::new("auxiliary-edge-pick");
+        let model = serde_json::json!({
+            "format": "datum/1",
+            "features": [
+                {
+                    "name": "profile",
+                    "op": "sketch",
+                    "plane": {"origin": [0, 0, 0], "x_axis": [1, 0, 0], "normal": [0, -1, 0]},
+                    "sketch": {
+                        "points": {
+                            "a": [0, 0],
+                            "b": [80, 0],
+                            "c": [80, 20],
+                            "d": [40, 50],
+                            "e": [0, 50]
+                        },
+                        "lines": {
+                            "bottom": {"from": "a", "to": "b"},
+                            "right": {"from": "b", "to": "c"},
+                            "slope": {"from": "c", "to": "d"},
+                            "top": {"from": "d", "to": "e"},
+                            "left": {"from": "e", "to": "a"}
+                        }
+                    }
+                },
+                {
+                    "name": "bevel",
+                    "op": "extrude",
+                    "inputs": ["profile"],
+                    "z0": 0,
+                    "z1": 40
+                }
+            ]
+        });
+        std::fs::write(dir.path().join("bevel.json"), serde_json::to_string_pretty(&model).unwrap()).unwrap();
+        let doc = serde_json::json!({
+            "format": "datum-drawing/1",
+            "source": "bevel.json",
+            "sheets": [{
+                "name": "sheet",
+                "op": "drawing_sheet",
+                "inputs": ["bevel"],
+                "standard": "ESKD",
+                "format": "A4",
+                "orientation": "landscape",
+                "metadata": {
+                    VIEWS_KEY: [
+                        {"id": 1, "direction": "front", "origin": [60.0, 60.0], "scale": 1.0}
+                    ]
+                }
+            }]
+        });
+        let path = dir.path().join("bevel.drawing.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let mut h = drawing_harness(path);
+        let parent_key = DimensionView::Instance(1);
+        select_view_by_click(&mut h, parent_key);
+        click_tile(&mut h, "Auxiliary view");
+
+        let size = h.state().pages()[0].sheet.size_mm;
+        let slope_mid = {
+            let page = &h.state().pages()[0];
+            let parent = page.views.iter().find(|v| v.key() == parent_key).unwrap();
+            let mut found = None;
+            page.for_each_view_segment(parent, |[p0, p1]| {
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                if dx.abs() > 10.0 && dy.abs() > 10.0 {
+                    found = Some([f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])]);
+                }
+            });
+            found.expect("expected inclined 3-4-5 edge on front view")
+        };
+
+        // Step 1: click directly on the inclined edge -> picks edge, enters Step 2, does NOT add view.
+        let edge_screen = screen_on(&h, 0, size, slope_mid);
+        hover_at(&mut h, edge_screen);
+        click_at(&mut h, edge_screen);
+        h.run();
+        assert_eq!(h.state().pages()[0].views.len(), 1, "edge-pick click must not immediately place a view");
+        assert!(h.state().view_tool_active(ViewToolKind::Auxiliary), "tool must remain active for Step 2");
+
+        let picked_dir = match h.state().view.view_tool.as_ref() {
+            Some(ViewTool::Auxiliary(tool)) => {
+                assert!(tool.picked_edge.is_some(), "expected picked_edge to be populated");
+                tool.direction
+            }
+            other => panic!("expected AuxiliaryTool, got {other:?}"),
+        };
+        let ProjectionDirection::Inclined { x_axis, normal } = picked_dir else {
+            panic!("expected Inclined direction for 3-4-5 edge, got {picked_dir:?}");
+        };
+        assert!((normal[0] - 0.6).abs() < 1e-4 && normal[1].abs() < 1e-4 && (normal[2] - 0.8).abs() < 1e-4, "unexpected inclined normal: {normal:?}");
+        assert!(x_axis[0] > 0.5, "expected x_axis oriented left-to-right, got {x_axis:?}");
+
+        // Step 2: click out along the outward normal to place the auxiliary view.
+        let place_paper = [slope_mid[0] + 0.6 * 75.0, slope_mid[1] + 0.8 * 75.0];
+        let place_screen = screen_on(&h, 0, size, place_paper);
+        hover_at(&mut h, place_screen);
+        assert!(color_shapes_count(&h, preview_section_fill()) > 0, "auxiliary preview should render in Step 2");
+        click_at(&mut h, place_screen);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().command_active(), "placing auxiliary view should close tool");
+
+        let page = &h.state().pages()[0];
+        let aux = page.views.iter().find(|v| v.auxiliary.is_some()).expect("auxiliary view should be added");
+        assert!(matches!(aux.direction, ProjectionDirection::Inclined { .. }), "expected Inclined direction on placed view: {:?}", aux.direction);
+        assert!(aux.side.is_none(), "inclined auxiliary view must not claim an orthogonal ProjectionSide");
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains('\u{21BA}') && t.contains('А')), "expected ESKD rotated auxiliary label А ↺, got {texts:?}");
+        assert!(texts.contains(&"А"), "expected ESKD viewing arrow letter А on parent, got {texts:?}");
+        assert!(
+            page.strokes.iter().any(|s| matches!(s.geometry, mcadr_drawing::pdf::Geometry::Triangle { .. })),
+            "expected viewing arrow head triangle on parent view"
+        );
     }
 
     #[test]
@@ -4720,6 +5022,72 @@ mod tests {
     }
 
     #[test]
+    fn detail_callout_shelf_drag_and_auto_reset_with_undo_redo() {
+        let dir = TempDir::new("detail-shelf");
+        let path = flange_drawing(
+            dir.path(),
+            "detail-shelf",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 150.0], "scale": 0.5,
+                 "detail": {"center": [0.0, 0.0], "radius": 9.0, "letter": "А"}}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let detail_key = DimensionView::Instance(2);
+        let size = h.state().pages()[0].sheet.size_mm;
+
+        let initial = h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.clone().unwrap();
+        assert_eq!(initial.shelf_offset, None);
+        let callout = h.state().pages()[0].detail_callout(detail_key).cloned().expect("expected rendered detail callout");
+
+        // Select detail view and drag its callout shelf handle into the bottom-left quadrant.
+        select_view_by_click(&mut h, detail_key);
+        let handle_screen = screen_on(&h, 0, size, callout.knee);
+        let target_paper = [callout.center[0] - 20.0, callout.center[1] - 18.0];
+        let target_screen = screen_on(&h, 0, size, target_paper);
+        drag_between(&mut h, handle_screen, target_screen);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+
+        let dragged = h.state().pages()[0]
+            .views
+            .iter()
+            .find(|v| v.key() == detail_key)
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap()
+            .shelf_offset
+            .expect("dragging shelf handle must commit explicit shelf_offset");
+        assert!(dragged[0] < -10.0 && dragged[1] < -10.0, "expected bottom-left dragged offset, got {dragged:?}");
+        let dragged_callout = h.state().pages()[0].detail_callout(detail_key).cloned().unwrap();
+        assert!(
+            dragged_callout.knee[0] < dragged_callout.center[0] && dragged_callout.knee[1] < dragged_callout.center[1],
+            "expected rendered knee in bottom-left quadrant, got {dragged_callout:?}"
+        );
+
+        // Undo restores Auto (None), Redo restores the dragged offset.
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, None);
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, Some(dragged));
+
+        // Clicking Auto in the panel resets shelf_offset to None with Undo support.
+        select_view_by_click(&mut h, detail_key);
+        h.get_by_label("Auto").click();
+        h.run();
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, None);
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, Some(dragged));
+    }
+
+    #[test]
     fn complex_section_tool_planar_and_stepped_edit_move_undo_save_delete() {
         let dir = TempDir::new("complex-section");
         let path = flange_drawing(
@@ -4844,7 +5212,7 @@ mod tests {
             dir.path(),
             "pdf-det",
             serde_json::json!([
-                {"id": 1, "direction": "front", "origin": [45.0, 125.0], "scale": 2.0}
+                {"id": 1, "direction": "top", "origin": [45.0, 125.0], "scale": 2.0}
             ]),
         );
         let mut h = drawing_harness(path.clone());
@@ -4863,10 +5231,14 @@ mod tests {
         click_tile(&mut h, "Apply");
         wait_ready(&mut h);
 
-        // 2) Add Auxiliary view.
+        // 2) Add Auxiliary view interactively via bottom edge pick.
         select_view_by_click(&mut h, parent_key);
         click_tile(&mut h, "Auxiliary view");
-        let aux_pos = screen_on(&h, 0, size, [45.0, 50.0]);
+        let edge_mid = bottom_edge_mid(&h.state().pages()[0], parent_key);
+        let edge_screen = screen_on(&h, 0, size, edge_mid);
+        click_at(&mut h, edge_screen);
+        h.run();
+        let aux_pos = screen_on(&h, 0, size, [edge_mid[0], 50.0]);
         click_at(&mut h, aux_pos);
         wait_ready(&mut h);
 
@@ -4965,5 +5337,96 @@ mod tests {
         wait_ready(&mut h);
         assert_no_render_errors(&h);
         assert!(h.state().pages()[0].unfold.is_none(), "remove button should clear flat pattern");
+    }
+
+    #[test]
+    fn view_arrow_and_label_drag_and_note_edit_with_undo_redo() {
+        let dir = TempDir::new("view-callout-drag");
+        let path = flange_drawing(
+            dir.path(),
+            "callout-drag",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 140.0], "scale": 1.0,
+                 "auxiliary": {"letter": "А", "rotation_deg": 15.0}}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let aux_key = DimensionView::Instance(2);
+        let size = h.state().pages()[0].sheet.size_mm;
+
+        let initial_arrow = h.state().pages()[0].view_arrow(aux_key).cloned().expect("expected arrow mark for auxiliary view");
+        let initial_label = h.state().pages()[0].view_label(aux_key).cloned().expect("expected label mark for auxiliary view");
+
+        // Select auxiliary view and drag its viewing arrow handle.
+        select_view_by_click(&mut h, aux_key);
+        let arrow_start = screen_on(&h, 0, size, initial_arrow.tail);
+        let arrow_end = screen_on(&h, 0, size, [initial_arrow.tail[0] + 10.0, initial_arrow.tail[1] - 8.0]);
+        drag_between(&mut h, arrow_start, arrow_end);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+
+        let moved_arrow = h.state().pages()[0].view_arrow(aux_key).cloned().unwrap();
+        let arrow_offset = h.state().pages()[0]
+            .views
+            .iter()
+            .find(|v| v.key() == aux_key)
+            .unwrap()
+            .arrow_offset
+            .expect("dragging arrow handle must commit arrow_offset");
+        assert!(arrow_offset[0] > 5.0 && arrow_offset[1] < -4.0, "unexpected arrow offset {arrow_offset:?}");
+        assert!(moved_arrow.tail[0] > initial_arrow.tail[0] + 5.0);
+
+        // Drag its label handle/rect and verify arrow_offset is preserved.
+        select_view_by_click(&mut h, aux_key);
+        let label_center_mm = [initial_label.anchor[0] + initial_label.width_mm * 0.5, initial_label.anchor[1] + initial_label.height_mm * 0.5];
+        let label_start = screen_on(&h, 0, size, label_center_mm);
+        let label_end = screen_on(&h, 0, size, [label_center_mm[0] + 12.0, label_center_mm[1] + 6.0]);
+        drag_between(&mut h, label_start, label_end);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+
+        let after_label_drag = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap().clone();
+        assert_eq!(after_label_drag.arrow_offset, Some(arrow_offset), "label drag must preserve arrow_offset");
+        let label_offset = after_label_drag.label_offset.expect("dragging label must commit label_offset");
+        assert!(label_offset[0] > 6.0 && label_offset[1] > 3.0, "unexpected label offset {label_offset:?}");
+
+        // Set label_note via ToolCommit::SetViewCallout (preserving offsets) and check undo/redo.
+        h.state_mut().apply_view_tool_commit(ToolCommit::SetViewCallout {
+            sheet: 0,
+            view: aux_key,
+            label_note: Some("2 места".into()),
+            label_offset: Some(label_offset),
+            arrow_offset: Some(arrow_offset),
+        });
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA} 2 места");
+
+        // Undo clears label_note, Redo restores it.
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap().label_note, None);
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap().label_note.as_deref(), Some("2 места"));
+
+        // Reset positions button clears both offsets while preserving label_note.
+        select_view_by_click(&mut h, aux_key);
+        h.get_by_label("Reset positions").click();
+        h.run();
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        let reset_view = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap();
+        assert_eq!(reset_view.label_offset, None);
+        assert_eq!(reset_view.arrow_offset, None);
+        assert_eq!(reset_view.label_note.as_deref(), Some("2 места"));
+
+        // Undo restores the moved offsets.
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        let undone_view = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap();
+        assert_eq!(undone_view.label_offset, Some(label_offset));
+        assert_eq!(undone_view.arrow_offset, Some(arrow_offset));
     }
 }

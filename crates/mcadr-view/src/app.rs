@@ -2061,6 +2061,7 @@ struct Viewer {
     /// The side bar's edge is being dragged; its width is written once the button is let go.
     side_width_dragging: bool,
     screen_colors: BTreeMap<String, [u8; 3]>,
+    drawing_white_sheet_in_dark: bool,
     /// Personal tab background colours by document kind (`part`, `drawing`, `assembly`).
     tab_colors: BTreeMap<String, [u8; 3]>,
     /// The tab-colour controls changed since the last write; written once the pointer is released.
@@ -3269,6 +3270,7 @@ impl Viewer {
         if self.scene_dark.swap(dark, Ordering::Relaxed) == dark {
             return;
         }
+        self.stamp_thumbnails.clear();
         let palette = crate::palette::Palette::for_dark(dark);
         for doc in &mut self.docs {
             let geometry = doc.model.as_ref().map(|model| Arc::new(Geometry::with_palette(&model.scene, model.scene.anchor(), &palette)));
@@ -3318,6 +3320,7 @@ impl Viewer {
             part_grid,
             nesting,
             screen_colors,
+            drawing_white_sheet_in_dark,
             tab_colors,
             fillet_presets,
             chamfer_presets,
@@ -3418,6 +3421,7 @@ impl Viewer {
             side_width,
             side_width_dragging: false,
             screen_colors,
+            drawing_white_sheet_in_dark,
             tab_colors,
             tab_colors_dirty: false,
             tab_colors_error: None,
@@ -4145,13 +4149,18 @@ impl Viewer {
     fn new_drawing_stem(&self, doc: &Document, model_path: &Path) -> String {
         let bodies = self.part_bodies(doc);
         let picked = doc.model.as_ref().and_then(|model| {
+            // Single-body parts name their drawing after the part file (`test16.json` -> `test16.mdw`),
+            // not the last feature name (`extrude2`). Use the body name only when picking one body in a multi-body model.
+            if model.bodies.len() <= 1 {
+                return None;
+            }
             let has_selection = doc.model_selection.iter().any(|selection| {
                 matches!(
                     selection,
                     ModelSelection::Body(_) | ModelSelection::Element(_) | ModelSelection::Edge(_, _) | ModelSelection::CylinderFace(_, _)
                 )
             });
-            let has_explicit = !bodies.is_empty() && (bodies.len() < model.bodies.len() || model.bodies.len() == 1);
+            let has_explicit = !bodies.is_empty() && bodies.len() < model.bodies.len();
             (has_selection || has_explicit).then(|| bodies.first().map(String::as_str)).flatten()
         });
         let raw = picked.or_else(|| model_path.file_stem().and_then(std::ffi::OsStr::to_str)).unwrap_or("drawing");
@@ -9910,6 +9919,7 @@ impl Viewer {
         // Removed by its row's menu, or by Delete on the row selected (no sketch open, nothing
         // typed): the model refuses one another feature uses, and says which.
         let delete = tree.additional.is_empty()
+            && !self.drawing_environment_active()
             && !self.part_library_focused(ui.ctx())
             && self.removing_part.is_none()
             && !self.keeping.as_ref().is_some_and(|keep| keep.replacing.is_some())
@@ -11593,8 +11603,15 @@ impl Viewer {
                         part_result =
                             part_settings::PartSettings::show(part_settings, ui, i18n, grid, fillet_presets, chamfer_presets, nesting, path);
                     } else {
-                        drawing_saved =
-                            drawing_settings::DrawingSettings::show(drawing_settings, ui, project.as_deref(), i18n, &mut self.screen_colors, path);
+                        drawing_saved = drawing_settings::DrawingSettings::show(
+                            drawing_settings,
+                            ui,
+                            project.as_deref(),
+                            i18n,
+                            &mut self.screen_colors,
+                            &mut self.drawing_white_sheet_in_dark,
+                            path,
+                        );
                     }
                 });
                 if let Some(style) = previous_style {
@@ -11834,6 +11851,7 @@ impl Viewer {
                 self.icon_scale,
                 self.default_view_mm,
                 self.side_width,
+                self.drawing_white_sheet_in_dark,
             ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
             "nesting" => crate::settings::nesting_json(&self.nesting),
@@ -16916,6 +16934,7 @@ impl Viewer {
             let before = drawing.selection();
             let docs = &self.docs;
             let active = self.active;
+            drawing.set_white_sheet_in_dark_theme(self.drawing_white_sheet_in_dark);
             drawing.show(ui, &self.screen_colors, || OpenModels::capture(docs, active));
             if before != drawing.selection() {
                 drawing.isolation =
@@ -16953,6 +16972,7 @@ impl Viewer {
                     _ => false,
                 })
         };
+        doc.drawing_view.white_sheet_in_dark_theme = self.drawing_white_sheet_in_dark;
         match preview.show(ui, &mut doc.drawing_view, &self.screen_colors, active) {
             Some(crate::drawing::DrawingAction::Select(page, id)) => {
                 if let Some((unfold, _)) = &page.unfold {
@@ -16988,7 +17008,7 @@ impl Viewer {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
                 self.send(Request::Command("update_drawing_dimension", params));
             }
-            None => {}
+            Some(crate::drawing::DrawingAction::SelectSheet(_)) | None => {}
         }
     }
 
@@ -17626,6 +17646,7 @@ mod tests {
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
             side_width_dragging: false,
             screen_colors: BTreeMap::new(),
+            drawing_white_sheet_in_dark: false,
             tab_colors: BTreeMap::new(),
             tab_colors_dirty: false,
             tab_colors_error: None,
@@ -30409,6 +30430,30 @@ mod tests {
         v.create_drawing_for_active_model(&ctx).unwrap();
         assert_eq!(v.drawings.len(), 1);
         assert!(v.drawing_active());
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_drawing_for_single_body_part_uses_file_stem_not_last_feature_name() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-ctrl-d-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts_dir = dir.join("part");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"drawing"}}"#).unwrap();
+        let model_path = parts_dir.join("test16.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path.clone());
+        let model = v.docs[0].model.as_mut().unwrap();
+        model.bodies = vec!["extrude2".into()];
+        // Even if the sole body is selected, a single-body part's drawing is named after its file (`test16.mdw`).
+        v.docs[0].model_selection = vec![ModelSelection::Body("extrude2".into())];
+        let ctx = egui::Context::default();
+        v.create_drawing_for_active_model(&ctx).unwrap();
+        let expected = dir.join("drawing").join("test16.mdw");
+        assert!(expected.exists(), "created {expected:?}");
+        assert_eq!(v.shown_drawing().unwrap().path(), expected.as_path());
         drop(v);
         let _ = std::fs::remove_dir_all(&dir);
     }

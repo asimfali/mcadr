@@ -19,21 +19,68 @@ use crate::canvas::Canvas;
 use crate::i18n::I18n;
 use crate::settings::NestSettings;
 
-const SHEET_FILL: egui::Color32 = egui::Color32::WHITE;
-const SHEET_BORDER: egui::Color32 = egui::Color32::from_rgb(120, 125, 132);
-const MARGIN_COLOR: egui::Color32 = egui::Color32::from_rgb(165, 170, 178);
-const CUT_COLOR: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);
-const COMMON_CUT_COLOR: egui::Color32 = egui::Color32::from_rgb(215, 45, 35);
-const INNER_COLOR: egui::Color32 = egui::Color32::from_rgb(20, 130, 95);
-const BEND_COLOR: egui::Color32 = egui::Color32::from_rgb(50, 105, 200);
-const BRIDGE_COLOR: egui::Color32 = egui::Color32::from_rgb(225, 145, 0);
-const HOVER_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(40, 120, 220, 28);
-const SELECT_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(35, 110, 235, 45);
-const SELECT_STROKE: egui::Color32 = egui::Color32::from_rgb(25, 95, 225);
-const OVERLAP_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(220, 40, 35, 55);
-const OVERLAP_STROKE: egui::Color32 = egui::Color32::from_rgb(210, 30, 25);
-const OVERLAY_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(250, 250, 252, 230);
-const LABEL_COLOR: egui::Color32 = egui::Color32::from_rgb(55, 60, 70);
+struct NestPalette {
+    canvas_bg: egui::Color32,
+    sheet_fill: egui::Color32,
+    sheet_border: egui::Color32,
+    margin: egui::Color32,
+    cut: egui::Color32,
+    common_cut: egui::Color32,
+    inner: egui::Color32,
+    bend: egui::Color32,
+    bridge: egui::Color32,
+    hover_fill: egui::Color32,
+    select_fill: egui::Color32,
+    select_stroke: egui::Color32,
+    overlap_fill: egui::Color32,
+    overlap_stroke: egui::Color32,
+    overlay_bg: egui::Color32,
+    label: egui::Color32,
+}
+
+impl NestPalette {
+    fn for_dark(dark: bool) -> Self {
+        if dark {
+            Self {
+                canvas_bg: egui::Color32::from_rgb(16, 18, 22),
+                sheet_fill: egui::Color32::from_rgb(30, 34, 42),
+                sheet_border: egui::Color32::from_rgb(102, 110, 124),
+                margin: egui::Color32::from_rgb(92, 98, 112),
+                cut: egui::Color32::from_rgb(222, 228, 236),
+                common_cut: egui::Color32::from_rgb(248, 96, 86),
+                inner: egui::Color32::from_rgb(66, 205, 160),
+                bend: egui::Color32::from_rgb(112, 166, 252),
+                bridge: egui::Color32::from_rgb(250, 180, 50),
+                hover_fill: egui::Color32::from_rgba_premultiplied(80, 150, 245, 36),
+                select_fill: egui::Color32::from_rgba_premultiplied(70, 140, 255, 54),
+                select_stroke: egui::Color32::from_rgb(110, 175, 255),
+                overlap_fill: egui::Color32::from_rgba_premultiplied(240, 75, 65, 68),
+                overlap_stroke: egui::Color32::from_rgb(255, 100, 92),
+                overlay_bg: egui::Color32::from_rgba_premultiplied(32, 36, 44, 235),
+                label: egui::Color32::from_rgb(206, 212, 224),
+            }
+        } else {
+            Self {
+                canvas_bg: crate::flat::PAPER,
+                sheet_fill: egui::Color32::WHITE,
+                sheet_border: egui::Color32::from_rgb(120, 125, 132),
+                margin: egui::Color32::from_rgb(165, 170, 178),
+                cut: egui::Color32::from_rgb(24, 26, 30),
+                common_cut: egui::Color32::from_rgb(215, 45, 35),
+                inner: egui::Color32::from_rgb(20, 130, 95),
+                bend: egui::Color32::from_rgb(50, 105, 200),
+                bridge: egui::Color32::from_rgb(225, 145, 0),
+                hover_fill: egui::Color32::from_rgba_premultiplied(40, 120, 220, 28),
+                select_fill: egui::Color32::from_rgba_premultiplied(35, 110, 235, 45),
+                select_stroke: egui::Color32::from_rgb(25, 95, 225),
+                overlap_fill: egui::Color32::from_rgba_premultiplied(220, 40, 35, 55),
+                overlap_stroke: egui::Color32::from_rgb(210, 30, 25),
+                overlay_bg: egui::Color32::from_rgba_premultiplied(250, 250, 252, 230),
+                label: egui::Color32::from_rgb(55, 60, 70),
+            }
+        }
+    }
+}
 const MAX_UNDO: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -695,11 +742,12 @@ impl NestPreview {
             ui.separator();
             ui.label(format!("{}: {bridges}", i18n.t("nest-preview-bridges", "Bridges")));
             ui.separator();
-            legend_dot(ui, CUT_COLOR, i18n.t("nest-preview-legend-cut", "Cut"));
-            legend_dot(ui, COMMON_CUT_COLOR, i18n.t("nest-preview-legend-common", "Common cut"));
-            legend_dot(ui, INNER_COLOR, i18n.t("nest-preview-legend-inner", "Inner"));
-            legend_dot(ui, BEND_COLOR, i18n.t("nest-preview-legend-bend", "Bend"));
-            legend_dot(ui, BRIDGE_COLOR, i18n.t("nest-preview-legend-bridge", "Bridge"));
+            let palette = NestPalette::for_dark(ui.visuals().dark_mode);
+            legend_dot(ui, palette.cut, i18n.t("nest-preview-legend-cut", "Cut"));
+            legend_dot(ui, palette.common_cut, i18n.t("nest-preview-legend-common", "Common cut"));
+            legend_dot(ui, palette.inner, i18n.t("nest-preview-legend-inner", "Inner"));
+            legend_dot(ui, palette.bend, i18n.t("nest-preview-legend-bend", "Bend"));
+            legend_dot(ui, palette.bridge, i18n.t("nest-preview-legend-bridge", "Bridge"));
         });
 
         // Fixed-height selected part properties bar (always present so canvas rect never jumps).
@@ -936,15 +984,16 @@ impl NestPreview {
         });
         let shift_for = |idx: usize| -> Vec2 { drag_shift.filter(|(di, _)| *di == idx).map_or(Vec2::new(0.0, 0.0), |(_, d)| d) };
 
+        let palette = NestPalette::for_dark(ui.visuals().dark_mode);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, crate::flat::PAPER);
+        painter.rect_filled(rect, 0.0, palette.canvas_bg);
         let screen = |q: [f64; 2]| self.canvas.screen(rect, q);
         let pt = |p: Vec2| screen([p.x, p.y]);
 
         // Sheet outline.
         let sheet_rect = egui::Rect::from_two_pos(screen([0.0, 0.0]), screen([sheet_w, sheet_h]));
-        painter.rect_filled(sheet_rect, 0.0, SHEET_FILL);
-        painter.rect_stroke(sheet_rect, 0.0, egui::Stroke::new(1.5, SHEET_BORDER), egui::StrokeKind::Inside);
+        painter.rect_filled(sheet_rect, 0.0, palette.sheet_fill);
+        painter.rect_stroke(sheet_rect, 0.0, egui::Stroke::new(1.5, palette.sheet_border), egui::StrokeKind::Inside);
 
         // Dashed inner margin rectangle.
         if margin > 0.0 && sheet_w > 2.0 * margin && sheet_h > 2.0 * margin {
@@ -955,7 +1004,7 @@ impl NestPreview {
                 screen([margin, sheet_h - margin]),
                 screen([margin, margin]),
             ];
-            crate::draw::dashed(&painter, &m, egui::Stroke::new(1.0, MARGIN_COLOR), 6.0, 4.0);
+            crate::draw::dashed(&painter, &m, egui::Stroke::new(1.0, palette.margin), 6.0, 4.0);
         }
 
         // Find hovered part from cached bounding boxes (smallest area wins).
@@ -981,7 +1030,7 @@ impl NestPreview {
         if self.drag.is_none()
             && let Some((_, srect, _)) = hovered
         {
-            painter.rect_filled(srect, 0.0, HOVER_FILL);
+            painter.rect_filled(srect, 0.0, palette.hover_fill);
         }
         if let Some(sel) = self.selected_part
             && let Some(part) = cache.parts.iter().find(|p| p.index == sel)
@@ -991,7 +1040,7 @@ impl NestPreview {
                 pt(Vec2::new(part.lo.x + shift.x, part.lo.y + shift.y)),
                 pt(Vec2::new(part.hi.x + shift.x, part.hi.y + shift.y)),
             );
-            painter.rect_filled(srect, 0.0, SELECT_FILL);
+            painter.rect_filled(srect, 0.0, palette.select_fill);
         }
         for &ov in &self.overlaps {
             if let Some(part) = cache.parts.iter().find(|p| p.index == ov) {
@@ -1000,7 +1049,7 @@ impl NestPreview {
                     pt(Vec2::new(part.lo.x + shift.x, part.lo.y + shift.y)),
                     pt(Vec2::new(part.hi.x + shift.x, part.hi.y + shift.y)),
                 );
-                painter.rect_filled(srect, 0.0, OVERLAP_FILL);
+                painter.rect_filled(srect, 0.0, palette.overlap_fill);
             }
         }
 
@@ -1009,7 +1058,7 @@ impl NestPreview {
             let shift = shift_for(idx);
             for poly in polys {
                 let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen([p[0] + shift.x, p[1] + shift.y])).collect();
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, INNER_COLOR)));
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, palette.inner)));
             }
         }
 
@@ -1019,7 +1068,7 @@ impl NestPreview {
             for poly in polys {
                 self.scratch_pts.clear();
                 self.scratch_pts.extend(poly.iter().map(|&p| screen([p[0] + shift.x, p[1] + shift.y])));
-                crate::draw::dashed(&painter, &self.scratch_pts, egui::Stroke::new(1.1, BEND_COLOR), 7.0, 4.0);
+                crate::draw::dashed(&painter, &self.scratch_pts, egui::Stroke::new(1.1, palette.bend), 7.0, 4.0);
             }
         }
 
@@ -1030,7 +1079,7 @@ impl NestPreview {
             }
             for poly in polys {
                 let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen(p)).collect();
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, CUT_COLOR)));
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, palette.cut)));
             }
         }
 
@@ -1039,7 +1088,7 @@ impl NestPreview {
             if drag_shift.is_some_and(|(di, _)| shared.parts.contains(&di)) {
                 continue;
             }
-            painter.line_segment([pt(shared.from), pt(shared.to)], egui::Stroke::new(2.3, COMMON_CUT_COLOR));
+            painter.line_segment([pt(shared.from), pt(shared.to)], egui::Stroke::new(2.3, palette.common_cut));
         }
 
         // Bridges with midpoint marker for visibility when zoomed out.
@@ -1049,9 +1098,9 @@ impl NestPreview {
             }
             let a = pt(bridge.from);
             let b = pt(bridge.to);
-            painter.line_segment([a, b], egui::Stroke::new(3.2, BRIDGE_COLOR));
+            painter.line_segment([a, b], egui::Stroke::new(3.2, palette.bridge));
             let mid = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-            painter.circle_filled(mid, 3.0, BRIDGE_COLOR);
+            painter.circle_filled(mid, 3.0, palette.bridge);
         }
 
         // Highlight selected part contour (shifted live during drag).
@@ -1059,7 +1108,7 @@ impl NestPreview {
             && let Some(outlines) = cache.part_outlines.get(sel)
         {
             let shift = shift_for(sel);
-            let color = if self.overlaps.contains(&sel) { OVERLAP_STROKE } else { SELECT_STROKE };
+            let color = if self.overlaps.contains(&sel) { palette.overlap_stroke } else { palette.select_stroke };
             for poly in outlines {
                 let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen([p[0] + shift.x, p[1] + shift.y])).collect();
                 painter.add(egui::Shape::line(pts, egui::Stroke::new(2.4, color)));
@@ -1074,7 +1123,7 @@ impl NestPreview {
             if let Some(outlines) = cache.part_outlines.get(ov) {
                 for poly in outlines {
                     let pts: Vec<egui::Pos2> = poly.iter().map(|&p| screen(p)).collect();
-                    painter.add(egui::Shape::line(pts, egui::Stroke::new(2.2, OVERLAP_STROKE)));
+                    painter.add(egui::Shape::line(pts, egui::Stroke::new(2.2, palette.overlap_stroke)));
                 }
             }
         }
@@ -1087,7 +1136,7 @@ impl NestPreview {
                 pt(Vec2::new(part.hi.x + shift.x, part.hi.y + shift.y)),
             );
             if srect.width() >= 24.0 && srect.height() >= 12.0 {
-                painter.text(srect.center(), egui::Align2::CENTER_CENTER, &part.id, egui::FontId::proportional(11.0), LABEL_COLOR);
+                painter.text(srect.center(), egui::Align2::CENTER_CENTER, &part.id, egui::FontId::proportional(11.0), palette.label);
             }
         }
 
@@ -1097,18 +1146,18 @@ impl NestPreview {
             let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), color);
             let pos = egui::pos2(rect.left() + 10.0, *y);
             let bg = egui::Rect::from_min_size(pos - egui::vec2(4.0, 2.0), galley.size() + egui::vec2(8.0, 4.0));
-            painter.rect_filled(bg, 3.0, OVERLAY_BG);
+            painter.rect_filled(bg, 3.0, palette.overlay_bg);
             painter.galley(pos, galley, color);
             *y += bg.height() + 4.0;
         };
         if !self.overlaps.is_empty() {
-            draw_badge(&mut badge_y, i18n.t("nest-preview-overlap-warn", "Parts overlap or extend outside sheet margins."), OVERLAP_STROKE);
+            draw_badge(&mut badge_y, i18n.t("nest-preview-overlap-warn", "Parts overlap or extend outside sheet margins."), palette.overlap_stroke);
         }
         if self.bridge_mode {
             draw_badge(
                 &mut badge_y,
                 i18n.t("nest-preview-edit-bridges-hint", "Click a cut line to add a bridge; click a bridge to remove it."),
-                LABEL_COLOR,
+                palette.label,
             );
         }
         if let Some(notice) = &self.edit_notice {
@@ -1121,7 +1170,7 @@ impl NestPreview {
             egui::Align2::LEFT_BOTTOM,
             format!("{sheet_w:.0} × {sheet_h:.0} mm"),
             egui::FontId::proportional(13.0),
-            CUT_COLOR,
+            palette.cut,
         );
 
         // Tooltip for hovered part (suppressed during drag).

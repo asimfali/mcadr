@@ -559,6 +559,9 @@ impl Command {
                     support: None,
                     plane: None,
                     detached: false,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
                 };
                 state.draft = Some(SectionDraft { sheet: page.name.clone(), view, preview });
             }
@@ -803,12 +806,12 @@ impl Command {
         let parent_side = parent.as_ref().and_then(|p| p.direction.side_of(direction));
         let scale_for = |projection: &ProjectionPreview| parent.as_ref().map(|p| p.scale).or(scale).unwrap_or_else(|| projection.initial_scale(page));
         if let Some(draft) = &mut self.draft
-            && draft.sheet == page.name
             && Arc::ptr_eq(output, &draft.output)
             && draft.view.direction == direction
             && draft.view.parent == parent_key
             && draft.source.as_ref() == source
         {
+            draft.sheet = page.name.clone();
             draft.view.id = Some(id);
             draft.view.scale = scale_for(&draft.projection);
             draft.view.support = self.support;
@@ -836,6 +839,9 @@ impl Command {
             support: self.support,
             plane: self.plane,
             detached: false,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         self.draft = Some(Draft { sheet: page.name.clone(), view, projection, output: Arc::clone(output), source: source.cloned() });
         Ok(())
@@ -851,6 +857,7 @@ impl Command {
         painter: &egui::Painter,
         fonts: &FontStore,
         screen_colors: &BTreeMap<String, [u8; 3]>,
+        dark_paper: bool,
         point: impl Fn([f64; 2]) -> Pos2,
         at: [f64; 2],
         hover: Option<Pos2>,
@@ -863,7 +870,14 @@ impl Command {
             if state.mode == SectionSupportMode::Anchors && (state.anchors.len() < 2 || state.anchors.len() > before && click.is_some()) {
                 return None;
             }
-            return self.show(page, painter, fonts, screen_colors, point, at, canvas_scale);
+            return self.show(page, painter, fonts, screen_colors, dark_paper, point, at, canvas_scale);
+        }
+        if self.source.is_some()
+            && let Some(draft) = &mut self.draft
+            && draft.sheet != page.name
+        {
+            draft.sheet = page.name.clone();
+            draft.view.scale = scale.unwrap_or_else(|| draft.projection.initial_scale(page));
         }
         let result = self.instance.map_or(Ok(()), |id| self.auto_prepare(page, parent, id, scale, at));
         match result {
@@ -877,7 +891,7 @@ impl Command {
                 self.error = Some(error);
             }
         }
-        self.show(page, painter, fonts, screen_colors, point, at, canvas_scale)
+        self.show(page, painter, fonts, screen_colors, dark_paper, point, at, canvas_scale)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -887,6 +901,7 @@ impl Command {
         painter: &egui::Painter,
         fonts: &FontStore,
         screen_colors: &BTreeMap<String, [u8; 3]>,
+        dark_paper: bool,
         point: impl Fn([f64; 2]) -> Pos2,
         at: [f64; 2],
         canvas_scale: f32,
@@ -929,7 +944,7 @@ impl Command {
                 }
             }
             if let Some(mark) = draft.preview.section_mark_geometry(page, &view) {
-                super::paint_section_mark(painter, fonts, page, screen_colors, &mark, &point, canvas_scale);
+                super::paint_section_mark(painter, fonts, page, screen_colors, dark_paper, &mark, &point, canvas_scale);
             }
             return valid.then_some(view);
         }
@@ -1671,6 +1686,10 @@ impl Standalone {
         let (sheet, source) = (sheet.clone(), source.clone());
         let index = self.doc().and_then(|doc| doc.sheets().iter().position(|s| s["name"] == sheet)).ok_or("missing sheet")?;
         let page = self.pages().iter().position(|p| p.name == sheet).ok_or("missing sheet")?;
+        let mut view = view;
+        if !derived {
+            view.id = Some(self.doc().ok_or("missing drawing")?.next_view_id(index)?);
+        }
         let key = view.key();
         let parent = view.parent;
         self.session_edit(|session| session.add_view(index, view, source.as_ref()))?;
@@ -1681,6 +1700,7 @@ impl Standalone {
             }
         } else {
             self.view.creation = None;
+            self.selected_sheet = index;
             self.view.selected_view = Some((page, key));
         }
         Ok(())
@@ -1699,8 +1719,8 @@ mod tests {
         let mut placed = None;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let screen = |[x, y]: [f64; 2]| egui::pos2(x as f32, y as f32);
-            assert!(cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, [1., 1.], 1.0).is_none());
-            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, at, 1.0);
+            assert!(cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), false, screen, [1., 1.], 1.0).is_none());
+            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), false, screen, at, 1.0);
         });
         output.textures_delta.clear();
         let view = placed.unwrap();
@@ -1833,11 +1853,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == egui::Color32::WHITE && rect.stroke.color == egui::Color32::from_gray(128) && rect.rect.width() > 100. =>
-                {
-                    Some(rect.rect)
-                }
+                egui::Shape::Rect(rect) if crate::drawing::is_paper_rect(rect) && rect.rect.width() > 100. => Some(rect.rect),
                 _ => None,
             })
             .collect();
@@ -1930,9 +1946,13 @@ mod tests {
             .collect()
     }
 
-    fn layer_color(page: &DrawingPage, element: mcadr_drawing::sheet::DrawingElement) -> egui::Color32 {
-        let [r, g, b] = page.sheet.color(element);
-        egui::Color32::from_rgb(r, g, b)
+    fn is_dark_paper_drawn(h: &egui_kittest::Harness<'_, Standalone>) -> bool {
+        h.output().shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == crate::drawing::DARK_PAPER_FILL))
+    }
+
+    fn layer_color(page: &DrawingPage, element: mcadr_drawing::sheet::DrawingElement, dark_paper: bool) -> egui::Color32 {
+        let rgb = page.sheet.color(element);
+        if dark_paper { crate::drawing::adapt_color_for_dark_paper(rgb) } else { egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]) }
     }
 
     fn assert_mark_on_screen(
@@ -1944,7 +1964,7 @@ mod tests {
         let close = |a: egui::Pos2, b: egui::Pos2| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0;
         let size = page.sheet.size_mm;
         let paper = paper_rect(h, index);
-        let segments = color_segments(h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour));
+        let segments = color_segments(h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour, is_dark_paper_drawn(h)));
         let polygons = screen_polygons(h);
         for stroke in &mark.strokes {
             match stroke.geometry {
@@ -1985,7 +2005,7 @@ mod tests {
         let mut placed = None;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let screen = |[x, y]: [f64; 2]| egui::pos2(x as f32, y as f32);
-            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, at, 1.0);
+            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), false, screen, at, 1.0);
         });
         output.textures_delta.clear();
         placed.expect("the draft section must be placeable at the cursor")
@@ -2854,7 +2874,7 @@ mod tests {
         let page = &h.state().pages()[0];
         let texts = screen_texts(&h);
         assert!(texts.iter().all(|(text, _)| text != "А\u{2014}А" && text != "А"), "stale mark texts must not be drawn: {texts:?}");
-        let segments = color_segments(&h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour));
+        let segments = color_segments(&h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour, is_dark_paper_drawn(&h)));
         let paper = paper_rect(&h, 0);
         let close = |a: egui::Pos2, b: egui::Pos2| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0;
         for [from, to] in mark_lines(&new_mark) {
@@ -3357,6 +3377,9 @@ mod tests {
                 direction: parent,
                 origin,
                 scale: 1.,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
             };
             for (side, at, expected) in sides {
                 let child = cursor_direction(&view, size, at).unwrap();
@@ -5014,6 +5037,210 @@ mod tests {
         let pdf = dir.join("linked.pdf");
         mcadr_model::drawing::write_pdf_files([path.as_path()], None, None, &pdf, Default::default()).unwrap();
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn creating_base_view_auto_targets_sheet_under_cursor() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-hover-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/symmetric_plate.json"), &model).unwrap();
+        let path = dir.join("multi.mdw");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.add_sheet("ESKD", "A4").unwrap();
+        session.save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert_eq!(drawing.pages().len(), 2);
+        // Select the second sheet in the tree, then start Create view and click on the first sheet.
+        drawing.select_sheet(1);
+        assert_eq!(drawing.selected_sheet(), 1);
+        let lang = I18n::of("en");
+        let model_pick = model.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            move |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| Some(model_pick.clone()), OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("Create view").click();
+        h.run();
+        h.get_by_label("Choose model…").click();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().view.creation.as_ref().and_then(|c| c.draft.as_ref()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "source did not load");
+            h.step();
+            std::thread::yield_now();
+        }
+        h.run();
+        let first_paper = paper_rect(&h, 0);
+        let first_size = h.state().pages()[0].sheet.size_mm;
+        let target = sheet_screen(first_paper, first_size, [first_size[0] * 0.5, first_size[1] * 0.55]);
+        h.hover_at(target);
+        h.run();
+        click_at(&mut h, target);
+        h.run();
+        let mut drawing = h.into_state();
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        assert_eq!(drawing.pages()[0].views.len(), 1, "view should be placed on sheet 1 under cursor");
+        assert_eq!(drawing.pages()[1].views.len(), 0, "sheet 2 should remain empty");
+        assert_eq!(drawing.selected_sheet(), 0, "selected sheet should follow the placed view");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clicking_sheet_frame_selects_sheet_for_format_change() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-click-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sheets.mdw");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.add_sheet("ESKD", "A4").unwrap();
+        session.save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert_eq!(drawing.pages().len(), 2);
+        assert_eq!(drawing.selected_sheet(), 0);
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        // Click on the frame of the second sheet (near its top-left border).
+        let second_paper = paper_rect(&h, 1);
+        let second_size = h.state().pages()[1].sheet.size_mm;
+        let frame_click = sheet_screen(second_paper, second_size, [20.0, second_size[1] - 5.0]);
+        click_at(&mut h, frame_click);
+        h.run();
+        assert_eq!(h.state().selected_sheet(), 1, "clicking second sheet frame selects sheet 2");
+        let selected = h.state().selected_sheet();
+        h.state_mut().update_sheet_format(selected, "A3", None).unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["format"], "A4", "sheet 1 format stays A4");
+        assert_eq!(h.state().doc().unwrap().sheets()[1]["format"], "A3", "sheet 2 format changed to A3");
+        // Click back on the frame of the first sheet.
+        let first_paper = paper_rect(&h, 0);
+        let first_size = h.state().pages()[0].sheet.size_mm;
+        let first_frame_click = sheet_screen(first_paper, first_size, [20.0, first_size[1] - 5.0]);
+        click_at(&mut h, first_frame_click);
+        h.run();
+        assert_eq!(h.state().selected_sheet(), 0, "clicking first sheet frame selects sheet 1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delete_key_removes_selected_view_and_supports_undo() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-delete-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/symmetric_plate.json"), &model).unwrap();
+        let path = dir.join("delete.mdw");
+        DrawingSession::new_empty(&path).unwrap().save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        let lang = I18n::of("en");
+        let model_pick = model.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            move |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| Some(model_pick.clone()), OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("Create view").click();
+        h.run();
+        h.get_by_label("Choose model…").click();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().view.creation.as_ref().and_then(|c| c.draft.as_ref()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "source did not load");
+            h.step();
+            std::thread::yield_now();
+        }
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let size = h.state().pages()[0].sheet.size_mm;
+        let target = sheet_screen(paper, size, [size[0] * 0.5, size[1] * 0.55]);
+        h.hover_at(target);
+        h.run();
+        click_at(&mut h, target);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages()[0].views.len(), 1);
+        assert!(h.state().selection().is_some(), "placed view should be selected");
+
+        h.key_press(egui::Key::Delete);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert!(h.state().pages()[0].views.is_empty(), "Delete key should remove selected view");
+        assert!(h.state().selection().is_none(), "selection should be cleared after deletion");
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages()[0].views.len(), 1, "Undo should restore the deleted view");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delete_key_removes_selected_sheet_when_no_view_selected() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-delete-sheet-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delete_sheet.mdw");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.add_sheet("ESKD", "A4").unwrap();
+        session.save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert_eq!(drawing.pages().len(), 2);
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        // Click second sheet frame to select sheet 2 with no view selected.
+        let second_paper = paper_rect(&h, 1);
+        let second_size = h.state().pages()[1].sheet.size_mm;
+        click_at(&mut h, sheet_screen(second_paper, second_size, [20.0, second_size[1] - 5.0]));
+        h.run();
+        assert_eq!(h.state().selected_sheet(), 1);
+        assert!(h.state().selection().is_none());
+
+        h.key_press(egui::Key::Delete);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages().len(), 1, "Delete should remove the selected second sheet");
+        assert_eq!(h.state().selected_sheet(), 0);
+
+        // Pressing Delete on the last remaining sheet must keep it.
+        h.key_press(egui::Key::Delete);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages().len(), 1, "last remaining sheet must not be removed");
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages().len(), 2, "Undo should restore the removed sheet");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -116,6 +116,7 @@ pub(super) struct DrawingSettings {
     selected_title_block: String,
     new_layer_name: String,
     screen_colors_dirty: bool,
+    white_sheet_dirty: bool,
     screen_colors_error: Option<String>,
     parent_update: Option<ParentUpdate>,
     table_library: Library,
@@ -153,6 +154,7 @@ impl DrawingSettings {
             selected_title_block: String::new(),
             new_layer_name: String::new(),
             screen_colors_dirty: false,
+            white_sheet_dirty: false,
             screen_colors_error: None,
             parent_update: None,
             table_library: library::load("table", project),
@@ -175,12 +177,14 @@ impl DrawingSettings {
         settings
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         state: &mut Option<Self>,
         ui: &mut egui::Ui,
         project: Option<&Path>,
         i18n: &I18n,
         screen_colors: &mut BTreeMap<String, [u8; 3]>,
+        white_sheet_in_dark: &mut bool,
         settings_path: Option<&Path>,
     ) -> bool {
         if state.as_ref().is_some_and(|state| state.project.as_deref() != project) {
@@ -397,21 +401,22 @@ impl DrawingSettings {
             });
         });
 
+        let dark_paper = ui.visuals().dark_mode && !*white_sheet_in_dark;
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("drawing-settings-content").auto_shrink([false, false]).show(ui, |ui| match state.section {
                 DrawingSettingsSection::ScreenColors => {
-                    state.show_screen_colors(ui, i18n, screen_colors);
+                    state.show_screen_colors(ui, i18n, screen_colors, white_sheet_in_dark);
                 }
                 DrawingSettingsSection::Standard => {
                     accept_parent = state.show_standard_section(ui, i18n);
                 }
                 DrawingSettingsSection::SheetFrame => state.show_sheet_frame_section(ui, i18n),
                 DrawingSettingsSection::TitleBlock => state.show_title_block_section(ui, i18n),
-                DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n, screen_colors),
+                DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n, screen_colors, white_sheet_in_dark, dark_paper),
                 DrawingSettingsSection::Fonts => state.show_fonts_section(ui, i18n),
-                DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n),
+                DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
-                DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n),
+                DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
                 DrawingSettingsSection::PartBreak => state.show_part_break_section(ui, i18n),
@@ -421,7 +426,7 @@ impl DrawingSettings {
             });
         });
 
-        state.flush_screen_colors(ui, i18n, screen_colors, settings_path);
+        state.flush_screen_colors(ui, i18n, screen_colors, *white_sheet_in_dark, settings_path);
 
         let mut saved = false;
         if save_clicked || accept_parent {
@@ -450,13 +455,16 @@ impl DrawingSettings {
         saved
     }
 
-    fn show_screen_colors(&mut self, ui: &mut egui::Ui, i18n: &I18n, colors: &mut BTreeMap<String, [u8; 3]>) {
+    fn show_screen_colors(&mut self, ui: &mut egui::Ui, i18n: &I18n, colors: &mut BTreeMap<String, [u8; 3]>, white_sheet_in_dark: &mut bool) {
         ui.label(
             i18n.t(
                 "drawing-settings-screen-hint",
                 "These colors apply to all drawings on this screen. The standard, document and PDF stay unchanged.",
             ),
         );
+        if ui.checkbox(white_sheet_in_dark, i18n.t("drawing-settings-white-sheet-in-dark", "White sheet in dark theme")).changed() {
+            self.white_sheet_dirty = true;
+        }
         let follow = i18n.t("drawing-settings-screen-follow", "Use standard");
         egui::Grid::new("drawing-screen-colors").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
             for &element in LayerAssignments::ALL_ELEMENTS {
@@ -483,12 +491,29 @@ impl DrawingSettings {
         }
     }
 
-    fn flush_screen_colors(&mut self, ui: &egui::Ui, i18n: &I18n, colors: &BTreeMap<String, [u8; 3]>, path: Option<&Path>) {
+    fn flush_screen_colors(
+        &mut self,
+        ui: &egui::Ui,
+        i18n: &I18n,
+        colors: &BTreeMap<String, [u8; 3]>,
+        white_sheet_in_dark: bool,
+        path: Option<&Path>,
+    ) {
         // Apply each drag live, but write the settings file only once on release.
-        if self.screen_colors_dirty && !ui.input(|input| input.pointer.any_down()) {
-            self.screen_colors_dirty = false;
+        if (self.screen_colors_dirty || self.white_sheet_dirty) && !ui.input(|input| input.pointer.any_down()) {
+            let save_colors = std::mem::take(&mut self.screen_colors_dirty);
+            let save_white = std::mem::take(&mut self.white_sheet_dirty);
             self.screen_colors_error = match path {
-                Some(path) => crate::settings::save_screen_colors(path, colors).err(),
+                Some(path) => {
+                    let mut err = None;
+                    if save_colors {
+                        err = crate::settings::save_screen_colors(path, colors).err();
+                    }
+                    if err.is_none() && save_white {
+                        err = crate::settings::save_white_sheet_in_dark(path, white_sheet_in_dark).err();
+                    }
+                    err
+                }
                 None => Some(i18n.t("presets-no-file", "The settings file is not found").to_owned()),
             };
         }
@@ -898,7 +923,14 @@ impl DrawingSettings {
         }
     }
 
-    fn show_layers_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, screen_colors: &mut BTreeMap<String, [u8; 3]>) {
+    fn show_layers_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        i18n: &I18n,
+        screen_colors: &mut BTreeMap<String, [u8; 3]>,
+        white_sheet_in_dark: &mut bool,
+        dark_paper: bool,
+    ) {
         let base = self.provenance.as_ref().and_then(StandardProvenance::base_template).cloned();
         let edit_screen_colors = self.editing_builtin_standard();
         let thick_origin = self.field_origin(&["strokes_mm", "thick"], &json!(self.draft.strokes_mm.thick));
@@ -950,6 +982,9 @@ impl DrawingSettings {
                 {
                     screen_colors.clear();
                     self.screen_colors_dirty = true;
+                }
+                if ui.checkbox(white_sheet_in_dark, i18n.t("drawing-settings-white-sheet-in-dark", "White sheet in dark theme")).changed() {
+                    self.white_sheet_dirty = true;
                 }
             });
             if let Some(error) = &self.screen_colors_error {
@@ -1168,9 +1203,9 @@ impl DrawingSettings {
                     style.color = format_hex_color(rgb);
                 }
             }
-            draw_layers_preview(ui, &preview_layers, PdfSettings::default(), i18n);
+            draw_layers_preview(ui, &preview_layers, PdfSettings::default(), dark_paper, i18n);
         } else {
-            draw_layers_preview(ui, &self.draft.layers, PdfSettings::default(), i18n);
+            draw_layers_preview(ui, &self.draft.layers, PdfSettings::default(), dark_paper, i18n);
         }
     }
 
@@ -1302,7 +1337,7 @@ impl DrawingSettings {
         draw_font_preview(ui, &self.draft.text, i18n);
     }
 
-    fn show_dimensions_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+    fn show_dimensions_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, dark_paper: bool) {
         let h = self.draft.text.height_mm;
         let mut grid = RuleGrid {
             i18n,
@@ -1485,7 +1520,7 @@ impl DrawingSettings {
         ui.separator();
         if self.draft.dimensions.valid_arrow_size() && self.draft.dimensions.valid_rules() && self.draft.leaders.valid() && self.draft.text.is_valid()
         {
-            draw_dimension_preview(ui, &self.draft, i18n);
+            draw_dimension_preview(ui, &self.draft, dark_paper, i18n);
         }
     }
 
@@ -1700,7 +1735,7 @@ impl DrawingSettings {
         draw_smart_dimension_preview(ui, &self.draft.smart_dimensions, i18n);
     }
 
-    fn show_leaders_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+    fn show_leaders_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, dark_paper: bool) {
         let h = self.draft.text.height_mm;
         let arrow_width = self.draft.dimensions.arrow_width_mm;
         let mut grid = RuleGrid {
@@ -1774,7 +1809,7 @@ impl DrawingSettings {
         ui.separator();
         if self.draft.dimensions.valid_arrow_size() && self.draft.dimensions.valid_rules() && self.draft.leaders.valid() && self.draft.text.is_valid()
         {
-            draw_dimension_preview(ui, &self.draft, i18n);
+            draw_dimension_preview(ui, &self.draft, dark_paper, i18n);
         }
     }
 
@@ -2140,7 +2175,7 @@ impl DrawingSettings {
         }
         if self.draft.pdf.valid() {
             ui.separator();
-            draw_layers_preview(ui, &self.draft.layers, self.draft.pdf, i18n);
+            draw_layers_preview(ui, &self.draft.layers, self.draft.pdf, false, i18n);
         }
     }
 
@@ -2545,7 +2580,7 @@ fn draw_sheet_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I18n) 
     ));
 }
 
-fn draw_layers_preview(ui: &mut egui::Ui, layers: &BTreeMap<String, LayerStyle>, pdf: PdfSettings, i18n: &I18n) {
+fn draw_layers_preview(ui: &mut egui::Ui, layers: &BTreeMap<String, LayerStyle>, pdf: PdfSettings, dark_paper: bool, i18n: &I18n) {
     ui.label(i18n.t("drawing-settings-preview", "Preview"));
     if layers.is_empty() {
         return;
@@ -2560,15 +2595,16 @@ fn draw_layers_preview(ui: &mut egui::Ui, layers: &BTreeMap<String, LayerStyle>,
     let x_start = rect.min.x + 115.0;
     let x_end = rect.min.x + 295.0;
     let paper = egui::Rect::from_x_y_ranges(x_start - 4.0..=x_end + 4.0, rect.y_range());
-    painter.rect_filled(paper, 0.0, egui::Color32::WHITE);
+    painter.rect_filled(paper, 0.0, if dark_paper { crate::drawing::DARK_PAPER_FILL } else { egui::Color32::WHITE });
 
     for (idx, (name, layer)) in layers.iter().enumerate() {
         let y = rect.min.y + 14.0 + idx as f32 * row_h;
         painter.text(egui::pos2(rect.min.x + 4.0, y), egui::Align2::LEFT_CENTER, name, font.clone(), text_color);
 
-        let [r, g, b] = pdf.color(parse_hex_color(&layer.color).unwrap_or_default());
+        let rgb = pdf.color(parse_hex_color(&layer.color).unwrap_or_default());
+        let color = if dark_paper { crate::drawing::adapt_color_for_dark_paper(rgb) } else { egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]) };
         let width_mm = layer.width_mm * pdf.width_scale();
-        let stroke = egui::Stroke::new(width_mm as f32 * px_per_mm, egui::Color32::from_rgb(r, g, b));
+        let stroke = egui::Stroke::new(width_mm as f32 * px_per_mm, color);
         let dash = line_type_dash_mm(&layer.line_type).unwrap_or(&[]);
         if dash.is_empty() {
             painter.line_segment([egui::pos2(x_start, y), egui::pos2(x_end, y)], stroke);
@@ -2738,7 +2774,7 @@ fn draw_smart_dimension_preview(ui: &mut egui::Ui, rules: &SmartDimensionRules, 
     });
 }
 
-fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I18n) {
+fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_paper: bool, i18n: &I18n) {
     use mcadr_drawing::dimension::{DimensionEnd, LinearDimension, LinearDirection, LinearMark};
     use mcadr_drawing::pdf::Geometry;
     use mcadr_drawing::sheet::SheetRect;
@@ -2795,12 +2831,17 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I1
     }
     let (rect, _) = ui.allocate_exact_size(egui::vec2(frame.w as f32, frame.h as f32) * scale, egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0., egui::Color32::WHITE);
+    painter.rect_filled(rect, 0., if dark_paper { crate::drawing::DARK_PAPER_FILL } else { egui::Color32::WHITE });
     let point = |[x, y]: [f64; 2]| rect.left_bottom() + egui::vec2(x as f32, -(y as f32)) * scale;
     let pen = |el| {
         let layer = draft.resolved_layer(el);
-        let [r, g, b] = layer.color;
-        egui::Stroke::new((layer.width_mm as f32 * scale).max(0.5), egui::Color32::from_rgb(r, g, b))
+        let color = if dark_paper {
+            crate::drawing::adapt_color_for_dark_paper(layer.color)
+        } else {
+            let [r, g, b] = layer.color;
+            egui::Color32::from_rgb(r, g, b)
+        };
+        egui::Stroke::new((layer.width_mm as f32 * scale).max(0.5), color)
     };
     for stroke in strokes {
         let line = pen(stroke.element);
@@ -3051,7 +3092,7 @@ mod tests {
         let layers = BTreeMap::from([("Contour".into(), LayerStyle { color: "#0000ff".into(), width_mm: 0.5, line_type: "solid".into() })]);
         let preview = |monochrome, thin_lines| {
             let pdf = PdfSettings { monochrome, thin_lines, thin_factor: 0.25 };
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| draw_layers_preview(ui, &layers, pdf, &i18n));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| draw_layers_preview(ui, &layers, pdf, false, &i18n));
             out.textures_delta.clear();
             out.shapes
                 .iter()
@@ -3086,7 +3127,7 @@ mod tests {
         let render = |state: &mut Option<DrawingSettings>| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    DrawingSettings::show(state, ui, None, &i18n, &mut BTreeMap::new(), None);
+                    DrawingSettings::show(state, ui, None, &i18n, &mut BTreeMap::new(), &mut false, None);
                 });
             });
             output.textures_delta.clear();
@@ -3202,7 +3243,7 @@ mod tests {
             settings.only_overridden = only_overridden;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    DrawingSettings::show(&mut state, ui, Some(&root), &i18n, &mut BTreeMap::new(), None);
+                    DrawingSettings::show(&mut state, ui, Some(&root), &i18n, &mut BTreeMap::new(), &mut false, None);
                 });
             });
             out.textures_delta.clear();
@@ -3273,7 +3314,7 @@ mod tests {
         let mut state = Some(settings);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                DrawingSettings::show(&mut state, ui, None, &i18n, &mut screen_colors, Some(&settings_path));
+                DrawingSettings::show(&mut state, ui, None, &i18n, &mut screen_colors, &mut false, Some(&settings_path));
             });
         });
         output.textures_delta.clear();
@@ -3300,7 +3341,7 @@ mod tests {
         settings.screen_colors_dirty = true;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                DrawingSettings::show(&mut state, ui, None, &i18n, &mut screen_colors, Some(&settings_path));
+                DrawingSettings::show(&mut state, ui, None, &i18n, &mut screen_colors, &mut false, Some(&settings_path));
             });
         });
         out.textures_delta.clear();

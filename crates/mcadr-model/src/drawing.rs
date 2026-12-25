@@ -18,7 +18,7 @@ use mcadr_drawing::dimension::{
     stroke_intersects_rect, strokes_conflict, text_clearances,
 };
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
-use mcadr_drawing::hatch::{HatchRegion, hatch_regions, text_masks};
+use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 use mcadr_drawing::sheet::{
     Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec, StandardTemplate,
@@ -117,6 +117,53 @@ pub struct ViewTarget {
 type LocalSectionHatch = (Vec<HatchRegion>, Vec<Vec2>, Option<Vec<Vec2>>);
 type SectionBreakCell = (Vec<Vec<Vec2>>, ViewTransform);
 
+/// Minimum radial clearance from a detail callout circle to its leader knee in paper millimetres.
+pub const DETAIL_SHELF_MIN_CLEARANCE_MM: f64 = 4.0;
+
+/// Rendered paper geometry of a detail view callout mark on its parent view (GOST 2.305-2008, fig. 42).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailCalloutMark {
+    pub center: [f64; 2],
+    pub radius_mm: f64,
+    pub start: [f64; 2],
+    pub knee: [f64; 2],
+    pub shelf_end: [f64; 2],
+    pub letter: String,
+}
+
+/// Rendered paper geometry of a view designation label.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewLabelMark {
+    pub anchor: [f64; 2],
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub text: String,
+}
+
+/// Rendered paper geometry of a viewing arrow on its parent view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewArrowMark {
+    pub tip: [f64; 2],
+    pub tail: [f64; 2],
+    pub letter: String,
+}
+
+/// Computes `(start, knee, clamped_offset)` on paper for a detail callout leader.
+///
+/// `offset` is the vector from `center` to `knee` in paper millimetres; its length is clamped to
+/// at least `radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM` along its direction so the knee always lies
+/// outside the detail circle.
+pub fn detail_callout_leader(center: [f64; 2], radius_mm: f64, offset: [f64; 2]) -> ([f64; 2], [f64; 2], [f64; 2]) {
+    let raw_len = libm::hypot(offset[0], offset[1]);
+    let angle = if raw_len > 1e-12 { libm::atan2(offset[1], offset[0]) } else { std::f64::consts::FRAC_PI_4 };
+    let (sin, cos) = libm::sincos(angle);
+    let len = raw_len.max(radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM);
+    let clamped = [len * cos, len * sin];
+    let start = [center[0] + radius_mm * cos, center[1] + radius_mm * sin];
+    let knee = [center[0] + clamped[0], center[1] + clamped[1]];
+    (start, knee, clamped)
+}
+
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
     pub targets: BTreeMap<DimensionView, ViewTarget>,
@@ -128,6 +175,9 @@ pub struct DrawingPage {
     projections: Vec<Arc<ProjectionPreview>>,
     sections: BTreeMap<DimensionView, Arc<SectionPreview>>,
     section_marks: BTreeMap<DimensionView, SectionMarkGeometry>,
+    detail_callouts: BTreeMap<DimensionView, DetailCalloutMark>,
+    pub view_labels: BTreeMap<DimensionView, ViewLabelMark>,
+    pub view_arrows: BTreeMap<DimensionView, ViewArrowMark>,
     section_break_cells: BTreeMap<DimensionView, Vec<SectionBreakCell>>,
     unbroken_targets: BTreeMap<DimensionView, Arc<dimensions::ProjectionTargets>>,
     local_section_hatches: Vec<LocalSectionHatch>,
@@ -261,6 +311,21 @@ impl DrawingPage {
     /// Returns `(x, y, width, height)` of the usable drawing frame area in paper millimetres.
     pub fn view_area_mm(&self) -> [f64; 4] {
         [self.view_area.x, self.view_area.y, self.view_area.w, self.view_area.h]
+    }
+
+    /// Returns the rendered callout mark geometry on the parent view for a detail view, if any.
+    pub fn detail_callout(&self, view: DimensionView) -> Option<&DetailCalloutMark> {
+        self.detail_callouts.get(&view)
+    }
+
+    /// Returns the rendered designation label mark for `view`, if any.
+    pub fn view_label(&self, view: DimensionView) -> Option<&ViewLabelMark> {
+        self.view_labels.get(&view)
+    }
+
+    /// Returns the rendered viewing arrow mark on the parent view for `view`, if any.
+    pub fn view_arrow(&self, view: DimensionView) -> Option<&ViewArrowMark> {
+        self.view_arrows.get(&view)
     }
 
     /// Maps a point in `view`'s local model millimetres onto the sheet in paper millimetres.
@@ -1188,6 +1253,9 @@ fn layout_sources(
             projections: Vec::new(),
             sections: BTreeMap::new(),
             section_marks: BTreeMap::new(),
+            detail_callouts: BTreeMap::new(),
+            view_labels: BTreeMap::new(),
+            view_arrows: BTreeMap::new(),
             section_break_cells: BTreeMap::new(),
             unbroken_targets: BTreeMap::new(),
             local_section_hatches: Vec::new(),
@@ -1344,16 +1412,25 @@ fn layout_sources(
         }
         if let Some(flat_entry) = models.flat(&node.name) {
             let source = &flat_entry.graph.nodes()[flat_entry.output as usize];
-            let value = flat_entry.evaluation.results[flat_entry.output as usize]
-                .as_ref()
-                .map_err(|e| format!("sheet `{}`, flat `{}`: {e}", node.name, source.name))?;
-            let Feature::Flat(flat) = value.as_ref() else {
-                return Err(format!("sheet `{}`: flat source `{}` is not an unfold", node.name, source.name));
-            };
             page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
-            page.unfold = source.inputs.first().map(|&body| (source.name.clone(), flat_entry.graph.nodes()[body as usize].name.clone()));
-            layout_flat(flat, page.view_area, flat_entry.origin, flat_entry.scale, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
-                .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            let body_name = if matches!(source.op, Op::Unfold { .. }) {
+                source.inputs.first().map(|&body| flat_entry.graph.nodes()[body as usize].name.clone()).unwrap_or_else(|| source.name.clone())
+            } else {
+                source.name.clone()
+            };
+            page.unfold = Some((source.name.clone(), body_name));
+            layout_flat(
+                flat_entry.flat,
+                page.view_area,
+                flat_entry.origin,
+                flat_entry.scale,
+                template,
+                fonts,
+                &mut page,
+                has_scale_cell,
+                &mut sheet_scale,
+            )
+            .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
         if has_scale_cell
             && explicit_scale.is_none()
@@ -2517,6 +2594,15 @@ pub struct DrawingView {
     pub direction: ProjectionDirection,
     /// Lower left of the projected bounds, in sheet millimetres.
     pub origin: [f64; 2],
+    /// Optional extra note appended to the view designation label (e.g. "2 места").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_note: Option<String>,
+    /// Optional `[dx, dy]` offset in paper millimetres from the automatic view label position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_offset: Option<[f64; 2]>,
+    /// Optional `[dx, dy]` offset in paper millimetres from the automatic viewing arrow position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow_offset: Option<[f64; 2]>,
     /// Model length per millimetre of paper.
     pub scale: f64,
 }
@@ -4579,6 +4665,47 @@ fn section_letter_for(page: &DrawingPage, view: &DrawingView) -> Option<String> 
     valid_section_letter(&page.next_section_letter, &allowed).then(|| page.next_section_letter.clone())
 }
 
+fn append_label_note(base: String, note: Option<&str>) -> String {
+    match note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => format!("{base} {n}"),
+        None => base,
+    }
+}
+
+fn emit_view_label(
+    page: &mut DrawingPage,
+    view: DimensionView,
+    base: String,
+    placement: &DrawingView,
+    size: [f64; 2],
+    label_style: TextStyle,
+    face: &FontFace,
+) {
+    let text = append_label_note(base, placement.label_note.as_deref());
+    let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
+    let [dx, dy] = placement.label_offset.unwrap_or([0.0, 0.0]);
+    let anchor = [placement.origin[0] + (size[0] - width_mm) / 2.0 + dx, placement.origin[1] + size[1] + label_style.height_mm + dy];
+    page.view_labels.insert(view, ViewLabelMark { anchor, width_mm, height_mm: label_style.height_mm, text: text.clone() });
+    page.sheet.texts.push(PlacedText {
+        element: DrawingElement::Text,
+        text,
+        anchor,
+        width_mm,
+        style: label_style,
+        align: Align::Center,
+        compressed: false,
+    });
+}
+
+fn record_section_label_mark(page: &mut DrawingPage, view: DimensionView, mark: &SectionMarkGeometry) {
+    if mark.label_bounds.is_some()
+        && let Some(text) = mark.texts.last()
+    {
+        page.view_labels
+            .insert(view, ViewLabelMark { anchor: text.anchor, width_mm: text.width_mm, height_mm: text.style.height_mm, text: text.text.clone() });
+    }
+}
+
 fn section_label_layout(
     page: &DrawingPage,
     view: &DrawingView,
@@ -4591,12 +4718,14 @@ fn section_label_layout(
     let main = section_main_scale(page, view);
     let turned = view.section.as_ref().is_some_and(|s| s.rotation_deg != 0.0);
     let base = if turned { format!("{letter}\u{2014}{letter} \u{21BA}") } else { format!("{letter}\u{2014}{letter}") };
-    let text = if view.scale == main { base } else { format!("{base} ({})", scale_label(view.scale)) };
+    let base = if view.scale == main { base } else { format!("{base} ({})", scale_label(view.scale)) };
+    let text = append_label_note(base, view.label_note.as_deref());
     let style = section_mark_text_style(base_style, mark);
     let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
     let [w, h] = size;
     let [x, y] = view.origin;
-    let anchor = [x + (w - width_mm) / 2.0, y + h + style.height_mm];
+    let [dx, dy] = view.label_offset.unwrap_or([0.0, 0.0]);
+    let anchor = [x + (w - width_mm) / 2.0 + dx, y + h + style.height_mm + dy];
     let bounds = text_box(anchor, width_mm, style.height_mm);
     SectionLabelLayout { text, anchor, width_mm, style, bounds }
 }
@@ -5890,6 +6019,9 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             direction: ProjectionDirection::STANDARD[i],
             origin: origins[i],
             scale,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         }),
         y,
     ))
@@ -6469,29 +6601,20 @@ fn layout_body(
         page.dimension_views.insert(view, geometry);
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
         if let Some(aux) = &placement.auxiliary {
-            let needs_mark = placement.detached || aux.rotation_deg != 0.0;
+            let inclined = matches!(placement.direction, ProjectionDirection::Inclined { .. });
+            let needs_mark = placement.detached || aux.rotation_deg != 0.0 || inclined;
             if needs_mark && let Some(face) = page.label_face.clone() {
                 let letter = aux.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
                 let main = section_main_scale(page, &placement);
-                let base = if aux.rotation_deg != 0.0 { format!("{letter} \u{21BA}") } else { letter.clone() };
-                let text = if placement.scale == main { base } else { format!("{base} ({})", scale_label(placement.scale)) };
+                let base = if aux.rotation_deg != 0.0 || inclined { format!("{letter} \u{21BA}") } else { letter.clone() };
+                let base = if placement.scale == main { base } else { format!("{base} ({})", scale_label(placement.scale)) };
                 let label_style = section_mark_text_style(&style, &page.section_mark);
-                let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
                 let v_size = [size.x / scale, size.y / scale];
-                let anchor = [placement.origin[0] + (v_size[0] - width_mm) / 2.0, placement.origin[1] + v_size[1] + label_style.height_mm];
-                page.sheet.texts.push(PlacedText {
-                    element: DrawingElement::Text,
-                    text,
-                    anchor,
-                    width_mm,
-                    style: label_style,
-                    align: Align::Center,
-                    compressed: false,
-                });
+                emit_view_label(page, view, base, &placement, v_size, label_style, &face);
                 if let Some(parent_key) = placement.parent
                     && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
                 {
-                    emit_view_arrow_mark(page, &parent_view, &letter, 0, template, &face);
+                    emit_view_arrow_mark(page, view, &parent_view, &letter, 0, Some(placement.direction), placement.arrow_offset, template, &face);
                 }
             }
         } else if let Some(local) = &placement.local {
@@ -6500,22 +6623,12 @@ fn layout_body(
             {
                 let letter = local.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
                 let label_style = section_mark_text_style(&style, &page.section_mark);
-                let width_mm = face.measure_width_mm(&letter, label_style.height_mm, label_style.width_factor);
                 let d_mm = 2.0 * local.radius / scale;
-                let anchor = [placement.origin[0] + (d_mm - width_mm) / 2.0, placement.origin[1] + d_mm + label_style.height_mm];
-                page.sheet.texts.push(PlacedText {
-                    element: DrawingElement::Text,
-                    text: letter.clone(),
-                    anchor,
-                    width_mm,
-                    style: label_style,
-                    align: Align::Center,
-                    compressed: false,
-                });
+                emit_view_label(page, view, letter.clone(), &placement, [d_mm, d_mm], label_style, &face);
                 if let Some(parent_key) = placement.parent
                     && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
                 {
-                    emit_view_arrow_mark(page, &parent_view, &letter, 1, template, &face);
+                    emit_view_arrow_mark(page, view, &parent_view, &letter, 1, None, placement.arrow_offset, template, &face);
                 }
             }
         } else if (data.is_some() || view == DimensionView::Left) && suppressed_scale != Some(scale_label(placement.scale).as_str()) {
@@ -6991,19 +7104,9 @@ fn layout_body(
         if let Some(face) = page.label_face.clone() {
             let letter = detail.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
             let label_style = section_mark_text_style(&style, &page.section_mark);
-            let text = format!("{letter} ({})", scale_label(placement.scale));
-            let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
+            let base = format!("{letter} ({})", scale_label(placement.scale));
             let d_mm = 2.0 * radius / placement.scale;
-            let anchor = [placement.origin[0] + (d_mm - width_mm) / 2.0, placement.origin[1] + d_mm + label_style.height_mm];
-            page.sheet.texts.push(PlacedText {
-                element: DrawingElement::Text,
-                text,
-                anchor,
-                width_mm,
-                style: label_style.clone(),
-                align: Align::Center,
-                compressed: false,
-            });
+            emit_view_label(page, view, base, &placement, [d_mm, d_mm], label_style, &face);
             // Draw thin circle + leader shelf + letter on the parent view (GOST 2.305-2008, fig. 42).
             let parent_transform = if let Some(t) = view_transforms.get(&parent_key) {
                 t.clone()
@@ -7019,7 +7122,12 @@ fn layout_body(
             } else {
                 let p_center = parent_transform.paper(center.into());
                 let p_radius = radius / parent_transform.scale;
-                emit_detail_callout_mark(page, p_center, p_radius, detail.shelf_offset, &letter, template, &face);
+                let parent_bounds = page.view_local_bounds(parent_key).map(|(lo, hi)| {
+                    let p0 = parent_transform.paper(lo);
+                    let p1 = parent_transform.paper(hi);
+                    [p0[0].min(p1[0]), p0[1].min(p1[1]), p0[0].max(p1[0]), p0[1].max(p1[1])]
+                });
+                emit_detail_callout_mark(page, view, p_center, p_radius, parent_bounds, detail.shelf_offset, &letter, template, &face);
             }
         }
     }
@@ -7303,6 +7411,7 @@ fn layout_body(
             if !mark.texts.is_empty() {
                 page.sheet.append_texts(mark.texts.clone());
             }
+            record_section_label_mark(page, view, &mark);
             page.section_marks.insert(view, mark);
         }
     }
@@ -7323,6 +7432,7 @@ fn layout_body(
         if !mark.texts.is_empty() {
             page.sheet.append_texts(mark.texts.clone());
         }
+        record_section_label_mark(page, key, &mark);
         page.section_marks.insert(key, mark);
     }
     if data.is_some() {
@@ -7596,13 +7706,62 @@ fn emit_complex_section_mark(
     geometry
 }
 
-fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, letter: &str, slot: usize, template: &StandardTemplate, face: &FontFace) {
+#[allow(clippy::too_many_arguments)]
+fn emit_view_arrow_mark(
+    page: &mut DrawingPage,
+    child_key: DimensionView,
+    parent_view: &DrawingView,
+    letter: &str,
+    slot: usize,
+    direction: Option<ProjectionDirection>,
+    arrow_offset: Option<[f64; 2]>,
+    template: &StandardTemplate,
+    face: &FontFace,
+) {
     let mark = &page.section_mark;
     let thick = template.resolved_layer(DrawingElement::Contour);
-    let tip = [parent_view.origin[0], parent_view.origin[1] + 20.0 + slot as f64 * 16.0];
-    let tail = [tip[0] - mark.arrow_length_mm - mark.arrow_stem_mm, tip[1]];
-    let base = [tip[0] - mark.arrow_length_mm, tip[1]];
     let hw = mark.arrow_width_mm * 0.5;
+    let letter_style = section_mark_text_style(&page.label_style, mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    let oriented = direction.and_then(|child_dir| {
+        let [right, up] = parent_view.direction.camera_frame().ok()?;
+        let [_, _, child_normal] = child_dir.frame().ok()?;
+        let n2 = [child_normal.dot(right), child_normal.dot(up)];
+        let len = libm::hypot(n2[0], n2[1]);
+        (len.is_finite() && len > 1e-4).then_some([n2[0] / len, n2[1] / len])
+    });
+    let (mut tip, mut base, mut tail, perp, mut anchor) = if let Some(u) = oriented {
+        let [w, h] = page.view_size(parent_view).unwrap_or([0.0, 0.0]);
+        let hw_v = w * 0.5;
+        let hh_v = h * 0.5;
+        let cx = parent_view.origin[0] + hw_v;
+        let cy = parent_view.origin[1] + hh_v;
+        let tx = if u[0].abs() > 1e-9 { hw_v / u[0].abs() } else { f64::INFINITY };
+        let ty = if u[1].abs() > 1e-9 { hh_v / u[1].abs() } else { f64::INFINITY };
+        let t = tx.min(ty);
+        let t = if t.is_finite() { t } else { 0.0 };
+        let tip = [cx + u[0] * (t + 2.0), cy + u[1] * (t + 2.0)];
+        let base = [tip[0] + u[0] * mark.arrow_length_mm, tip[1] + u[1] * mark.arrow_length_mm];
+        let tail = [tip[0] + u[0] * (mark.arrow_length_mm + mark.arrow_stem_mm), tip[1] + u[1] * (mark.arrow_length_mm + mark.arrow_stem_mm)];
+        let perp = [-u[1], u[0]];
+        let support = lw * 0.5 * u[0].abs() + letter_style.height_mm * 0.5 * u[1].abs() + 1.5;
+        let text_center = [tail[0] + u[0] * support, tail[1] + u[1] * support];
+        let anchor = [text_center[0] - lw * 0.5, text_center[1] - letter_style.height_mm * 0.5];
+        (tip, base, tail, perp, anchor)
+    } else {
+        let tip = [parent_view.origin[0], parent_view.origin[1] + 20.0 + slot as f64 * 16.0];
+        let tail = [tip[0] - mark.arrow_length_mm - mark.arrow_stem_mm, tip[1]];
+        let base = [tip[0] - mark.arrow_length_mm, tip[1]];
+        let perp = [0.0, 1.0];
+        let anchor = [tail[0] - lw - 1.5, tail[1] - letter_style.height_mm * 0.5];
+        (tip, base, tail, perp, anchor)
+    };
+    let [dx, dy] = arrow_offset.unwrap_or([0.0, 0.0]);
+    tip = [tip[0] + dx, tip[1] + dy];
+    base = [base[0] + dx, base[1] + dy];
+    tail = [tail[0] + dx, tail[1] + dy];
+    anchor = [anchor[0] + dx, anchor[1] + dy];
+    page.view_arrows.insert(child_key, ViewArrowMark { tip, tail, letter: letter.to_owned() });
     page.dimensions.masked_lines.push((
         Stroke {
             element: DrawingElement::Contour,
@@ -7617,7 +7776,9 @@ fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, lette
     page.dimensions.masked_lines.push((
         Stroke {
             element: DrawingElement::Contour,
-            geometry: Geometry::Triangle { points: [tip, [base[0], base[1] + hw], [base[0], base[1] - hw]] },
+            geometry: Geometry::Triangle {
+                points: [tip, [base[0] + perp[0] * hw, base[1] + perp[1] * hw], [base[0] - perp[0] * hw, base[1] - perp[1] * hw]],
+            },
             width_mm: thick.width_mm,
             dash_mm: &[],
             dash_phase_mm: 0.0,
@@ -7625,12 +7786,10 @@ fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, lette
         },
         None,
     ));
-    let letter_style = section_mark_text_style(&page.label_style, mark);
-    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
     page.sheet.texts.push(PlacedText {
         element: DrawingElement::Text,
         text: letter.to_owned(),
-        anchor: [tail[0] - lw - 1.5, tail[1] - letter_style.height_mm * 0.5],
+        anchor,
         width_mm: lw,
         style: letter_style,
         align: Align::Left,
@@ -7638,16 +7797,120 @@ fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, lette
     });
 }
 
-fn emit_detail_callout_mark(
-    page: &mut DrawingPage,
+fn auto_detail_shelf_offset(
+    page: &DrawingPage,
     center: [f64; 2],
     radius_mm: f64,
+    parent_bounds: Option<[f64; 4]>,
+    letter_width_mm: f64,
+    letter_height_mm: f64,
+    line_width_mm: f64,
+) -> [f64; 2] {
+    const ANGLES_DEG: [f64; 16] = [45.0, 135.0, -45.0, -135.0, 30.0, 150.0, -30.0, -150.0, 60.0, 120.0, -60.0, -120.0, 0.0, 180.0, 90.0, -90.0];
+    let lengths = [radius_mm + 8.0, radius_mm + 16.0, radius_mm + 26.0];
+    let shelf_len = letter_width_mm + 4.0;
+    let area = page.view_area;
+    let text_masks = nominal_text_masks(page.sheet.texts.iter());
+    let mut best_score = f64::INFINITY;
+    let mut best_offset = {
+        let (sin, cos) = libm::sincos(ANGLES_DEG[0].to_radians());
+        [lengths[0] * cos, lengths[0] * sin]
+    };
+
+    for angle_deg in ANGLES_DEG {
+        let (sin, cos) = libm::sincos(angle_deg.to_radians());
+        for len in lengths {
+            let offset = [len * cos, len * sin];
+            let (start, knee, clamped) = detail_callout_leader(center, radius_mm, offset);
+            let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
+            let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
+            let text_x = knee[0].min(shelf_end[0]) + 2.0;
+            let text_box = [text_x - 1.0, knee[1] - 0.5, text_x + letter_width_mm + 1.0, knee[1] + 0.8 + letter_height_mm + 1.0];
+            let text_rect = SheetRect { x: text_box[0], y: text_box[1], w: text_box[2] - text_box[0], h: text_box[3] - text_box[1] };
+
+            let mut score = 0.0;
+            let text_outside = text_box[0] < area.x || text_box[2] > area.x + area.w || text_box[1] < area.y || text_box[3] > area.y + area.h;
+            let shelf_outside = shelf_end[0] < area.x || shelf_end[0] > area.x + area.w || shelf_end[1] < area.y || shelf_end[1] > area.y + area.h;
+            if text_outside || shelf_outside {
+                score += 10_000.0;
+            }
+
+            let leader_stroke = Stroke {
+                element: DrawingElement::Thin,
+                geometry: Geometry::Line { from: start, to: knee },
+                width_mm: line_width_mm,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            };
+            let shelf_stroke = Stroke {
+                element: DrawingElement::Thin,
+                geometry: Geometry::Line { from: knee, to: shelf_end },
+                width_mm: line_width_mm,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            };
+            for stroke in page
+                .strokes
+                .iter()
+                .chain(page.dimensions.contours.iter().map(|(stroke, _)| stroke))
+                .chain(page.dimensions.masked_lines.iter().map(|(stroke, _)| stroke))
+            {
+                if stroke_intersects_rect(*stroke, text_rect) {
+                    score += 100.0;
+                }
+                if strokes_conflict(stroke, &leader_stroke) || strokes_conflict(stroke, &shelf_stroke) {
+                    score += 15.0;
+                }
+            }
+
+            for mask in &text_masks {
+                if rects_overlap(text_box, *mask) {
+                    score += 25.0;
+                }
+            }
+
+            if let Some([min_x, min_y, max_x, max_y]) = parent_bounds {
+                let cx = f64::midpoint(text_box[0], text_box[2]);
+                let cy = f64::midpoint(text_box[1], text_box[3]);
+                if cx >= min_x && cx <= max_x && cy >= min_y && cy <= max_y {
+                    score += 12.0;
+                }
+            }
+
+            score += 0.2 * (len - (radius_mm + 8.0));
+            if score < best_score {
+                best_score = score;
+                best_offset = clamped;
+            }
+        }
+    }
+
+    best_offset
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_detail_callout_mark(
+    page: &mut DrawingPage,
+    view: DimensionView,
+    center: [f64; 2],
+    radius_mm: f64,
+    parent_bounds: Option<[f64; 4]>,
     shelf_offset: Option<[f64; 2]>,
     letter: &str,
     template: &StandardTemplate,
     face: &FontFace,
 ) {
     let thin = template.resolved_layer(DrawingElement::Thin);
+    let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    let offset =
+        shelf_offset.unwrap_or_else(|| auto_detail_shelf_offset(page, center, radius_mm, parent_bounds, lw, letter_style.height_mm, thin.width_mm));
+    let (start, knee, _) = detail_callout_leader(center, radius_mm, offset);
+    let shelf_len = lw + 4.0;
+    let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
+    let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
     page.dimensions.masked_lines.push((
         Stroke {
             element: DrawingElement::Thin,
@@ -7659,16 +7922,6 @@ fn emit_detail_callout_mark(
         },
         None,
     ));
-    let offset = shelf_offset.unwrap_or([radius_mm * 0.9, radius_mm * 0.9]);
-    let angle = libm::atan2(offset[1], offset[0]);
-    let (sin, cos) = libm::sincos(angle);
-    let start = [center[0] + radius_mm * cos, center[1] + radius_mm * sin];
-    let knee = [center[0] + offset[0] + radius_mm * 0.5, center[1] + offset[1] + radius_mm * 0.5];
-    let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
-    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
-    let shelf_len = lw + 4.0;
-    let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
-    let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
     for (from, to) in [(start, knee), (knee, shelf_end)] {
         page.dimensions.masked_lines.push((
             Stroke {
@@ -7692,6 +7945,7 @@ fn emit_detail_callout_mark(
         align: Align::Left,
         compressed: false,
     });
+    page.detail_callouts.insert(view, DetailCalloutMark { center, radius_mm, start, knee, shelf_end, letter: letter.to_owned() });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10168,6 +10422,9 @@ mod tests {
             direction: ProjectionDirection::Top,
             origin,
             scale: 2.0,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         let front = DrawingView {
             support: None,
@@ -10188,6 +10445,9 @@ mod tests {
             direction: ProjectionDirection::Front,
             origin: [40.0, 140.0],
             scale: 2.0,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         let mut attached = vec![front.clone(), view(Some(ProjectionSide::Below), false, [110.0, 100.0])];
         resolve_view_links(&mut attached).unwrap();
@@ -10301,6 +10561,9 @@ mod tests {
             support: None,
             plane: None,
             detached: false,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         session.add_section_view(0, new_section.clone(), &mut preview, &|_| None).unwrap();
         let rendered = preview.render(session.doc()).unwrap();
@@ -10361,6 +10624,9 @@ mod tests {
             support: None,
             plane: None,
             detached: false,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         session.add_section_view(0, second, &mut preview, &|_| None).unwrap();
         session.save().unwrap();
@@ -10616,6 +10882,9 @@ mod tests {
             support: None,
             plane: None,
             detached: false,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         session.add_section_view(0, new_section, &mut preview, &|_| None).unwrap();
         let rendered = preview.render(session.doc()).unwrap();
@@ -11167,6 +11436,9 @@ mod tests {
             support: None,
             plane: None,
             detached: false,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         session.add_section_view(0, axis.clone(), &mut preview, &|_| None).unwrap();
         let mut invalid_add = axis.clone();
@@ -15248,6 +15520,9 @@ mod tests {
             direction,
             origin,
             scale: 1.0,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         let overlap = |a: [f64; 4], b: [f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
         let label_rect = |preview: &ProjectionPreview, view: &DrawingView, width_mm: f64, height_mm: f64| {
@@ -15364,6 +15639,9 @@ mod tests {
             direction: ProjectionDirection::Front,
             origin,
             scale: 1.0,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         let page = page_with(json!([{"direction":"front","id":1,"origin":[100,150],"scale":1}]));
         let preview = page.projection(ProjectionDirection::Front).unwrap();
@@ -15967,6 +16245,9 @@ mod tests {
             direction: ProjectionDirection::Top,
             origin: [100.0, 50.0],
             scale: 2.0,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         assert_eq!(preview.material_regions(), std::slice::from_ref(&region));
         let expected = SectionRegion {
@@ -16691,6 +16972,174 @@ mod tests {
             });
             assert_eq!(pdf_n, pdf_1, "detail view PDF differs at {threads} threads");
         }
+    }
+
+    #[test]
+    fn detail_callout_auto_placement_avoids_blocking_strokes_and_explicit_quadrant() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let views = json!([
+            {"id": 1, "direction": "front", "origin": [100.0, 140.0], "scale": 1.0},
+            {"id": 2, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [200.0, 180.0], "scale": 0.5,
+             "detail": {"center": [0.0, 0.0], "radius": 9.0, "letter": "А", "shelf_offset": [-15.0, -15.0]}}
+        ]);
+        let (graph, eval) = flange_with_views(views);
+        let mut page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+
+        // Regression test: explicit [-15, -15] places knee in bottom-left quadrant (no +0.5*radius bias).
+        let explicit = page.detail_callout(DimensionView::Instance(2)).expect("expected callout mark for detail view");
+        assert!((explicit.knee[0] - (explicit.center[0] - 15.0)).abs() < 1e-9, "unexpected knee X: {:?}", explicit);
+        assert!((explicit.knee[1] - (explicit.center[1] - 15.0)).abs() < 1e-9, "unexpected knee Y: {:?}", explicit);
+
+        // Short explicit offset is clamped along its direction to at least radius_mm + 4.0.
+        let (short_start, short_knee, short_clamped) = detail_callout_leader([100.0, 100.0], 9.0, [1.0, 0.0]);
+        assert!((short_start[0] - 109.0).abs() < 1e-9 && (short_start[1] - 100.0).abs() < 1e-9);
+        assert!((short_knee[0] - 113.0).abs() < 1e-9 && (short_knee[1] - 100.0).abs() < 1e-9);
+        assert!((short_clamped[0] - 13.0).abs() < 1e-9 && short_clamped[1].abs() < 1e-9);
+
+        // Auto-placement avoids a dense cluster of blocking strokes along the default +45 deg direction.
+        let template = load_standard(&page.standard_name, None).unwrap();
+        let face = page.label_face.clone().unwrap();
+        let center = [120.0, 140.0];
+        let radius_mm = 9.0;
+        let blocking: Vec<Stroke<'static>> = (0..12)
+            .map(|i| {
+                let offset = i as f64 * 2.5;
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Line { from: [center[0] + 6.0, center[1] + 6.0 + offset], to: [center[0] + 45.0, center[1] + 6.0 + offset] },
+                    width_mm: 0.5,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                }
+            })
+            .collect();
+        page.strokes.clear();
+        page.dimensions.contours.clear();
+        page.dimensions.masked_lines.clear();
+        page.sheet.texts.clear();
+        page.strokes.extend(blocking.iter().copied());
+
+        let auto_key = DimensionView::Instance(99);
+        emit_detail_callout_mark(&mut page, auto_key, center, radius_mm, None, None, "Б", &template, &face);
+        let placed = page.detail_callout(auto_key).expect("expected auto-placed callout mark");
+        let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
+        let lw = face.measure_width_mm("Б", letter_style.height_mm, letter_style.width_factor);
+        let text_x = placed.knee[0].min(placed.shelf_end[0]) + 2.0;
+        let text_rect = SheetRect { x: text_x - 1.0, y: placed.knee[1] - 0.5, w: lw + 2.0, h: 0.8 + letter_style.height_mm + 1.5 };
+        assert!(
+            !(placed.knee[0] > center[0]
+                && placed.knee[1] > center[1]
+                && libm::hypot(placed.knee[0] - center[0], placed.knee[1] - center[1]) < radius_mm + 20.0),
+            "expected auto-placement to avoid blocked +45 deg zone, got {:?}",
+            placed
+        );
+        let leader = Stroke {
+            element: DrawingElement::Thin,
+            geometry: Geometry::Line { from: placed.start, to: placed.knee },
+            width_mm: 0.25,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: true,
+        };
+        let shelf = Stroke {
+            element: DrawingElement::Thin,
+            geometry: Geometry::Line { from: placed.knee, to: placed.shelf_end },
+            width_mm: 0.25,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: true,
+        };
+        for stroke in &blocking {
+            assert!(!stroke_intersects_rect(*stroke, text_rect), "auto-placed text intersects blocking stroke: {placed:?}");
+            assert!(!strokes_conflict(stroke, &leader), "auto-placed leader intersects blocking stroke: {placed:?}");
+            assert!(!strokes_conflict(stroke, &shelf), "auto-placed shelf intersects blocking stroke: {placed:?}");
+        }
+    }
+
+    #[test]
+    fn view_label_note_and_offsets_round_trip_and_export_pdf() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let base_views = json!([
+            {"id": 1, "direction": "front", "origin": [45.0, 140.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [125.0, 130.0], "scale": 1.0,
+             "auxiliary": {"letter": "А", "rotation_deg": 15.0}},
+            {"id": 3, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [45.0, 75.0], "scale": 0.5,
+             "detail": {"center": [0.0, 0.0], "radius": 8.0, "letter": "Б"}}
+        ]);
+        let note_views = json!([
+            {"id": 1, "direction": "front", "origin": [45.0, 140.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [125.0, 130.0], "scale": 1.0,
+             "auxiliary": {"letter": "А", "rotation_deg": 15.0},
+             "label_note": "2 места"},
+            {"id": 3, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [45.0, 75.0], "scale": 0.5,
+             "detail": {"center": [0.0, 0.0], "radius": 8.0, "letter": "Б"},
+             "label_note": "2 места"}
+        ]);
+        let moved_views = json!([
+            {"id": 1, "direction": "front", "origin": [45.0, 140.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [125.0, 130.0], "scale": 1.0,
+             "auxiliary": {"letter": "А", "rotation_deg": 15.0},
+             "label_note": "2 места", "label_offset": [12.0, -5.0], "arrow_offset": [-8.0, 6.0]},
+            {"id": 3, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [45.0, 75.0], "scale": 0.5,
+             "detail": {"center": [0.0, 0.0], "radius": 8.0, "letter": "Б"},
+             "label_note": "2 места", "label_offset": [4.0, 3.0]}
+        ]);
+
+        let aux_key = DimensionView::Instance(2);
+        let detail_key = DimensionView::Instance(3);
+
+        let (g0, e0) = flange_with_views(base_views);
+        let p0 = layout_graph_sheets(&g0, &e0, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let (g1, e1) = flange_with_views(note_views);
+        let p1 = layout_graph_sheets(&g1, &e1, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let (g2, e2) = flange_with_views(moved_views);
+        let p2 = layout_graph_sheets(&g2, &e2, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+
+        let aux_l0 = p0.view_label(aux_key).expect("aux base label");
+        let aux_l1 = p1.view_label(aux_key).expect("aux note label");
+        let aux_l2 = p2.view_label(aux_key).expect("aux moved label");
+        assert_eq!(aux_l0.text, "А \u{21BA}");
+        assert_eq!(aux_l1.text, "А \u{21BA} 2 места");
+        assert_eq!(aux_l2.text, "А \u{21BA} 2 места");
+        assert!(aux_l1.width_mm > aux_l0.width_mm, "label_note must expand measured label width");
+        assert!((aux_l2.anchor[0] - (aux_l1.anchor[0] + 12.0)).abs() < 1e-9);
+        assert!((aux_l2.anchor[1] - (aux_l1.anchor[1] - 5.0)).abs() < 1e-9);
+
+        let aux_a0 = p0.view_arrow(aux_key).expect("aux base arrow");
+        let aux_a2 = p2.view_arrow(aux_key).expect("aux moved arrow");
+        assert!((aux_a2.tip[0] - (aux_a0.tip[0] - 8.0)).abs() < 1e-9);
+        assert!((aux_a2.tip[1] - (aux_a0.tip[1] + 6.0)).abs() < 1e-9);
+        assert!((aux_a2.tail[0] - (aux_a0.tail[0] - 8.0)).abs() < 1e-9);
+        assert!((aux_a2.tail[1] - (aux_a0.tail[1] + 6.0)).abs() < 1e-9);
+
+        let det_l0 = p0.view_label(detail_key).expect("detail base label");
+        let det_l1 = p1.view_label(detail_key).expect("detail note label");
+        let det_l2 = p2.view_label(detail_key).expect("detail moved label");
+        assert_eq!(det_l0.text, "Б (2:1)");
+        assert_eq!(det_l1.text, "Б (2:1) 2 места");
+        assert!((det_l2.anchor[0] - (det_l1.anchor[0] + 4.0)).abs() < 1e-9);
+        assert!((det_l2.anchor[1] - (det_l1.anchor[1] + 3.0)).abs() < 1e-9);
+
+        // JSON round-trip preserves fields and omits them when None.
+        let aux_view = p2.views.iter().find(|v| v.key() == aux_key).unwrap();
+        let encoded = serde_json::to_string(aux_view).unwrap();
+        let decoded: DrawingView = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.label_note.as_deref(), Some("2 места"));
+        assert_eq!(decoded.label_offset, Some([12.0, -5.0]));
+        assert_eq!(decoded.arrow_offset, Some([-8.0, 6.0]));
+
+        let base_view = p0.views.iter().find(|v| v.key() == aux_key).unwrap();
+        let base_json = serde_json::to_string(base_view).unwrap();
+        assert!(!base_json.contains("label_note") && !base_json.contains("label_offset") && !base_json.contains("arrow_offset"));
+
+        // PDF export succeeds with shifted marks and extra notes.
+        let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p2.sheet, strokes: &p2.strokes }], &fonts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
     }
 
     #[test]
