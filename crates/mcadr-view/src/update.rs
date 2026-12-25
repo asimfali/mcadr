@@ -36,6 +36,38 @@ fn is_newer(tag: &str, current: &str) -> bool {
     }
 }
 
+/// Opens an `http://` or `https://` URL in the user's default browser without extra crates.
+pub fn open_url(url: &str) {
+    if !is_http_url(url) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c.creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let _ = cmd.spawn();
+}
+
+fn is_http_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && !url.chars().any(char::is_control)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,5 +79,15 @@ mod tests {
         assert!(!is_newer("v0.1.0", "0.1.0"));
         assert!(!is_newer("v0.1.0", "0.2.0"));
         assert!(!is_newer("nightly", "0.1.0"));
+    }
+
+    #[test]
+    fn open_url_allows_only_http_and_https() {
+        assert!(is_http_url("https://github.com/asimfali/mcadr/releases/tag/v0.6.4"));
+        assert!(is_http_url("http://example.com"));
+        assert!(!is_http_url("file:///etc/passwd"));
+        assert!(!is_http_url("javascript:alert(1)"));
+        assert!(!is_http_url("https://example.com\nfoo"));
+        assert!(!is_http_url(""));
     }
 }
