@@ -566,3 +566,32 @@ fn metadata_is_data_outside_geometry() {
     s.metadata.clear();
     assert!(!serde_json::to_string(&s).unwrap().contains("metadata"));
 }
+
+#[test]
+fn solve_incremental_updates_only_touched_components() {
+    let mut s = sketch(
+        r#"{
+            "points": {"a": [0, 0], "b": [10, 0], "c": [100, 0], "d": [110, 0]},
+            "lines": {"l1": {"from": "a", "to": "b"}, "l2": {"from": "c", "to": "d"}},
+            "constraints": [
+                {"type": "fix", "point": "a"},
+                {"type": "horizontal", "line": "l1"},
+                {"type": "length", "line": "l1", "value": 10},
+                {"type": "fix", "point": "c"},
+                {"type": "horizontal", "line": "l2"},
+                {"type": "length", "line": "l2", "value": 10}
+            ]
+        }"#,
+    );
+    let prev = solve(&s).unwrap();
+    // Move component 1 (`b`) and pin it; component 2 (`c`, `d`) is untouched.
+    s.points.insert("b".into(), Vec2::new(15.0, 2.0));
+    s.constraints.retain(|c| !matches!(c, Constraint::Length { line, .. } if line == "l1"));
+    s.quick = true;
+    let touched = BTreeSet::from(["b".to_string()]);
+    let inc = solve_incremental(&s, &touched, &prev).unwrap();
+    let full = solve(&s).unwrap();
+    assert_eq!(inc.points["b"], full.points["b"]);
+    assert_eq!(inc.points["c"], prev.points["c"]);
+    assert_eq!(inc.points["d"], prev.points["d"]);
+}

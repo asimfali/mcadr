@@ -3,8 +3,10 @@
 //! through the commands an agent uses (`edit_sketch`). What the window shows is what it writes:
 //! when a drag ends, every point the solver moved is written where it stands.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
+use std::rc::Rc;
 
 use mcadr_brep::TopoId;
 use mcadr_graph::{Op, Value, ValueRef};
@@ -72,6 +74,98 @@ impl Default for Modes {
     }
 }
 
+/// A cached tessellated curve of the placed sketch and its 2D axis-aligned bounding box.
+pub(crate) struct CachedCurve {
+    pub(crate) points: Vec<[f64; 2]>,
+    pub(crate) lo: [f64; 2],
+    pub(crate) hi: [f64; 2],
+}
+
+fn points_aabb(pts: &[[f64; 2]]) -> ([f64; 2], [f64; 2]) {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for &[x, y] in pts {
+        lo[0] = lo[0].min(x);
+        lo[1] = lo[1].min(y);
+        hi[0] = hi[0].max(x);
+        hi[1] = hi[1].max(y);
+    }
+    (lo, hi)
+}
+
+pub(crate) fn aabb_intersects(a_lo: [f64; 2], a_hi: [f64; 2], b_lo: [f64; 2], b_hi: [f64; 2]) -> bool {
+    a_lo[0] <= b_hi[0] && a_hi[0] >= b_lo[0] && a_lo[1] <= b_hi[1] && a_hi[1] >= b_lo[1]
+}
+
+fn place_aabb(lo: [f64; 2], hi: [f64; 2], place: &mcadr_ops::Place) -> ([f64; 2], [f64; 2]) {
+    let corners = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]];
+    let mut out_lo = [f64::INFINITY; 2];
+    let mut out_hi = [f64::NEG_INFINITY; 2];
+    for [x, y] in corners {
+        let v = place.apply(mcadr_math::Vec2::new(x, y));
+        out_lo[0] = out_lo[0].min(v.x);
+        out_lo[1] = out_lo[1].min(v.y);
+        out_hi[0] = out_hi[0].max(v.x);
+        out_hi[1] = out_hi[1].max(v.y);
+    }
+    (out_lo, out_hi)
+}
+
+/// Cached derived data of a sketch, rebuilt after `json`, `params` or `placed` changes.
+#[derive(Default)]
+struct Derived {
+    /// Incremented whenever `json`, `params` or `placed` changes; part of every cache key.
+    generation: u64,
+    followed: Option<Rc<BTreeMap<String, String>>>,
+    labels: Option<Rc<Vec<Label>>>,
+    groups: Option<Rc<BTreeMap<String, Vec<String>>>>,
+    drawn: Option<Rc<BTreeMap<String, [f64; 2]>>>,
+    curves: Option<Rc<BTreeMap<String, CachedCurve>>>,
+    label_sizes: BTreeMap<String, (f64, f64)>,
+    label_sizes_gen: u64,
+    label_sizes_ppp: u32,
+    laid: Option<LaidCache>,
+    badges: Option<BadgeCache>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LaidKey {
+    center: [u64; 2],
+    half_height: u64,
+    height: u64,
+    modes: Modes,
+    dimension_tool: bool,
+    generation: u64,
+}
+
+struct LaidCache {
+    key: LaidKey,
+    sizes: Rc<Vec<(u64, u64)>>,
+    value: Rc<Vec<Laid>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BadgeKey {
+    center: [u64; 2],
+    half_height: u64,
+    height: u64,
+    modes: Modes,
+    generation: u64,
+}
+
+struct BadgeCache {
+    key: BadgeKey,
+    value: Rc<Vec<Badge>>,
+}
+
+/// Flattened outline loops of one sketch text block and the anchor coordinates they were
+/// flattened at, so dragging the anchor translates the outlines live without re-flattening.
+pub struct TextOutline {
+    pub anchor: String,
+    pub origin: [f64; 2],
+    pub loops: Vec<Vec<[f64; 2]>>,
+}
+
 pub struct SketchEdit {
     pub feature: String,
     pub context: Context,
@@ -84,7 +178,8 @@ pub struct SketchEdit {
     /// open, so a hole pushed out of its outline shows as the disc it becomes.
     pub fill: Vec<[[f64; 2]; 3]>,
     /// Cached flattened text outline loops for fast 2D rendering in the sketch editor.
-    pub text_loops: Vec<Vec<[f64; 2]>>,
+    /// Flattened text outlines grouped by text block, with anchor origin for live drag shift.
+    pub text_loops: Vec<TextOutline>,
     /// Warnings produced while building text stencil bridges.
     pub text_warnings: Vec<String>,
     /// Export options for sketch DXF (bridges, engraving hatch, curve mode).
@@ -113,6 +208,8 @@ pub struct SketchEdit {
     pub model_path: Option<std::path::PathBuf>,
     /// The raster underlay: its metadata, decoded picture and interaction (stage 2).
     pub underlay: crate::underlay::UnderlayState,
+    /// Cached labels, groups, drawn points, laid-out labels and badges.
+    derived: RefCell<Derived>,
 }
 
 /// The parts a drag step that would turn a tangency over is taken in (D241).
@@ -127,6 +224,11 @@ pub struct Drag {
     grab: [f64; 2],
     /// The own points as drawn before the drag: what it changes is written when it ends.
     drawn: BTreeMap<String, [f64; 2]>,
+    /// Current working coordinates of the sketch's own points during the drag, avoiding JSON
+    /// mutations and re-parsing on every frame.
+    current: BTreeMap<String, mcadr_math::Vec2>,
+    /// Resolved sketch with `ORIGIN` and 3D projections baked in once at drag start.
+    prepared: Option<mcadr_ops::DragSketch>,
     /// What a single dragged point is held on now: tied to it when the drag ends.
     onto: Option<Join>,
     /// Where the last frame put the cursor: the same place again changes nothing.
@@ -327,6 +429,7 @@ pub type Laid = (Label, (f64, f64), (f64, f64));
 /// Segments in sketch coordinates.
 pub type Segments = Vec<[[f64; 2]; 2]>;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub pick: Pick,
     pub at: [f64; 2],
@@ -400,7 +503,7 @@ impl Sign {
 const SIGN: f64 = 12.0;
 
 /// The closest grid dots on screen are shown, in pixels; a finer level is skipped.
-pub(crate) const GRID_MIN_PX: f64 = 8.0;
+pub(crate) const GRID_MIN_PX: f64 = 16.0;
 /// Every this many visible steps a dot is larger and stronger.
 pub(crate) const GRID_MAJOR_EVERY: i64 = 10;
 
@@ -472,7 +575,16 @@ pub(crate) fn paint_grid(painter: &egui::Painter, camera: &SketchCamera, rect: e
         let (x, y) = camera.offset(q, height);
         rect.center() + egui::vec2(x as f32, y as f32)
     };
-    let (mut minor, mut major) = (egui::Mesh::default(), egui::Mesh::default());
+    let nx = (i128::from(grid.x.1) - i128::from(grid.x.0) + 1).max(0);
+    let ny = (i128::from(grid.y.1) - i128::from(grid.y.0) + 1).max(0);
+    let capacity = usize::try_from(nx.saturating_mul(ny).min(1 << 16)).unwrap_or(0);
+    let mesh_with_capacity = |cap: usize| egui::Mesh {
+        vertices: Vec::with_capacity(cap.saturating_mul(4)),
+        indices: Vec::with_capacity(cap.saturating_mul(6)),
+        ..Default::default()
+    };
+    let major_capacity = capacity / (GRID_MAJOR_EVERY as usize * GRID_MAJOR_EVERY as usize);
+    let (mut minor, mut major) = (mesh_with_capacity(capacity), mesh_with_capacity(major_capacity));
     for i in grid.x.0..=grid.x.1 {
         for j in grid.y.0..=grid.y.1 {
             let at = screen(grid.point(i, j));
@@ -535,6 +647,7 @@ impl SketchEdit {
             grid: crate::settings::PartGrid::default(),
             model_path: None,
             underlay: crate::underlay::UnderlayState::default(),
+            derived: RefCell::new(Derived::default()),
         };
         s.solve();
         s.sync_underlay();
@@ -642,9 +755,18 @@ impl SketchEdit {
         self.set(self.placed_with(&[], false));
     }
 
+    /// Lightweight update used during interactive dragging: skips 3D `fill` extrusion/meshing,
+    /// text outline flattening and projectable scanning until the drag ends.
+    fn set_drag(&mut self, placed: Result<Placed, String>) {
+        self.invalidate_derived();
+        self.fill.clear();
+        self.placed = placed;
+    }
+
     /// Takes a solution, and the regions its profiles bound: the model's own (the regions an
     /// extrusion would sweep), triangulated as a face of a body one unit thick.
     fn set(&mut self, placed: Result<Placed, String>) {
+        self.invalidate_derived();
         self.fill = placed.as_ref().ok().and_then(|p| fill(self.context.id, p)).unwrap_or_default();
         self.text_loops.clear();
         self.text_warnings.clear();
@@ -659,6 +781,7 @@ impl SketchEdit {
                     match mcadr_sketch::text_outlines(text, anchor) {
                         Ok(out) => {
                             self.text_warnings.extend(out.warnings);
+                            let mut loops = Vec::with_capacity(out.loops.len());
                             for lp in out.loops {
                                 let mut pts = Vec::with_capacity(lp.len() * 4);
                                 if let Some(first) = lp.first() {
@@ -674,8 +797,11 @@ impl SketchEdit {
                                     }
                                 }
                                 if pts.len() >= 2 {
-                                    self.text_loops.push(pts);
+                                    loops.push(pts);
                                 }
+                            }
+                            if !loops.is_empty() {
+                                self.text_loops.push(TextOutline { anchor: text.at.clone(), origin: [anchor.x, anchor.y], loops });
                             }
                         }
                         Err(e) => self.text_warnings.push(format!("{name}: {e}")),
@@ -785,6 +911,29 @@ impl SketchEdit {
         Json::Object(patch)
     }
 
+    /// Prepares a [`mcadr_ops::DragSketch`] once at drag start, with `Op::Sketch` resolved and
+    /// 3D projections baked in so drag frames neither parse JSON nor re-project inputs.
+    fn prepare_drag_sketch(&self) -> Option<mcadr_ops::DragSketch> {
+        let lookup = |n: &str| self.params.get(n).copied().ok_or_else(|| mcadr_math::expr::ExprError::Unknown(n.to_string()));
+        let op = self.op().ok()?;
+        let op = op.resolve(&lookup).ok()?;
+        let now: Vec<String> = self.context.inputs.iter().map(|(n, _)| n.clone()).collect();
+        let on_plane = self.context.inputs.first().is_some_and(|(_, v)| matches!(**v, Value::Plane(_)));
+        let names = mcadr_model::sketch_inputs(&op, &now, on_plane);
+        let value = |n: &str| self.context.inputs.iter().chain(&self.context.sources).find(|(m, _)| m == n).map(|(_, v)| v.as_ref());
+        let inputs = names.iter().map(|n| value(n)).collect::<Option<Vec<_>>>()?;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        op.prepare_sketch_drag(&inputs, &names).ok()
+    }
+
+    /// Solves one drag frame using the cached [`mcadr_ops::DragSketch`] when available.
+    fn drag_placed_with(&self, current: &BTreeMap<String, mcadr_math::Vec2>, pins: &[(String, [f64; 2])], quick: bool) -> Result<Placed, String> {
+        if let (Some(prepared), Ok(prev)) = (self.drag.as_ref().and_then(|d| d.prepared.as_ref()), &self.placed) {
+            return prepared.solve_drag(current, pins, quick, prev).map_err(|e| e.to_string());
+        }
+        self.placed_with(pins, quick)
+    }
+
     /// The sketch solved and placed, with points `pins` held where given (a drag); `quick`: a
     /// conflict not named, only found.
     fn placed_with(&self, pins: &[(String, [f64; 2])], quick: bool) -> Result<Placed, String> {
@@ -810,12 +959,60 @@ impl SketchEdit {
         }
     }
 
+    fn generation(&self) -> u64 {
+        self.derived.borrow().generation
+    }
+
+    /// Drops every derived cache after `json`, `params` or `placed` changed.
+    fn invalidate_derived(&mut self) {
+        let d = self.derived.get_mut();
+        d.generation = d.generation.wrapping_add(1);
+        d.followed = None;
+        d.labels = None;
+        d.groups = None;
+        d.drawn = None;
+        d.curves = None;
+        d.label_sizes.clear();
+        d.laid = None;
+        d.badges = None;
+    }
+
+    /// Tessellated polylines and 2D AABBs of every curve in the current placed sketch, cached
+    /// until `placed` changes.
+    pub(crate) fn curves_shared(&self) -> Rc<BTreeMap<String, CachedCurve>> {
+        if let Some(c) = self.derived.borrow().curves.as_ref() {
+            return Rc::clone(c);
+        }
+        let mut map = BTreeMap::new();
+        if let Ok(p) = &self.placed {
+            for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.ellipses.keys()) {
+                if let Some(points) = Self::curve_points(p, n) {
+                    let (lo, hi) = points_aabb(&points);
+                    map.insert(n.clone(), CachedCurve { points, lo, hi });
+                }
+            }
+        }
+        let curves = Rc::new(map);
+        self.derived.borrow_mut().curves = Some(Rc::clone(&curves));
+        curves
+    }
+
     /// The sketch's own points (not projections'), by name, as drawn.
-    fn drawn(&self) -> BTreeMap<String, [f64; 2]> {
-        self.json["sketch"]["points"]
+    fn drawn_shared(&self) -> Rc<BTreeMap<String, [f64; 2]>> {
+        if let Some(d) = self.derived.borrow().drawn.as_ref() {
+            return Rc::clone(d);
+        }
+        let drawn: BTreeMap<String, [f64; 2]> = self.json["sketch"]["points"]
             .as_object()
             .map(|m| m.iter().filter_map(|(n, v)| Some((n.clone(), [v[0].as_f64()?, v[1].as_f64()?]))).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let drawn = Rc::new(drawn);
+        self.derived.borrow_mut().drawn = Some(Rc::clone(&drawn));
+        drawn
+    }
+
+    fn drawn(&self) -> BTreeMap<String, [f64; 2]> {
+        (*self.drawn_shared()).clone()
     }
 
     /// What is projected already: the feature (none: the first input) and the edge, vertex,
@@ -876,13 +1073,22 @@ impl SketchEdit {
 
     /// The groups, by name: the elements each holds.
     pub fn groups(&self) -> BTreeMap<String, Vec<String>> {
-        serde_json::from_value(self.json["sketch"]["groups"].clone()).unwrap_or_default()
+        (*self.groups_shared()).clone()
+    }
+
+    fn groups_shared(&self) -> Rc<BTreeMap<String, Vec<String>>> {
+        if let Some(g) = self.derived.borrow().groups.as_ref() {
+            return Rc::clone(g);
+        }
+        let groups = Rc::new(serde_json::from_value(self.json["sketch"]["groups"].clone()).unwrap_or_default());
+        self.derived.borrow_mut().groups = Some(Rc::clone(&groups));
+        groups
     }
 
     /// What group `g` holds, as picks: its points and curves.
     pub fn group_picks(&self, g: &str) -> Vec<Pick> {
         let points = &self.json["sketch"]["points"];
-        let members = self.groups().remove(g).unwrap_or_default();
+        let members = self.groups_shared().get(g).cloned().unwrap_or_default();
         members.into_iter().map(|n| if points.get(&n).is_some() { Pick::Point(n) } else { Pick::Curve(n) }).collect()
     }
 
@@ -898,10 +1104,13 @@ impl SketchEdit {
 
     /// The group whose elements are exactly those selected, if one is.
     pub fn selected_group(&self) -> Option<String> {
-        self.groups().into_keys().find(|g| {
-            let held = self.group_picks(g);
-            held.len() == self.selected.len() && held.iter().all(|p| self.selected.contains(p))
-        })
+        self.groups_shared()
+            .keys()
+            .find(|g| {
+                let held = self.group_picks(g);
+                held.len() == self.selected.len() && held.iter().all(|p| self.selected.contains(p))
+            })
+            .cloned()
     }
 
     /// `edit_sketch` parameters grouping the selected points and curves under a new name.
@@ -1020,7 +1229,7 @@ impl SketchEdit {
     /// The sketch's own points of `picks`: the points, and the ends and centres of curves.
     fn points_of(&self, picks: &[Pick]) -> BTreeSet<String> {
         let sketch = &self.json["sketch"];
-        let drawn = self.drawn();
+        let drawn = self.drawn_shared();
         let mut out = BTreeSet::new();
         for p in picks {
             if let Pick::Group(g) = p {
@@ -1065,7 +1274,10 @@ impl SketchEdit {
             (Pick::Point(_), [(_, q)]) => *q,
             _ => at,
         };
-        self.drag = Some(Drag { points, grab, drawn: self.drawn(), onto: None, last: None, held: 0 });
+        let drawn = (*self.drawn_shared()).clone();
+        let current = drawn.iter().map(|(n, &[x, y])| (n.clone(), mcadr_math::Vec2::new(x, y))).collect();
+        let prepared = self.prepare_drag_sketch();
+        self.drag = Some(Drag { points, grab, drawn, current, prepared, onto: None, last: None, held: 0 });
         true
     }
 
@@ -1103,20 +1315,30 @@ impl SketchEdit {
         let Some(drag) = &self.drag else { return false };
         let (dx, dy) = (p[0] - drag.grab[0], p[1] - drag.grab[1]);
         let pins: Vec<(String, [f64; 2])> = drag.points.iter().map(|(n, q)| (n.clone(), [q[0] + dx, q[1] + dy])).collect();
-        let before = self.json["sketch"]["points"].clone();
+        let mut candidate = drag.current.clone();
         for (n, q) in &pins {
-            self.json["sketch"]["points"][n] = json!(q);
+            candidate.insert(n.clone(), mcadr_math::Vec2::new(q[0], q[1]));
         }
+        let fallback_before = if drag.prepared.is_none() {
+            let before = self.json["sketch"]["points"].clone();
+            for (n, q) in &pins {
+                self.json["sketch"]["points"][n] = json!(q);
+            }
+            Some(before)
+        } else {
+            None
+        };
+        let held = self.drag.as_ref().map_or(0, |d| d.held);
         // The cursor's place first; while the dragged points cannot go there, only every few
         // frames: a place that cannot be had costs a solve that fails. Then the step along the
         // direction they are free in (D89): of a single point, from the sketch solved without a
         // pin (with one it would have none, and frames would alternate); of more, the first held
         // to one, as the last frame found it, if none is held fast. Last, the sketch solved from
         // where the cursor put them: nearest it.
-        let mut placed = if drag.held % HELD_RETRY == 0 { self.placed_with(&pins, true) } else { Err(String::new()) };
+        let mut placed = if held.is_multiple_of(HELD_RETRY) { self.drag_placed_with(&candidate, &pins, true) } else { Err(String::new()) };
         let under = placed.is_ok();
         if placed.is_err() {
-            let single = (pins.len() == 1).then(|| self.placed_with(&[], false));
+            let single = (pins.len() == 1).then(|| self.drag_placed_with(&candidate, &[], false));
             let free = match &single {
                 Some(Ok(pl)) => Some(pl),
                 Some(Err(_)) => None,
@@ -1134,13 +1356,13 @@ impl SketchEdit {
                     None => pins.iter().map(|(n, _)| now(n).map(|c| (n.clone(), [c.x + d.x * t, c.y + d.y * t]))).collect(),
                 };
                 if let Some(step) = step {
-                    placed = self.placed_with(&step, true);
+                    placed = self.drag_placed_with(&candidate, &step, true);
                 }
             }
             if placed.is_err() {
                 placed = match single {
                     Some(plain) => plain,
-                    None => self.placed_with(&[], true),
+                    None => self.drag_placed_with(&candidate, &[], true),
                 };
             }
         }
@@ -1155,7 +1377,9 @@ impl SketchEdit {
             _ => false,
         };
         if breaks {
-            self.json["sketch"]["points"] = before;
+            if let Some(before) = fallback_before {
+                self.json["sketch"]["points"] = before;
+            }
             return false;
         }
         // The next frame starts where this one left the points, not where they were drawn: what
@@ -1164,13 +1388,16 @@ impl SketchEdit {
         if let (Ok(pl), Some(drag)) = (&placed, &mut self.drag) {
             drag.last = Some(p);
             drag.held = if under { 0 } else { drag.held + 1 };
-            for n in drag.drawn.keys().filter(|n| !drag.points.iter().any(|(d, _)| d == *n)) {
-                if let Some(q) = pl.solved.points.get(n) {
-                    self.json["sketch"]["points"][n] = json!([q.x, q.y]);
+            for n in drag.drawn.keys() {
+                if let Some(&q) = pl.solved.points.get(n) {
+                    drag.current.insert(n.clone(), q);
+                    if fallback_before.is_some() && !drag.points.iter().any(|(d, _)| d == n) {
+                        self.json["sketch"]["points"][n] = json!([q.x, q.y]);
+                    }
                 }
             }
         }
-        self.set(placed);
+        self.set_drag(placed);
         true
     }
 
@@ -1278,6 +1505,11 @@ impl SketchEdit {
             Join::Middle(l) => json!({"type": "midpoint", "point": n, "line": l}),
         });
         if patch.is_empty() && join.is_none() {
+            if self.fill.is_empty()
+                && let Ok(p) = &self.placed
+            {
+                self.fill = fill(self.context.id, p).unwrap_or_default();
+            }
             return None;
         }
         let mut params = serde_json::Map::new();
@@ -1361,13 +1593,13 @@ impl SketchEdit {
     /// [`Self::copy_at`], with where the copy goes and the curve of its cell the cursor is near.
     fn copy_curve_at(&self, dx: f64, dy: f64, height: f64) -> Option<(&mcadr_ops::Copies, [i64; 2], &mcadr_ops::Place, &String)> {
         let p = self.placed.as_ref().ok()?;
+        let cached_curves = self.curves_shared();
         let q = self.camera.at(dx, dy, height);
         let near = NEAR_CURVE * self.camera.per_pixel(height);
         for c in &p.patterns {
-            let curves: Vec<(&String, Vec<[f64; 2]>)> = c.cell.iter().filter_map(|n| Some((n, Self::curve_points(p, n)?))).collect();
-            let pts = curves.iter().flat_map(|(_, v)| v);
-            let lo = pts.clone().fold([f64::INFINITY; 2], |m, v| [m[0].min(v[0]), m[1].min(v[1])]);
-            let hi = pts.fold([f64::NEG_INFINITY; 2], |m, v| [m[0].max(v[0]), m[1].max(v[1])]);
+            let curves: Vec<(&String, &CachedCurve)> = c.cell.iter().filter_map(|n| Some((n, cached_curves.get(n)?))).collect();
+            let lo = curves.iter().fold([f64::INFINITY; 2], |m, (_, cv)| [m[0].min(cv.lo[0]), m[1].min(cv.lo[1])]);
+            let hi = curves.iter().fold([f64::NEG_INFINITY; 2], |m, (_, cv)| [m[0].max(cv.hi[0]), m[1].max(cv.hi[1])]);
             for (k, place) in c.at.iter().rev() {
                 if c.source && *k == [0, 0] {
                     continue;
@@ -1378,7 +1610,7 @@ impl SketchEdit {
                     continue;
                 }
                 if let Some((n, _)) =
-                    curves.iter().find(|(_, pts)| pts.windows(2).any(|w| segment_distance(v, (w[0][0], w[0][1]), (w[1][0], w[1][1])) <= near))
+                    curves.iter().find(|(_, cv)| cv.points.windows(2).any(|w| segment_distance(v, (w[0][0], w[0][1]), (w[1][0], w[1][1])) <= near))
                 {
                     return Some((c, *k, place, n));
                 }
@@ -1591,7 +1823,21 @@ impl SketchEdit {
     }
 
     /// Labels of the dimensions and reference dimensions, placed by what they measure.
+    #[cfg(test)]
     pub fn labels(&self) -> Vec<Label> {
+        (*self.labels_shared()).clone()
+    }
+
+    fn labels_shared(&self) -> Rc<Vec<Label>> {
+        if let Some(l) = self.derived.borrow().labels.as_ref() {
+            return Rc::clone(l);
+        }
+        let labels = Rc::new(self.compute_labels());
+        self.derived.borrow_mut().labels = Some(Rc::clone(&labels));
+        labels
+    }
+
+    fn compute_labels(&self) -> Vec<Label> {
         let Ok(p) = &self.placed else { return Vec::new() };
         let lookup = |n: &str| self.params.get(n).copied().ok_or_else(|| mcadr_math::expr::ExprError::Unknown(n.to_string()));
         let shown = |v: &Json| match v {
@@ -1627,7 +1873,7 @@ impl SketchEdit {
                 });
             }
         }
-        let followed = self.followed_circles();
+        let followed = self.followed_circles_shared();
         for (n, c) in p.circles.iter().filter(|(n, _)| !followed.contains_key(*n)) {
             if let Some(v) = Self::curve_points(p, n) {
                 let d = self.json["sketch"]["circles"][n]["diameter"].clone();
@@ -1643,40 +1889,87 @@ impl SketchEdit {
     /// The circles equal to another, each by the one whose diameter it takes: they show no
     /// diameter of their own.
     pub fn followed_circles(&self) -> BTreeMap<String, String> {
-        serde_json::from_value::<mcadr_sketch::Sketch>(self.json["sketch"].clone()).ok().and_then(|s| s.followed_circles().ok()).unwrap_or_default()
+        (*self.followed_circles_shared()).clone()
+    }
+
+    fn followed_circles_shared(&self) -> Rc<BTreeMap<String, String>> {
+        if let Some(f) = self.derived.borrow().followed.as_ref() {
+            return Rc::clone(f);
+        }
+        let followed = Rc::new(
+            serde_json::from_value::<mcadr_sketch::Sketch>(self.json["sketch"].clone())
+                .ok()
+                .and_then(|s| s.followed_circles().ok())
+                .unwrap_or_default(),
+        );
+        self.derived.borrow_mut().followed = Some(Rc::clone(&followed));
+        followed
+    }
+
+    fn laid_out_shared(&self, height: f64, size: impl Fn(&str) -> (f64, f64)) -> Rc<Vec<Laid>> {
+        if !self.modes.dimensions && self.draft.tool != crate::draw::Tool::Dimension {
+            return Rc::new(Vec::new());
+        }
+        let key = LaidKey {
+            center: [self.camera.center[0].to_bits(), self.camera.center[1].to_bits()],
+            half_height: self.camera.half_height.to_bits(),
+            height: height.to_bits(),
+            modes: self.modes,
+            dimension_tool: self.draft.tool == crate::draw::Tool::Dimension,
+            generation: self.generation(),
+        };
+        let labels = self.labels_shared();
+        let cached = {
+            let d = self.derived.borrow();
+            d.laid.as_ref().and_then(|c| (c.key == key && c.sizes.len() == labels.len()).then(|| (Rc::clone(&c.sizes), Rc::clone(&c.value))))
+        };
+        if let Some((sizes, value)) = cached {
+            let same = labels.iter().zip(sizes.iter()).all(|(l, &(wb, hb))| {
+                let (w, h) = size(&l.text);
+                w.to_bits() == wb && h.to_bits() == hb
+            });
+            if same {
+                return value;
+            }
+        }
+        let mut placed: Vec<Laid> = Vec::with_capacity(labels.len());
+        let mut sizes = Vec::with_capacity(labels.len());
+        for l in labels.iter() {
+            let (w, h) = size(&l.text);
+            sizes.push((w.to_bits(), h.to_bits()));
+            let w = if l.sign.is_some() { w + SIGN } else { w };
+            let (x, mut y) = self.camera.offset(l.at, height);
+            while placed.iter().any(|(_, (px, py), (pw, ph))| (x - px).abs() * 2.0 < w + pw && (y - py).abs() * 2.0 < h + ph) {
+                y += h + 1.0;
+            }
+            placed.push((l.clone(), (x, y), (w, h)));
+        }
+        let sizes = Rc::new(sizes);
+        let value = Rc::new(placed);
+        self.derived.borrow_mut().laid = Some(LaidCache { key, sizes: Rc::clone(&sizes), value: Rc::clone(&value) });
+        value
     }
 
     /// The labels as shown in a picture `height` tall: each at its pixel offset from the middle,
     /// with its size (`size` of its text, padded). One that would cover an earlier one moves
     /// down until it does not: two dimensions between the same points both read.
     pub fn laid_out(&self, height: f64, size: impl Fn(&str) -> (f64, f64)) -> Vec<Laid> {
-        let mut placed: Vec<Laid> = Vec::new();
-        if !self.modes.dimensions && self.draft.tool != crate::draw::Tool::Dimension {
-            return placed;
-        }
-        for l in self.labels() {
-            let (w, h) = size(&l.text);
-            let w = if l.sign.is_some() { w + SIGN } else { w };
-            let (x, mut y) = self.camera.offset(l.at, height);
-            while placed.iter().any(|(_, (px, py), (pw, ph))| (x - px).abs() * 2.0 < w + pw && (y - py).abs() * 2.0 < h + ph) {
-                y += h + 1.0;
-            }
-            placed.push((l, (x, y), (w, h)));
-        }
-        placed
+        (*self.laid_out_shared(height, size)).clone()
     }
 
     /// What is under pixel offset `(dx, dy)` from the middle of a picture `height` tall: a point
     /// first, then a constraint's badge, then a label, then a curve.
     pub fn hit(&self, dx: f64, dy: f64, height: f64, label_size: impl Fn(&str) -> (f64, f64)) -> Option<Pick> {
-        if let Some(b) = self.badges(height).into_iter().find(|b| (dx - b.at.0).abs() <= BADGE * 0.5 && (dy - b.at.1).abs() <= BADGE * 0.5) {
-            return Some(b.pick);
+        let badges = self.badges_shared(height);
+        if let Some(b) = badges.iter().find(|b| (dx - b.at.0).abs() <= BADGE * 0.5 && (dy - b.at.1).abs() <= BADGE * 0.5) {
+            return Some(b.pick.clone());
         }
         // Labels over points: a dimension's text stands by a point, and the point's grab (its
         // own name's label on it) would take the click out of the digits (D287).
-        for (l, (x, y), (w, h)) in self.laid_out(height, label_size) {
+        let laid = self.laid_out_shared(height, label_size);
+        for (l, (x, y), (w, h)) in laid.iter() {
             if (dx - x).abs() <= w * 0.5 + NEAR_LABEL && (dy - y).abs() <= h * 0.5 + NEAR_LABEL {
-                return Some(l.pick);
+                return Some(l.pick.clone());
             }
         }
         if let Some(n) = self.point_at(dx, dy, height) {
@@ -1702,13 +1995,26 @@ impl SketchEdit {
             .map(|(_, n)| n.clone())
     }
 
+    /// [`Self::hit`] measuring labels through the cached sizes of `painter`.
+    pub fn hit_with_painter(&self, dx: f64, dy: f64, height: f64, painter: &egui::Painter) -> Option<Pick> {
+        self.hit(dx, dy, height, |t| self.label_size(painter, t))
+    }
+
     /// The line, arc or circle under pixel offset `(dx, dy)`, by its own name.
     pub fn curve_at(&self, dx: f64, dy: f64, height: f64) -> Option<String> {
         let p = self.placed.as_ref().ok()?;
+        let curves = self.curves_shared();
+        let at = self.camera.at(dx, dy, height);
+        let near_world = NEAR_CURVE * self.camera.per_pixel(height);
         let distance = |n: &String| {
-            let pts = Self::curve_points(p, n)?;
-            let screen: Vec<(f64, f64)> = pts.iter().map(|q| self.camera.offset(*q, height)).collect();
-            screen.windows(2).map(|w| segment_distance((dx, dy), w[0], w[1])).min_by(f64::total_cmp)
+            let cv = curves.get(n)?;
+            if at[0] < cv.lo[0] - near_world || at[0] > cv.hi[0] + near_world || at[1] < cv.lo[1] - near_world || at[1] > cv.hi[1] + near_world {
+                return None;
+            }
+            cv.points
+                .windows(2)
+                .map(|w| segment_distance((dx, dy), self.camera.offset(w[0], height), self.camera.offset(w[1], height)))
+                .min_by(f64::total_cmp)
         };
         p.lines
             .keys()
@@ -1726,11 +2032,12 @@ impl SketchEdit {
     /// dimensions of this sketch; projections stay out.
     pub fn framed(&self, fr: SelectFrame, height: f64, label_size: impl Fn(&str) -> (f64, f64)) -> Vec<Pick> {
         let Ok(p) = &self.placed else { return Vec::new() };
+        let curves = self.curves_shared();
         let (f, crossing) = (fr.ends, fr.crossing());
         let (lo, hi) = ((f[0].0.min(f[1].0), f[0].1.min(f[1].1)), (f[0].0.max(f[1].0), f[0].1.max(f[1].1)));
         let inside = |q: (f64, f64)| (lo.0..=hi.0).contains(&q.0) && (lo.1..=hi.1).contains(&q.1);
         let mut out = Vec::new();
-        let drawn = self.drawn();
+        let drawn = self.drawn_shared();
         for (n, v) in &p.solved.points {
             if drawn.contains_key(n) && inside(self.camera.offset([v.x, v.y], height)) {
                 out.push(Pick::Point(n.clone()));
@@ -1740,8 +2047,8 @@ impl SketchEdit {
             if self.projection_of(n).is_some() {
                 continue;
             }
-            let Some(pts) = Self::curve_points(p, n) else { continue };
-            let screen: Vec<(f64, f64)> = pts.iter().map(|q| self.camera.offset(*q, height)).collect();
+            let Some(cv) = curves.get(n) else { continue };
+            let screen: Vec<(f64, f64)> = cv.points.iter().map(|q| self.camera.offset(*q, height)).collect();
             let taken = if crossing {
                 screen.iter().any(|q| inside(*q)) || screen.windows(2).any(|w| segment_meets_box(w[0], w[1], lo, hi))
             } else {
@@ -1755,7 +2062,7 @@ impl SketchEdit {
         // copy's curves are the cell's, placed; crossing takes what it touches, inside what is
         // fully in. The source copy is the cell's own curves, taken above.
         for c in &p.patterns {
-            let cell: Vec<Vec<[f64; 2]>> = c.cell.iter().filter_map(|n| Self::curve_points(p, n)).collect();
+            let cell: Vec<&[[f64; 2]]> = c.cell.iter().filter_map(|n| curves.get(n).map(|cv| cv.points.as_slice())).collect();
             if cell.is_empty() {
                 continue;
             }
@@ -1782,14 +2089,16 @@ impl SketchEdit {
                 }
             }
         }
-        for (l, (x, y), (w, h)) in self.laid_out(height, label_size) {
+        let laid = self.laid_out_shared(height, label_size);
+        for (l, (x, y), (w, h)) in laid.iter() {
             if !matches!(l.pick, Pick::Constraint(_) | Pick::Measure(_)) {
                 continue;
             }
+            let (x, y, w, h) = (*x, *y, *w, *h);
             let (a, b) = ((x - w * 0.5, y - h * 0.5), (x + w * 0.5, y + h * 0.5));
             let taken = if crossing { a.0 <= hi.0 && b.0 >= lo.0 && a.1 <= hi.1 && b.1 >= lo.1 } else { inside(a) && inside(b) };
             if taken {
-                out.push(l.pick);
+                out.push(l.pick.clone());
             }
         }
         out
@@ -1802,12 +2111,39 @@ impl SketchEdit {
     ///
     /// A group's badge stands off the upper left corner of what it holds, shown with the
     /// constraints or without; one that would cover another moves right.
+    #[cfg(test)]
     pub fn badges(&self, height: f64) -> Vec<Badge> {
+        (*self.badges_shared(height)).clone()
+    }
+
+    fn badges_shared(&self, height: f64) -> Rc<Vec<Badge>> {
+        let key = BadgeKey {
+            center: [self.camera.center[0].to_bits(), self.camera.center[1].to_bits()],
+            half_height: self.camera.half_height.to_bits(),
+            height: height.to_bits(),
+            modes: self.modes,
+            generation: self.generation(),
+        };
+        {
+            let d = self.derived.borrow();
+            if let Some(c) = &d.badges
+                && c.key == key
+            {
+                return Rc::clone(&c.value);
+            }
+        }
+        let value = Rc::new(self.compute_badges(height));
+        self.derived.borrow_mut().badges = Some(BadgeCache { key, value: Rc::clone(&value) });
+        value
+    }
+
+    fn compute_badges(&self, height: f64) -> Vec<Badge> {
         let Ok(p) = &self.placed else { return Vec::new() };
         let px = |n: &str| p.solved.points.get(n).map(|v| self.camera.offset([v.x, v.y], height));
         let step = BADGE + 2.0;
         let mut out: Vec<Badge> = Vec::new();
-        for g in self.groups().into_keys() {
+        let groups = self.groups_shared();
+        for g in groups.keys() {
             let corner = self
                 .points_of(&[Pick::Group(g.clone())])
                 .iter()
@@ -1818,7 +2154,7 @@ impl SketchEdit {
             while out.iter().any(|b| (b.at.0 - at.0).abs() < step && (b.at.1 - at.1).abs() < step) {
                 at.0 += step;
             }
-            out.push(Badge { pick: Pick::Group(g), glyph: Glyph::Group, at });
+            out.push(Badge { pick: Pick::Group(g.clone()), glyph: Glyph::Group, at });
         }
         // A pattern's badge by the upper right of its cell.
         for c in &p.patterns {
@@ -1866,8 +2202,8 @@ impl SketchEdit {
     }
 
     /// Follows the frame being dragged to `offset`; when the drag has `stopped`, ends it and
-    /// gives what it selects.
-    pub fn frame_to(&mut self, offset: Option<(f64, f64)>, stopped: bool, height: f64, label_size: impl Fn(&str) -> (f64, f64)) -> Option<Vec<Pick>> {
+    /// gives what it selects, measuring labels through the cached sizes of `painter`.
+    pub fn frame_to_with_painter(&mut self, offset: Option<(f64, f64)>, stopped: bool, height: f64, painter: &egui::Painter) -> Option<Vec<Pick>> {
         let f = self.frame.as_mut()?;
         if let Some(o) = offset {
             f.ends[1] = o;
@@ -1876,7 +2212,7 @@ impl SketchEdit {
             return None;
         }
         let f = self.frame.take()?;
-        Some(self.framed(f, height, label_size))
+        Some(self.framed(f, height, |t| self.label_size(painter, t)))
     }
 
     /// Draws the selection frame being dragged: solid when it takes what is inside, dashed when
@@ -1999,7 +2335,7 @@ impl SketchEdit {
         let palette = Palette::current(painter.ctx());
         self.underlay.paint(painter, rect, &self.camera, &palette);
         if self.grid.enabled {
-            paint_grid(painter, &self.camera, rect, self.grid.step_mm, &palette);
+            crate::profile::time(crate::profile::Phase::Grid, || paint_grid(painter, &self.camera, rect, self.grid.step_mm, &palette));
         }
         let select = self.draft.tool == crate::draw::Tool::Select;
         let Ok(p) = &self.placed else {
@@ -2038,16 +2374,30 @@ impl SketchEdit {
                 defined
             }
         };
+        let per_px = self.camera.per_pixel(height);
+        let half_w = f64::from(rect.width()) * 0.5 * per_px;
+        let half_h = height * 0.5 * per_px;
+        let margin = 12.0 * per_px;
+        let view_lo = [self.camera.center[0] - half_w - margin, self.camera.center[1] - half_h - margin];
+        let view_hi = [self.camera.center[0] + half_w + margin, self.camera.center[1] + half_h + margin];
+        let in_view = |q: [f64; 2]| q[0] >= view_lo[0] && q[0] <= view_hi[0] && q[1] >= view_lo[1] && q[1] <= view_hi[1];
         let mut regions = egui::Mesh::default();
         for t in &self.fill {
+            let t_lo = [t[0][0].min(t[1][0]).min(t[2][0]), t[0][1].min(t[1][1]).min(t[2][1])];
+            let t_hi = [t[0][0].max(t[1][0]).max(t[2][0]), t[0][1].max(t[1][1]).max(t[2][1])];
+            if !aabb_intersects(t_lo, t_hi, view_lo, view_hi) {
+                continue;
+            }
             let base = regions.vertices.len() as u32;
             for &q in t {
                 regions.colored_vertex(screen(q), fill);
             }
             regions.add_triangle(base, base + 1, base + 2);
         }
-        painter.add(egui::Shape::mesh(regions));
-        let laid = self.laid_out(height, |t| label_size(painter, t));
+        if !regions.is_empty() {
+            painter.add(egui::Shape::mesh(regions));
+        }
+        let laid = self.laid_out_shared(height, |t| self.label_size(painter, t));
         let to_rect = |(x, y): (f64, f64), (w, h): (f64, f64)| {
             egui::Rect::from_center_size(rect.center() + egui::vec2(x as f32, y as f32), egui::vec2(w as f32, h as f32))
         };
@@ -2061,12 +2411,16 @@ impl SketchEdit {
                 .or_else(|| p.ellipses.get(n).map(|e| e.construction))
                 .unwrap_or(false)
         };
+        let curves = self.curves_shared();
         for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.ellipses.keys()) {
-            let Some(pts) = Self::curve_points(p, n) else { continue };
+            let Some(cv) = curves.get(n) else { continue };
+            if !aabb_intersects(cv.lo, cv.hi, view_lo, view_hi) {
+                continue;
+            }
             let pick = self.projection_of(n).map_or(Pick::Curve(n.clone()), Pick::Projection);
             let width = if marked(&pick) { 3.0 } else { 1.6 };
             let stroke = egui::Stroke::new(width, colour(&pick, &Self::curve_ends(p, n)));
-            let pts: Vec<egui::Pos2> = pts.into_iter().map(screen).collect();
+            let pts: Vec<egui::Pos2> = cv.points.iter().copied().map(screen).collect();
             if construction(n) {
                 crate::draw::dashed(painter, &pts, stroke, 6.0, 4.0);
             } else {
@@ -2074,8 +2428,9 @@ impl SketchEdit {
             }
             // A name beside the middle of its curve, off to its left: the middle is a dimension's.
             if self.modes.names
-                && let (Some(m), Some(v)) = (Self::middle(p, n), Self::curve_points(p, n))
+                && let Some(m) = Self::middle(p, n)
             {
+                let v = &cv.points;
                 // Beside a line; outside an arc's middle, or a circle at the upper right.
                 let centre = p.arcs.get(n).map(|a| &a.center).or_else(|| p.circles.get(n).map(|c| &c.center)).and_then(|c| p.solved.points.get(c));
                 let (m, side) = match centre {
@@ -2096,7 +2451,9 @@ impl SketchEdit {
                     .into_iter()
                     .map(|s| egui::Rect::from_center_size(screen(m) + s * reach, galley.size()))
                     .find(|r| !taken.iter().any(|t| t.intersects(*r)));
-                if let Some(r) = at {
+                if let Some(r) = at
+                    && rect.intersects(r)
+                {
                     painter.galley(r.min, galley, name);
                 }
             }
@@ -2104,27 +2461,61 @@ impl SketchEdit {
         // Text outlines (with stencil bridges applied when configured).
         if !self.text_loops.is_empty() {
             let stroke = egui::Stroke::new(1.4, defined);
-            for lp in &self.text_loops {
-                let pts: Vec<egui::Pos2> = lp.iter().copied().map(screen).collect();
-                painter.add(egui::Shape::line(pts, stroke));
+            for block in &self.text_loops {
+                let shift = p.solved.points.get(&block.anchor).map_or([0.0, 0.0], |cur| [cur.x - block.origin[0], cur.y - block.origin[1]]);
+                for lp in &block.loops {
+                    let (mut l_lo, mut l_hi) = points_aabb(lp);
+                    l_lo[0] += shift[0];
+                    l_lo[1] += shift[1];
+                    l_hi[0] += shift[0];
+                    l_hi[1] += shift[1];
+                    if !aabb_intersects(l_lo, l_hi, view_lo, view_hi) {
+                        continue;
+                    }
+                    let pts: Vec<egui::Pos2> = lp.iter().map(|&[x, y]| screen([x + shift[0], y + shift[1]])).collect();
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
             }
         }
         // The copies of patterns: each one's outline while few, the selected and the one under
         // the cursor always; many are seen by the regions they open.
         for c in &p.patterns {
             for copy in &c.chains {
-                painter.add(egui::Shape::line(copy.outline().into_iter().map(screen).collect(), egui::Stroke::new(1.0, copy_colour)));
+                let outline = copy.outline();
+                let (c_lo, c_hi) = points_aabb(&outline);
+                if !aabb_intersects(c_lo, c_hi, view_lo, view_hi) {
+                    continue;
+                }
+                painter.add(egui::Shape::line(outline.into_iter().map(screen).collect(), egui::Stroke::new(1.0, copy_colour)));
             }
             let few = c.at.len() <= 2000;
+            let cell: Vec<&CachedCurve> = c.cell.iter().filter_map(|n| curves.get(n)).collect();
+            if cell.is_empty() {
+                continue;
+            }
+            let cell_lo = cell.iter().fold([f64::INFINITY; 2], |m, cv| [m[0].min(cv.lo[0]), m[1].min(cv.lo[1])]);
+            let cell_hi = cell.iter().fold([f64::NEG_INFINITY; 2], |m, cv| [m[0].max(cv.hi[0]), m[1].max(cv.hi[1])]);
             for (k, place) in &c.at {
                 let pick = Pick::Copy(c.name.clone(), *k);
                 let lit = marked(&pick);
                 if (c.source && *k == [0, 0]) || !(few || lit) {
                     continue;
                 }
+                let (cp_lo, cp_hi) = place_aabb(cell_lo, cell_hi, place);
+                if !aabb_intersects(cp_lo, cp_hi, view_lo, view_hi) {
+                    continue;
+                }
                 let stroke = egui::Stroke::new(if lit { 2.5 } else { 1.0 }, if self.selected.contains(&pick) { selected } else { copy_colour });
-                for pts in Self::copy_outline(p, c, place) {
-                    painter.add(egui::Shape::line(pts.into_iter().map(screen).collect(), stroke));
+                for cv in &cell {
+                    let pts: Vec<egui::Pos2> = cv
+                        .points
+                        .iter()
+                        .map(|q| {
+                            let v = place.apply(mcadr_math::Vec2::new(q[0], q[1]));
+                            screen([v.x, v.y])
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(pts, stroke));
                 }
             }
         }
@@ -2132,22 +2523,49 @@ impl SketchEdit {
         if let Some(o) = p.solved.points.get(mcadr_ops::ORIGIN) {
             let at = screen([o.x, o.y]);
             let faint = egui::Stroke::new(1.0, palette.origin_line);
-            painter.line_segment([egui::pos2(rect.left(), at.y), egui::pos2(rect.right(), at.y)], faint);
-            painter.line_segment([egui::pos2(at.x, rect.top()), egui::pos2(at.x, rect.bottom())], faint);
+            if at.y >= rect.top() - 2.0 && at.y <= rect.bottom() + 2.0 {
+                painter.line_segment([egui::pos2(rect.left(), at.y), egui::pos2(rect.right(), at.y)], faint);
+            }
+            if at.x >= rect.left() - 2.0 && at.x <= rect.right() + 2.0 {
+                painter.line_segment([egui::pos2(at.x, rect.top()), egui::pos2(at.x, rect.bottom())], faint);
+            }
         }
+        let drawn = self.drawn_shared();
+        let n_pts = p.solved.points.len();
+        let mut points_mesh = egui::Mesh {
+            vertices: Vec::with_capacity(n_pts.saturating_mul(4)),
+            indices: Vec::with_capacity(n_pts.saturating_mul(6)),
+            ..Default::default()
+        };
         for (n, v) in &p.solved.points {
+            if !in_view([v.x, v.y]) {
+                continue;
+            }
             let pick = self.projection_of(n).map_or(Pick::Point(n.clone()), Pick::Projection);
             let c = colour(&pick, std::slice::from_ref(n));
-            let r = if marked(&pick) { 4.5 } else { 3.0 };
+            let r = if marked(&pick) { 4.5_f32 } else { 3.0_f32 };
             let at = screen([v.x, v.y]);
-            painter.rect_filled(egui::Rect::from_center_size(at, egui::vec2(2.0 * r, 2.0 * r)), 0.0, c);
-            if self.modes.names && self.drawn().contains_key(n) {
+            let base = points_mesh.vertices.len() as u32;
+            points_mesh.colored_vertex(at + egui::vec2(-r, -r), c);
+            points_mesh.colored_vertex(at + egui::vec2(r, -r), c);
+            points_mesh.colored_vertex(at + egui::vec2(r, r), c);
+            points_mesh.colored_vertex(at + egui::vec2(-r, r), c);
+            points_mesh.add_triangle(base, base + 1, base + 2);
+            points_mesh.add_triangle(base, base + 2, base + 3);
+            if self.modes.names && drawn.contains_key(n) {
                 painter.text(at + egui::vec2(5.0, 5.0), egui::Align2::LEFT_TOP, n, egui::FontId::proportional(11.0), name);
             }
         }
-        for b in self.badges(height) {
-            let c = if marked(&b.pick) { selected } else { name };
+        if !points_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(points_mesh));
+        }
+        let badges = self.badges_shared(height);
+        for b in badges.iter() {
             let r = egui::Rect::from_center_size(rect.center() + egui::vec2(b.at.0 as f32, b.at.1 as f32), egui::vec2(BADGE as f32, BADGE as f32));
+            if !rect.intersects(r.expand(2.0)) {
+                continue;
+            }
+            let c = if marked(&b.pick) { selected } else { name };
             painter.rect_filled(r, 2.0, palette.badge_background);
             painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, c), egui::StrokeKind::Inside);
             paint_glyph(painter, r.center(), b.glyph, c);
@@ -2156,15 +2574,23 @@ impl SketchEdit {
             }
         }
         // Dimension lines under all the labels.
-        for (l, _, _) in &laid {
+        for (l, _, _) in laid.iter() {
             let c = if self.selected.contains(&l.pick) { selected } else { dimension };
-            for [a, b] in &l.line {
-                crate::draw::dashed(painter, &[screen(*a), screen(*b)], egui::Stroke::new(1.0, c), 5.0, 3.0);
+            for &[a, b] in &l.line {
+                let s_lo = [a[0].min(b[0]), a[1].min(b[1])];
+                let s_hi = [a[0].max(b[0]), a[1].max(b[1])];
+                if !aabb_intersects(s_lo, s_hi, view_lo, view_hi) {
+                    continue;
+                }
+                crate::draw::dashed(painter, &[screen(a), screen(b)], egui::Stroke::new(1.0, c), 5.0, 3.0);
             }
         }
-        for (l, at, size) in laid {
+        for (l, at, size) in laid.iter() {
+            let r = to_rect(*at, *size);
+            if !rect.intersects(r.expand(2.0)) {
+                continue;
+            }
             let c = if self.selected.contains(&l.pick) { selected } else { dimension };
-            let r = to_rect(at, size);
             painter.rect_filled(r, 2.0, palette.label_background);
             if marked(&l.pick) {
                 painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, c), egui::StrokeKind::Inside);
@@ -2173,9 +2599,33 @@ impl SketchEdit {
             if let Some(s) = l.sign {
                 s.paint(painter, egui::Rect::from_min_size(r.min + egui::vec2(2.0, 0.0), egui::vec2(room, r.height())), c);
             }
-            painter.galley(r.min + egui::vec2(2.0 + room, 1.0), painter.layout_no_wrap(l.text, LABEL, c), c);
+            painter.galley(r.min + egui::vec2(2.0 + room, 1.0), painter.layout_no_wrap(l.text.clone(), LABEL, c), c);
         }
         self.underlay.paint_markers(painter, rect, &self.camera, &palette, select);
+    }
+
+    /// Measures a label's text in pixels, cached per text and `pixels_per_point`; cleared when the
+    /// sketch's labels change.
+    pub fn label_size(&self, painter: &egui::Painter, text: &str) -> (f64, f64) {
+        let ppp = painter.ctx().pixels_per_point().to_bits();
+        {
+            let d = self.derived.borrow();
+            if d.label_sizes_gen == d.generation
+                && d.label_sizes_ppp == ppp
+                && let Some(&size) = d.label_sizes.get(text)
+            {
+                return size;
+            }
+        }
+        let measured = label_size(painter, text);
+        let mut d = self.derived.borrow_mut();
+        if d.label_sizes_gen != d.generation || d.label_sizes_ppp != ppp {
+            d.label_sizes.clear();
+            d.label_sizes_gen = d.generation;
+            d.label_sizes_ppp = ppp;
+        }
+        d.label_sizes.insert(text.to_string(), measured);
+        measured
     }
 }
 
@@ -2284,23 +2734,24 @@ fn segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 mod tests {
     use super::*;
 
-    /// The grid's level follows the zoom: the smallest step × 10ⁿ at least 8 pixels apart; the
+    /// The grid's level follows the zoom: the smallest step × 10ⁿ at least 16 pixels apart; the
     /// visible range holds only dots in the picture, and ten-step dots are major.
     #[test]
     fn the_grid_level_and_visible_range_follow_the_view() {
-        assert_eq!(grid_level(1.0, 0.1), 1.0);
-        assert_eq!(grid_level(0.1, 0.1), 1.0);
-        assert_eq!(grid_level(0.1, 10.0), 100.0);
+        assert_eq!(grid_level(1.0, 0.1), 10.0);
+        assert_eq!(grid_level(0.1, 0.1), 10.0);
+        assert_eq!(grid_level(1.0, 1.0), 100.0);
+        assert_eq!(grid_level(0.1, 10.0), 1000.0);
         assert_eq!(grid_level(1.0, 0.2), 10.0);
-        assert_eq!(grid_level(f64::NAN, 0.1), 1.0);
+        assert_eq!(grid_level(f64::NAN, 0.1), 10.0);
         let camera = SketchCamera { frame: [mcadr_math::Vec3::ZERO; 4], center: [0.0, 0.0], half_height: 30.0 };
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let grid = visible_grid(&camera, rect, 1.0);
-        assert_eq!(grid.step, 1.0);
-        assert_eq!(grid.x, (-40, 40));
-        assert_eq!(grid.y, (-30, 30));
+        assert_eq!(grid.step, 10.0);
+        assert_eq!(grid.x, (-4, 4));
+        assert_eq!(grid.y, (-3, 3));
         assert!(grid.major(10, -10) && !grid.major(5, 10));
-        assert_eq!(grid.point(2, -3), [2.0, -3.0]);
+        assert_eq!(grid.point(2, -3), [20.0, -30.0]);
         let far = SketchCamera { half_height: 3000.0, ..camera };
         let grid = visible_grid(&far, rect, 1.0);
         assert!(grid.step / far.per_pixel(600.0) >= GRID_MIN_PX, "the dots stay readable: {}", grid.step);
@@ -2936,5 +3387,178 @@ mod tests {
             let l = labels.iter().find(|l| l.pick == pick).unwrap_or_else(|| panic!("no label for {pick:?}"));
             assert!(l.line.is_empty(), "{pick:?}");
         }
+    }
+
+    /// Derived caches follow `apply`, `refresh`, drags and solves; none stays stale.
+    #[test]
+    fn derived_caches_follow_edits() {
+        let mut e = edit();
+        assert_eq!(e.drawn()["b"], [12.0, 0.0]);
+        assert!(e.groups().is_empty());
+        assert!(e.labels().iter().any(|l| l.text == "w = 12"));
+
+        let mut patch = serde_json::Map::new();
+        patch.insert("points".into(), json!({"b": [13.0, 0.0]}));
+        patch.insert("groups".into(), json!({"g": ["bottom", "top"]}));
+        e.apply(patch);
+        assert_eq!(e.drawn()["b"], [13.0, 0.0]);
+        assert_eq!(e.groups()["g"], ["bottom", "top"]);
+        assert!(e.labels().iter().any(|l| l.text == "w = 12"));
+
+        let mut json = e.json.clone();
+        json["sketch"]["points"]["b"] = json!([14.0, 0.0]);
+        e.refresh(e.context.clone(), json, BTreeMap::from([("w".into(), 14.0)]));
+        assert_eq!(e.drawn()["b"], [14.0, 0.0]);
+        assert!(e.labels().iter().any(|l| l.text == "w = 14"));
+
+        e.hover = Some(Pick::Point("c".into()));
+        assert!(e.start_drag([14.0, 4.0]));
+        e.drag_to([14.0, 7.0], 0.0);
+        let _ = e.end_drag();
+        assert_eq!(e.drawn()["c"], [14.0, 7.0]);
+        assert!(e.labels().iter().any(|l| l.text == "(7)"), "{:?}", e.labels().iter().map(|l| &l.text).collect::<Vec<_>>());
+
+        let json = json!({"name": "s", "op": "sketch", "inputs": [], "sketch": {
+            "points": {"a": [0, 0], "b": [20, 0]},
+            "circles": {"one": {"center": "a", "diameter": 10}, "two": {"center": "b", "diameter": 10}},
+            "constraints": [{"type": "equal_radius", "curves": ["one", "two"]}]}});
+        let id = TopoId::derive("feature").tag("s").finish();
+        let mut e = SketchEdit::new("s".into(), Context { id, inputs: Vec::new(), sources: Vec::new() }, json, BTreeMap::new(), None);
+        assert_eq!(e.followed_circles().len(), 1);
+        let mut patch = serde_json::Map::new();
+        patch.insert("remove_constraints".into(), json!([{"type": "equal_radius", "curves": ["one", "two"]}]));
+        e.apply(patch);
+        assert!(e.followed_circles().is_empty());
+    }
+
+    /// `hit` after `paint` reuses the laid-out labels and badges of the frame.
+    #[test]
+    fn hit_and_paint_share_the_frame_cache() {
+        let e = edit();
+        let mut laid_before: Option<Rc<Vec<Laid>>> = None;
+        let mut laid_after: Option<Rc<Vec<Laid>>> = None;
+        let mut badges_before: Option<Rc<Vec<Badge>>> = None;
+        let mut badges_after: Option<Rc<Vec<Badge>>> = None;
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).build_ui(|ui| {
+            let rect = ui.max_rect();
+            let painter = ui.painter().with_clip_rect(rect);
+            e.paint(&painter, rect);
+            let height = f64::from(rect.height());
+            laid_before = e.derived.borrow().laid.as_ref().map(|c| Rc::clone(&c.value));
+            badges_before = e.derived.borrow().badges.as_ref().map(|c| Rc::clone(&c.value));
+            let _ = e.hit_with_painter(0.0, 0.0, height, &painter);
+            laid_after = e.derived.borrow().laid.as_ref().map(|c| Rc::clone(&c.value));
+            badges_after = e.derived.borrow().badges.as_ref().map(|c| Rc::clone(&c.value));
+        });
+        h.run();
+        drop(h);
+        let (Some(lb), Some(la)) = (laid_before, laid_after) else { panic!("laid-out labels are cached") };
+        assert!(Rc::ptr_eq(&lb, &la), "hit reused the laid-out labels of paint");
+        let (Some(bb), Some(ba)) = (badges_before, badges_after) else { panic!("badges are cached") };
+        assert!(Rc::ptr_eq(&bb, &ba), "hit reused the badges of paint");
+    }
+
+    /// Label text sizes are cached, cleared when the sketch changes and when `pixels_per_point`
+    /// changes.
+    #[test]
+    fn label_sizes_are_cached_and_reset() {
+        let mut e = edit();
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_pixels_per_point(1.0).build_ui(|ui| {
+            let painter = ui.painter();
+            let _ = e.label_size(painter, "probe");
+            let d = e.derived.borrow();
+            assert!(d.label_sizes.contains_key("probe"));
+            assert_eq!(d.label_sizes_gen, d.generation);
+            assert_eq!(d.label_sizes_ppp, 1.0_f32.to_bits());
+        });
+        h.run();
+        drop(h);
+
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).with_pixels_per_point(2.0).build_ui(|ui| {
+            let painter = ui.painter();
+            let _ = e.label_size(painter, "other");
+            {
+                let d = e.derived.borrow();
+                assert!(d.label_sizes.contains_key("other"));
+                assert!(!d.label_sizes.contains_key("probe"), "a new pixels_per_point clears the sizes");
+                assert_eq!(d.label_sizes_ppp, 2.0_f32.to_bits());
+            }
+            e.solve();
+            assert!(e.derived.borrow().label_sizes.is_empty(), "labels changed: sizes reset");
+        });
+        h.run();
+    }
+
+    /// An empty sketch and the grid at an extreme zoom neither panic nor overflow.
+    #[test]
+    fn empty_sketch_and_grid_do_not_panic() {
+        let id = TopoId::derive("feature").tag("empty").finish();
+        let json = json!({"name": "empty", "op": "sketch", "inputs": [], "sketch": {"points": {}}});
+        let e = SketchEdit::new("empty".into(), Context { id, inputs: Vec::new(), sources: Vec::new() }, json, BTreeMap::new(), None);
+        assert!(e.labels().is_empty());
+        assert!(e.groups().is_empty());
+        assert!(e.drawn().is_empty());
+        assert!(e.followed_circles().is_empty());
+        assert!(e.badges(600.0).is_empty());
+        assert!(e.laid_out(600.0, |_| (10.0, 10.0)).is_empty());
+        assert_eq!(e.hit(100.0, 100.0, 600.0, |_| (10.0, 10.0)), None);
+        let camera = SketchCamera { frame: [mcadr_math::Vec3::ZERO; 4], center: [0.0, 0.0], half_height: 1e300 };
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let grid = visible_grid(&camera, rect, 1.0);
+        assert!(grid.step.is_finite() && grid.step > 0.0);
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 600.0]).build_ui(|ui| {
+            let palette = Palette::current(ui.ctx());
+            paint_grid(ui.painter(), &camera, ui.max_rect(), 1.0, &palette);
+        });
+        h.run();
+    }
+
+    /// Curve polylines and AABBs are cached per placed sketch, invalidated on edits, and
+    /// viewport-culled during painting.
+    #[test]
+    fn curve_cache_and_viewport_culling() {
+        let mut e = edit();
+        let c1 = e.curves_shared();
+        let c2 = e.curves_shared();
+        assert!(Rc::ptr_eq(&c1, &c2));
+        let bottom = c1.get("bottom").expect("cached line");
+        assert_eq!(bottom.lo, [0.0, 0.0]);
+        assert_eq!(bottom.hi, [12.0, 0.0]);
+
+        // Zooming keeps the curve cache warm.
+        e.camera.half_height *= 0.5;
+        assert!(Rc::ptr_eq(&c1, &e.curves_shared()));
+
+        // Editing invalidates the curve cache.
+        let mut patch = serde_json::Map::new();
+        patch.insert("points".into(), json!({"extra": [100.0, 100.0]}));
+        e.apply(patch);
+        assert!(!Rc::ptr_eq(&c1, &e.curves_shared()));
+
+        // Panning far away culls all geometry without panicking.
+        e.camera.center = [10_000.0, 10_000.0];
+        e.camera.half_height = 5.0;
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).build_ui(|ui| {
+            let rect = ui.max_rect();
+            e.paint(&ui.painter().with_clip_rect(rect), rect);
+        });
+        h.run();
+    }
+
+    /// Dragging prepares the sketch once, skips 3D `fill` extrusion during `drag_to`, and
+    /// restores the fill on `end_drag`.
+    #[test]
+    fn drag_skips_3d_fill_and_uses_prepared_sketch() {
+        let mut e = edit();
+        assert!(!e.fill.is_empty(), "closed rectangle is filled before drag");
+        e.hover = Some(Pick::Point("c".into()));
+        assert!(e.start_drag([12.0, 4.0]));
+        assert!(e.drag.as_ref().is_some_and(|d| d.prepared.is_some()));
+        e.drag_to([12.0, 9.0], 0.0);
+        assert!(e.fill.is_empty(), "3D fill is skipped during drag frames");
+        assert!((solved(&e, "c")[1] - 9.0).abs() < 1e-6);
+        let patch = e.end_drag().expect("drag changed point coordinates");
+        assert!(!e.fill.is_empty(), "3D fill is restored on end_drag");
+        assert!((patch["points"]["c"][1].as_f64().unwrap() - 9.0).abs() < 1e-6);
     }
 }

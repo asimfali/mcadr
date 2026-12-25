@@ -739,9 +739,15 @@ impl Draft {
             return s;
         }
         // On a curve of the sketch: the nearest point of it.
+        let curves = edit.curves_shared();
+        let snap_world = SNAP_CURVE * edit.camera.per_pixel(height);
         let mut on = Vec::new();
         for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()) {
-            if let Some(q) = SketchEdit::curve_points(p, n).and_then(|pts| foot(&pts, at)) {
+            let Some(cv) = curves.get(n) else { continue };
+            if at[0] < cv.lo[0] - snap_world || at[0] > cv.hi[0] + snap_world || at[1] < cv.lo[1] - snap_world || at[1] > cv.hi[1] + snap_world {
+                continue;
+            }
+            if let Some(q) = foot(&cv.points, at) {
                 on.push((px(q), Spot { at: q, snap: Snap::On(n.clone()) }));
             }
         }
@@ -786,7 +792,8 @@ impl Draft {
         // The chain's own line first: a tie stays with it.
         let own = last.map(|h| &h.curve).filter(|n| p.lines.contains_key(*n));
         let lines = own.into_iter().chain(p.lines.keys().filter(|n| Some(*n) != own));
-        for (n, pts) in lines.filter_map(|n| Some((n, SketchEdit::curve_points(p, n)?))) {
+        let curves = edit.curves_shared();
+        for (n, pts) in lines.filter_map(|n| Some((n, &curves.get(n)?.points))) {
             let (a, b) = (pts[0], pts[1]);
             let l = libm::hypot(b[0] - a[0], b[1] - a[1]);
             if l == 0.0 {
@@ -1146,6 +1153,7 @@ impl Draft {
         }
         // What the dimension or constraint tool has picked so far, marked.
         if let Ok(p) = &edit.placed {
+            let curves = edit.curves_shared();
             let mark = egui::Stroke::new(3.0, draft);
             for pick in &self.picks {
                 match pick {
@@ -1155,8 +1163,8 @@ impl Draft {
                         }
                     }
                     crate::dims::Pick2::Curve(n) => {
-                        if let Some(pts) = SketchEdit::curve_points(p, n) {
-                            painter.add(egui::Shape::line(pts.into_iter().map(screen).collect(), mark));
+                        if let Some(cv) = curves.get(n) {
+                            painter.add(egui::Shape::line(cv.points.iter().copied().map(screen).collect(), mark));
                         }
                     }
                 }
@@ -1705,6 +1713,7 @@ pub(crate) mod tests {
 
     fn grid_editor(sketch: Json) -> SketchEdit {
         let mut e = editor(sketch, false);
+        e.camera.half_height = 15.0;
         e.grid = crate::settings::PartGrid { step_mm: 1.0, snap: true, enabled: true };
         e
     }
@@ -1746,11 +1755,11 @@ pub(crate) mod tests {
     #[test]
     fn grid_snap_follows_the_visible_level() {
         let mut e = grid_editor(json!({"points": {}}));
-        e.camera.half_height = 300.0;
+        e.camera.half_height = 150.0;
         e.draft.tool = Tool::Point;
         let spot = hover_at(&mut e, [13.3, 8.7], false);
         assert_eq!(spot.snap, Snap::Grid);
-        assert_eq!(spot.at, [10.0, 10.0], "1 mm is under 8 px here: the 10 mm grid shows");
+        assert_eq!(spot.at, [10.0, 10.0], "1 mm is under 16 px here: the 10 mm grid shows");
     }
 
     /// Moves the cursor to sketch point `q` without clicking: where it would click.

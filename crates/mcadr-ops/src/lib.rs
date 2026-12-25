@@ -54,8 +54,8 @@ use serde::{Deserialize, Serialize};
 pub use sheet::{Sheet, Side, path_ends, path_name, paths, sheet};
 pub use sketch::{ChainPiece, within_rounding};
 pub use sketch::{
-    Developed, FlatSide, ORIGIN, OriginPlane, Placed, Projection, SketchPlane, Source, chosen, contour_at, crosses, depth_to, extrude_sketch,
-    face_plane, open_curves, parallel, place, profile_curves, profile_regions,
+    Developed, DragSketch, FlatSide, ORIGIN, OriginPlane, Placed, Projection, SketchPlane, Source, chosen, contour_at, crosses, depth_to,
+    extrude_sketch, face_plane, open_curves, parallel, place, prepare_drag, profile_curves, profile_regions,
 };
 pub use unfold::{
     BendCenter, BendDirection, DxfCurveMode, DxfText, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers,
@@ -662,16 +662,22 @@ pub struct FaceTo {
 /// on a work plane or on a face (`face`); every other input is one its projections take
 /// geometry from, by name (`from`, D214); a projection without `from` takes the first.
 #[allow(clippy::too_many_arguments)]
-fn sketch_value(
-    sketch: &mcadr_sketch::Sketch,
+fn with_sketch_inputs<'a, R>(
     plane: Option<&SketchPlane>,
     face: Option<&str>,
     k_factor: Option<&Num>,
     flat: Option<FlatSide>,
     project: &BTreeMap<String, Projection>,
-    values: &[&Value],
+    values: &[&'a Value],
     names: &[&str],
-) -> Result<Placed, BrepError> {
+    run: impl FnOnce(
+        Option<&SketchPlane>,
+        Option<&Body>,
+        Option<f64>,
+        &dyn Fn(Option<&str>) -> Result<Source<'a>, BrepError>,
+        Option<&Flat>,
+    ) -> Result<R, BrepError>,
+) -> Result<R, BrepError> {
     // What it lies on, and whether the first input is that.
     let (on, host, lies_on) = match values.first() {
         Some(Value::Plane(p)) => {
@@ -726,7 +732,23 @@ fn sketch_value(
             None => Err(BrepError::Sketch("a projection takes geometry from an input of the sketch".into())),
         }
     };
-    place(sketch, on, host, face, k_factor.map(num).transpose()?, project, &source, blank.as_ref())
+    run(on, host, k_factor.map(num).transpose()?, &source, blank.as_ref())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sketch_value(
+    sketch: &mcadr_sketch::Sketch,
+    plane: Option<&SketchPlane>,
+    face: Option<&str>,
+    k_factor: Option<&Num>,
+    flat: Option<FlatSide>,
+    project: &BTreeMap<String, Projection>,
+    values: &[&Value],
+    names: &[&str],
+) -> Result<Placed, BrepError> {
+    with_sketch_inputs(plane, face, k_factor, flat, project, values, names, |on, host, k, source, blank| {
+        place(sketch, on, host, face, k, project, source, blank)
+    })
 }
 
 fn num(n: &Num) -> Result<f64, BrepError> {
@@ -1656,6 +1678,17 @@ impl Op {
     /// validated here, once for every operation.
     pub fn eval(&self, feature: TopoId, values: &[&Value]) -> Result<Value, BrepError> {
         self.eval_named(feature, values, &[])
+    }
+
+    /// Prepares a [`DragSketch`] for a resolved [`Op::Sketch`] once at drag start: `ORIGIN` and
+    /// 3D projections are computed once and reused on every drag frame.
+    pub fn prepare_sketch_drag(&self, values: &[&Value], names: &[&str]) -> Result<DragSketch, BrepError> {
+        let Self::Sketch { sketch, plane, face, k_factor, flat, project } = self else {
+            return Err(BrepError::Invalid("not a sketch".into()));
+        };
+        with_sketch_inputs(plane.as_ref(), face.as_deref(), k_factor.as_ref(), *flat, project, values, names, |on, host, k, source, blank| {
+            prepare_drag(sketch, on, host, face.as_deref(), k, project, source, blank)
+        })
     }
 
     /// [`Op::eval`] with the inputs' names, which a sketch's projections take their geometry

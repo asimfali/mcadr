@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, BrepError, Curve, Cylinder, Development, Ix, ProfileArc, ProfileLoop, Region, Surface, TopoId, extrude};
 use mcadr_math::{Rigid, Sign, Vec2, Vec3, orient2d, orient3d_coords};
-use mcadr_sketch::{Arc, Circle, Constraint, Contours, Line, Sketch, Solved, Step, contours_by, solve};
+use mcadr_sketch::{Arc, Circle, Constraint, Contours, Line, Sketch, Solved, Step, contours_by, solve, solve_incremental};
 use rayon::prelude::*;
 
 use crate::copies::{Copies, moved, place_patterns};
@@ -927,8 +927,69 @@ fn frame(origin: Vec3, x: Vec3, z: Vec3) -> Result<[Vec3; 4], BrepError> {
 /// rebuild is a lost reference. With `blank`, the flat blank of the sheet (D222), the sketch lies
 /// on it: its frame is the blank's, on the face the blank is laid from, so coordinates are the
 /// blank's, and `k_factor` is the one it was laid with.
+/// Prepared sketch with `ORIGIN` and 3D projections already applied, reused across drag frames
+/// so dragging neither re-parses JSON nor re-projects 3D inputs or recomputes patterns.
+#[derive(Clone, Debug)]
+pub struct DragSketch {
+    sketch: Sketch,
+}
+
+impl DragSketch {
+    /// Solves one drag frame incrementally from `prev`, solving only connected components that
+    /// touch the pinned or moved points and updating `through`-circle diameters.
+    pub fn solve_drag(
+        &self,
+        moved_points: &BTreeMap<String, Vec2>,
+        pins: &[(String, [f64; 2])],
+        quick: bool,
+        prev: &Placed,
+    ) -> Result<Placed, BrepError> {
+        let mut sketch = self.sketch.clone();
+        sketch.quick = quick;
+        let mut touched = BTreeSet::new();
+        for (name, &pos) in moved_points {
+            if let Some(slot) = sketch.points.get_mut(name) {
+                if *slot != pos || prev.solved.points.get(name) != Some(&pos) {
+                    touched.insert(name.clone());
+                }
+                *slot = pos;
+            }
+        }
+        for (name, at) in pins {
+            touched.insert(name.clone());
+            sketch.constraints.push(Constraint::Fix { point: name.clone(), at: Some(Vec2::new(at[0], at[1])) });
+        }
+        let solved = solve_incremental(&sketch, &touched, &prev.solved).map_err(|e| BrepError::Sketch(e.to_string()))?;
+        let mut circles = sketch.circles.clone();
+        for (name, circle) in &mut circles {
+            if let Some(through) = &circle.through {
+                let (rim, center) = (solved.points[through], solved.points[&circle.center]);
+                let diameter = 2.0 * libm::hypot(rim.x - center.x, rim.y - center.y);
+                if !diameter.is_finite() || diameter == 0.0 {
+                    return Err(BrepError::Degenerate(format!("circle `{name}` needs different center and rim points")));
+                }
+                circle.diameter = diameter.into();
+            }
+        }
+        let mut placed = prev.clone();
+        placed.solved = solved;
+        placed.circles = circles;
+        Ok(placed)
+    }
+}
+
+struct PreparedPlace {
+    frame: [Vec3; 4],
+    on: Option<TopoId>,
+    on_blank: bool,
+    developed: Option<Developed>,
+    sketch: Sketch,
+    projected: BTreeMap<String, Vec<Vec2>>,
+    ellipses: BTreeMap<String, Ellipse>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn place<'a>(
+fn prepare_place<'a>(
     sketch: &Sketch,
     plane: Option<&SketchPlane>,
     body: Option<&Body>,
@@ -937,7 +998,7 @@ pub fn place<'a>(
     project: &BTreeMap<String, Projection>,
     source: &dyn Fn(Option<&str>) -> Result<Source<'a>, BrepError>,
     blank: Option<&Flat>,
-) -> Result<Placed, BrepError> {
+) -> Result<PreparedPlace, BrepError> {
     let mut developed = None;
     // The plane's normal as given, for projections.
     let mut normal = Vec3::new(0.0, 0.0, 1.0);
@@ -993,30 +1054,54 @@ pub fn place<'a>(
         return Err(BrepError::Sketch(format!("`{ORIGIN}` is the model's origin projected into the sketch: name the point otherwise")));
     }
     // The model's origin on the plane; a sketch in a sheet's development has its own.
-    let with_origin;
-    let sketch = match &developed {
-        Some(_) => sketch,
-        None => {
-            let [o, x, y, _] = frame;
-            let mut s = sketch.clone();
-            // `0 − …`: no negative zero for an origin on the plane's own.
-            s.points.insert(ORIGIN.into(), Vec2::new(0.0 - o.dot(x), 0.0 - o.dot(y)));
-            s.constraints.push(Constraint::Fix { point: ORIGIN.into(), at: None });
-            with_origin = s;
-            &with_origin
-        }
-    };
-    let with_projections;
+    let mut prepared = sketch.clone();
+    if developed.is_none() {
+        let [o, x, y, _] = frame;
+        // `0 − …`: no negative zero for an origin on the plane's own.
+        prepared.points.insert(ORIGIN.into(), Vec2::new(0.0 - o.dot(x), 0.0 - o.dot(y)));
+        prepared.constraints.push(Constraint::Fix { point: ORIGIN.into(), at: None });
+    }
     let mut now = BTreeMap::new();
     let mut ellipses = BTreeMap::new();
-    let sketch = match developed {
-        _ if project.is_empty() => sketch,
-        Some(_) => return Err(BrepError::Unsupported("projections into a sketch on a cylinder face".into())),
-        None => {
-            (with_projections, now, ellipses) = projected(sketch, &frame, normal, project, source, blank)?;
-            &with_projections
+    if !project.is_empty() {
+        if developed.is_some() {
+            return Err(BrepError::Unsupported("projections into a sketch on a cylinder face".into()));
         }
-    };
+        (prepared, now, ellipses) = projected(&prepared, &frame, normal, project, source, blank)?;
+    }
+    Ok(PreparedPlace { frame, on, on_blank, developed, sketch: prepared, projected: now, ellipses })
+}
+
+/// Prepares a [`DragSketch`] with `ORIGIN` and 3D projections baked in once at drag start.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_drag<'a>(
+    sketch: &Sketch,
+    plane: Option<&SketchPlane>,
+    body: Option<&Body>,
+    face: Option<&str>,
+    k_factor: Option<f64>,
+    project: &BTreeMap<String, Projection>,
+    source: &dyn Fn(Option<&str>) -> Result<Source<'a>, BrepError>,
+    blank: Option<&Flat>,
+) -> Result<DragSketch, BrepError> {
+    let prepared = prepare_place(sketch, plane, body, face, k_factor, project, source, blank)?;
+    Ok(DragSketch { sketch: prepared.sketch })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place<'a>(
+    sketch: &Sketch,
+    plane: Option<&SketchPlane>,
+    body: Option<&Body>,
+    face: Option<&str>,
+    k_factor: Option<f64>,
+    project: &BTreeMap<String, Projection>,
+    source: &dyn Fn(Option<&str>) -> Result<Source<'a>, BrepError>,
+    blank: Option<&Flat>,
+) -> Result<Placed, BrepError> {
+    let PreparedPlace { frame, on, on_blank, developed, sketch, projected: now, ellipses } =
+        prepare_place(sketch, plane, body, face, k_factor, project, source, blank)?;
+    let sketch = &sketch;
     let solved = solve(sketch).map_err(|e| BrepError::Sketch(e.to_string()))?;
     let mut circles = sketch.circles.clone();
     for (name, circle) in &mut circles {

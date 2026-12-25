@@ -31,18 +31,85 @@ fn norm2(v: &[f64]) -> f64 {
     v.iter().map(|a| a * a).sum()
 }
 
-/// Dense `rows × free` Jacobian (row-major) from sparse rows; `column[c]` is the position of
-/// coordinate `c` among the free ones.
-fn dense(rows: &[Vec<(usize, f64)>], column: &[Option<usize>], nf: usize) -> Vec<f64> {
-    let mut j = vec![0.0; rows.len() * nf];
-    for (i, row) in rows.iter().enumerate() {
-        for &(c, d) in row {
-            if let Some(Some(k)) = column.get(c) {
-                j[i * nf + k] += d;
+/// Compact sparse representation of `J` over the `free` coordinates: each row `i` is a sorted
+/// slice of `(free_col, derivative)` in `entries[row_ranges[i].0..row_ranges[i].1]`.
+struct SparseJac {
+    row_ranges: Vec<(usize, usize)>,
+    entries: Vec<(usize, f64)>,
+    /// For each free column `c`, the list of `(row, derivative)` pairs with nonzero entries.
+    col_rows: Vec<Vec<(usize, f64)>>,
+}
+
+impl SparseJac {
+    fn new(rows: usize, nf: usize) -> Self {
+        Self {
+            row_ranges: Vec::with_capacity(rows),
+            entries: Vec::with_capacity(rows * 4),
+            col_rows: (0..nf).map(|_| Vec::with_capacity(4)).collect(),
+        }
+    }
+
+    fn load(&mut self, grads: &[Vec<(usize, f64)>], column: &[Option<usize>]) {
+        self.row_ranges.clear();
+        self.entries.clear();
+        for col in &mut self.col_rows {
+            col.clear();
+        }
+        for (i, row) in grads.iter().enumerate() {
+            let start = self.entries.len();
+            for &(c, d) in row {
+                if d != 0.0
+                    && let Some(Some(k)) = column.get(c)
+                {
+                    if let Some(existing) = self.entries[start..].iter_mut().find(|e| e.0 == *k) {
+                        existing.1 += d;
+                    } else {
+                        self.entries.push((*k, d));
+                    }
+                }
+            }
+            self.entries[start..].sort_unstable_by_key(|e| e.0);
+            let mut write = start;
+            for read in start..self.entries.len() {
+                let (k, d) = self.entries[read];
+                if d != 0.0 {
+                    self.entries[write] = (k, d);
+                    write += 1;
+                    self.col_rows[k].push((i, d));
+                }
+            }
+            self.entries.truncate(write);
+            self.row_ranges.push((start, write));
+        }
+    }
+
+    /// Computes symmetric `A = J Jᵀ` (`rows × rows`, row-major) from the sparse column lists.
+    fn gram(&self, rows: usize, a: &mut [f64]) {
+        a.fill(0.0);
+        for list in &self.col_rows {
+            for (p, &(i, vi)) in list.iter().enumerate() {
+                a[i * rows + i] += vi * vi;
+                for &(k, vk) in &list[p + 1..] {
+                    let prod = vi * vk;
+                    a[i * rows + k] += prod;
+                    a[k * rows + i] += prod;
+                }
             }
         }
     }
-    j
+
+    /// Computes `xn = x − Jᵀ y` over the `free` coordinates.
+    fn apply_step(&self, x: &[f64], free: &[usize], y: &[f64], xn: &mut [f64]) {
+        xn.copy_from_slice(x);
+        for (i, &(start, end)) in self.row_ranges.iter().enumerate() {
+            let yi = y[i];
+            if yi != 0.0 {
+                for &(c, d) in &self.entries[start..end] {
+                    xn[free[c]] -= d * yi;
+                }
+            }
+        }
+    }
 }
 
 fn columns(free: &[usize], n: usize) -> Vec<Option<usize>> {
@@ -68,42 +135,49 @@ pub(crate) fn solve(f: &Residuals, x0: &[f64], free: &[usize], tol: f64, iterati
     let (nf, column) = (free.len(), columns(free, x.len()));
     let mut mu = 1e-10;
     let mut cost = norm2(&r);
-    let (mut grads, mut rn) = (Vec::new(), Vec::with_capacity(rows));
+    let mut grads = Vec::with_capacity(rows);
+    let mut rn = Vec::with_capacity(rows);
+    let mut jac = SparseJac::new(rows, nf);
+    let mut a = vec![0.0; rows * rows];
+    let mut ld = vec![0.0; rows * rows];
+    let mut diag = vec![0.0; rows];
+    let mut first_nz = vec![0usize; rows];
+    let mut y = vec![0.0; rows];
+    let mut xn = vec![0.0; x.len()];
     // Once within tolerance, a few more steps polish while they still help: convergence is
     // quadratic, so the result ends near rounding, not near the tolerance.
     let mut polish = POLISH;
     for _ in 0..iterations {
         f(&x, Some(&mut grads), &mut r);
-        let jac = dense(&grads, &column, nf);
-        // A = J Jᵀ
-        let mut a = vec![0.0; rows * rows];
-        for i in 0..rows {
-            for k in i..rows {
-                let s: f64 = (0..nf).map(|c| jac[i * nf + c] * jac[k * nf + c]).sum();
-                a[i * rows + k] = s;
-                a[k * rows + i] = s;
+        jac.load(&grads, &column);
+        jac.gram(rows, &mut a);
+        for (i, slot) in first_nz.iter_mut().enumerate().take(rows) {
+            let row_i = i * rows;
+            let mut first = i;
+            for j in 0..i {
+                if a[row_i + j] != 0.0 {
+                    first = j;
+                    break;
+                }
             }
+            *slot = first;
         }
         let diag_max = (0..rows).map(|i| a[i * rows + i]).fold(0.0f64, f64::max).max(1e-300);
         let mut improved = false;
         for _ in 0..12 {
-            let mut ad = a.clone();
+            ld.copy_from_slice(&a);
             for i in 0..rows {
-                ad[i * rows + i] += mu * diag_max;
+                ld[i * rows + i] += mu * diag_max;
             }
-            let Some(y) = solve_dense(ad, r.clone(), rows) else {
+            if !solve_spd_ldl(&mut ld, &mut diag, &first_nz, &r, &mut y, rows) {
                 mu *= 10.0;
                 continue;
-            };
-            let mut xn = x.clone();
-            for (c, &j) in free.iter().enumerate() {
-                let s: f64 = y.iter().enumerate().map(|(i, yi)| jac[i * nf + c] * yi).sum();
-                xn[j] -= s;
             }
+            jac.apply_step(&x, free, &y, &mut xn);
             f(&xn, None, &mut rn);
             let cn = norm2(&rn);
             if cn.is_finite() && cn < cost {
-                x = xn;
+                std::mem::swap(&mut x, &mut xn);
                 std::mem::swap(&mut r, &mut rn);
                 cost = cn;
                 mu = (mu * 0.1).max(1e-15);
@@ -124,39 +198,58 @@ pub(crate) fn solve(f: &Residuals, x0: &[f64], free: &[usize], tol: f64, iterati
     if max_abs(&r) <= tol { Fit::Converged(x) } else { Fit::Failed }
 }
 
-/// Solves `a y = b` (`n × n`, row-major) by Gaussian elimination with partial pivoting; `None`
-/// when singular.
-fn solve_dense(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Option<Vec<f64>> {
-    let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-300);
-    for col in 0..n {
-        let piv = (col..n).max_by(|&p, &q| a[p * n + col].abs().total_cmp(&a[q * n + col].abs()).then(q.cmp(&p)))?;
-        if a[piv * n + col].abs() <= scale * 1e-15 {
-            return None;
+/// Solves symmetric positive-definite `a y = b` (`n × n`, row-major) in place via skyline
+/// `L D Lᵀ` factorization; returns `false` when singular or non-SPD.
+///
+/// `first_nz[i]` is the first nonzero column `<= i` in row `i` of `a`; by the Cholesky envelope
+/// theorem, `L[i, j] == 0` for all `j < first_nz[i]`.
+fn solve_spd_ldl(a: &mut [f64], d: &mut [f64], first_nz: &[usize], b: &[f64], y: &mut [f64], n: usize) -> bool {
+    let scale = (0..n).map(|i| a[i * n + i].abs()).fold(0.0f64, f64::max).max(1e-300);
+    let pivot_min = scale * 1e-15;
+    for i in 0..n {
+        let row_i = i * n;
+        let fi = first_nz[i];
+        let mut dj = a[row_i + i];
+        for j in fi..i {
+            let row_j = j * n;
+            let k0 = fi.max(first_nz[j]);
+            let mut s = a[row_i + j];
+            for k in k0..j {
+                s -= a[row_i + k] * a[row_j + k] * d[k];
+            }
+            let lij = s / d[j];
+            a[row_i + j] = lij;
+            dj -= lij * s;
         }
-        if piv != col {
-            for c in 0..n {
-                a.swap(piv * n + c, col * n + c);
-            }
-            b.swap(piv, col);
+        if !dj.is_finite() || dj <= pivot_min {
+            return false;
         }
-        let p = a[col * n + col];
-        for r in col + 1..n {
-            let f = a[r * n + col] / p;
-            if f == 0.0 {
-                continue;
+        d[i] = dj;
+    }
+    // Forward substitution: L z = b
+    for i in 0..n {
+        let row_i = i * n;
+        let mut s = b[i];
+        for j in first_nz[i]..i {
+            s -= a[row_i + j] * y[j];
+        }
+        y[i] = s;
+    }
+    // Diagonal scaling: y = D⁻¹ z
+    for i in 0..n {
+        y[i] /= d[i];
+    }
+    // Back substitution: Lᵀ x = y (row-major scatter over the skyline)
+    for i in (0..n).rev() {
+        let yi = y[i];
+        if yi != 0.0 {
+            let row_i = i * n;
+            for j in first_nz[i]..i {
+                y[j] -= a[row_i + j] * yi;
             }
-            for c in col..n {
-                a[r * n + c] -= f * a[col * n + c];
-            }
-            b[r] -= f * b[col];
         }
     }
-    let mut y = vec![0.0; n];
-    for r in (0..n).rev() {
-        let s: f64 = b[r] - (r + 1..n).map(|c| a[r * n + c] * y[c]).sum::<f64>();
-        y[r] = s / a[r * n + r];
-    }
-    y.iter().all(|v| v.is_finite()).then_some(y)
+    y.iter().all(|v| v.is_finite())
 }
 
 /// Rank of the Jacobian over the `free` coordinates, and an orthonormal basis of its null space
@@ -164,21 +257,33 @@ fn solve_dense(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Option<Vec<f64>> {
 /// to unit length first; a pivot below `rel` times the first one counts as zero.
 pub(crate) fn null_space(rows: &[Vec<(usize, f64)>], free: &[usize], rel: f64) -> (usize, Vec<Vec<f64>>) {
     let nf = free.len();
+    let nrows = rows.len();
     let n = rows.iter().flatten().map(|e| e.0 + 1).chain(free.iter().map(|c| c + 1)).max().unwrap_or(0);
-    let jac = dense(rows, &columns(free, n), nf);
-    // QR of Jᵀ: its columns are the Jacobian's rows.
-    let mut cols: Vec<Vec<f64>> = (0..rows.len())
-        .map(|i| {
-            let row = jac[i * nf..(i + 1) * nf].to_vec();
-            let len = norm2(&row).sqrt();
-            if len > 0.0 { row.iter().map(|v| v / len).collect() } else { row }
-        })
-        .collect();
-    let mut reflectors: Vec<Vec<f64>> = Vec::new();
+    let col_map = columns(free, n);
+    // Flat column-major storage for QR of Jᵀ: column `i` is `cols[i * nf..(i + 1) * nf]`.
+    let mut cols = vec![0.0; nrows * nf];
+    for (i, row) in rows.iter().enumerate() {
+        let dst = &mut cols[i * nf..(i + 1) * nf];
+        for &(c, d) in row {
+            if let Some(Some(k)) = col_map.get(c) {
+                dst[*k] += d;
+            }
+        }
+        let len = norm2(dst).sqrt();
+        if len > 0.0 {
+            for v in dst.iter_mut() {
+                *v /= len;
+            }
+        }
+    }
+    let max_rank = nf.min(nrows);
+    let mut reflectors = Vec::with_capacity(max_rank * nf);
+    let mut reflector_vv = Vec::with_capacity(max_rank);
     let mut first = None;
-    for k in 0..nf.min(cols.len()) {
+    for k in 0..max_rank {
         // Pivot: the column with the largest remaining norm, the lowest index on ties.
-        let Some((best, norm)) = (k..cols.len()).map(|j| (j, norm2(&cols[j][k..]).sqrt())).max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+        let Some((best, norm)) =
+            (k..nrows).map(|j| (j, norm2(&cols[j * nf + k..(j + 1) * nf]).sqrt())).max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
         else {
             break;
         };
@@ -186,27 +291,35 @@ pub(crate) fn null_space(rows: &[Vec<(usize, f64)>], free: &[usize], rel: f64) -
             break;
         }
         first.get_or_insert(norm);
-        cols.swap(k, best);
-        let mut v = vec![0.0; nf];
-        v[k..].copy_from_slice(&cols[k][k..]);
-        v[k] -= if v[k] >= 0.0 { -norm } else { norm };
-        let vv = norm2(&v);
+        if best != k {
+            for r in 0..nf {
+                cols.swap(k * nf + r, best * nf + r);
+            }
+        }
+        let v_start = reflectors.len();
+        reflectors.resize(v_start + nf, 0.0);
+        reflectors[v_start + k..v_start + nf].copy_from_slice(&cols[k * nf + k..(k + 1) * nf]);
+        reflectors[v_start + k] -= if reflectors[v_start + k] >= 0.0 { -norm } else { norm };
+        let vv = norm2(&reflectors[v_start + k..v_start + nf]);
         if vv == 0.0 {
+            reflectors.truncate(v_start);
             break;
         }
-        for c in cols.iter_mut().skip(k) {
-            reflect(&v, vv, c);
+        let v = &reflectors[v_start..v_start + nf];
+        for j in k..nrows {
+            reflect_from(v, vv, &mut cols[j * nf..(j + 1) * nf], k);
         }
-        reflectors.push(v);
+        reflector_vv.push(vv);
     }
-    let rank = reflectors.len();
+    let rank = reflector_vv.len();
     // The last `nf − rank` columns of Q = H₀ H₁ … span the null space.
     let basis = (rank..nf)
         .map(|j| {
             let mut e = vec![0.0; nf];
             e[j] = 1.0;
-            for v in reflectors.iter().rev() {
-                reflect(v, norm2(v), &mut e);
+            for r in (0..rank).rev() {
+                let v = &reflectors[r * nf..(r + 1) * nf];
+                reflect_from(v, reflector_vv[r], &mut e, r);
             }
             e
         })
@@ -214,10 +327,10 @@ pub(crate) fn null_space(rows: &[Vec<(usize, f64)>], free: &[usize], rel: f64) -
     (rank, basis)
 }
 
-fn reflect(v: &[f64], vv: f64, c: &mut [f64]) {
-    let f = 2.0 * v.iter().zip(c.iter()).map(|(a, b)| a * b).sum::<f64>() / vv;
+fn reflect_from(v: &[f64], vv: f64, c: &mut [f64], k: usize) {
+    let f = 2.0 * v[k..].iter().zip(&c[k..]).map(|(a, b)| a * b).sum::<f64>() / vv;
     if f != 0.0 {
-        for (ci, vi) in c.iter_mut().zip(v) {
+        for (ci, vi) in c[k..].iter_mut().zip(&v[k..]) {
             *ci -= f * vi;
         }
     }

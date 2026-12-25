@@ -723,6 +723,7 @@ mod tests {
         select(&mut sk, [&sides[..], &[Pick::Point("a".into())]].concat());
         assert_eq!(base_of(&sk), Ok(Base::Along { group: "panel".into(), closed: true, new: Vec::new() }));
         sk.json["sketch"]["groups"] = json!({});
+        sk.solve();
         let new: Vec<String> = ["bottom", "right", "top", "left"].map(String::from).into();
         assert_eq!(base_of(&sk), Ok(Base::Along { group: "contour1".into(), closed: true, new: new.clone() }));
         select(&mut sk, sides[..3].to_vec());

@@ -1982,6 +1982,11 @@ struct Viewer {
     side_bar: crate::sidebar::SideBar,
     /// The sketch's modes the next sketch starts with: the last one's (D167).
     modes: crate::sketch::Modes,
+    /// Cached sketch text font directories and names, keyed by document path and project.
+    sketch_fonts_key: Option<(Option<PathBuf>, Option<PathBuf>)>,
+    /// The directories last given to `set_extra_font_dirs`.
+    sketch_font_dirs: Option<Vec<PathBuf>>,
+    sketch_fonts: Vec<String>,
     /// The panes and where they are (D161); what the flat pattern pane looks at.
     dock: egui_dock::DockState<crate::dock::Pane>,
     /// The drawing workspace mode: the drawing or the part alone, or both side by side (D161).
@@ -3375,6 +3380,9 @@ impl Viewer {
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
             modes: crate::sketch::Modes::default(),
+            sketch_fonts_key: None,
+            sketch_font_dirs: None,
+            sketch_fonts: Vec::new(),
             dock: crate::dock::default_layout(),
             workspace_mode: WorkspaceMode::Single,
             split_fraction: 0.5,
@@ -3570,6 +3578,7 @@ impl Viewer {
         scratch: mcadr_model::drawing::DrawingSession,
         owner: std::path::PathBuf,
     ) -> Result<(), String> {
+        self.invalidate_sketch_fonts();
         let feature = local_sketch_feature(&id, &sketch);
         let mut sk = SketchEdit::new(id.clone(), local_sketch_context(&id), feature, BTreeMap::new(), None);
         sk.modes = self.modes;
@@ -4315,6 +4324,46 @@ impl Viewer {
         self.reload_library();
     }
 
+    /// Rebuilds the cached sketch text font directories and names when the document path or
+    /// project changes; on an ordinary frame this only compares two values, with no file system
+    /// access.
+    fn ensure_sketch_fonts(&mut self) {
+        let path = self.docs.get(self.active).and_then(|d| d.path.as_deref());
+        let fresh = matches!(&self.sketch_fonts_key, Some((p, pr)) if p.as_deref() == path && pr.as_deref() == self.project.as_deref());
+        if fresh {
+            return;
+        }
+        let path = path.map(Path::to_path_buf);
+        // Register project `fonts/` directories (walking up from the open file) before program `fonts/`.
+        let mut extra_fonts = Vec::new();
+        if let Some(file) = path.as_deref() {
+            for anc in file.ancestors().skip(1).take(4) {
+                let cand = anc.join("fonts");
+                if cand.is_dir() && !extra_fonts.contains(&cand) {
+                    extra_fonts.push(cand);
+                }
+            }
+        }
+        if let Ok(dirs) = mcadr_model::workspace::font_dirs(None) {
+            for dir in dirs {
+                if !extra_fonts.contains(&dir) {
+                    extra_fonts.push(dir);
+                }
+            }
+        }
+        if self.sketch_font_dirs.as_ref() != Some(&extra_fonts) {
+            mcadr_sketch::text::set_extra_font_dirs(extra_fonts.clone());
+            self.sketch_font_dirs = Some(extra_fonts);
+        }
+        self.sketch_fonts = mcadr_sketch::text::available_fonts();
+        self.sketch_fonts_key = Some((path, self.project.clone()));
+    }
+
+    /// Drops the sketch font cache: the next sketch frame reads the font directories again.
+    fn invalidate_sketch_fonts(&mut self) {
+        self.sketch_fonts_key = None;
+    }
+
     /// Opens project `folder`, or none: new models and the dialogs go there.
     fn set_project(&mut self, folder: Option<PathBuf>) {
         if let Some(f) = &folder {
@@ -4323,6 +4372,7 @@ impl Viewer {
         // Save As for a model without a working folder uses the project.
         self.worked_in = None;
         self.project = folder;
+        self.invalidate_sketch_fonts();
         self.reload_library();
         self.reload_library_records();
         let params = self.project.as_ref().map_or_else(|| json!({}), |p| json!({"project": p}));
@@ -7219,6 +7269,7 @@ impl Viewer {
     }
 
     fn enter_sketch(&mut self, name: String, component: Option<String>) {
+        self.invalidate_sketch_fonts();
         self.close_extrusion();
         self.close_edge_finish();
         self.close_loft();
@@ -7286,6 +7337,7 @@ impl Viewer {
     }
 
     fn new_sketch(&mut self, mut fields: Json) {
+        self.invalidate_sketch_fonts();
         let taken: Vec<&str> = self.docs[self.active]
             .model
             .as_ref()
@@ -8860,6 +8912,11 @@ impl Viewer {
 
     /// The sketch being edited: its state, tools, constraints, groups, Done.
     fn sketch_section(&mut self, ui: &mut egui::Ui) {
+        crate::profile::time(crate::profile::Phase::Sidebar, || self.sketch_section_inner(ui));
+    }
+
+    fn sketch_section_inner(&mut self, ui: &mut egui::Ui) {
+        self.ensure_sketch_fonts();
         let d = &mut self.docs[self.active];
         let local = d.local_sketch.is_some();
         let forming = d.forming_owner.is_some();
@@ -9112,32 +9169,14 @@ impl Viewer {
                     "Click to place · type a number for the length (diameter, radius), Enter · snaps to points, middles, curves and the face's edges · Shift: no snaps · Esc, a right click or the tool's button again ends the command",
                 ),
             };
-            // Register project `fonts/` directories (walking up from the open file) before program `fonts/`.
-            let mut extra_fonts = Vec::new();
-            if let Some(file) = d.path.as_deref() {
-                for anc in file.ancestors().skip(1).take(4) {
-                    let cand = anc.join("fonts");
-                    if cand.is_dir() && !extra_fonts.contains(&cand) {
-                        extra_fonts.push(cand);
-                    }
-                }
-            }
-            if let Ok(dirs) = mcadr_model::workspace::font_dirs(None) {
-                for dir in dirs {
-                    if !extra_fonts.contains(&dir) {
-                        extra_fonts.push(dir);
-                    }
-                }
-            }
-            mcadr_sketch::text::set_extra_font_dirs(extra_fonts);
             // Text blocks in the sketch (with optional stencil bridges for DXF cutting).
             let mut export_sketch_dxf = None;
             let mut import_sketch_dxf: Option<String> = None;
+            let fonts = &self.sketch_fonts;
             ui.collapsing(self.i18n.t("sketch-text", "Text"), |ui| {
                 if ui.button(self.i18n.t("sketch-text-add", "+ Add text")).clicked() {
                     sent.push(Request::Command("edit_sketch", sk.add_text()));
                 }
-                let fonts = mcadr_sketch::text::available_fonts();
                 let texts = sk.texts();
                 for (tname, mut t) in texts {
                     ui.separator();
@@ -9160,7 +9199,7 @@ impl Viewer {
                         } else {
                             let shown = if fonts.iter().any(|f| f.eq_ignore_ascii_case(&t.font)) { t.font.as_str() } else { fonts[0].as_str() };
                             egui::ComboBox::from_id_salt(("sketch_text_font", &tname)).selected_text(shown).width(150.0).show_ui(ui, |ui| {
-                                for fname in &fonts {
+                                for fname in fonts {
                                     if ui.selectable_value(&mut t.font, fname.clone(), fname).changed() {
                                         changed = true;
                                     }
@@ -10056,8 +10095,10 @@ impl Viewer {
             );
             return;
         }
-        sk.paint(painter, rect);
-        sk.draft.paint(sk, painter, rect, &self.i18n);
+        crate::profile::time(crate::profile::Phase::Paint, || {
+            sk.paint(painter, rect);
+            sk.draft.paint(sk, painter, rect, &self.i18n);
+        });
         let measured = crate::measure::lines(&sk.draft.measured, &self.i18n);
         sk.paint_measure(painter, rect, &measured);
         sk.paint_frame(painter, rect);
@@ -10184,11 +10225,22 @@ impl Viewer {
     }
 
     fn paint_frame(&mut self, ui: &egui::Ui, rs: Option<&egui_wgpu::RenderState>, rect: egui::Rect, frame: Frame) {
+        if !crate::profile::enabled() || self.docs.get(self.active).is_none_or(|d| d.sketch.is_none()) {
+            let _ = self.paint_frame_inner(ui, rs, rect, frame);
+            return;
+        }
+        let start = std::time::Instant::now();
+        let (redrawn, smooth) = self.paint_frame_inner(ui, rs, rect, frame);
+        crate::profile::record_frame3d(start.elapsed().as_secs_f64() * 1000.0, redrawn, smooth);
+    }
+
+    /// Paints the 3D picture; returns whether it was redrawn and whether it was drawn smooth.
+    fn paint_frame_inner(&mut self, ui: &egui::Ui, rs: Option<&egui_wgpu::RenderState>, rect: egui::Rect, frame: Frame) -> (bool, bool) {
         let Frame { ref geometry, ref highlight, view_projection, eye, .. } = frame;
         let ppp = ui.ctx().pixels_per_point();
         let [w, h] = [rect.width(), rect.height()].map(|x| (x * ppp).round() as u32);
         if w == 0 || h == 0 {
-            return;
+            return (false, self.smooth);
         }
         // While the camera moves, frames are drawn without multisampling, twice as fast on a weak
         // GPU; once it stops, the view is drawn smooth again.
@@ -10201,6 +10253,7 @@ impl Viewer {
             [w, h, u32::from(smooth_now)],
             highlight.as_ref().map(|p| Arc::as_ptr(p) as usize),
         );
+        let mut redrawn = false;
         // No GPU (the lessons' test on a machine without one): all but the picture works.
         if self.drawn != Some(drawn)
             && let Some(rs) = rs
@@ -10228,10 +10281,12 @@ impl Viewer {
                 self.texture = Some((id, [w, h]));
             }
             self.drawn = Some(drawn);
+            redrawn = true;
         }
         if let Some((id, _)) = self.texture {
             ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
         }
+        (redrawn, smooth_now)
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
@@ -11643,6 +11698,7 @@ impl Viewer {
         let acted = !out.edits.is_empty() || open || create;
         if acted {
             ed.error = self.settings_commands(ctx, path, section, &out.edits, open, create);
+            self.invalidate_sketch_fonts();
         }
         self.settings_editor = (!closed).then_some(ed);
         if closed {
@@ -14494,6 +14550,10 @@ impl Viewer {
     }
 
     fn sketch_input(&mut self, ui: &egui::Ui, rect: egui::Rect, r: &egui::Response, offset: Option<(f64, f64)>) {
+        crate::profile::time(crate::profile::Phase::Input, || self.sketch_input_inner(ui, rect, r, offset));
+    }
+
+    fn sketch_input_inner(&mut self, ui: &egui::Ui, rect: egui::Rect, r: &egui::Response, offset: Option<(f64, f64)>) {
         let d = &mut self.docs[self.active];
         let Some(sk) = &mut d.sketch else { return };
         if d.local_sketch.is_some() && matches!(sk.draft.tool, Tool::Project) {
@@ -14954,7 +15014,7 @@ impl Viewer {
                         sk.frame = Some(SelectFrame { ends: [(x, y); 2], touching: true });
                     }
                 }
-                if let Some(framed) = sk.frame_to(offset, r.drag_stopped(), h, |t| crate::sketch::label_size(ui.painter(), t)) {
+                if let Some(framed) = sk.frame_to_with_painter(offset, r.drag_stopped(), h, ui.painter()) {
                     draft.picks = sk.dimension_framed(&framed, draft.axis);
                 }
                 if r.clicked()
@@ -15116,7 +15176,7 @@ impl Viewer {
         }
         if sk.drag.is_none() {
             let painter = ui.painter();
-            sk.hover = offset.and_then(|(x, y)| sk.hit(x, y, h, |t| crate::sketch::label_size(painter, t)));
+            sk.hover = offset.and_then(|(x, y)| sk.hit_with_painter(x, y, h, painter));
         }
         // A drag starts a few pixels from where the button went down: what is there is dragged;
         // from an empty place, a selection frame. Over an unlocked underlay, off its own sketch
@@ -15125,7 +15185,7 @@ impl Viewer {
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
         {
             let (x, y) = (f64::from(o.x - rect.center().x), f64::from(o.y - rect.center().y));
-            sk.hover = sk.hit(x, y, h, |t| crate::sketch::label_size(ui.painter(), t));
+            sk.hover = sk.hit_with_painter(x, y, h, ui.painter());
             let at = sk.camera.at(x, y, h);
             if sk.hover.is_none() && sk.underlay_start_drag(at, h) {
                 for r in sent {
@@ -15137,7 +15197,7 @@ impl Viewer {
                 sk.frame = Some(SelectFrame { ends: [(x, y); 2], touching: false });
             }
         }
-        if let Some(framed) = sk.frame_to(offset, r.drag_stopped(), h, |t| crate::sketch::label_size(ui.painter(), t)) {
+        if let Some(framed) = sk.frame_to_with_painter(offset, r.drag_stopped(), h, ui.painter()) {
             crate::select::frame(&mut sk.selected, framed, ui.input(|i| crate::select::adding(&i.modifiers)));
         }
         if sk.drag.is_some() {
@@ -17224,6 +17284,7 @@ impl Viewer {
 
     /// One frame of the whole window; no render state: all but the 3D picture.
     fn window(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
+        crate::profile::begin_frame();
         self.apply_icon_scale(ui);
         if self.link_prompt.is_none()
             && self.shown_drawing().is_some_and(|drawing| drawing.selection().is_some())
@@ -17433,6 +17494,7 @@ impl Viewer {
         }
         self.lesson_card(ui.ctx());
         self.show_lesson_editor(ui.ctx());
+        crate::profile::end_frame();
     }
 }
 
@@ -17601,6 +17663,9 @@ mod tests {
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
             modes: crate::sketch::Modes::default(),
+            sketch_fonts_key: None,
+            sketch_font_dirs: None,
+            sketch_fonts: Vec::new(),
             dock: crate::dock::default_layout(),
             workspace_mode: WorkspaceMode::Single,
             split_fraction: 0.5,
@@ -29397,6 +29462,37 @@ mod tests {
             let r = node.rect();
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
         }
+    }
+
+    /// The sketch font directories and names are cached: repeated frames keep the list even when
+    /// the folder changes, and an invalidation reads it again.
+    #[test]
+    fn sketch_font_cache_is_reused_until_invalidated() {
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-sketch-fonts-{}", std::process::id()));
+        let fonts = dir.join("fonts");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&fonts).unwrap();
+        let probe = "datumcacheprobefont";
+        let file = fonts.join(format!("{probe}.ttf"));
+        std::fs::write(&file, b"").unwrap();
+        v.docs[v.active].path = Some(dir.join("part.json"));
+        v.ensure_sketch_fonts();
+        assert!(v.sketch_fonts.iter().any(|f| f.eq_ignore_ascii_case(probe)), "{:?}", v.sketch_fonts);
+        let key = v.sketch_fonts_key.clone();
+        let dirs = v.sketch_font_dirs.clone();
+        std::fs::remove_file(&file).unwrap();
+        v.ensure_sketch_fonts();
+        assert!(v.sketch_fonts.iter().any(|f| f.eq_ignore_ascii_case(probe)), "the cached list is kept on repeat frames");
+        assert_eq!(v.sketch_fonts_key, key);
+        assert_eq!(v.sketch_font_dirs, dirs);
+        v.invalidate_sketch_fonts();
+        v.ensure_sketch_fonts();
+        assert!(!v.sketch_fonts.iter().any(|f| f.eq_ignore_ascii_case(probe)), "an invalidation reads the fonts again");
+        // Leave the process-wide font directories as the workspace has them.
+        let workspace = mcadr_model::workspace::font_dirs(None).unwrap_or_default();
+        mcadr_sketch::text::set_extra_font_dirs(workspace);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The import DXF action is listed in the sketch context, its button is in the sketch
