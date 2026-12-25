@@ -75,8 +75,8 @@ pub(crate) enum ToolCommit {
     SetViewCallout { sheet: usize, view: DimensionView, label_note: Option<String>, label_offset: Option<[f64; 2]>, arrow_offset: Option<[f64; 2]> },
     DeleteView { sheet: usize, view: DimensionView },
     SetCrop { sheet: usize, view: DimensionView, crop: Option<ViewBreak> },
-    SetPartBreaks { sheet: usize, view: DimensionView, breaks: Vec<PartBreak> },
-    SetLocalSections { sheet: usize, view: DimensionView, local_sections: Vec<LocalSection> },
+    SetPartBreaks { sheet: usize, view: DimensionView, breaks: Vec<PartBreak>, close: bool },
+    SetLocalSections { sheet: usize, view: DimensionView, local_sections: Vec<LocalSection>, close: bool },
     SetSheetFlat { sheet: usize, flat: Option<FlatView> },
 }
 
@@ -94,8 +94,8 @@ impl ToolCommit {
             }
             Self::DeleteView { view, .. } => Self::DeleteView { sheet, view },
             Self::SetCrop { view, crop, .. } => Self::SetCrop { sheet, view, crop },
-            Self::SetPartBreaks { view, breaks, .. } => Self::SetPartBreaks { sheet, view, breaks },
-            Self::SetLocalSections { view, local_sections, .. } => Self::SetLocalSections { sheet, view, local_sections },
+            Self::SetPartBreaks { view, breaks, close, .. } => Self::SetPartBreaks { sheet, view, breaks, close },
+            Self::SetLocalSections { view, local_sections, close, .. } => Self::SetLocalSections { sheet, view, local_sections, close },
             Self::SetSheetFlat { flat, .. } => Self::SetSheetFlat { sheet, flat },
         }
     }
@@ -128,6 +128,14 @@ impl ViewTool {
         }
     }
 
+    pub(crate) fn wants_tab(&self) -> bool {
+        matches!(self, Self::Crop(_) | Self::PartBreak(_))
+    }
+
+    pub(crate) fn wants_enter(&self) -> bool {
+        matches!(self, Self::Crop(_) | Self::PartBreak(_) | Self::LocalSection(_) | Self::ComplexSection(_))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn preview_and_interact(
         &mut self,
@@ -140,6 +148,9 @@ impl ViewTool {
         point: impl Fn([f64; 2]) -> Pos2,
         hover_paper: Option<[f64; 2]>,
         click_paper: Option<[f64; 2]>,
+        enter_pressed: bool,
+        tab_pressed: bool,
+        double_clicked: bool,
     ) -> Option<ToolCommit> {
         let model_view = page.views.iter().find(|v| v.key() == view_key)?;
         match self {
@@ -157,19 +168,30 @@ impl ViewTool {
             }
             Self::Crop(tool) => {
                 tool.sync_from(page_index, page, model_view, pages_generation);
-                tool.preview_and_interact(page, view_key, painter, point, hover_paper, click_paper)
+                tool.preview_and_interact(page, view_key, painter, point, hover_paper, click_paper, enter_pressed, tab_pressed)
             }
             Self::PartBreak(tool) => {
                 tool.sync_from(page_index, page, model_view, pages_generation);
-                tool.preview_and_interact(page, view_key, painter, point, hover_paper, click_paper)
+                tool.preview_and_interact(page, view_key, painter, point, hover_paper, click_paper, enter_pressed, tab_pressed)
             }
             Self::LocalSection(tool) => {
                 tool.sync_from(page_index, model_view, pages_generation);
-                tool.preview_and_interact(page, view_key, painter, point, hover_paper, click_paper)
+                tool.preview_and_interact(page, view_key, painter, point, hover_paper, click_paper, enter_pressed, double_clicked)
             }
             Self::ComplexSection(tool) => {
                 tool.sync_from(page_index, model_view, pages_generation, None);
-                tool.preview_and_interact(page_index, page, model_view, default_scale, painter, point, hover_paper, click_paper)
+                tool.preview_and_interact(
+                    page_index,
+                    page,
+                    model_view,
+                    default_scale,
+                    painter,
+                    point,
+                    hover_paper,
+                    click_paper,
+                    enter_pressed,
+                    double_clicked,
+                )
             }
             Self::Flat(tool) => tool.preview_and_interact(page_index, page, painter, point, hover_paper, click_paper),
         }
@@ -1689,6 +1711,8 @@ impl ComplexSectionTool {
         point: impl Fn([f64; 2]) -> Pos2,
         hover_paper: Option<[f64; 2]>,
         click_paper: Option<[f64; 2]>,
+        enter_pressed: bool,
+        double_clicked: bool,
     ) -> Option<ToolCommit> {
         let parent_key = parent.key();
         let letter_text = self.resolved_letter().unwrap_or_else(|| "А".to_owned());
@@ -1721,7 +1745,14 @@ impl ComplexSectionTool {
         };
 
         if self.step == ComplexStep::DrawPath {
-            if let Some(paper) = click_paper
+            if (enter_pressed || double_clicked) && self.path_ready() {
+                self.step = ComplexStep::Place;
+                self.picking_exclusion = false;
+                paint_complex_section_path(page, parent_key, &self.points, self.arrow_dir, self.kind, &letter_text, painter, &point, SELECTED);
+                return None;
+            }
+            if !double_clicked
+                && let Some(paper) = click_paper
                 && let Some(raw) = inside_parent(paper)
             {
                 let pt = self.snap_point(raw);
@@ -1809,7 +1840,10 @@ impl ComplexSectionTool {
     }
 
     fn panel(&mut self, ui: &mut egui::Ui, lang: &I18n, page: &DrawingPage, view_key: DimensionView) {
-        ui.label(lang.t("drawing-view-complex-section-hint", "Click cutting-plane vertices on the parent view · Esc to cancel"));
+        ui.label(lang.t(
+            "drawing-view-complex-section-hint",
+            "Click cutting-plane vertices on the parent view · Double-click or Enter to place · Esc to cancel",
+        ));
 
         if page.lost_supports.get(&view_key) == Some(&SupportError::InvalidComplexSection) {
             ui.colored_label(
@@ -2038,6 +2072,16 @@ impl CropTool {
         }
     }
 
+    fn next_side(side: CropSide) -> CropSide {
+        match side {
+            CropSide::Right => CropSide::Left,
+            CropSide::Left => CropSide::Top,
+            CropSide::Top => CropSide::Bottom,
+            CropSide::Bottom => CropSide::Right,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn preview_and_interact(
         &mut self,
         page: &DrawingPage,
@@ -2046,8 +2090,18 @@ impl CropTool {
         point: impl Fn([f64; 2]) -> Pos2,
         hover_paper: Option<[f64; 2]>,
         click_paper: Option<[f64; 2]>,
+        enter_pressed: bool,
+        tab_pressed: bool,
     ) -> Option<ToolCommit> {
         let (lo, hi) = page.view_local_bounds(view_key)?;
+        if tab_pressed {
+            let old_axis = Self::axis_of(self.side);
+            self.side = Self::next_side(self.side);
+            let new_axis = Self::axis_of(self.side);
+            if old_axis != new_axis {
+                self.position = f64::midpoint(lo[new_axis], hi[new_axis]);
+            }
+        }
         let axis = Self::axis_of(self.side);
 
         let inside = |paper: [f64; 2]| -> Option<[f64; 2]> {
@@ -2057,9 +2111,23 @@ impl CropTool {
 
         if let Some(local) = click_paper.and_then(inside) {
             self.position = local[axis];
+            return Some(ToolCommit::SetCrop {
+                sheet: 0,
+                view: view_key,
+                crop: Some(ViewBreak { side: self.side, position: self.position, style: self.style, tilt_deg: self.tilt_deg }),
+            });
         }
 
         let preview_pos = hover_paper.and_then(inside).map_or(self.position, |local| local[axis]);
+        if enter_pressed {
+            self.position = preview_pos;
+            return Some(ToolCommit::SetCrop {
+                sheet: 0,
+                view: view_key,
+                crop: Some(ViewBreak { side: self.side, position: self.position, style: self.style, tilt_deg: self.tilt_deg }),
+            });
+        }
+
         let (start, end, cut_quad) = crop_cut_segment(lo, hi, self.side, preview_pos, self.tilt_deg);
 
         let paper_quad: Vec<Pos2> = cut_quad.iter().filter_map(|&p| page.view_local_to_paper(view_key, p)).map(&point).collect();
@@ -2086,7 +2154,7 @@ impl CropTool {
         bounds: Option<([f64; 2], [f64; 2])>,
     ) -> Option<ToolCommit> {
         let mut commit = None;
-        ui.label(lang.t("drawing-view-crop-hint", "Pick a crop side and position · Esc to cancel"));
+        ui.label(lang.t("drawing-view-crop-hint", "Click on the view to crop · Tab to cycle side · Enter to apply · Esc to cancel"));
 
         ui.horizontal_wrapped(|ui| {
             ui.label(lang.t("drawing-view-param-crop-side", "Crop side"));
@@ -2220,7 +2288,7 @@ impl PartBreakTool {
         self.pick_first = None;
     }
 
-    fn sync_from(&mut self, page_index: usize, page: &DrawingPage, view: &ModelView, generation: u64) {
+    pub(super) fn sync_from(&mut self, page_index: usize, page: &DrawingPage, view: &ModelView, generation: u64) {
         let key = view.key();
         if self.loaded_for == Some((page_index, key)) && self.loaded_gen == generation {
             return;
@@ -2261,7 +2329,7 @@ impl PartBreakTool {
         list
     }
 
-    fn load_for_edit(&mut self, index: usize) {
+    pub(super) fn load_for_edit(&mut self, index: usize) {
         let Some(b) = self.breaks.get(index) else { return };
         self.editing = Some(index);
         self.axis = b.axis;
@@ -2274,6 +2342,7 @@ impl PartBreakTool {
         self.error = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preview_and_interact(
         &mut self,
         page: &DrawingPage,
@@ -2282,8 +2351,17 @@ impl PartBreakTool {
         point: impl Fn([f64; 2]) -> Pos2,
         hover_paper: Option<[f64; 2]>,
         click_paper: Option<[f64; 2]>,
+        enter_pressed: bool,
+        tab_pressed: bool,
     ) -> Option<ToolCommit> {
         let (lo, hi) = page.view_local_bounds(view_key)?;
+        if tab_pressed {
+            self.axis = match self.axis {
+                BreakAxis::Horizontal => BreakAxis::Vertical,
+                BreakAxis::Vertical => BreakAxis::Horizontal,
+            };
+            self.reset_interval_from_bounds(Some((lo, hi)));
+        }
         let a = Self::axis_index(self.axis);
         let inside = |paper: [f64; 2]| -> Option<[f64; 2]> {
             let local = page.view_paper_to_local(view_key, paper)?;
@@ -2296,10 +2374,27 @@ impl PartBreakTool {
                 self.start = first.min(coord);
                 self.end = first.max(coord);
                 self.error = None;
+                if self.draft_break().is_some() {
+                    return Some(ToolCommit::SetPartBreaks { sheet: 0, view: view_key, breaks: self.candidate_breaks(), close: true });
+                }
             } else {
                 self.pick_first = Some(coord);
                 self.start = coord;
                 self.end = coord;
+            }
+        }
+
+        if enter_pressed {
+            if let Some(first) = self.pick_first
+                && let Some(local) = hover_paper.and_then(inside)
+            {
+                self.start = first.min(local[a]);
+                self.end = first.max(local[a]);
+                self.pick_first = None;
+            }
+            if self.pick_first.is_none() && self.draft_break().is_some() {
+                self.error = None;
+                return Some(ToolCommit::SetPartBreaks { sheet: 0, view: view_key, breaks: self.candidate_breaks(), close: true });
             }
         }
 
@@ -2331,7 +2426,7 @@ impl PartBreakTool {
         bounds: Option<([f64; 2], [f64; 2])>,
     ) -> Option<ToolCommit> {
         let mut commit = None;
-        ui.label(lang.t("drawing-view-part-break-hint", "Set axis, start and end of the break · Esc to cancel"));
+        ui.label(lang.t("drawing-view-part-break-hint", "Click start and end of the break · Tab to switch axis · Enter to apply · Esc to cancel"));
 
         if !self.breaks.is_empty() {
             let mut edit_idx = None;
@@ -2364,11 +2459,11 @@ impl PartBreakTool {
             if let Some(i) = delete_idx {
                 let mut next = self.breaks.clone();
                 next.remove(i);
-                return Some(ToolCommit::SetPartBreaks { sheet, view: view_key, breaks: next });
+                return Some(ToolCommit::SetPartBreaks { sheet, view: view_key, breaks: next, close: false });
             }
             let restore_label = lang.t("drawing-view-restore-full-length", "Restore full length");
             if ui.button(restore_label).clicked() {
-                return Some(ToolCommit::SetPartBreaks { sheet, view: view_key, breaks: Vec::new() });
+                return Some(ToolCommit::SetPartBreaks { sheet, view: view_key, breaks: Vec::new(), close: true });
             }
             ui.separator();
         }
@@ -2459,7 +2554,7 @@ impl PartBreakTool {
             if icons::button(ui, Icon::Done, apply_label, apply_label, true).clicked() {
                 if self.draft_break().is_some() {
                     self.error = None;
-                    commit = Some(ToolCommit::SetPartBreaks { sheet, view: view_key, breaks: candidate });
+                    commit = Some(ToolCommit::SetPartBreaks { sheet, view: view_key, breaks: candidate, close: true });
                 } else {
                     self.error = Some(lang.t("drawing-part-break-invalid", "Invalid part break parameters.").to_owned());
                 }
@@ -2517,7 +2612,7 @@ impl Default for LocalSectionTool {
 }
 
 impl LocalSectionTool {
-    fn sync_from(&mut self, page_index: usize, view: &ModelView, generation: u64) {
+    pub(super) fn sync_from(&mut self, page_index: usize, view: &ModelView, generation: u64) {
         let key = view.key();
         if self.loaded_for == Some((page_index, key)) && self.loaded_gen == generation {
             return;
@@ -2536,7 +2631,7 @@ impl LocalSectionTool {
         self.error = None;
     }
 
-    fn load_for_edit(&mut self, index: usize) {
+    pub(super) fn load_for_edit(&mut self, index: usize) {
         let Some(ls) = self.local_sections.get(index) else { return };
         self.editing = Some(index);
         self.boundary = ls.boundary.clone();
@@ -2557,6 +2652,36 @@ impl LocalSectionTool {
         self.error = None;
     }
 
+    fn commit_current(&mut self, sheet: usize, view_key: DimensionView, missing_ref: &str) -> Option<ToolCommit> {
+        if self.boundary.len() < 3 {
+            return None;
+        }
+        let depth = if self.depth_is_ref {
+            match &self.depth_ref {
+                Some(id) => LocalSectionDepth::Reference { id: *id },
+                None => {
+                    self.closed = true;
+                    self.error = Some(missing_ref.to_owned());
+                    return None;
+                }
+            }
+        } else {
+            LocalSectionDepth::Offset { value: self.depth_offset }
+        };
+        self.error = None;
+        self.picking_ref = false;
+        self.closed = true;
+        let item = LocalSection { boundary: self.boundary.clone(), style: self.style, depth };
+        let mut next = self.local_sections.clone();
+        if let Some(idx) = self.editing.filter(|&i| i < next.len()) {
+            next[idx] = item;
+        } else {
+            next.push(item);
+        }
+        Some(ToolCommit::SetLocalSections { sheet, view: view_key, local_sections: next, close: true })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn preview_and_interact(
         &mut self,
         page: &DrawingPage,
@@ -2565,6 +2690,8 @@ impl LocalSectionTool {
         point: impl Fn([f64; 2]) -> Pos2,
         hover_paper: Option<[f64; 2]>,
         click_paper: Option<[f64; 2]>,
+        enter_pressed: bool,
+        double_clicked: bool,
     ) -> Option<ToolCommit> {
         let scale = page.views.iter().find(|v| v.key() == view_key).map_or(1.0, |v| v.scale);
 
@@ -2573,6 +2700,13 @@ impl LocalSectionTool {
                 continue;
             }
             paint_local_section_polygon(page, view_key, &ls.boundary, ls.style, true, scale, painter, &point, preview_existing_stroke(), None);
+        }
+
+        if enter_pressed
+            && self.boundary.len() >= 3
+            && let Some(commit) = self.commit_current(0, view_key, "Pick a reference edge on the view.")
+        {
+            return Some(commit);
         }
 
         if self.picking_ref {
@@ -2605,19 +2739,27 @@ impl LocalSectionTool {
                 let Some(first_paper) = page.view_local_to_paper(view_key, boundary[0]) else {
                     return false;
                 };
-                point(paper).distance(point(first_paper)) <= 10.0
+                let paper_dist = libm::hypot(paper[0] - first_paper[0], paper[1] - first_paper[1]);
+                paper_dist <= 5.0 || point(paper).distance(point(first_paper)) <= 10.0
             };
 
-            if !self.closed
+            if double_clicked && self.boundary.len() >= 3 {
+                if let Some(commit) = self.commit_current(0, view_key, "Pick a reference edge on the view.") {
+                    return Some(commit);
+                }
+            } else if !self.closed
+                && !double_clicked
                 && let Some(paper) = click_paper
                 && let Some(local) = inside(paper)
             {
                 if is_near_first(&self.boundary, paper) {
-                    self.closed = true;
+                    if let Some(commit) = self.commit_current(0, view_key, "Pick a reference edge on the view.") {
+                        return Some(commit);
+                    }
                 } else {
                     self.boundary.push(local);
+                    self.error = None;
                 }
-                self.error = None;
             }
 
             if !self.closed
@@ -2648,7 +2790,7 @@ impl LocalSectionTool {
 
     fn panel(&mut self, ui: &mut egui::Ui, lang: &I18n, page: &DrawingPage, sheet: usize, view_key: DimensionView) -> Option<ToolCommit> {
         let mut commit = None;
-        ui.label(lang.t("drawing-view-local-section-hint", "Click ≥3 vertices for a closed boundary · Esc to cancel"));
+        ui.label(lang.t("drawing-view-local-section-hint", "Click ≥3 vertices: click first point, double-click, or Enter to apply · Esc to cancel"));
 
         if page.lost_supports.get(&view_key) == Some(&SupportError::MissingLocalSectionReference) {
             ui.colored_label(
@@ -2687,7 +2829,7 @@ impl LocalSectionTool {
             if let Some(i) = delete_idx {
                 let mut next = self.local_sections.clone();
                 next.remove(i);
-                return Some(ToolCommit::SetLocalSections { sheet, view: view_key, local_sections: next });
+                return Some(ToolCommit::SetLocalSections { sheet, view: view_key, local_sections: next, close: false });
             }
             ui.separator();
         }
@@ -2760,30 +2902,7 @@ impl LocalSectionTool {
                 if self.boundary.len() < 3 {
                     self.error = Some(lang.t("drawing-local-section-invalid", "Local section boundary requires at least 3 vertices.").to_owned());
                 } else {
-                    let depth = if self.depth_is_ref {
-                        match &self.depth_ref {
-                            Some(id) => Some(LocalSectionDepth::Reference { id: *id }),
-                            None => {
-                                self.error = Some(lang.t("drawing-local-section-missing-ref", "Pick a reference edge on the view.").to_owned());
-                                None
-                            }
-                        }
-                    } else {
-                        Some(LocalSectionDepth::Offset { value: self.depth_offset })
-                    };
-                    if let Some(depth) = depth {
-                        self.error = None;
-                        self.picking_ref = false;
-                        self.closed = true;
-                        let item = LocalSection { boundary: self.boundary.clone(), style: self.style, depth };
-                        let mut next = self.local_sections.clone();
-                        if let Some(idx) = self.editing.filter(|&i| i < next.len()) {
-                            next[idx] = item;
-                        } else {
-                            next.push(item);
-                        }
-                        commit = Some(ToolCommit::SetLocalSections { sheet, view: view_key, local_sections: next });
-                    }
+                    commit = self.commit_current(sheet, view_key, lang.t("drawing-local-section-missing-ref", "Pick a reference edge on the view."));
                 }
             }
             if self.editing.is_some() {
@@ -2836,7 +2955,11 @@ impl super::Standalone {
             _ => None,
         };
         let prev_page = self.selection().map(|(page, _)| page);
-        let close_tool = matches!(&commit, ToolCommit::AddView { .. } | ToolCommit::SetSheetFlat { .. });
+        let close_tool = match &commit {
+            ToolCommit::AddView { .. } | ToolCommit::SetSheetFlat { .. } | ToolCommit::SetCrop { .. } => true,
+            ToolCommit::SetPartBreaks { close, .. } | ToolCommit::SetLocalSections { close, .. } => *close,
+            _ => false,
+        };
         let flat_target_sheet = match &commit {
             ToolCommit::SetSheetFlat { sheet, flat: Some(_) } => Some(*sheet),
             _ => None,
@@ -2858,8 +2981,8 @@ impl super::Standalone {
             }
             ToolCommit::DeleteView { sheet, view } => self.session_edit(|session| session.delete_view(sheet, view)),
             ToolCommit::SetCrop { sheet, view, crop } => self.session_edit(|session| session.set_view_crop(sheet, view, crop)),
-            ToolCommit::SetPartBreaks { sheet, view, breaks } => self.session_edit(|session| session.set_view_breaks(sheet, view, breaks)),
-            ToolCommit::SetLocalSections { sheet, view, local_sections } => {
+            ToolCommit::SetPartBreaks { sheet, view, breaks, .. } => self.session_edit(|session| session.set_view_breaks(sheet, view, breaks)),
+            ToolCommit::SetLocalSections { sheet, view, local_sections, .. } => {
                 self.session_edit(|session| session.set_view_local_sections(sheet, view, local_sections))
             }
             ToolCommit::SetSheetFlat { sheet, flat } => self.session_edit(|session| session.set_sheet_flat(sheet, flat)),
@@ -2878,6 +3001,7 @@ impl super::Standalone {
                 }
             } else if deleted_key.is_some() {
                 self.view.selected_view = None;
+                self.view.selected_modifier = None;
                 self.view.aux_edit = None;
                 self.view.local_edit = None;
                 self.view.detail_edit = None;
@@ -2969,8 +3093,12 @@ impl super::Standalone {
             let tile_enabled = if kind == ViewToolKind::Flat { self.flat_tool_ready() } else { enabled };
             let name = lang.t(name_key, name_en);
             let hint = lang.t(hint_key, hint_en);
-            if icons::tile(ui, name, hint, active, tile_enabled, paint_fn).clicked() {
+            let resp = icons::tile(ui, name, hint, active, tile_enabled, paint_fn);
+            if resp.clicked() {
                 self.toggle_view_tool(kind);
+                if self.view_tool_active(kind) {
+                    resp.surrender_focus();
+                }
             }
         }
     }
@@ -3519,7 +3647,7 @@ fn view_callout_note_ui(
 // Shared geometry & icon drawing helpers
 // ---------------------------------------------------------------------------
 
-fn crop_cut_segment(lo: [f64; 2], hi: [f64; 2], side: CropSide, position: f64, tilt_deg: f64) -> ([f64; 2], [f64; 2], Vec<[f64; 2]>) {
+pub(super) fn crop_cut_segment(lo: [f64; 2], hi: [f64; 2], side: CropSide, position: f64, tilt_deg: f64) -> ([f64; 2], [f64; 2], Vec<[f64; 2]>) {
     let tan_t = libm::tan(tilt_deg.clamp(-45.0, 45.0).to_radians());
     match side {
         CropSide::Right => {
@@ -4002,7 +4130,7 @@ fn rect_fits_sheet(page: &DrawingPage, origin: [f64; 2], size: [f64; 2]) -> bool
     origin[0] >= 0.0 && origin[1] >= 0.0 && origin[0] + size[0] <= sheet_w
 }
 
-fn format_scale_badge(scale: f64) -> String {
+pub(super) fn format_scale_badge(scale: f64) -> String {
     for &(val, label) in &DRAWING_SCALES {
         if (scale - val).abs() < 1e-6 {
             return label.to_owned();
@@ -4471,17 +4599,20 @@ mod tests {
         click_tile(&mut h, "Apply");
         wait_ready(&mut h);
         assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::Crop), "crop tool should close after apply");
 
         let crop1 = h.state().pages()[0].views[0].crop.clone().expect("crop should be set");
         assert_eq!(crop1.side, CropSide::Right);
         assert_eq!(crop1.style, BreakLineStyle::Wavy);
         assert!((crop1.tilt_deg - 12.0).abs() < 1e-6);
 
-        // Edit to Zigzag.
+        // Edit to Zigzag (re-open Crop tool since Apply closed it).
+        click_tile(&mut h, "Crop view");
         click_tile(&mut h, "Zigzag");
         click_tile(&mut h, "Apply");
         wait_ready(&mut h);
         assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::Crop), "crop tool should close after apply");
         assert_eq!(h.state().pages()[0].views[0].crop.as_ref().unwrap().style, BreakLineStyle::Zigzag);
 
         // Undo reverts to Wavy; Redo restores Zigzag.
@@ -4552,13 +4683,16 @@ mod tests {
         click_tile(&mut h, "Apply");
         wait_ready(&mut h);
         assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::PartBreak), "part break tool should close after apply");
         assert_eq!(h.state().pages()[0].views[0].breaks.len(), 1);
         assert_eq!(h.state().pages()[0].views[0].breaks[0].style, Some(PartBreakStyle::Zigzag));
 
-        // Restore full length clears breaks; Undo restores the break.
+        // Restore full length clears breaks (re-open Part break tool since Apply closed it); Undo restores the break.
+        click_tile(&mut h, "Part break");
         h.get_by_label("Restore full length").click();
         wait_ready(&mut h);
         assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::PartBreak), "part break tool should close after restoring full length");
         assert!(h.state().pages()[0].views[0].breaks.is_empty());
 
         h.state_mut().undo().unwrap();
@@ -4609,6 +4743,7 @@ mod tests {
         click_tile(&mut h, "Apply");
         wait_ready(&mut h);
         assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::LocalSection), "local section tool should close after apply");
 
         let ls = &h.state().pages()[0].views[0].local_sections;
         assert_eq!(ls.len(), 1);
@@ -5428,5 +5563,560 @@ mod tests {
         let undone_view = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap();
         assert_eq!(undone_view.label_offset, Some(label_offset));
         assert_eq!(undone_view.arrow_offset, Some(arrow_offset));
+    }
+
+    fn tree_and_canvas_harness(path: PathBuf, lang: I18n) -> egui_kittest::Harness<'static, Standalone> {
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let mut h = egui_kittest::Harness::builder().with_size([1360., 960.]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                let total = ui.available_size();
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(340.0, total.y.max(1.0)), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        drawing.show_tree(ui, &lang);
+                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((total.x - 340.0).max(1.0), total.y.max(1.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+                        },
+                    );
+                });
+            },
+            drawing,
+        );
+        h.run();
+        h
+    }
+
+    fn add_horizontal_dimension(drawing: &mut Standalone, view_key: DimensionView) {
+        let page = &drawing.pages()[0];
+        let targets: Vec<_> = page.dimension_views[&view_key].targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+        let (a_id, a_kind, a_points) = targets.iter().min_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        let (b_id, b_kind, b_points) = targets.iter().max_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        let mid_x = f64::midpoint(a_points[0][0], b_points[0][0]);
+        let min_y = a_points[0][1].min(b_points[0][1]);
+        let dim = serde_json::from_value(serde_json::json!({
+            "view": view_key,
+            "direction": "horizontal",
+            "placement": [mid_x, min_y - 18.0],
+            "anchors": [
+                { "id": format!("{a_id:?}"), "kind": a_kind },
+                { "id": format!("{b_id:?}"), "kind": b_kind }
+            ]
+        }))
+        .unwrap();
+        let sheet_name = page.name.clone();
+        drawing.add_dimension(&sheet_name, dim).unwrap();
+    }
+
+    #[test]
+    fn tree_shows_specialized_view_labels_callout_subrows_and_clickable_dimensions() {
+        let dir = TempDir::new("rich-tree");
+        let path = flange_drawing(
+            dir.path(),
+            "rich-tree",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 140.0], "scale": 1.0,
+                 "auxiliary": {"letter": "А", "rotation_deg": 15.0}, "label_note": "справочно"},
+                {"id": 3, "direction": "front", "parent": {"instance": 1}, "origin": [220.0, 70.0], "scale": 0.5,
+                 "detail": {"center": [0.0, 0.0], "radius": 8.0, "letter": "Б"}}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("ru"));
+        add_horizontal_dimension(h.state_mut(), DimensionView::Instance(1));
+        wait_ready(&mut h);
+        h.run();
+
+        assert!(h.query_by_label_contains("Доп. вид А \u{21BA} справочно").is_some());
+        assert!(h.query_by_label_contains("Выносной Б (2:1)").is_some());
+        assert!(h.query_by_label("А \u{21BA} справочно").is_some(), "expected view callout sub-row for auxiliary view");
+        assert!(h.query_by_label("Б (2:1)").is_some(), "expected view callout sub-row for detail view");
+        let dim_mark = h.state().pages()[0].dimension_label(0).unwrap();
+        assert!(h.query_by_label_contains(&dim_mark.text).is_some(), "expected clickable dimension row with rendered text {:?}", dim_mark.text);
+        // Clicking the view callout sub-row selects the view and highlights its label.
+        h.get_by_label("А \u{21BA} справочно").click();
+        h.run();
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Instance(2))));
+        assert_eq!(h.state().view.highlighted_view_label(), Some((0, DimensionView::Instance(2))));
+    }
+
+    #[test]
+    fn clicking_dimension_in_tree_selects_and_pans_offscreen_dimension_into_view() {
+        let dir = TempDir::new("tree-pan");
+        let path = flange_drawing(
+            dir.path(),
+            "tree-pan",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("en"));
+        add_horizontal_dimension(h.state_mut(), DimensionView::Instance(1));
+        wait_ready(&mut h);
+        h.run();
+
+        let paper = paper_rect(&h, 0);
+        let size = h.state().pages()[0].sheet.size_mm;
+        let dim_center_mm = h.state().pages()[0].dimension_label(0).unwrap().center;
+        let dim_text = h.state().pages()[0].dimension_label(0).unwrap().text.clone();
+        // Zoom in and pan far away so the dimension is off-screen.
+        let canvas_rect = Rect::from_min_max(egui::pos2(340.0, 0.0), egui::pos2(1360.0, 960.0));
+        let scale_before = h.state().view.canvas.scale;
+        h.state_mut().view.canvas.scale = scale_before * 4.0;
+        h.state_mut().view.canvas.center_on([500.0, 500.0]);
+        h.run();
+        let before_screen = h.state().view.canvas.screen(canvas_rect, dim_center_mm);
+        assert!(!canvas_rect.contains(before_screen), "precondition: dimension should start off-screen: {before_screen:?}");
+
+        h.get_by_label_contains(&dim_text).click();
+        h.run();
+        assert_eq!(h.state().view.selected_dimension(), Some((0, 0)));
+        assert_eq!(h.state().selection(), None);
+        let after_screen = h.state().view.canvas.screen(canvas_rect, dim_center_mm);
+        assert!(canvas_rect.shrink(20.0).contains(after_screen), "dimension should pan into view: {after_screen:?}");
+        let _ = (paper, size);
+    }
+
+    #[test]
+    fn double_click_view_and_dimension_labels_edit_note_with_undo_redo_and_pdf() {
+        let dir = TempDir::new("inline-note-edit");
+        let path = flange_drawing(
+            dir.path(),
+            "inline-note-edit",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 140.0], "scale": 1.0,
+                 "auxiliary": {"letter": "А", "rotation_deg": 15.0}}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("en"));
+        add_horizontal_dimension(h.state_mut(), DimensionView::Instance(1));
+        wait_ready(&mut h);
+        h.run();
+
+        let aux_key = DimensionView::Instance(2);
+        let size = h.state().pages()[0].sheet.size_mm;
+        let label = h.state().pages()[0].view_label(aux_key).cloned().unwrap();
+        let label_pos = screen_on(&h, 0, size, [label.anchor[0] + label.width_mm * 0.5, label.anchor[1] + label.height_mm * 0.5]);
+
+        let dbl_click = |h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2| {
+            h.input_mut().events.push(egui::Event::PointerMoved(pos));
+            for _ in 0..2 {
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run();
+        };
+
+        // 1. Double-click the auxiliary view label on canvas -> type "2 места" + Enter.
+        dbl_click(&mut h, label_pos);
+        assert!(h.state().view.inline_note_edit.is_some(), "double-click on view label should open inline editor");
+        h.input_mut().events.push(egui::Event::Text("2 места".into()));
+        h.run();
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        wait_ready(&mut h);
+        h.run();
+
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA} 2 места");
+        let pdf_view = {
+            let preview = &h.state().loaded.as_ref().unwrap().as_ref().unwrap().preview;
+            mcadr_drawing::pdf::export(
+                &[mcadr_drawing::pdf::Page { sheet: &preview.pages[0].sheet, strokes: &preview.pages[0].strokes }],
+                &preview.fonts,
+            )
+            .unwrap()
+        };
+        assert!(pdf_view.starts_with(b"%PDF-"));
+
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA}");
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA} 2 места");
+
+        // 2. Double-click the dimension label on canvas -> type "2 места" + Enter.
+        let dim_mark = h.state().pages()[0].dimension_label(0).cloned().unwrap();
+        let dim_pos = screen_on(&h, 0, size, dim_mark.center);
+        let base_dim_text = dim_mark.text.clone();
+        dbl_click(&mut h, dim_pos);
+        assert!(h.state().view.inline_note_edit.is_some(), "double-click on dimension label should open inline editor");
+        h.input_mut().events.push(egui::Event::Text("2 места".into()));
+        h.run();
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        wait_ready(&mut h);
+        h.run();
+
+        let updated_dim = h.state().pages()[0].annotations()[0].clone();
+        assert_eq!(updated_dim.note(), Some("2 места"));
+        let updated_dim_text = h.state().pages()[0].dimension_label(0).unwrap().text.clone();
+        assert!(
+            updated_dim_text.contains("2 места"),
+            "expected rendered dimension text to contain note: base={base_dim_text:?}, updated={updated_dim_text:?}"
+        );
+        let pdf_dim = {
+            let preview = &h.state().loaded.as_ref().unwrap().as_ref().unwrap().preview;
+            mcadr_drawing::pdf::export(
+                &[mcadr_drawing::pdf::Page { sheet: &preview.pages[0].sheet, strokes: &preview.pages[0].strokes }],
+                &preview.fonts,
+            )
+            .unwrap()
+        };
+        assert!(pdf_dim.starts_with(b"%PDF-"));
+
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].annotations()[0].note(), None);
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].annotations()[0].note(), Some("2 места"));
+    }
+
+    #[test]
+    fn crop_tool_tab_cycles_side_and_click_or_enter_commits_and_closes() {
+        let dir = TempDir::new("crop-ux");
+        let path = flange_drawing(
+            dir.path(),
+            "crop-ux",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [70.0, 110.0], "scale": 2.0}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let root_key = DimensionView::Instance(1);
+        select_view_by_click(&mut h, root_key);
+        click_tile(&mut h, "Crop view");
+
+        let crop_side = |h: &egui_kittest::Harness<'_, Standalone>| match h.state().view.view_tool.as_ref() {
+            Some(ViewTool::Crop(tool)) => tool.side,
+            other => panic!("expected Crop tool, got {other:?}"),
+        };
+        assert_eq!(crop_side(&h), CropSide::Right);
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(crop_side(&h), CropSide::Left);
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(crop_side(&h), CropSide::Top);
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(crop_side(&h), CropSide::Bottom);
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(crop_side(&h), CropSide::Right);
+
+        // Clicking on the view immediately commits and closes CropTool.
+        let page = &h.state().pages()[0];
+        let size = page.sheet.size_mm;
+        let center_screen = screen_on(&h, 0, size, view_center_paper(page, root_key));
+        click_at(&mut h, center_screen);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::Crop), "click on view should commit and close CropTool");
+        assert_eq!(h.state().pages()[0].views[0].crop.as_ref().unwrap().side, CropSide::Right);
+
+        // Re-open, press Tab to switch to Left, then press Enter to commit and close.
+        click_tile(&mut h, "Crop view");
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(crop_side(&h), CropSide::Left);
+        h.key_press(Key::Enter);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::Crop), "Enter should commit and close CropTool");
+        assert_eq!(h.state().pages()[0].views[0].crop.as_ref().unwrap().side, CropSide::Left);
+    }
+
+    #[test]
+    fn local_section_tool_close_loop_and_enter_commit_and_close() {
+        let dir = TempDir::new("local-section-ux");
+        let path = flange_drawing(
+            dir.path(),
+            "local-section-ux",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 110.0], "scale": 1.0}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let root_key = DimensionView::Instance(1);
+        select_view_by_click(&mut h, root_key);
+        click_tile(&mut h, "Local section");
+
+        let page = &h.state().pages()[0];
+        let size = page.sheet.size_mm;
+        let (lo, hi) = page.view_local_bounds(root_key).unwrap();
+        let cx = f64::midpoint(lo[0], hi[0]);
+        let cy = f64::midpoint(lo[1], hi[1]);
+        let dx = (hi[0] - lo[0]) * 0.2;
+        let dy = (hi[1] - lo[1]) * 0.2;
+        let poly_local = [[cx - dx, cy - dy], [cx + dx, cy - dy], [cx + dx, cy + dy]];
+        let poly_screen: Vec<Pos2> = poly_local.iter().map(|&p| screen_on(&h, 0, size, page.view_local_to_paper(root_key, p).unwrap())).collect();
+        let near_first_screen = screen_on(&h, 0, size, page.view_local_to_paper(root_key, [poly_local[0][0] + 1.0, poly_local[0][1]]).unwrap());
+        for &pt in &poly_screen {
+            click_at(&mut h, pt);
+        }
+        // Pressing Enter with 3+ points immediately commits and closes LocalSectionTool.
+        h.key_press(Key::Enter);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::LocalSection), "Enter should commit and close LocalSectionTool");
+        assert_eq!(h.state().pages()[0].views[0].local_sections.len(), 1);
+        assert_eq!(h.state().pages()[0].views[0].local_sections[0].boundary.len(), 3);
+
+        // Re-open, click 3 points, then click near the first point to close loop, commit, and close tool.
+        click_tile(&mut h, "Local section");
+        for &pt in &poly_screen {
+            click_at(&mut h, pt);
+        }
+        click_at(&mut h, near_first_screen);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::LocalSection), "closing loop on first point should commit and close LocalSectionTool");
+        assert_eq!(h.state().pages()[0].views[0].local_sections.len(), 2);
+    }
+
+    #[test]
+    fn part_break_tool_tab_switches_axis_and_second_click_or_enter_commits_and_closes() {
+        let dir = TempDir::new("part-break-ux");
+        let path = flange_drawing(
+            dir.path(),
+            "part-break-ux",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 110.0], "scale": 1.0}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let root_key = DimensionView::Instance(1);
+        select_view_by_click(&mut h, root_key);
+        click_tile(&mut h, "Part break");
+
+        let break_axis = |h: &egui_kittest::Harness<'_, Standalone>| match h.state().view.view_tool.as_ref() {
+            Some(ViewTool::PartBreak(tool)) => tool.axis,
+            other => panic!("expected PartBreak tool, got {other:?}"),
+        };
+        assert_eq!(break_axis(&h), BreakAxis::Horizontal);
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(break_axis(&h), BreakAxis::Vertical);
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(break_axis(&h), BreakAxis::Horizontal);
+
+        // Two clicks on the view immediately commit and close PartBreakTool.
+        let page = &h.state().pages()[0];
+        let size = page.sheet.size_mm;
+        let (lo, hi) = page.view_local_bounds(root_key).unwrap();
+        let cy = f64::midpoint(lo[1], hi[1]);
+        let p1 = screen_on(&h, 0, size, page.view_local_to_paper(root_key, [lo[0] + (hi[0] - lo[0]) * 0.3, cy]).unwrap());
+        let p2 = screen_on(&h, 0, size, page.view_local_to_paper(root_key, [lo[0] + (hi[0] - lo[0]) * 0.7, cy]).unwrap());
+        click_at(&mut h, p1);
+        assert!(h.state().view_tool_active(ViewToolKind::PartBreak), "first click should keep tool open");
+        click_at(&mut h, p2);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::PartBreak), "second click should commit and close PartBreakTool");
+        assert_eq!(h.state().pages()[0].views[0].breaks.len(), 1);
+        assert_eq!(h.state().pages()[0].views[0].breaks[0].axis, BreakAxis::Horizontal);
+
+        // Re-open, Tab to Vertical, press Enter to commit and close.
+        click_tile(&mut h, "Part break");
+        h.key_press(Key::Tab);
+        h.run();
+        assert_eq!(break_axis(&h), BreakAxis::Vertical);
+        h.key_press(Key::Enter);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::PartBreak), "Enter should commit and close PartBreakTool");
+        assert_eq!(h.state().pages()[0].views[0].breaks.len(), 2);
+        assert_eq!(h.state().pages()[0].views[0].breaks[1].axis, BreakAxis::Vertical);
+    }
+
+    #[test]
+    fn complex_section_tool_stepped_enter_transitions_to_place() {
+        let dir = TempDir::new("complex-section-ux");
+        let path = flange_drawing(
+            dir.path(),
+            "complex-section-ux",
+            serde_json::json!([
+                {"id": 1, "direction": "top", "origin": [40.0, 100.0], "scale": 1.0}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let parent_key = DimensionView::Instance(1);
+        select_view_by_click(&mut h, parent_key);
+        click_tile(&mut h, "Complex section");
+
+        let page = &h.state().pages()[0];
+        let size = page.sheet.size_mm;
+        let (lo, hi) = page.view_local_bounds(parent_key).unwrap();
+        let w = hi[0] - lo[0];
+        let ht = hi[1] - lo[1];
+        let pts_local = [
+            [lo[0] + w * 0.15, lo[1] + ht * 0.3],
+            [lo[0] + w * 0.45, lo[1] + ht * 0.3],
+            [lo[0] + w * 0.45, lo[1] + ht * 0.7],
+            [lo[0] + w * 0.85, lo[1] + ht * 0.7],
+        ];
+        let pts_screen: Vec<Pos2> = pts_local.into_iter().map(|p| screen_on(&h, 0, size, page.view_local_to_paper(parent_key, p).unwrap())).collect();
+        for p in pts_screen {
+            click_at(&mut h, p);
+        }
+        assert!(matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::ComplexSection(t)) if t.step == ComplexStep::DrawPath));
+        h.key_press(Key::Enter);
+        h.run();
+        assert!(matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::ComplexSection(t)) if t.step == ComplexStep::Place));
+
+        let place_pos = screen_on(&h, 0, size, [200.0, 130.0]);
+        click_at(&mut h, place_pos);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(!h.state().view_tool_active(ViewToolKind::ComplexSection), "placing complex section should close tool");
+        assert!(h.state().pages()[0].views.iter().any(|v| v.complex_section.is_some()));
+    }
+
+    #[test]
+    fn tree_view_modifiers_focus_and_double_click_to_edit() {
+        let dir = TempDir::new("tree-modifiers");
+        let path = flange_drawing(
+            dir.path(),
+            "tree-modifiers",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [70.0, 110.0], "scale": 2.0}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("en"));
+        let root_key = DimensionView::Instance(1);
+        let (lo, hi) = h.state().pages()[0].view_local_bounds(root_key).expect("front view bounds");
+        let cx = f64::midpoint(lo[0], hi[0]);
+        let cy = f64::midpoint(lo[1], hi[1]);
+        let w = hi[0] - lo[0];
+        let ht = hi[1] - lo[1];
+
+        let crop = ViewBreak { side: CropSide::Right, position: cx, style: BreakLineStyle::Wavy, tilt_deg: 0.0 };
+        let brk = PartBreak {
+            axis: BreakAxis::Horizontal,
+            start: cx - w * 0.15,
+            end: cx + w * 0.15,
+            gap_mm: None,
+            style: Some(PartBreakStyle::Zigzag),
+            tilt_deg: 0.0,
+        };
+        let ls = LocalSection {
+            boundary: vec![
+                [cx - w * 0.2, cy - ht * 0.2],
+                [cx + w * 0.2, cy - ht * 0.2],
+                [cx + w * 0.2, cy + ht * 0.2],
+                [cx - w * 0.2, cy + ht * 0.2],
+            ],
+            style: BreakLineStyle::Wavy,
+            depth: LocalSectionDepth::Offset { value: 0.0 },
+        };
+        h.state_mut().session_edit(|s| s.set_view_crop(0, root_key, Some(crop))).unwrap();
+        h.state_mut().session_edit(|s| s.set_view_breaks(0, root_key, vec![brk])).unwrap();
+        h.state_mut().session_edit(|s| s.set_view_local_sections(0, root_key, vec![ls])).unwrap();
+        wait_ready(&mut h);
+        h.run();
+
+        // All 3 modifier child rows appear in the drawing tree.
+        assert!(h.query_by_label("Crop (Right)").is_some(), "missing Crop modifier row in tree");
+        assert!(h.query_by_label("Break #1").is_some(), "missing Break modifier row in tree");
+        assert!(h.query_by_label("Local section #1").is_some(), "missing Local section modifier row in tree");
+
+        // Verify Russian labels as well.
+        h.state_mut().tree = None;
+        let ru_rows = h.state().sheet_tree(&I18n::of("ru"));
+        let ru_labels: Vec<&str> = ru_rows[0].views[0].modifiers.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(ru_labels, vec!["Обрыв (справа)", "Разрыв #1", "Местный разрез #1"]);
+        h.state_mut().tree = None;
+        h.run();
+
+        let dbl_click = |h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2| {
+            h.input_mut().events.push(egui::Event::PointerMoved(pos));
+            for _ in 0..2 {
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run();
+        };
+
+        // Pan canvas far away so single-clicking a modifier row must pan back to show it.
+        h.state_mut().view.canvas.adjusted = true;
+        h.state_mut().view.canvas.center_on([2000.0, 2000.0]);
+        h.run();
+
+        // Single-click Crop row selects view, sets selected_modifier, and pans canvas off [2000, 2000].
+        h.get_by_label("Crop (Right)").click();
+        h.run();
+        assert_eq!(h.state().selection(), Some((0, root_key)));
+        assert_eq!(h.state().view.selected_modifier(), Some((0, root_key, crate::drawing::ViewModifierKind::Crop)));
+        let sample_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let pan_center = h.state().view.canvas.local(sample_rect, sample_rect.center(), [0.0, 0.0]);
+        assert!(pan_center[0] < 1000.0 && pan_center[1] < 1000.0, "expected canvas to pan to crop target, got {pan_center:?}");
+
+        // Single-click Break and Local section rows update selected_modifier.
+        h.get_by_label("Break #1").click();
+        h.run();
+        assert_eq!(h.state().view.selected_modifier(), Some((0, root_key, crate::drawing::ViewModifierKind::PartBreak(0))));
+
+        h.get_by_label("Local section #1").click();
+        h.run();
+        assert_eq!(h.state().view.selected_modifier(), Some((0, root_key, crate::drawing::ViewModifierKind::LocalSection(0))));
+
+        // Double-click each modifier row opens the matching editing tool preloaded for editing.
+        let crop_pos = h.get_by_label("Crop (Right)").rect().center();
+        dbl_click(&mut h, crop_pos);
+        assert!(matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::Crop(_))), "double-click Crop should open Crop tool");
+
+        let break_pos = h.get_by_label("Break #1").rect().center();
+        dbl_click(&mut h, break_pos);
+        assert!(
+            matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::PartBreak(t)) if t.editing == Some(0)),
+            "double-click Break #1 should open PartBreak tool editing index 0"
+        );
+
+        let ls_pos = h.get_by_label("Local section #1").rect().center();
+        dbl_click(&mut h, ls_pos);
+        assert!(
+            matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::LocalSection(t)) if t.editing == Some(0)),
+            "double-click Local section #1 should open LocalSection tool editing index 0"
+        );
     }
 }

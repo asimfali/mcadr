@@ -10,7 +10,9 @@ use mcadr_brep::TopoId;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
 use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
-use mcadr_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY};
+use mcadr_model::drawing::{
+    BreakAxis, CropSide, DimensionOverlay, DrawingPage, LocalSection, PartBreak, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -160,11 +162,143 @@ fn view_label_screen_rect(label: &mcadr_model::drawing::ViewLabelMark, point: &i
     Rect::from_two_pos(point(label.anchor), point([label.anchor[0] + label.width_mm, label.anchor[1] + label.height_mm]))
 }
 
+fn dimension_label_screen_rect(
+    page: &DrawingPage,
+    dim_index: usize,
+    label: &mcadr_model::drawing::DimensionLabelMark,
+    point: &impl Fn([f64; 2]) -> Pos2,
+) -> Rect {
+    if let Some(hit) = page.dimension_hits().iter().find(|h| h.annotation == dim_index)
+        && let Some(text) = page.sheet.texts.get(hit.text)
+    {
+        let (sin, cos) = libm::sincos(text.style.angle_deg.to_radians());
+        let w = text.width_mm;
+        let h = text.style.height_mm;
+        let p0 = point(text.anchor);
+        let mut rect = Rect::from_min_max(p0, p0);
+        rect.extend_with(point([text.anchor[0] + w * cos, text.anchor[1] + w * sin]));
+        rect.extend_with(point([text.anchor[0] - h * sin, text.anchor[1] + h * cos]));
+        rect.extend_with(point([text.anchor[0] + w * cos - h * sin, text.anchor[1] + w * sin + h * cos]));
+        return rect;
+    }
+    let hw = label.width_mm * 0.5;
+    let hh = label.height_mm * 0.5;
+    Rect::from_two_pos(point([label.center[0] - hw, label.center[1] - hh]), point([label.center[0] + hw, label.center[1] + hh]))
+}
+
+fn strip_trailing_note(text: &str, note: Option<&str>) -> String {
+    if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(prefix) = text.strip_suffix(note)
+    {
+        let trimmed = prefix.trim_end();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    text.to_owned()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelHit {
+    View { page_index: usize, view_key: DimensionView },
+    Dimension { page_index: usize, dim_index: usize },
+}
+
+enum InlineNoteEdit {
+    View {
+        sheet_name: String,
+        page_index: usize,
+        view_key: DimensionView,
+        title: String,
+        note: String,
+        anchor_mm: [f64; 2],
+        origin_x_mm: f64,
+        focus_requested: bool,
+    },
+    Dimension {
+        sheet_name: String,
+        page_index: usize,
+        dim_index: usize,
+        original: DrawingAnnotation,
+        title: String,
+        note: String,
+        anchor_mm: [f64; 2],
+        origin_x_mm: f64,
+        focus_requested: bool,
+    },
+}
+
+fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index: usize, view_key: DimensionView) {
+    let Some(mark) = page.view_label(view_key) else { return };
+    let note = page.views.iter().find(|v| v.key() == view_key).and_then(|v| v.label_note.as_deref());
+    let title = strip_trailing_note(&mark.text, note);
+    let anchor_mm = [mark.anchor[0] + mark.width_mm * 0.5, mark.anchor[1]];
+    view.selected_view = Some((page_index, view_key));
+    view.highlighted_view_label = Some((page_index, view_key));
+    view.selected_modifier = None;
+    view.selected_dimension = None;
+    view.label_context_menu = None;
+    view.inline_note_edit = Some(InlineNoteEdit::View {
+        sheet_name: page.name.clone(),
+        page_index,
+        view_key,
+        title,
+        note: note.unwrap_or_default().to_owned(),
+        anchor_mm,
+        origin_x_mm: page.sheet.origin_x_mm,
+        focus_requested: true,
+    });
+}
+
+fn open_inline_dimension_note(view: &mut DrawingView, page: &DrawingPage, page_index: usize, dim_index: usize) {
+    let Some(original) = page.annotations().get(dim_index).cloned() else { return };
+    let Some(mark) = page.dimension_label(dim_index) else { return };
+    let note = original.note();
+    let title = strip_trailing_note(&mark.text, note);
+    let anchor_mm = [mark.center[0], mark.center[1] - mark.height_mm * 0.5];
+    view.selected_view = None;
+    view.highlighted_view_label = None;
+    view.selected_modifier = None;
+    view.selected_edge = None;
+    view.selected_dimension = Some((page_index, dim_index));
+    view.label_context_menu = None;
+    view.inline_note_edit = Some(InlineNoteEdit::Dimension {
+        sheet_name: page.name.clone(),
+        page_index,
+        dim_index,
+        original: original.clone(),
+        title,
+        note: note.unwrap_or_default().to_owned(),
+        anchor_mm,
+        origin_x_mm: page.sheet.origin_x_mm,
+        focus_requested: true,
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewModifierKind {
+    Crop,
+    PartBreak(usize),
+    LocalSection(usize),
+}
+
+struct ViewModifierRow {
+    kind: ViewModifierKind,
+    label: String,
+    target_mm: Option<[f64; 2]>,
+}
+
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
     selected_edge: Option<TopoId>,
     selected_view: Option<(usize, mcadr_model::drawing::dimensions::DimensionView)>,
+    selected_modifier: Option<(usize, DimensionView, ViewModifierKind)>,
+    selected_dimension: Option<(usize, usize)>,
+    highlighted_view_label: Option<(usize, DimensionView)>,
+    focus_target_mm: Option<[f64; 2]>,
+    inline_note_edit: Option<InlineNoteEdit>,
+    label_context_menu: Option<(LabelHit, Pos2)>,
     /// Active sheet index mirrored from `Standalone` to highlight the active sheet border when multiple sheets are open.
     active_sheet: Option<usize>,
     cap_texture: Option<egui::TextureHandle>,
@@ -172,6 +306,8 @@ pub(crate) struct DrawingView {
     dimension: Option<DimensionTool>,
     creation: Option<creation::Command>,
     pub(crate) view_tool: Option<view_tools::ViewTool>,
+    pending_view_tool_tab: bool,
+    pending_view_tool_enter: bool,
     pub(crate) aux_edit: Option<view_tools::AuxiliaryEditState>,
     pub(crate) local_edit: Option<view_tools::LocalEditState>,
     pub(crate) detail_edit: Option<view_tools::DetailEditState>,
@@ -207,6 +343,24 @@ impl DrawingView {
     /// The sheet page of the picked view.
     pub(crate) fn selected_sheet(&self) -> Option<usize> {
         self.selected_view.map(|(page, _)| page)
+    }
+
+    /// The dimension picked from the tree or canvas: its page and annotation index.
+    #[cfg(test)]
+    pub(crate) fn selected_dimension(&self) -> Option<(usize, usize)> {
+        self.selected_dimension
+    }
+
+    /// The view label highlighted from the tree or canvas: its page and view key.
+    #[cfg(test)]
+    pub(crate) fn highlighted_view_label(&self) -> Option<(usize, DimensionView)> {
+        self.highlighted_view_label
+    }
+
+    /// The view modifier selected from the drawing tree: its page, view key, and kind.
+    #[cfg(test)]
+    pub(crate) fn selected_modifier(&self) -> Option<(usize, DimensionView, ViewModifierKind)> {
+        self.selected_modifier
     }
 }
 
@@ -367,31 +521,207 @@ fn section_side_label(lang: &crate::i18n::I18n, direction: ProjectionDirection) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_specialized_view_label<'a>(
+    lang: &crate::i18n::I18n,
+    key: DimensionView,
+    direction: ProjectionDirection,
+    scale: Option<f64>,
+    label_note: Option<&str>,
+    detail_letter: Option<Option<&'a str>>,
+    aux: Option<(Option<&'a str>, f64)>,
+    local_letter: Option<Option<&'a str>>,
+    complex_letter: Option<Option<&'a str>>,
+    section_letter: Option<Option<&'a str>>,
+    page: Option<&'a DrawingPage>,
+) -> Option<String> {
+    let pick_letter = |explicit: Option<&'a str>| -> Option<&'a str> {
+        explicit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| page.and_then(|p| p.view_arrow(key)).map(|a| a.letter.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| page.and_then(|p| p.detail_callout(key)).map(|c| c.letter.as_str()).filter(|s| !s.is_empty()))
+    };
+    let append_note = |label: &mut String| {
+        if let Some(note) = label_note.map(str::trim).filter(|s| !s.is_empty()) {
+            label.push(' ');
+            label.push_str(note);
+        }
+    };
+    if let Some(explicit) = detail_letter {
+        let mut label = lang.t("drawing-tree-detail", "Detail").to_owned();
+        if let Some(letter) = pick_letter(explicit) {
+            label.push(' ');
+            label.push_str(letter);
+        } else if let DimensionView::Instance(id) = key {
+            label.push_str(&format!(" #{id}"));
+        }
+        if let Some(scale) = scale {
+            label.push_str(&format!(" ({})", view_tools::format_scale_badge(scale)));
+        }
+        append_note(&mut label);
+        return Some(label);
+    }
+    if let Some((explicit, rotation_deg)) = aux {
+        let mut label = lang.t("drawing-tree-auxiliary", "Auxiliary").to_owned();
+        if let Some(letter) = pick_letter(explicit) {
+            label.push(' ');
+            label.push_str(letter);
+        } else if let DimensionView::Instance(id) = key {
+            label.push_str(&format!(" #{id}"));
+        }
+        if rotation_deg != 0.0 || matches!(direction, ProjectionDirection::Inclined { .. }) {
+            label.push_str(" \u{21BA}");
+        }
+        append_note(&mut label);
+        return Some(label);
+    }
+    if let Some(explicit) = local_letter {
+        let mut label = lang.t("drawing-tree-local", "Local").to_owned();
+        if let Some(letter) = pick_letter(explicit) {
+            label.push(' ');
+            label.push_str(letter);
+        } else if let DimensionView::Instance(id) = key {
+            label.push_str(&format!(" #{id}"));
+        }
+        append_note(&mut label);
+        return Some(label);
+    }
+    if let Some(explicit) = complex_letter {
+        let mut label = lang.t("drawing-tree-section", "Section").to_owned();
+        if let Some(letter) = pick_letter(explicit) {
+            label.push_str(&format!(" {letter}\u{2013}{letter}"));
+        } else if let DimensionView::Instance(id) = key {
+            label.push_str(&format!(" #{id}"));
+        }
+        append_note(&mut label);
+        return Some(label);
+    }
+    if let Some(explicit) = section_letter
+        && let Some(letter) = explicit.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let mut label = lang.t("drawing-tree-section", "Section").to_owned();
+        label.push_str(&format!(" {letter}\u{2013}{letter}"));
+        append_note(&mut label);
+        return Some(label);
+    }
+    None
+}
+
+fn view_center_mm(page: &DrawingPage, key: DimensionView) -> Option<[f64; 2]> {
+    let model_view = page.views.iter().find(|v| v.key() == key)?;
+    let [w, h] = page.view_size(model_view)?;
+    Some([model_view.origin[0] + w * 0.5, model_view.origin[1] + h * 0.5])
+}
+
+fn crop_side_label(lang: &crate::i18n::I18n, side: CropSide) -> String {
+    let raw = match side {
+        CropSide::Left => lang.t("drawing-view-param-crop-left", "Left"),
+        CropSide::Right => lang.t("drawing-view-param-crop-right", "Right"),
+        CropSide::Top => lang.t("drawing-view-param-crop-top", "Top"),
+        CropSide::Bottom => lang.t("drawing-view-param-crop-bottom", "Bottom"),
+    };
+    if lang.code() == "ru" { raw.to_lowercase() } else { raw.to_owned() }
+}
+
+fn view_modifier_rows(
+    lang: &crate::i18n::I18n,
+    key: DimensionView,
+    crop: Option<&ViewBreak>,
+    breaks: &[PartBreak],
+    local_sections: &[LocalSection],
+    page: Option<&DrawingPage>,
+) -> Vec<ViewModifierRow> {
+    let mut rows = Vec::new();
+    let fallback_center = page.and_then(|p| view_center_mm(p, key));
+    if let Some(crop) = crop {
+        let target_mm = page
+            .and_then(|p| {
+                let (lo, hi) = p.view_local_bounds(key)?;
+                let (start, end, _) = view_tools::crop_cut_segment(lo, hi, crop.side, crop.position, crop.tilt_deg);
+                let mid = [f64::midpoint(start[0], end[0]), f64::midpoint(start[1], end[1])];
+                p.view_local_to_paper(key, mid)
+            })
+            .or(fallback_center);
+        let label = format!("{} ({})", lang.t("drawing-tree-crop", "Crop"), crop_side_label(lang, crop.side));
+        rows.push(ViewModifierRow { kind: ViewModifierKind::Crop, label, target_mm });
+    }
+    for (i, brk) in breaks.iter().enumerate() {
+        let target_mm = page
+            .and_then(|p| {
+                let (lo, hi) = p.view_local_bounds(key)?;
+                let pos = f64::midpoint(brk.start, brk.end);
+                let mid = match brk.axis {
+                    BreakAxis::Horizontal => [pos, f64::midpoint(lo[1], hi[1])],
+                    BreakAxis::Vertical => [f64::midpoint(lo[0], hi[0]), pos],
+                };
+                p.view_local_to_paper(key, mid)
+            })
+            .or(fallback_center);
+        let label = format!("{} #{}", lang.t("drawing-tree-break", "Break"), i + 1);
+        rows.push(ViewModifierRow { kind: ViewModifierKind::PartBreak(i), label, target_mm });
+    }
+    for (i, ls) in local_sections.iter().enumerate() {
+        let target_mm = page
+            .and_then(|p| {
+                if ls.boundary.is_empty() {
+                    return None;
+                }
+                let n = ls.boundary.len() as f64;
+                let (sx, sy) = ls.boundary.iter().fold((0.0, 0.0), |(ax, ay), pt| (ax + pt[0], ay + pt[1]));
+                p.view_local_to_paper(key, [sx / n, sy / n])
+            })
+            .or(fallback_center);
+        let label = format!("{} #{}", lang.t("drawing-tree-local-section", "Local section"), i + 1);
+        rows.push(ViewModifierRow { kind: ViewModifierKind::LocalSection(i), label, target_mm });
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
 fn view_entry(
     lang: &crate::i18n::I18n,
     key: DimensionView,
     parent: Option<DimensionView>,
     direction: ProjectionDirection,
     section: bool,
+    specialized_label: Option<String>,
+    label_note: Option<&str>,
+    modifiers: Vec<ViewModifierRow>,
+    page: Option<&DrawingPage>,
 ) -> ViewEntry {
-    let mut label = if section {
+    let is_specialized = specialized_label.is_some() || section;
+    let mut label = if let Some(special) = specialized_label {
+        special
+    } else if section {
         let mut label = lang.t("drawing-section-tree", "Section contours").to_owned();
         if let DimensionView::Instance(id) = key {
             label.push_str(&format!(" #{id}"));
         }
         label.push_str(&format!(" · {}", section_side_label(lang, direction)));
+        if let Some(note) = label_note.map(str::trim).filter(|s| !s.is_empty()) {
+            label.push(' ');
+            label.push_str(note);
+        }
         label
     } else {
         let mut label = direction_label(lang, direction).to_owned();
         if let DimensionView::Instance(id) = key {
             label.push_str(&format!(" #{id}"));
         }
+        if let Some(note) = label_note.map(str::trim).filter(|s| !s.is_empty()) {
+            label.push(' ');
+            label.push_str(note);
+        }
         label
     };
     if let Some(parent) = parent {
         label.push_str(&format!(" · {} {}", lang.t("drawing-view-parent", "parent"), dimensions::view_label(lang, parent)));
     }
-    ViewEntry { key, parent, label }
+    let (callout_label, callout_anchor_mm) = page
+        .and_then(|p| p.view_label(key))
+        .map_or((None, None), |mark| (Some(mark.text.clone()), Some([mark.anchor[0] + mark.width_mm * 0.5, mark.anchor[1] + mark.height_mm * 0.5])));
+    ViewEntry { key, parent, label, is_specialized, callout_label, callout_anchor_mm, modifiers }
 }
 
 struct SheetRow {
@@ -400,59 +730,108 @@ struct SheetRow {
     format: String,
     page_index: Option<usize>,
     views: Vec<ViewRow>,
-    dimensions: Option<Vec<String>>,
+    dimensions: Vec<DimensionRow>,
     requirements: Option<Vec<String>>,
+}
+
+struct DimensionRow {
+    index: usize,
+    label: String,
 }
 
 struct ViewRow {
     key: DimensionView,
     label: String,
     depth: usize,
+    is_specialized: bool,
+    callout_label: Option<String>,
+    callout_anchor_mm: Option<[f64; 2]>,
+    modifiers: Vec<ViewModifierRow>,
 }
 
 struct ViewEntry {
     key: DimensionView,
     parent: Option<DimensionView>,
     label: String,
+    is_specialized: bool,
+    callout_label: Option<String>,
+    callout_anchor_mm: Option<[f64; 2]>,
+    modifiers: Vec<ViewModifierRow>,
 }
 
-fn nested_views(entries: Vec<ViewEntry>) -> Vec<ViewRow> {
+fn nested_views(mut entries: Vec<ViewEntry>) -> Vec<ViewRow> {
     let keys: BTreeSet<DimensionView> = entries.iter().map(|entry| entry.key).collect();
     let mut used = BTreeSet::new();
     let mut rows = Vec::new();
-    collect_views(&entries, None, 0, &keys, &mut used, &mut rows);
+    collect_views(&mut entries, None, 0, &keys, &mut used, &mut rows);
     rows
 }
 
 fn collect_views(
-    entries: &[ViewEntry],
+    entries: &mut [ViewEntry],
     parent: Option<DimensionView>,
     depth: usize,
     keys: &BTreeSet<DimensionView>,
     used: &mut BTreeSet<DimensionView>,
     rows: &mut Vec<ViewRow>,
 ) {
-    for entry in entries {
-        let top = entry.parent.is_none_or(|parent| !keys.contains(&parent));
+    for i in 0..entries.len() {
+        let top = entries[i].parent.is_none_or(|parent| !keys.contains(&parent));
         let matches = match parent {
             None => top,
-            Some(parent) => entry.parent == Some(parent),
+            Some(parent) => entries[i].parent == Some(parent),
         };
-        if matches && used.insert(entry.key) {
-            rows.push(ViewRow { key: entry.key, label: entry.label.clone(), depth });
-            collect_views(entries, Some(entry.key), depth + 1, keys, used, rows);
+        if matches && used.insert(entries[i].key) {
+            let key = entries[i].key;
+            let row = ViewRow {
+                key,
+                label: entries[i].label.clone(),
+                depth,
+                is_specialized: entries[i].is_specialized,
+                callout_label: entries[i].callout_label.clone(),
+                callout_anchor_mm: entries[i].callout_anchor_mm,
+                modifiers: std::mem::take(&mut entries[i].modifiers),
+            };
+            rows.push(row);
+            collect_views(entries, Some(key), depth + 1, keys, used, rows);
         }
     }
 }
 
-fn metadata_layout(entries: &[Value], lang: &crate::i18n::I18n) -> Vec<ViewEntry> {
+fn metadata_layout(entries: &[Value], page: Option<&DrawingPage>, lang: &crate::i18n::I18n) -> Vec<ViewEntry> {
     entries
         .iter()
         .filter_map(|view| {
             let key = metadata_view_key(view)?;
             let direction = ProjectionDirection::deserialize(view.get("direction")?).ok()?;
             let parent = view.get("parent").and_then(|value| DimensionView::deserialize(value).ok());
-            let mut entry = view_entry(lang, key, parent, direction, view.get("section").is_some());
+            let scale = view.get("scale").and_then(Value::as_f64);
+            let label_note = view.get("label_note").and_then(Value::as_str);
+            let detail_letter = view.get("detail").map(|d| d.get("letter").and_then(Value::as_str));
+            let aux = view
+                .get("auxiliary")
+                .map(|a| (a.get("letter").and_then(Value::as_str), a.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0)));
+            let local_letter = view.get("local").map(|l| l.get("letter").and_then(Value::as_str));
+            let complex_letter = view.get("complex_section").map(|c| c.get("letter").and_then(Value::as_str));
+            let section_letter = view.get("section").map(|s| s.get("letter").and_then(Value::as_str));
+            let specialized = format_specialized_view_label(
+                lang,
+                key,
+                direction,
+                scale,
+                label_note,
+                detail_letter,
+                aux,
+                local_letter,
+                complex_letter,
+                section_letter,
+                page,
+            );
+            let crop = view.get("crop").and_then(|v| ViewBreak::deserialize(v).ok());
+            let breaks: Vec<PartBreak> = view.get("breaks").and_then(|v| Vec::deserialize(v).ok()).unwrap_or_default();
+            let local_sections: Vec<LocalSection> = view.get("local_sections").and_then(|v| Vec::deserialize(v).ok()).unwrap_or_default();
+            let modifiers = view_modifier_rows(lang, key, crop.as_ref(), &breaks, &local_sections, page);
+            let mut entry = view_entry(lang, key, parent, direction, view.get("section").is_some(), specialized, label_note, modifiers, page);
             if parent.is_none()
                 && let Some(source) = view.get("source").and_then(Value::as_object)
             {
@@ -474,21 +853,60 @@ fn metadata_layout(entries: &[Value], lang: &crate::i18n::I18n) -> Vec<ViewEntry
 }
 
 fn preview_layout(page: &DrawingPage, lang: &crate::i18n::I18n) -> Vec<ViewEntry> {
-    page.views.iter().map(|view| view_entry(lang, view.key(), view.parent, view.direction, view.is_section())).collect()
+    page.views
+        .iter()
+        .map(|view| {
+            let key = view.key();
+            let detail_letter = view.detail.as_ref().map(|d| d.letter.as_deref());
+            let aux = view.auxiliary.as_ref().map(|a| (a.letter.as_deref(), a.rotation_deg));
+            let local_letter = view.local.as_ref().map(|l| l.letter.as_deref());
+            let complex_letter = view.complex_section.as_ref().map(|c| c.letter.as_deref());
+            let section_letter = view.section.as_ref().map(|s| s.letter.as_deref());
+            let specialized = format_specialized_view_label(
+                lang,
+                key,
+                view.direction,
+                Some(view.scale),
+                view.label_note.as_deref(),
+                detail_letter,
+                aux,
+                local_letter,
+                complex_letter,
+                section_letter,
+                Some(page),
+            );
+            let modifiers = view_modifier_rows(lang, key, view.crop.as_ref(), &view.breaks, &view.local_sections, Some(page));
+            view_entry(lang, key, view.parent, view.direction, view.is_section(), specialized, view.label_note.as_deref(), modifiers, Some(page))
+        })
+        .collect()
 }
 
-fn dimension_lines(metadata: Option<&Value>, lang: &crate::i18n::I18n) -> Option<Vec<String>> {
-    metadata.and_then(|metadata| metadata.get(METADATA_KEY)).and_then(Value::as_array).map(|dimensions| {
-        dimensions
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let Ok(annotation) = DrawingAnnotation::deserialize(value) else { return format!("{}: ?", index + 1) };
-                let label = dimensions::annotation_label(lang, &annotation);
-                format!("{}: {label} ({})", index + 1, dimensions::view_label(lang, annotation.view()))
-            })
-            .collect()
-    })
+fn dimension_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &crate::i18n::I18n) -> Vec<DimensionRow> {
+    metadata
+        .and_then(|metadata| metadata.get(METADATA_KEY))
+        .and_then(Value::as_array)
+        .map(|dimensions| {
+            dimensions
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let Ok(annotation) = DrawingAnnotation::deserialize(value) else {
+                        return DimensionRow { index, label: format!("{}: ?", index + 1) };
+                    };
+                    let kind = dimensions::annotation_label(lang, &annotation);
+                    let view = dimensions::view_label(lang, annotation.view());
+                    let label = if let Some(mark) = page.and_then(|p| p.dimension_label(index)) {
+                        format!("{}: {kind} {} ({view})", index + 1, mark.text)
+                    } else if let Some(note) = annotation.note() {
+                        format!("{}: {kind} {note} ({view})", index + 1)
+                    } else {
+                        format!("{}: {kind} ({view})", index + 1)
+                    };
+                    DimensionRow { index, label }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn requirement_lines(metadata: Option<&Value>) -> Option<Vec<String>> {
@@ -1222,8 +1640,12 @@ impl Standalone {
         self.view.creation = None;
         self.view.dimension = None;
         self.view.view_tool = None;
+        self.view.pending_view_tool_tab = false;
+        self.view.pending_view_tool_enter = false;
         self.view.move_drag = None;
         self.view.dimension_drag = None;
+        self.view.inline_note_edit = None;
+        self.view.label_context_menu = None;
         self.cancel_flat_placement();
     }
 
@@ -1285,8 +1707,18 @@ impl Standalone {
             return;
         }
         let selected_view = self.view.selected_view;
+        let selected_modifier = self.view.selected_modifier;
+        let selected_dimension = self.view.selected_dimension;
+        let highlighted_view_label = self.view.highlighted_view_label;
         let mut sheet_click = None;
         let mut view_click = None;
+        let mut view_double_click = None;
+        let mut view_label_click = None;
+        let mut view_label_double_click = None;
+        let mut modifier_click = None;
+        let mut modifier_double_click = None;
+        let mut dim_click = None;
+        let mut dim_double_click = None;
         let tree_height = (ui.available_height() * 0.35).clamp(120.0, 360.0);
         egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
             for (index, row) in rows.iter().enumerate() {
@@ -1294,7 +1726,7 @@ impl Standalone {
                 if selectable_wrapped(ui, selected == index, &title).clicked() {
                     sheet_click = Some(index);
                 }
-                if row.views.is_empty() && row.dimensions.is_none() && row.requirements.is_none() {
+                if row.views.is_empty() && row.dimensions.is_empty() && row.requirements.is_none() {
                     continue;
                 }
                 ui.indent(("drawing-sheet-details", index), |ui| {
@@ -1304,15 +1736,48 @@ impl Standalone {
                                 ui.add_space(view.depth as f32 * 16.0);
                             }
                             let on = row.page_index.is_some_and(|page| selected_view == Some((page, view.key)));
-                            if selectable_wrapped(ui, on, &view.label).clicked() {
+                            let resp = selectable_wrapped(ui, on, &view.label);
+                            if resp.double_clicked() && view.is_specialized {
+                                view_double_click = Some((index, row.page_index, view.key));
+                            } else if resp.clicked() {
                                 view_click = Some((index, row.page_index, view.key));
                             }
                         });
+                        if let Some(callout_text) = &view.callout_label {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space((view.depth + 1) as f32 * 16.0);
+                                let on = row.page_index.is_some_and(|page| highlighted_view_label == Some((page, view.key)));
+                                let resp = selectable_wrapped(ui, on, callout_text);
+                                if resp.double_clicked() {
+                                    view_label_double_click = Some((index, row.page_index, view.key, view.callout_anchor_mm));
+                                } else if resp.clicked() {
+                                    view_label_click = Some((index, row.page_index, view.key, view.callout_anchor_mm));
+                                }
+                            });
+                        }
+                        for modifier in &view.modifiers {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space((view.depth + 1) as f32 * 16.0);
+                                let on = row.page_index.is_some_and(|page| selected_modifier == Some((page, view.key, modifier.kind)));
+                                let resp = selectable_wrapped(ui, on, &modifier.label);
+                                if resp.double_clicked() {
+                                    modifier_double_click = Some((index, row.page_index, view.key, modifier.kind, modifier.target_mm));
+                                } else if resp.clicked() {
+                                    modifier_click = Some((index, row.page_index, view.key, modifier.kind, modifier.target_mm));
+                                }
+                            });
+                        }
                     }
-                    if let Some(dimensions) = &row.dimensions {
-                        ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), dimensions.len()));
-                        for dimension in dimensions {
-                            weak_wrapped(ui, dimension);
+                    if !row.dimensions.is_empty() {
+                        ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), row.dimensions.len()));
+                        for dimension in &row.dimensions {
+                            let on = row.page_index.is_some_and(|page| selected_dimension == Some((page, dimension.index)));
+                            let resp = selectable_wrapped(ui, on, &dimension.label);
+                            if resp.double_clicked() {
+                                dim_double_click = Some((index, row.page_index, dimension.index));
+                            } else if resp.clicked() {
+                                dim_click = Some((index, row.page_index, dimension.index));
+                            }
                         }
                     }
                     if let Some(requirements) = &row.requirements {
@@ -1327,13 +1792,108 @@ impl Standalone {
         if let Some(index) = sheet_click {
             self.select_sheet(index);
         }
-        if let Some((sheet, page_index, key)) = view_click {
+        if let Some((sheet, page_index, key)) = view_click.or(view_double_click) {
+            let open_editor = view_double_click.is_some();
+            let command = if open_editor { None } else { self.view.creation.take() };
+            self.select_sheet(sheet);
+            self.view.section_offset = None;
+            self.view.section_letter = None;
+            self.view.creation = command;
+            self.view.selected_view = page_index.map(|page| (page, key));
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.highlighted_view_label = None;
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let center = view_center_mm(page, key)?;
+                Some([center[0] + page.sheet.origin_x_mm, center[1]])
+            });
+            if open_editor {
+                self.cancel_command();
+                self.view.aux_edit = None;
+                self.view.local_edit = None;
+                self.view.detail_edit = None;
+                self.view.complex_edit = None;
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, key, kind, target_mm)) = modifier_click.or(modifier_double_click) {
+            let open_editor = modifier_double_click.is_some();
             let command = self.view.creation.take();
             self.select_sheet(sheet);
             self.view.section_offset = None;
             self.view.section_letter = None;
             self.view.creation = command;
             self.view.selected_view = page_index.map(|page| (page, key));
+            self.view.selected_modifier = page_index.map(|page| (page, key, kind));
+            self.view.selected_dimension = None;
+            self.view.highlighted_view_label = None;
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let target = target_mm.or_else(|| view_center_mm(page, key))?;
+                Some([target[0] + page.sheet.origin_x_mm, target[1]])
+            });
+            if open_editor && let Some(pi) = page_index {
+                self.open_view_modifier_editor(pi, key, kind);
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, key, anchor_mm)) = view_label_click.or(view_label_double_click) {
+            let open_editor = view_label_double_click.is_some();
+            let command = self.view.creation.take();
+            self.select_sheet(sheet);
+            self.view.section_offset = None;
+            self.view.section_letter = None;
+            self.view.creation = command;
+            self.view.selected_view = page_index.map(|page| (page, key));
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.highlighted_view_label = page_index.map(|page| (page, key));
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let anchor = anchor_mm.or_else(|| {
+                    let mark = page.view_label(key)?;
+                    Some([mark.anchor[0] + mark.width_mm * 0.5, mark.anchor[1] + mark.height_mm * 0.5])
+                })?;
+                Some([anchor[0] + page.sheet.origin_x_mm, anchor[1]])
+            });
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_inline_view_note(&mut self.view, page, pi, key);
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, dim_index)) = dim_click.or(dim_double_click) {
+            let open_editor = dim_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_edge = None;
+            self.view.selected_dimension = page_index.map(|page| (page, dim_index));
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let mark = page.dimension_label(dim_index)?;
+                Some([mark.center[0] + page.sheet.origin_x_mm, mark.center[1]])
+            });
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_inline_dimension_note(&mut self.view, page, pi, dim_index);
+            }
             self.rename = None;
         }
         self.clamp_selected_sheet();
@@ -1347,8 +1907,24 @@ impl Standalone {
     }
 
     /// The "Sheet" section: add, remove and rename a sheet, and its standard.
+    fn capture_view_tool_keys(&mut self, ui: &mut egui::Ui) {
+        if let Some(tool) = self.view.view_tool.as_ref()
+            && !ui.ctx().text_edit_focused()
+            && self.selection().is_some()
+        {
+            let (tab, enter) = ui.input_mut(|i| {
+                let tab = tool.wants_tab() && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                let enter = tool.wants_enter() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                (tab, enter)
+            });
+            self.view.pending_view_tool_tab |= tab;
+            self.view.pending_view_tool_enter |= enter;
+        }
+    }
+
     pub(crate) fn sheet_controls(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
         use crate::icons::{self, Icon};
+        self.capture_view_tool_keys(ui);
         if self.session.is_none() {
             return;
         }
@@ -1447,6 +2023,7 @@ impl Standalone {
         mut pick: impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
         mut sources: impl FnMut() -> OpenModels,
     ) {
+        self.capture_view_tool_keys(ui);
         ui.horizontal_wrapped(|ui| {
             self.view_toolbar(ui, lang);
             self.view_tools_toolbar(ui, lang);
@@ -1459,6 +2036,8 @@ impl Standalone {
             self.view.creation = None;
             self.view.dimension = None;
             self.view.view_tool = None;
+            self.view.pending_view_tool_tab = false;
+            self.view.pending_view_tool_enter = false;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.fragment_place = None;
@@ -1466,6 +2045,8 @@ impl Standalone {
         self.creation_panel(ui, lang, &mut pick, &mut sources);
         if self.view.creation.is_some() {
             self.view.view_tool = None;
+            self.view.pending_view_tool_tab = false;
+            self.view.pending_view_tool_enter = false;
             self.cancel_flat_placement();
         }
         if self.view.view_tool.is_some() {
@@ -1487,6 +2068,8 @@ impl Standalone {
         if self.view.dimension.is_some() {
             self.view.creation = None;
             self.view.view_tool = None;
+            self.view.pending_view_tool_tab = false;
+            self.view.pending_view_tool_enter = false;
         }
         if self.view.dimension.is_some() || self.view.creation.is_some() {
             self.cancel_flat_placement();
@@ -1658,7 +2241,7 @@ impl Standalone {
                 self.sections_for_test(ui, lang, &mut pick, &mut sources);
             });
             ui.allocate_ui_with_layout(egui::vec2((total.x - 340.0).max(1.0), total.y.max(1.0)), egui::Layout::top_down(egui::Align::Min), |ui| {
-                self.show(ui, colors, &mut sources)
+                self.show(ui, colors, lang, &mut sources)
             });
         });
     }
@@ -1842,12 +2425,51 @@ impl Standalone {
         std::mem::take(&mut self.relinked)
     }
 
+    pub(crate) fn begin_view_tool(&mut self, kind: ViewToolKind) {
+        self.cancel_command();
+        self.view.view_tool = Some(view_tools::ViewTool::new(kind));
+    }
+
+    fn open_view_modifier_editor(&mut self, page_index: usize, key: DimensionView, kind: ViewModifierKind) {
+        let tool_kind = match kind {
+            ViewModifierKind::Crop => ViewToolKind::Crop,
+            ViewModifierKind::PartBreak(_) => ViewToolKind::PartBreak,
+            ViewModifierKind::LocalSection(_) => ViewToolKind::LocalSection,
+        };
+        self.begin_view_tool(tool_kind);
+        let generation = self.pages_generation;
+        let page_opt = self
+            .replacement
+            .as_ref()
+            .map(|r| &r.drawing)
+            .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+            .and_then(|d| d.preview.pages.get(page_index));
+        if let Some(page) = page_opt
+            && let Some(model_view) = page.views.iter().find(|v| v.key() == key)
+        {
+            match (self.view.view_tool.as_mut(), kind) {
+                (Some(view_tools::ViewTool::PartBreak(tool)), ViewModifierKind::PartBreak(idx)) => {
+                    tool.sync_from(page_index, page, model_view, generation);
+                    tool.load_for_edit(idx);
+                }
+                (Some(view_tools::ViewTool::LocalSection(tool)), ViewModifierKind::LocalSection(idx)) => {
+                    tool.sync_from(page_index, model_view, generation);
+                    tool.load_for_edit(idx);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn select_view(&mut self, index: usize, key: DimensionView) {
         if self.view.selected_view != Some((index, key)) {
             self.view.section_offset = None;
             self.view.section_letter = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_modifier = None;
         }
         self.view.selected_view = Some((index, key));
+        self.view.selected_dimension = None;
         let name = self.pages().get(index).map(|page| page.name.clone());
         let sheet = name.and_then(|name| {
             self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name.as_str())))
@@ -1867,6 +2489,10 @@ impl Standalone {
         self.cancel_command();
         self.pending_link = None;
         self.view.selected_view = None;
+        self.view.selected_modifier = None;
+        self.view.selected_dimension = None;
+        self.view.highlighted_view_label = None;
+        self.view.focus_target_mm = None;
         self.view.selected_edge = None;
         self.view.section_offset = None;
         self.view.section_letter = None;
@@ -1881,19 +2507,20 @@ impl Standalone {
             .map(|sheet| {
                 let name = sheet.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
                 let metadata = sheet.get("metadata");
+                let page_index = pages.iter().position(|page| page.name == name);
+                let page = page_index.and_then(|pi| pages.get(pi));
                 let views = metadata.and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).filter(|views| !views.is_empty());
                 let views = match views {
-                    Some(views) => nested_views(metadata_layout(views, lang)),
-                    None => pages.iter().find(|page| page.name == name).map_or_else(Vec::new, |page| nested_views(preview_layout(page, lang))),
+                    Some(views) => nested_views(metadata_layout(views, page, lang)),
+                    None => page.map_or_else(Vec::new, |page| nested_views(preview_layout(page, lang))),
                 };
-                let page_index = pages.iter().position(|page| page.name == name);
                 SheetRow {
                     standard: sheet.get("standard").and_then(Value::as_str).unwrap_or_default().to_string(),
                     format: sheet.get("format").and_then(Value::as_str).unwrap_or_default().to_string(),
                     name,
                     page_index,
                     views,
-                    dimensions: dimension_lines(metadata, lang),
+                    dimensions: dimension_rows(metadata, page, lang),
                     requirements: requirement_lines(metadata),
                 }
             })
@@ -1988,7 +2615,13 @@ impl Standalone {
         }
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, mut sources: impl FnMut() -> OpenModels) {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        colors: &BTreeMap<String, [u8; 3]>,
+        lang: &crate::i18n::I18n,
+        mut sources: impl FnMut() -> OpenModels,
+    ) {
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -2009,10 +2642,15 @@ impl Standalone {
         self.view.pages_generation = self.pages_generation;
         self.view.handle_smart_keys(ui);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.cancel_command();
+            if self.view.inline_note_edit.is_some() || self.view.label_context_menu.is_some() {
+                self.view.inline_note_edit = None;
+                self.view.label_context_menu = None;
+            } else {
+                self.cancel_command();
+            }
         }
         if let Some(candidate) = &self.replacement {
-            candidate.drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
+            candidate.drawing.preview.show(ui, &mut self.view, colors, lang, |_, _| false);
             self.sync_selected_sheet();
             return;
         }
@@ -2022,7 +2660,7 @@ impl Standalone {
             Some(Ok(drawing)) => {
                 let ready = self.preview_ready();
                 self.view.active_sheet = Some(self.selected_sheet());
-                let action = ui.add_enabled_ui(ready, |ui| drawing.preview.show(ui, &mut self.view, colors, |_, _| false)).inner;
+                let action = ui.add_enabled_ui(ready, |ui| drawing.preview.show(ui, &mut self.view, colors, lang, |_, _| false)).inner;
                 if let Some(DrawingAction::Create(view)) = action {
                     let models = sources();
                     let lookup = |path: &Path| models.lookup(path);
@@ -2106,12 +2744,34 @@ impl Preview {
         Ok(Self { pages, fonts })
     }
 
+    fn hit_label_at(&self, view: &DrawingView, rect: Rect, pos: Pos2) -> Option<LabelHit> {
+        for (index, page) in self.pages.iter().enumerate() {
+            let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
+            let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
+            if !page_area(rect, paper).contains(pos) {
+                continue;
+            }
+            for (&view_key, label) in &page.view_labels {
+                if view_label_screen_rect(label, &point).expand(3.0).contains(pos) {
+                    return Some(LabelHit::View { page_index: index, view_key });
+                }
+            }
+            for (&dim_index, label) in &page.dimension_labels {
+                if dimension_label_screen_rect(page, dim_index, label, &point).expand(3.0).contains(pos) {
+                    return Some(LabelHit::Dimension { page_index: index, dim_index });
+                }
+            }
+        }
+        None
+    }
+
     /// Paints the visible sheets on one canvas and reports the sheet and source picked.
     pub(crate) fn show(
         &self,
         ui: &mut egui::Ui,
         view: &mut DrawingView,
         screen_colors: &BTreeMap<String, [u8; 3]>,
+        lang: &crate::i18n::I18n,
         selected: impl Fn(&DrawingPage, TopoId) -> bool,
     ) -> Option<DrawingAction<'_>> {
         let size = self
@@ -2129,11 +2789,28 @@ impl Preview {
             ui.ctx().request_repaint();
         }
         let view_tool_active = view.view_tool.is_some();
-        if !view.canvas.adjusted || view.dimension.is_none() && view.creation.is_none() && !view_tool_active && response.double_clicked() {
+        let command_active = view.dimension.is_some()
+            || view.creation.is_some()
+            || view_tool_active
+            || view.placement.is_some()
+            || view.fragment_place.is_some()
+            || view.sketch_place.is_some();
+        let latest_pointer = ui.input(|input| input.pointer.latest_pos());
+        let double_click_label = (!command_active && response.double_clicked())
+            .then(|| response.interact_pointer_pos().or(latest_pointer))
+            .flatten()
+            .and_then(|pos| self.hit_label_at(view, rect, pos));
+        if double_click_label.is_none() && (!view.canvas.adjusted || !command_active && response.double_clicked()) {
             view.canvas.fit(size, rect);
         }
         let fit = view.canvas.fit_scale;
         view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
+        if let Some(target) = view.focus_target_mm.take() {
+            let p = view.canvas.screen(rect, target);
+            if !rect.shrink(40.0).contains(p) {
+                view.canvas.center_on(target);
+            }
+        }
         let painter = ui.painter_at(rect);
         let dark_mode = ui.visuals().dark_mode;
         let dark_paper = dark_mode && !view.white_sheet_in_dark_theme;
@@ -2148,12 +2825,44 @@ impl Preview {
         let placing_sketch = view.sketch_place.is_some();
         if response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active {
             view.selected_view = None;
+            view.selected_modifier = None;
+            view.selected_dimension = None;
+            view.highlighted_view_label = None;
             view.selected_edge = None;
             view.section_offset = None;
             view.section_letter = None;
             ui.ctx().request_repaint();
         }
+        if let Some(hit) = double_click_label
+            && let Some(page) = match hit {
+                LabelHit::View { page_index, .. } | LabelHit::Dimension { page_index, .. } => self.pages.get(page_index),
+            }
+        {
+            match hit {
+                LabelHit::View { page_index, view_key } => open_inline_view_note(view, page, page_index, view_key),
+                LabelHit::Dimension { page_index, dim_index } => open_inline_dimension_note(view, page, page_index, dim_index),
+            }
+            ui.ctx().request_repaint();
+        }
+        if !command_active
+            && response.secondary_clicked()
+            && let Some(pos) = response.interact_pointer_pos().or(latest_pointer)
+        {
+            view.label_context_menu = self.hit_label_at(view, rect, pos).map(|hit| (hit, pos));
+        }
         let hover = response.hover_pos();
+        let text_focused = ui.ctx().text_edit_focused();
+        let view_tool_double_clicked = view_tool_active && response.double_clicked();
+        let pending_tab = std::mem::take(&mut view.pending_view_tool_tab);
+        let pending_enter = std::mem::take(&mut view.pending_view_tool_enter);
+        let (view_tool_tab, view_tool_enter) = match view.view_tool.as_ref() {
+            Some(tool) if !text_focused && view.selected_view.is_some() => ui.input_mut(|i| {
+                let tab = pending_tab || (tool.wants_tab() && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+                let enter = pending_enter || (tool.wants_enter() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                (tab, enter)
+            }),
+            _ => (false, false),
+        };
         let mut pick = None;
         let drag_enabled = view.creation.is_none()
             && view.dimension.is_none()
@@ -2166,7 +2875,6 @@ impl Preview {
             view.view_callout_drag = None;
         }
         let press_origin = ui.input(|input| input.pointer.press_origin());
-        let latest_pointer = ui.input(|input| input.pointer.latest_pos());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
         if drag_enabled
             && response.drag_started_by(egui::PointerButton::Primary)
@@ -2268,6 +2976,7 @@ impl Preview {
                     if view.selected_view != Some((index, key)) {
                         view.section_offset = None;
                         view.section_letter = None;
+                        view.selected_modifier = None;
                     }
                     view.selected_view = Some((index, key));
                     view.selected_edge = None;
@@ -2451,6 +3160,7 @@ impl Preview {
                         if view.selected_view != Some((index, v.key())) {
                             view.section_offset = None;
                             view.section_letter = None;
+                            view.selected_modifier = None;
                         }
                         view.selected_view = Some((index, v.key()));
                     }
@@ -2665,14 +3375,180 @@ impl Preview {
                         point,
                         hover_paper,
                         click_paper,
+                        view_tool_enter,
+                        view_tool_tab,
+                        view_tool_double_clicked,
                     )
                 {
                     pick = Some(DrawingAction::ViewTool(page, commit));
                 }
             }
+            if let Some((selected_page, view_key)) = view.highlighted_view_label
+                && selected_page == index
+                && let Some(label) = page.view_label(view_key)
+            {
+                let label_rect = view_label_screen_rect(label, &point).expand(2.5);
+                painter.rect_stroke(label_rect, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
+            if let Some((selected_page, dim_index)) = view.selected_dimension
+                && selected_page == index
+                && let Some(label) = page.dimension_label(dim_index)
+            {
+                let label_rect = dimension_label_screen_rect(page, dim_index, label, &point).expand(2.5);
+                painter.rect_stroke(label_rect, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
             let blocked = overlay.as_ref().map_or_else(|| page.blocked_dimensions(), |overlay| overlay.blocked.as_slice());
             for &placement in page.unresolved_dimensions.iter().chain(blocked) {
                 painter.text(point(placement), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), ui.visuals().error_fg_color);
+            }
+        }
+        if pick.is_none() {
+            pick = self.show_label_popups(ui, view, rect, lang);
+        }
+        pick
+    }
+
+    fn show_label_popups(&self, ui: &mut egui::Ui, view: &mut DrawingView, rect: Rect, lang: &crate::i18n::I18n) -> Option<DrawingAction<'_>> {
+        let mut pick = None;
+        if let Some((hit, menu_pos)) = view.label_context_menu {
+            let mut close_menu = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let pos = egui::pos2(
+                menu_pos.x.clamp(rect.left() + 4.0, (rect.right() - 180.0).max(rect.left() + 4.0)),
+                menu_pos.y.clamp(rect.top() + 4.0, (rect.bottom() - 80.0).max(rect.top() + 4.0)),
+            );
+            let has_offset = match hit {
+                LabelHit::View { page_index, view_key } => self
+                    .pages
+                    .get(page_index)
+                    .and_then(|p| p.views.iter().find(|v| v.key() == view_key))
+                    .is_some_and(|v| v.label_offset.is_some() || v.arrow_offset.is_some()),
+                LabelHit::Dimension { .. } => false,
+            };
+            let area_resp =
+                egui::Area::new(egui::Id::new("drawing-label-context-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(140.0);
+                        if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                            match hit {
+                                LabelHit::View { page_index, view_key } => {
+                                    if let Some(page) = self.pages.get(page_index) {
+                                        open_inline_view_note(view, page, page_index, view_key);
+                                    }
+                                }
+                                LabelHit::Dimension { page_index, dim_index } => {
+                                    if let Some(page) = self.pages.get(page_index) {
+                                        open_inline_dimension_note(view, page, page_index, dim_index);
+                                    }
+                                }
+                            }
+                            close_menu = true;
+                        }
+                        if has_offset
+                            && ui.button(lang.t("drawing-view-param-reset-positions", "Reset positions")).clicked()
+                            && let LabelHit::View { page_index, view_key } = hit
+                            && let Some(page) = self.pages.get(page_index)
+                            && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
+                        {
+                            pick = Some(DrawingAction::ViewTool(
+                                page,
+                                view_tools::ToolCommit::SetViewCallout {
+                                    sheet: 0,
+                                    view: view_key,
+                                    label_note: model_view.label_note.clone(),
+                                    label_offset: None,
+                                    arrow_offset: None,
+                                },
+                            ));
+                            close_menu = true;
+                        }
+                    });
+                });
+            if !close_menu
+                && ui.input(|i| i.pointer.any_pressed())
+                && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area_resp.response.rect.contains(p))
+            {
+                close_menu = true;
+            }
+            if close_menu {
+                view.label_context_menu = None;
+            }
+        }
+        if let Some(mut edit) = view.inline_note_edit.take() {
+            let (title, anchor_mm, origin_x_mm, focus_requested, note_ref) = match &mut edit {
+                InlineNoteEdit::View { title, anchor_mm, origin_x_mm, focus_requested, note, .. }
+                | InlineNoteEdit::Dimension { title, anchor_mm, origin_x_mm, focus_requested, note, .. } => {
+                    (title.as_str(), *anchor_mm, *origin_x_mm, focus_requested, note)
+                }
+            };
+            let screen_anchor = view.canvas.screen(rect, [anchor_mm[0] + origin_x_mm, anchor_mm[1]]);
+            let popup_pos = egui::pos2(
+                (screen_anchor.x - 100.0).clamp(rect.left() + 4.0, (rect.right() - 220.0).max(rect.left() + 4.0)),
+                (screen_anchor.y + 6.0).clamp(rect.top() + 4.0, (rect.bottom() - 68.0).max(rect.top() + 4.0)),
+            );
+            let mut commit = false;
+            let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            egui::Area::new(egui::Id::new("drawing-inline-note-editor")).order(egui::Order::Foreground).fixed_pos(popup_pos).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new(title).small().strong());
+                    ui.horizontal(|ui| {
+                        let hint = lang.t("drawing-view-param-label-note-hint", "2 places");
+                        let text_resp =
+                            ui.add(egui::TextEdit::singleline(note_ref).id_salt("drawing-inline-note-input").hint_text(hint).desired_width(132.0));
+                        if *focus_requested {
+                            text_resp.request_focus();
+                            *focus_requested = false;
+                        }
+                        let apply_label = lang.t("drawing-view-apply", "Apply");
+                        let cancel_label = lang.t("cancel", "Cancel");
+                        if crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked() {
+                            commit = true;
+                        }
+                        if crate::icons::button(ui, crate::icons::Icon::Failed, cancel_label, cancel_label, true).clicked() {
+                            cancel = true;
+                        }
+                        if (text_resp.has_focus() || text_resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            commit = true;
+                        }
+                    });
+                });
+            });
+            if commit && !cancel {
+                match edit {
+                    InlineNoteEdit::View { sheet_name, page_index, view_key, note, .. } => {
+                        if let Some(page) = self.pages.get(page_index).filter(|p| p.name == sheet_name)
+                            && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
+                        {
+                            let trimmed = note.trim();
+                            let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                            if next_note != model_view.label_note {
+                                pick = Some(DrawingAction::ViewTool(
+                                    page,
+                                    view_tools::ToolCommit::SetViewCallout {
+                                        sheet: 0,
+                                        view: view_key,
+                                        label_note: next_note,
+                                        label_offset: model_view.label_offset,
+                                        arrow_offset: model_view.arrow_offset,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    InlineNoteEdit::Dimension { sheet_name, page_index, dim_index, original, note, .. } => {
+                        if let Some(page) = self.pages.get(page_index).filter(|p| p.name == sheet_name)
+                            && page.annotations().get(dim_index).is_some_and(|a| serde_json::to_value(a).ok() == serde_json::to_value(&original).ok())
+                        {
+                            let trimmed = note.trim();
+                            let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                            if next_note.as_deref() != original.note() {
+                                let updated = original.with_note(next_note);
+                                pick = Some(DrawingAction::MoveDimension(page, original, updated));
+                            }
+                        }
+                    }
+                }
+            } else if !cancel {
+                view.inline_note_edit = Some(edit);
             }
         }
         pick
@@ -3289,9 +4165,10 @@ mod tests {
     }
 
     fn run_show(drawing: &mut Standalone, ctx: &egui::Context) {
+        let lang = crate::i18n::I18n::of("en");
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            drawing.show(ui, &Default::default(), OpenModels::default);
+            drawing.show(ui, &Default::default(), &lang, OpenModels::default);
         });
         output.textures_delta.clear();
     }
@@ -3415,7 +4292,7 @@ mod tests {
         let lang = crate::i18n::I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([900.0, 700.0]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                drawing.show(ui, &Default::default(), OpenModels::default);
+                drawing.show(ui, &Default::default(), &lang, OpenModels::default);
             },
             drawing,
         );
@@ -3714,7 +4591,7 @@ mod tests {
                 }
             }
             let mut output = ctx.run_ui(input, |ui| {
-                loaded.preview.show(ui, &mut view, &Default::default(), |_, _| false);
+                loaded.preview.show(ui, &mut view, &Default::default(), &Default::default(), |_, _| false);
             });
             output.textures_delta.clear();
             (view.selected_view, view.selected_edge)
@@ -3834,7 +4711,7 @@ mod tests {
         let preview = Preview { pages, fonts };
         let mut view = DrawingView::default();
         let mut output = ctx.run_ui(input(), |ui| {
-            preview.show(ui, &mut view, &Default::default(), |_, _| false);
+            preview.show(ui, &mut view, &Default::default(), &Default::default(), |_, _| false);
         });
         output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
@@ -3883,7 +4760,7 @@ mod tests {
         let mut view = DrawingView::default();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 900.))), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            preview.show(ui, &mut view, &colors, |_, _| false);
+            preview.show(ui, &mut view, &colors, &Default::default(), |_, _| false);
         });
         output.textures_delta.clear();
         let dark_paper = ctx.theme() == egui::Theme::Dark && !view.white_sheet_in_dark_theme;
@@ -3912,7 +4789,7 @@ mod tests {
         let mut view = DrawingView::default();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))), ..Default::default() };
         let mut output = context.run_ui(input, |ui| {
-            preview.show(ui, &mut view, &Default::default(), |_, _| false);
+            preview.show(ui, &mut view, &Default::default(), &Default::default(), |_, _| false);
         });
         output.textures_delta.clear();
         let papers: Vec<_> = output
@@ -3934,10 +4811,10 @@ mod tests {
         let metadata = serde_json::json!({(METADATA_KEY): [{
             "view": {"instance": 2}, "diameter_target": "circle", "fraction": 0.5, "placement": [10,20]
         }]});
-        assert_eq!(dimension_lines(Some(&metadata), &lang).unwrap(), ["1: Диаметр (#2)"]);
+        assert_eq!(dimension_rows(Some(&metadata), None, &lang).into_iter().map(|r| r.label).collect::<Vec<_>>(), ["1: Диаметр (#2)"]);
         let view = serde_json::json!({"id": 2, "parent": "front",
             "direction":{"inclined":{"x_axis":[1,0,0],"normal":[0,0,1]}}});
-        let entries = metadata_layout(&[view], &lang);
+        let entries = metadata_layout(&[view], None, &lang);
         assert!(entries[0].label.starts_with("Наклонный вид #2"));
         assert!(entries[0].label.ends_with("СПЕРЕДИ"));
     }
@@ -4212,7 +5089,9 @@ mod tests {
         let frame = |view: &mut DrawingView, events: Vec<egui::Event>| -> Option<(DrawingAnnotation, DrawingAnnotation)> {
             let mut action = None;
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
-                if let Some(DrawingAction::MoveDimension(_, previous, changed)) = preview.show(ui, view, &Default::default(), |_, _| false) {
+                if let Some(DrawingAction::MoveDimension(_, previous, changed)) =
+                    preview.show(ui, view, &Default::default(), &Default::default(), |_, _| false)
+                {
                     action = Some((previous.clone(), changed));
                 }
             });
@@ -4329,7 +5208,7 @@ mod tests {
             let mut view = DrawingView { white_sheet_in_dark_theme, ..Default::default() };
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))), ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
-                preview.show(ui, &mut view, &Default::default(), |_, _| false);
+                preview.show(ui, &mut view, &Default::default(), &Default::default(), |_, _| false);
             });
             output.textures_delta.clear();
             let pasteboard = output

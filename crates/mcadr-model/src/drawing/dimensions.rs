@@ -80,6 +80,8 @@ pub struct DrawingDimension {
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_offset: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -94,6 +96,8 @@ pub struct AngularDimension {
     pub from_zero: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -103,6 +107,8 @@ pub struct ArcLengthDimension {
     pub view: DimensionView,
     pub arc: String,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -127,6 +133,8 @@ pub struct RadiusDimension {
     pub shared_arcs: Vec<RadiusAnchor>,
     #[serde(default, skip_serializing_if = "SpherePrefix::is_none")]
     pub sphere: SpherePrefix,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -146,6 +154,8 @@ pub struct DiameterDimension {
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_offset: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -156,6 +166,8 @@ pub struct RectSectionDimension {
     pub rect_edges: [String; 2],
     pub fraction: f64,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -167,6 +179,8 @@ pub struct ChamferDimension {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub omitted: bool,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -182,6 +196,8 @@ pub struct SlopeDimension {
     pub direct: bool,
     pub fraction: f64,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -260,6 +276,39 @@ impl DrawingAnnotation {
             Self::Diameter(dimension) => dimension.label_offset = offset,
             _ => {}
         }
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        let raw = match self {
+            Self::Linear(dimension) => dimension.note.as_deref(),
+            Self::Angular(dimension) => dimension.note.as_deref(),
+            Self::ArcLength(dimension) => dimension.note.as_deref(),
+            Self::Radius(dimension) => dimension.note.as_deref(),
+            Self::Diameter(dimension) => dimension.note.as_deref(),
+            Self::RectSection(dimension) => dimension.note.as_deref(),
+            Self::Chamfer(dimension) => dimension.note.as_deref(),
+            Self::Slope(dimension) => dimension.note.as_deref(),
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn with_note(&self, note: Option<String>) -> Self {
+        let normalized = note.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        let mut updated = self.clone();
+        match &mut updated {
+            Self::Linear(dimension) => dimension.note = normalized,
+            Self::Angular(dimension) => dimension.note = normalized,
+            Self::ArcLength(dimension) => dimension.note = normalized,
+            Self::Radius(dimension) => dimension.note = normalized,
+            Self::Diameter(dimension) => dimension.note = normalized,
+            Self::RectSection(dimension) => dimension.note = normalized,
+            Self::Chamfer(dimension) => dimension.note = normalized,
+            Self::Slope(dimension) => dimension.note = normalized,
+        }
+        updated
     }
 }
 
@@ -2014,6 +2063,7 @@ impl DimensionGeometry {
     pub(super) fn layout_lines(
         &self,
         pitch: Option<(usize, f64)>,
+        note: Option<&str>,
         line: &DimensionLine,
         ends: [DimensionEnd; 2],
         face: &FontFace,
@@ -2022,9 +2072,9 @@ impl DimensionGeometry {
         let start = strokes.len();
         let layout = if let Some((count, step)) = pitch {
             let prefix = format!("{count}×{}=", self.style.format_length(step));
-            line.layout_with_prefix(&prefix, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_prefix_and_note(&prefix, note, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
         } else {
-            line.layout(ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_note(note, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
@@ -2033,6 +2083,7 @@ impl DimensionGeometry {
     pub(super) fn layout_angle(
         &self,
         pitch: Option<(usize, f64)>,
+        note: Option<&str>,
         line: &AngularLine,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
@@ -2040,17 +2091,23 @@ impl DimensionGeometry {
         let start = strokes.len();
         let layout = if let Some((count, step)) = pitch {
             let prefix = format!("{count}×{}=", angle_text(step));
-            line.layout_with_prefix(&prefix, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_prefix_and_note(&prefix, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
         } else {
-            line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_prefix_and_note("", note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
-    pub(super) fn layout_arc_length(&self, line: &ArcLengthLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+    pub(super) fn layout_arc_length(
+        &self,
+        line: &ArcLengthLine,
+        note: Option<&str>,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
@@ -2116,33 +2173,47 @@ impl DimensionGeometry {
         Some(ArcLengthLine { center, radius_mm, source_radius_mm, start_rad: arc.start, sweep_rad: arc.sweep, nominal_mm, concentric })
     }
 
-    pub(super) fn layout_radius(&self, line: &RadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+    pub(super) fn layout_radius(
+        &self,
+        line: &RadiusLine,
+        note: Option<&str>,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
-    pub(super) fn layout_shared_radius(&self, line: &SharedRadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+    pub(super) fn layout_shared_radius(
+        &self,
+        line: &SharedRadiusLine,
+        note: Option<&str>,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout_with_leaders(self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_leaders_and_note(note, self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_diameter(
         &self,
         line: &DiameterLine,
         sphere: SpherePrefix,
         holes: Option<u32>,
+        note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
         let start = strokes.len();
         let layout = if let Some(count) = holes {
-            line.layout_holes_with_leaders(count, self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_holes_with_leaders_and_note(count, note, self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes)
         } else {
-            line.layout(sphere, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_note(sphere, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
@@ -2152,25 +2223,38 @@ impl DimensionGeometry {
         &self,
         line: &SlopeLine,
         format: SlopeFormat,
+        note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> Option<DimensionLayout> {
         let start = strokes.len();
-        let layout = line.layout(format, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)?;
+        let layout = line.layout_with_note(format, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)?;
         self.apply_dimension_layers(&mut strokes[start..]);
         Some(layout)
     }
 
-    pub(super) fn layout_chamfer(&self, line: &ChamferCallout, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+    pub(super) fn layout_chamfer(
+        &self,
+        line: &ChamferCallout,
+        note: Option<&str>,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
-    pub(super) fn layout_rect_section(&self, line: &RectSectionLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+    pub(super) fn layout_rect_section(
+        &self,
+        line: &RectSectionLine,
+        note: Option<&str>,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
@@ -3982,6 +4066,7 @@ mod hole_pattern_tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         };
         let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
         assert!(resolved.nominal_mm > 0.0);

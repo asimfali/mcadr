@@ -11,6 +11,11 @@ pub(crate) struct Canvas {
 }
 
 impl Canvas {
+    pub(crate) fn center_on(&mut self, target: [f64; 2]) {
+        self.center = target;
+        self.adjusted = true;
+    }
+
     pub(crate) fn fit(&mut self, size: [f64; 2], rect: egui::Rect) {
         self.center = size.map(|side| side * 0.5);
         let k = (f64::from(rect.width()) / size[0].max(1e-9)).min(f64::from(rect.height()) / size[1].max(1e-9));

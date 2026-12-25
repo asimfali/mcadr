@@ -16935,7 +16935,8 @@ impl Viewer {
             let docs = &self.docs;
             let active = self.active;
             drawing.set_white_sheet_in_dark_theme(self.drawing_white_sheet_in_dark);
-            drawing.show(ui, &self.screen_colors, || OpenModels::capture(docs, active));
+            let i18n = &self.i18n;
+            drawing.show(ui, &self.screen_colors, i18n, || OpenModels::capture(docs, active));
             if before != drawing.selection() {
                 drawing.isolation =
                     drawing.target().and_then(|target| Isolation::for_document(target, &docs[active], ui.ctx().theme() == egui::Theme::Dark));
@@ -16973,7 +16974,7 @@ impl Viewer {
                 })
         };
         doc.drawing_view.white_sheet_in_dark_theme = self.drawing_white_sheet_in_dark;
-        match preview.show(ui, &mut doc.drawing_view, &self.screen_colors, active) {
+        match preview.show(ui, &mut doc.drawing_view, &self.screen_colors, &self.i18n, active) {
             Some(crate::drawing::DrawingAction::Select(page, id)) => {
                 if let Some((unfold, _)) = &page.unfold {
                     doc.flat.chosen = Some(unfold.clone());

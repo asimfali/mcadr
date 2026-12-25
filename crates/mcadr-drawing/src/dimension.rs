@@ -305,7 +305,19 @@ impl DimensionLine {
 
     /// Read each coordinate along its extension, beyond the end of the stroke (figure 67).
     pub fn ordinate_number(&self, end: usize, value: f64, style: DimensionStyle, text_style: &TextStyle, face: &FontFace) -> DimensionNumber {
-        let text = format!("{}{}", style.format_length(value), if self.reference { "*" } else { "" });
+        self.ordinate_number_with_note(end, value, None, style, text_style, face)
+    }
+
+    pub fn ordinate_number_with_note(
+        &self,
+        end: usize,
+        value: f64,
+        note: Option<&str>,
+        style: DimensionStyle,
+        text_style: &TextStyle,
+        face: &FontFace,
+    ) -> DimensionNumber {
+        let text = append_note(format!("{}{}", style.format_length(value), if self.reference { "*" } else { "" }), note);
         let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let mut anchor = self.tips[end];
         let axis = usize::from(self.along[0] != 0.0);
@@ -351,14 +363,43 @@ impl DimensionLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_note(None, ends, style, width_mm, text_style, face, strokes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note(
+        &self,
+        note: Option<&str>,
+        ends: [DimensionEnd; 2],
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let prefix = if self.mark == LinearMark::Square { "□" } else { "" };
-        self.layout_with_prefix(prefix, ends, style, width_mm, text_style, face, strokes)
+        self.layout_with_prefix_and_note(prefix, note, ends, style, width_mm, text_style, face, strokes)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn layout_with_prefix(
         &self,
         prefix: &str,
+        ends: [DimensionEnd; 2],
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        self.layout_with_prefix_and_note(prefix, None, ends, style, width_mm, text_style, face, strokes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_prefix_and_note(
+        &self,
+        prefix: &str,
+        note: Option<&str>,
         ends: [DimensionEnd; 2],
         style: DimensionStyle,
         width_mm: f64,
@@ -422,7 +463,7 @@ impl DimensionLine {
         }
 
         if let Some(origin) = self.ordinate_origin {
-            let number = self.ordinate_number(1 - origin, nominal_mm, style, text_style, face);
+            let number = self.ordinate_number_with_note(1 - origin, nominal_mm, note, style, text_style, face);
             return DimensionLayout { number, extension_lines, arrows };
         }
         let star = if self.reference { "*" } else { "" };
@@ -431,6 +472,7 @@ impl DimensionLine {
         } else {
             format!("{prefix}{}{star}", style.format_length(nominal_mm))
         };
+        let text = append_note(text, note);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
@@ -543,8 +585,22 @@ impl AngularLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_prefix_and_note(prefix, None, style, width_mm, text_style, face, strokes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_prefix_and_note(
+        &self,
+        prefix: &str,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         if self.from_zero {
-            return self.layout_from_zero(prefix, style, width_mm, text_style, face, strokes);
+            return self.layout_from_zero(prefix, note, style, width_mm, text_style, face, strokes);
         }
         let Self { center, radius_mm, start_rad, sweep_rad, extensions_from, .. } = *self;
         let point = |angle, radius| circular_point(center, angle, radius);
@@ -560,7 +616,7 @@ impl AngularLine {
             }
         }
         let arc = DimensionArc { center, radius_mm, start_rad, sweep_rad };
-        let text = format!("{prefix}{}{}", angle_text(sweep_rad), if self.reference { "*" } else { "" });
+        let text = append_note(format!("{prefix}{}{}", angle_text(sweep_rad), if self.reference { "*" } else { "" }), note);
         arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text, extension_lines, arc_side: None }, [true, true])
     }
 
@@ -677,9 +733,11 @@ impl AngularLine {
 
     /// An ordinate series member: the common arc from the zero ray to the measured ray at
     /// the shared radius, one arrow at the measured ray, and its number on the extension.
+    #[allow(clippy::too_many_arguments)]
     fn layout_from_zero(
         &self,
         prefix: &str,
+        note: Option<&str>,
         style: DimensionStyle,
         width_mm: f64,
         text_style: &TextStyle,
@@ -709,7 +767,7 @@ impl AngularLine {
         let mut layout =
             arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text: String::new(), extension_lines, arc_side: None }, arrows);
         let star = if self.reference { "*" } else { "" };
-        let text = format!("{prefix}{}{star}", angle_text(sweep.abs()));
+        let text = append_note(format!("{prefix}{}{star}", angle_text(sweep.abs())), note);
         let measured = start_rad + sweep_rad;
         let (sin, cos) = libm::sincos(measured);
         let direction_deg = measured.rem_euclid(std::f64::consts::TAU).to_degrees();
@@ -730,6 +788,18 @@ impl AngularLine {
 impl ArcLengthLine {
     pub fn layout(
         &self,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        self.layout_with_note(None, style, width_mm, text_style, face, strokes)
+    }
+
+    pub fn layout_with_note(
+        &self,
+        note: Option<&str>,
         style: DimensionStyle,
         width_mm: f64,
         text_style: &TextStyle,
@@ -771,7 +841,7 @@ impl ArcLengthLine {
             face,
             strokes,
             CircularNumber {
-                text: style.format_length(nominal_mm),
+                text: append_note(style.format_length(nominal_mm), note),
                 extension_lines: 2 + usize::from(disambiguate),
                 arc_side: Some((radius_mm - source_radius_mm).signum()),
             },
@@ -789,11 +859,23 @@ impl RadiusLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_note(None, style, width_mm, text_style, face, strokes)
+    }
+
+    pub fn layout_with_note(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let Self { center, radius_mm, direction, placement, nominal_mm, line_style, corner, sphere } = *self;
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
         let arrow_length = style.arrow_length_mm;
-        let text = format!("{}R{}", sphere.as_str(), style.format_length(nominal_mm));
+        let text = append_note(format!("{}R{}", sphere.as_str(), style.format_length(nominal_mm)), note);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         if let Some(tip) = corner {
             let delta = [placement[0] - tip[0], placement[1] - tip[1]];
@@ -966,12 +1048,26 @@ impl SharedRadiusLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_leaders_and_note(None, style, leaders, width_mm, text_style, face, strokes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_leaders_and_note(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        leaders: LeaderStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let gap = leaders.text_gap(text_style.height_mm);
         let left_over = leaders.shelf_overrun_left(text_style.height_mm);
         let right_over = leaders.shelf_overrun_right(text_style.height_mm);
         let side_gap = left_over.max(right_over);
         let arrow_length = style.arrow_length_mm;
-        let text = format!("R{}", style.format_length(self.nominal_mm));
+        let text = append_note(format!("R{}", style.format_length(self.nominal_mm)), note);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
         let y = self.placement[1];
@@ -1076,6 +1172,20 @@ impl SlopeLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> Option<DimensionLayout> {
+        self.layout_with_note(format, None, style, width_mm, text_style, face, strokes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note(
+        &self,
+        format: SlopeFormat,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> Option<DimensionLayout> {
         // The tip points towards the lower or narrower end of the profile.
         let symbol = match (format, self.rises_right) {
             (SlopeFormat::Taper, true) => '\u{e031}',
@@ -1097,7 +1207,7 @@ impl SlopeLine {
             SlopeFormat::PerMille => format!("{}‰", number(self.gradient * 1000.0)),
             SlopeFormat::Ratio | SlopeFormat::Taper => format!("1:{}", number(self.gradient.recip())),
         };
-        let text = format!("{symbol}{text}");
+        let text = append_note(format!("{symbol}{text}"), note);
         if let Some([a, b]) = self.baseline {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let span = libm::hypot(dx, dy);
@@ -1162,7 +1272,19 @@ impl ChamferCallout {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        callout(self.tip, self.placement, chamfer_text(style, self.leg_mm), style, width_mm, text_style, face, strokes)
+        self.layout_with_note(None, style, width_mm, text_style, face, strokes)
+    }
+
+    pub fn layout_with_note(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        callout(self.tip, self.placement, append_note(chamfer_text(style, self.leg_mm), note), style, width_mm, text_style, face, strokes)
     }
 }
 
@@ -1179,7 +1301,19 @@ impl RectSectionLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let text = format!("{}×{}", style.format_length(self.first_side_mm), style.format_length(self.second_side_mm));
+        self.layout_with_note(None, style, width_mm, text_style, face, strokes)
+    }
+
+    pub fn layout_with_note(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        let text = append_note(format!("{}×{}", style.format_length(self.first_side_mm), style.format_length(self.second_side_mm)), note);
         callout(self.tip, self.placement, text, style, width_mm, text_style, face, strokes)
     }
 }
@@ -1303,6 +1437,7 @@ fn layout_holes_outside(
     line: &DimensionLine,
     placement: [f64; 2],
     count: u32,
+    note: Option<&str>,
     style: DimensionStyle,
     leaders: LeaderStyle,
     width_mm: f64,
@@ -1350,7 +1485,7 @@ fn layout_holes_outside(
         arrows.push(draw_arrow(strokes, tip, base, along, style, width_mm));
     }
 
-    let text = format!("{count} отв. ⌀{}", style.format_length(nominal_mm));
+    let text = append_note(format!("{count} отв. ⌀{}", style.format_length(nominal_mm)), note);
     let gap = leaders.text_gap(text_style.height_mm);
     let left_over = leaders.shelf_overrun_left(text_style.height_mm);
     let right_over = leaders.shelf_overrun_right(text_style.height_mm);
@@ -1483,10 +1618,25 @@ impl DiameterLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_holes_with_leaders_and_note(count, None, style, leaders, width_mm, text_style, face, strokes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_holes_with_leaders_and_note(
+        &self,
+        count: u32,
+        note: Option<&str>,
+        style: DimensionStyle,
+        leaders: LeaderStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         if let Self::Outside(ref linear) = *self
             && let Some(line) = linear.line()
         {
-            return layout_holes_outside(&line, linear.placement, count, style, leaders, width_mm, text_style, face, strokes);
+            return layout_holes_outside(&line, linear.placement, count, note, style, leaders, width_mm, text_style, face, strokes);
         }
         if let Self::Inside { center, radius_mm, direction, placement, nominal_mm }
         | Self::Broken { center, radius_mm, direction, placement, nominal_mm } = *self
@@ -1512,7 +1662,7 @@ impl DiameterLine {
             let start_distance = if outside_arrows { radius_mm + style.arrow_length_mm } else { radius_mm };
             let knee_distance = distance.max(start_distance + text_style.height_mm);
             let knee = std::array::from_fn(|i| center[i] + along[i] * knee_distance);
-            let text = format!("{count} отв. ⌀{}", style.format_length(nominal_mm));
+            let text = append_note(format!("{count} отв. ⌀{}", style.format_length(nominal_mm)), note);
             let mut layout = leader_shelf(start, knee, text, style, leaders, width_mm, text_style, face, strokes);
             layout.arrows = arrows;
             return layout;
@@ -1522,7 +1672,7 @@ impl DiameterLine {
             Self::Stepped { tip, placement, nominal_mm, .. } => (tip, placement, nominal_mm),
             Self::Inside { .. } | Self::Broken { .. } => unreachable!(),
         };
-        let text = format!("{count} отв. ⌀{}", style.format_length(nominal_mm));
+        let text = append_note(format!("{count} отв. ⌀{}", style.format_length(nominal_mm)), note);
         callout_with_leaders(tip, placement, text, style, leaders, width_mm, text_style, face, strokes)
     }
 
@@ -1535,27 +1685,37 @@ impl DiameterLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_note(sphere, None, style, width_mm, text_style, face, strokes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note(
+        &self,
+        sphere: SpherePrefix,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
         let prefix = format!("{}⌀", sphere.as_str());
         match *self {
             Self::Outside(ref linear) => {
                 if let Some(line) = linear.line() {
-                    return line.layout_with_prefix(&prefix, [DimensionEnd::Arrow; 2], style, width_mm, text_style, face, strokes);
+                    return line.layout_with_prefix_and_note(&prefix, note, [DimensionEnd::Arrow; 2], style, width_mm, text_style, face, strokes);
                 }
                 Self::Stepped { tip: linear.anchors[0], normal: [0.0, 1.0], placement: linear.placement, nominal_mm: linear.nominal_mm }
-                    .layout(sphere, style, width_mm, text_style, face, strokes)
+                    .layout_with_note(sphere, note, style, width_mm, text_style, face, strokes)
             }
             Self::Inside { center, radius_mm, direction, placement, nominal_mm } => {
                 let gap = style.text_gap(text_style.height_mm);
                 let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
                 let tail_len = style.outside_arrow_tail();
-                let (text_offset, total_run) = outside_text_span(
-                    style,
-                    text_style.height_mm,
-                    face.measure_width_mm(&format!("{prefix}{}", style.format_length(nominal_mm)), text_style.height_mm, text_style.width_factor),
-                );
-                let text = format!("{prefix}{}", style.format_length(nominal_mm));
+                let text = append_note(format!("{prefix}{}", style.format_length(nominal_mm)), note);
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+                let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
                 let readable = if direction[0] < 0.0 || (direction[0] == 0.0 && direction[1] < 0.0) { -1.0 } else { 1.0 };
                 let along = direction.map(|c| c * readable);
                 let normal = [-along[1], along[0]];
@@ -1646,7 +1806,7 @@ impl DiameterLine {
                 let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
                 let tail_len = style.outside_arrow_tail();
-                let text = format!("{prefix}{}", style.format_length(nominal_mm));
+                let text = append_note(format!("{prefix}{}", style.format_length(nominal_mm)), note);
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
                 let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
                 let tip = std::array::from_fn(|i| center[i] + direction[i] * radius_mm);
@@ -1730,7 +1890,7 @@ impl DiameterLine {
                 let gap = style.text_gap(text_style.height_mm);
                 let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
-                let text = format!("{prefix}{}", style.format_length(nominal_mm));
+                let text = append_note(format!("{prefix}{}", style.format_length(nominal_mm)), note);
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
                 let delta = [placement[0] - tip[0], placement[1] - tip[1]];
                 let advance = delta[0] * normal[0] + delta[1] * normal[1];
@@ -1895,6 +2055,14 @@ impl DimensionArc {
         };
         DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
+}
+
+fn append_note(mut text: String, note: Option<&str>) -> String {
+    if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
+        text.push(' ');
+        text.push_str(note);
+    }
+    text
 }
 
 pub fn angle_text(sweep_rad: f64) -> String {
