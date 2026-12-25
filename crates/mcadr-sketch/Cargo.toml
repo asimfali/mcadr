@@ -20,4 +20,9 @@ schemars = { workspace = true }
 ttf-parser = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 proptest = { workspace = true }
+
+[[bench]]
+name = "solver"
+harness = false

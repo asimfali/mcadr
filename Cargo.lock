@@ -1737,6 +1737,7 @@ dependencies = [
 name = "mcadr-sketch"
 version = "0.6.4"
 dependencies = [
+ "criterion",
  "libm",
  "mcadr-math",
  "proptest",

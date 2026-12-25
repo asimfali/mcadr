@@ -16,7 +16,7 @@ mod equations;
 mod solver;
 pub mod text;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use mcadr_math::Vec2;
@@ -618,10 +618,46 @@ pub struct Solved {
 /// Places the points so that every constraint holds, moving them as little as possible from the
 /// coordinates they were drawn at.
 pub fn solve(sketch: &Sketch) -> Result<Solved, SketchError> {
+    solve_with(sketch, None)
+}
+
+/// Solves only the connected components touching `touched` points, reusing the coordinates of
+/// unaffected components from `prev` (deterministic, bit-for-bit identical for untouched groups).
+pub fn solve_incremental(sketch: &Sketch, touched: &BTreeSet<String>, prev: &Solved) -> Result<Solved, SketchError> {
+    solve_with(sketch, Some((touched, prev)))
+}
+
+fn solve_with(sketch: &Sketch, incremental: Option<(&BTreeSet<String>, &Solved)>) -> Result<Solved, SketchError> {
     let eq = Equations::new(sketch)?;
     let groups = eq.groups();
-    let solved = groups.par_iter().map(|g| solve_group(&eq, g, sketch.quick)).collect::<Vec<_>>();
+    let run_group = |g: &Group| {
+        if let Some((touched, prev)) = incremental
+            && !touched.is_empty()
+            && !g.points.iter().any(|&p| touched.contains(&eq.names[p]))
+            && g.points.iter().all(|&p| prev.points.contains_key(&eq.names[p]))
+        {
+            let pts = g.points.iter().map(|&p| prev.points[&eq.names[p]]).collect();
+            let free =
+                if sketch.quick { Vec::new() } else { g.points.iter().filter_map(|&p| prev.free.get(&eq.names[p]).map(|&d| (p, d))).collect() };
+            return Ok(GroupResult { points: pts, dof: 0, free });
+        }
+        solve_group(&eq, g, sketch.quick)
+    };
+    let active_groups = match incremental {
+        Some((touched, _)) if !touched.is_empty() => groups.iter().filter(|g| g.points.iter().any(|&p| touched.contains(&eq.names[p]))).count(),
+        _ => groups.len(),
+    };
+    let solved: Vec<_> = if active_groups <= 1 { groups.iter().map(run_group).collect() } else { groups.par_iter().map(run_group).collect() };
     let mut points = eq.start.clone();
+    if let Some((touched, prev)) = incremental {
+        for &p in &eq.unconstrained {
+            if !touched.contains(&eq.names[p])
+                && let Some(&old) = prev.points.get(&eq.names[p])
+            {
+                points[p] = old;
+            }
+        }
+    }
     let mut dof = 2 * eq.unconstrained.len();
     let mut free: Vec<(usize, Option<Vec2>)> = eq.unconstrained.iter().map(|&p| (p, None)).collect();
     for (g, r) in groups.iter().zip(solved) {

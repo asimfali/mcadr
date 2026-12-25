@@ -215,6 +215,11 @@ pub struct Drag {
     grab: [f64; 2],
     /// The own points as drawn before the drag: what it changes is written when it ends.
     drawn: BTreeMap<String, [f64; 2]>,
+    /// Current working coordinates of the sketch's own points during the drag, avoiding JSON
+    /// mutations and re-parsing on every frame.
+    current: BTreeMap<String, mcadr_math::Vec2>,
+    /// Resolved sketch with `ORIGIN` and 3D projections baked in once at drag start.
+    prepared: Option<mcadr_ops::DragSketch>,
     /// What a single dragged point is held on now: tied to it when the drag ends.
     onto: Option<Join>,
     /// Where the last frame put the cursor: the same place again changes nothing.
@@ -741,6 +746,14 @@ impl SketchEdit {
         self.set(self.placed_with(&[], false));
     }
 
+    /// Lightweight update used during interactive dragging: skips 3D `fill` extrusion/meshing,
+    /// text outline flattening and projectable scanning until the drag ends.
+    fn set_drag(&mut self, placed: Result<Placed, String>) {
+        self.invalidate_derived();
+        self.fill.clear();
+        self.placed = placed;
+    }
+
     /// Takes a solution, and the regions its profiles bound: the model's own (the regions an
     /// extrusion would sweep), triangulated as a face of a body one unit thick.
     fn set(&mut self, placed: Result<Placed, String>) {
@@ -883,6 +896,29 @@ impl SketchEdit {
         self.solve();
         patch.insert("name".into(), json!(self.feature));
         Json::Object(patch)
+    }
+
+    /// Prepares a [`mcadr_ops::DragSketch`] once at drag start, with `Op::Sketch` resolved and
+    /// 3D projections baked in so drag frames neither parse JSON nor re-project inputs.
+    fn prepare_drag_sketch(&self) -> Option<mcadr_ops::DragSketch> {
+        let lookup = |n: &str| self.params.get(n).copied().ok_or_else(|| mcadr_math::expr::ExprError::Unknown(n.to_string()));
+        let op = self.op().ok()?;
+        let op = op.resolve(&lookup).ok()?;
+        let now: Vec<String> = self.context.inputs.iter().map(|(n, _)| n.clone()).collect();
+        let on_plane = self.context.inputs.first().is_some_and(|(_, v)| matches!(**v, Value::Plane(_)));
+        let names = mcadr_model::sketch_inputs(&op, &now, on_plane);
+        let value = |n: &str| self.context.inputs.iter().chain(&self.context.sources).find(|(m, _)| m == n).map(|(_, v)| v.as_ref());
+        let inputs = names.iter().map(|n| value(n)).collect::<Option<Vec<_>>>()?;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        op.prepare_sketch_drag(&inputs, &names).ok()
+    }
+
+    /// Solves one drag frame using the cached [`mcadr_ops::DragSketch`] when available.
+    fn drag_placed_with(&self, current: &BTreeMap<String, mcadr_math::Vec2>, pins: &[(String, [f64; 2])], quick: bool) -> Result<Placed, String> {
+        if let (Some(prepared), Ok(prev)) = (self.drag.as_ref().and_then(|d| d.prepared.as_ref()), &self.placed) {
+            return prepared.solve_drag(current, pins, quick, prev).map_err(|e| e.to_string());
+        }
+        self.placed_with(pins, quick)
     }
 
     /// The sketch solved and placed, with points `pins` held where given (a drag); `quick`: a
@@ -1225,7 +1261,10 @@ impl SketchEdit {
             (Pick::Point(_), [(_, q)]) => *q,
             _ => at,
         };
-        self.drag = Some(Drag { points, grab, drawn: (*self.drawn_shared()).clone(), onto: None, last: None, held: 0 });
+        let drawn = (*self.drawn_shared()).clone();
+        let current = drawn.iter().map(|(n, &[x, y])| (n.clone(), mcadr_math::Vec2::new(x, y))).collect();
+        let prepared = self.prepare_drag_sketch();
+        self.drag = Some(Drag { points, grab, drawn, current, prepared, onto: None, last: None, held: 0 });
         true
     }
 
@@ -1263,20 +1302,30 @@ impl SketchEdit {
         let Some(drag) = &self.drag else { return false };
         let (dx, dy) = (p[0] - drag.grab[0], p[1] - drag.grab[1]);
         let pins: Vec<(String, [f64; 2])> = drag.points.iter().map(|(n, q)| (n.clone(), [q[0] + dx, q[1] + dy])).collect();
-        let before = self.json["sketch"]["points"].clone();
+        let mut candidate = drag.current.clone();
         for (n, q) in &pins {
-            self.json["sketch"]["points"][n] = json!(q);
+            candidate.insert(n.clone(), mcadr_math::Vec2::new(q[0], q[1]));
         }
+        let fallback_before = if drag.prepared.is_none() {
+            let before = self.json["sketch"]["points"].clone();
+            for (n, q) in &pins {
+                self.json["sketch"]["points"][n] = json!(q);
+            }
+            Some(before)
+        } else {
+            None
+        };
+        let held = self.drag.as_ref().map_or(0, |d| d.held);
         // The cursor's place first; while the dragged points cannot go there, only every few
         // frames: a place that cannot be had costs a solve that fails. Then the step along the
         // direction they are free in (D89): of a single point, from the sketch solved without a
         // pin (with one it would have none, and frames would alternate); of more, the first held
         // to one, as the last frame found it, if none is held fast. Last, the sketch solved from
         // where the cursor put them: nearest it.
-        let mut placed = if drag.held % HELD_RETRY == 0 { self.placed_with(&pins, true) } else { Err(String::new()) };
+        let mut placed = if held.is_multiple_of(HELD_RETRY) { self.drag_placed_with(&candidate, &pins, true) } else { Err(String::new()) };
         let under = placed.is_ok();
         if placed.is_err() {
-            let single = (pins.len() == 1).then(|| self.placed_with(&[], false));
+            let single = (pins.len() == 1).then(|| self.drag_placed_with(&candidate, &[], false));
             let free = match &single {
                 Some(Ok(pl)) => Some(pl),
                 Some(Err(_)) => None,
@@ -1294,13 +1343,13 @@ impl SketchEdit {
                     None => pins.iter().map(|(n, _)| now(n).map(|c| (n.clone(), [c.x + d.x * t, c.y + d.y * t]))).collect(),
                 };
                 if let Some(step) = step {
-                    placed = self.placed_with(&step, true);
+                    placed = self.drag_placed_with(&candidate, &step, true);
                 }
             }
             if placed.is_err() {
                 placed = match single {
                     Some(plain) => plain,
-                    None => self.placed_with(&[], true),
+                    None => self.drag_placed_with(&candidate, &[], true),
                 };
             }
         }
@@ -1315,7 +1364,9 @@ impl SketchEdit {
             _ => false,
         };
         if breaks {
-            self.json["sketch"]["points"] = before;
+            if let Some(before) = fallback_before {
+                self.json["sketch"]["points"] = before;
+            }
             return false;
         }
         // The next frame starts where this one left the points, not where they were drawn: what
@@ -1324,13 +1375,16 @@ impl SketchEdit {
         if let (Ok(pl), Some(drag)) = (&placed, &mut self.drag) {
             drag.last = Some(p);
             drag.held = if under { 0 } else { drag.held + 1 };
-            for n in drag.drawn.keys().filter(|n| !drag.points.iter().any(|(d, _)| d == *n)) {
-                if let Some(q) = pl.solved.points.get(n) {
-                    self.json["sketch"]["points"][n] = json!([q.x, q.y]);
+            for n in drag.drawn.keys() {
+                if let Some(&q) = pl.solved.points.get(n) {
+                    drag.current.insert(n.clone(), q);
+                    if fallback_before.is_some() && !drag.points.iter().any(|(d, _)| d == n) {
+                        self.json["sketch"]["points"][n] = json!([q.x, q.y]);
+                    }
                 }
             }
         }
-        self.set(placed);
+        self.set_drag(placed);
         true
     }
 
@@ -1438,6 +1492,11 @@ impl SketchEdit {
             Join::Middle(l) => json!({"type": "midpoint", "point": n, "line": l}),
         });
         if patch.is_empty() && join.is_none() {
+            if self.fill.is_empty()
+                && let Ok(p) = &self.placed
+            {
+                self.fill = fill(self.context.id, p).unwrap_or_default();
+            }
             return None;
         }
         let mut params = serde_json::Map::new();
@@ -3464,5 +3523,22 @@ mod tests {
             e.paint(&ui.painter().with_clip_rect(rect), rect);
         });
         h.run();
+    }
+
+    /// Dragging prepares the sketch once, skips 3D `fill` extrusion during `drag_to`, and
+    /// restores the fill on `end_drag`.
+    #[test]
+    fn drag_skips_3d_fill_and_uses_prepared_sketch() {
+        let mut e = edit();
+        assert!(!e.fill.is_empty(), "closed rectangle is filled before drag");
+        e.hover = Some(Pick::Point("c".into()));
+        assert!(e.start_drag([12.0, 4.0]));
+        assert!(e.drag.as_ref().is_some_and(|d| d.prepared.is_some()));
+        e.drag_to([12.0, 9.0], 0.0);
+        assert!(e.fill.is_empty(), "3D fill is skipped during drag frames");
+        assert!((solved(&e, "c")[1] - 9.0).abs() < 1e-6);
+        let patch = e.end_drag().expect("drag changed point coordinates");
+        assert!(!e.fill.is_empty(), "3D fill is restored on end_drag");
+        assert!((patch["points"]["c"][1].as_f64().unwrap() - 9.0).abs() < 1e-6);
     }
 }
