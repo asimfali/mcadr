@@ -234,8 +234,11 @@ impl Source {
         }
         if !self.open.is_empty() {
             let current = self.current.as_ref().or_else(|| self.outputs.as_ref().map(|out| &out.path));
+            let combo_width = (ui.max_rect().width() - 8.0).clamp(80.0, 140.0);
             ui.label(lang.t("drawing-source-open", "Open models"));
             egui::ComboBox::from_id_salt("open-model")
+                .width(combo_width)
+                .truncate()
                 .selected_text(current.and_then(|path| path.file_name()).unwrap_or_default().to_string_lossy())
                 .show_ui(ui, |ui| {
                     for model in &self.open {
@@ -249,23 +252,27 @@ impl Source {
                 });
         }
         if let Some(out) = &mut self.outputs {
+            let combo_width = (ui.max_rect().width() - 8.0).clamp(80.0, 140.0);
             if self.open.is_empty() {
                 ui.label(out.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(out.path.display().to_string());
             }
             if !out.levels.is_empty() {
                 let root = lang.t("drawing-source-base", "Base model");
-                egui::ComboBox::from_id_salt("level").selected_text(out.level.as_deref().unwrap_or(root)).show_ui(ui, |ui| {
-                    for name in std::iter::once(None).chain(out.levels.iter().map(Some)) {
-                        if ui.selectable_label(out.level.as_ref() == name, name.map_or(root, String::as_str)).clicked() {
-                            load = Some(Load::level(out.path.clone(), name.cloned()));
-                            ui.close();
+                egui::ComboBox::from_id_salt("level").width(combo_width).truncate().selected_text(out.level.as_deref().unwrap_or(root)).show_ui(
+                    ui,
+                    |ui| {
+                        for name in std::iter::once(None).chain(out.levels.iter().map(Some)) {
+                            if ui.selectable_label(out.level.as_ref() == name, name.map_or(root, String::as_str)).clicked() {
+                                load = Some(Load::level(out.path.clone(), name.cloned()));
+                                ui.close();
+                            }
                         }
-                    }
-                });
+                    },
+                );
             }
             if let Some((name, _, _)) = out.choices.get(out.selected) {
                 let before = out.selected;
-                egui::ComboBox::from_id_salt("body").selected_text(name).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("body").width(combo_width).truncate().selected_text(name).show_ui(ui, |ui| {
                     for (i, (name, _, _)) in out.choices.iter().enumerate() {
                         ui.selectable_value(&mut out.selected, i, name);
                     }
@@ -946,7 +953,7 @@ impl Command {
     }
 }
 
-fn camera_direction(camera: &Camera) -> ProjectionDirection {
+pub(super) fn camera_direction(camera: &Camera) -> ProjectionDirection {
     ProjectionDirection::from_frame([camera.right, camera.up, camera.back()])
 }
 
@@ -1053,7 +1060,7 @@ fn paint_section_support(painter: &egui::Painter, c: Pos2, anchors: bool, colour
     }
 }
 
-fn paint_section_kind(painter: &egui::Painter, c: Pos2, kind: SectionKind, colour: egui::Color32) {
+pub(super) fn paint_section_kind(painter: &egui::Painter, c: Pos2, kind: SectionKind, colour: egui::Color32) {
     let s = crate::icons::scale(painter.ctx());
     let stroke = Stroke::new(1.3 * s, colour);
     let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);

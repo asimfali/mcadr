@@ -2030,6 +2030,7 @@ struct Viewer {
     i18n: crate::i18n::I18n,
     settings: Option<PathBuf>,
     settings_problems: Vec<String>,
+    about_open: bool,
     /// The table editor's zoom, from `settings.json`.
     table_zoom: f32,
     /// The fillet tool's presets (D283), from `settings.json`: the radiuses, and the chamfers'
@@ -3159,6 +3160,13 @@ pub(crate) fn normalize_drawing_path(path: PathBuf) -> PathBuf {
     path.with_file_name(format!("{stem}.{}", mcadr_model::workspace::DRAWING_EXT))
 }
 
+fn sanitize_drawing_stem(name: &str) -> String {
+    let cleaned: String =
+        name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() { "drawing".to_string() } else { trimmed.to_string() }
+}
+
 /// A file's modification time and size, when it can be read.
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -3391,6 +3399,7 @@ impl Viewer {
             scene_dark,
             settings,
             settings_problems,
+            about_open: false,
             table_zoom,
             fillet_presets,
             chamfer_presets,
@@ -4109,6 +4118,103 @@ impl Viewer {
         }
         self.restore_drawing_dock();
         true
+    }
+
+    /// Whether `path` can be chosen for Save As of the active standalone drawing.
+    fn save_drawing_as(&mut self, path: PathBuf) -> Result<(), String> {
+        let target = normalize_drawing_path(path);
+        if let Some(existing) = self.drawing_index_by_path(&target)
+            && existing != self.active_drawing
+        {
+            return Err(self.i18n.t("drawing-same-path", "Choose a different file to keep the current drawing.").to_owned());
+        }
+        if self.local_sketch_editing() && !self.commit_local_sketch_edit() {
+            return Ok(());
+        }
+        let Some(drawing) = self.drawings.get_mut(self.active_drawing) else {
+            return Err("the drawing is not open".into());
+        };
+        let old_path = drawing.path().to_path_buf();
+        drawing.save_as(target.clone())?;
+        self.invalidate_link_for(&old_path);
+        self.invalidate_link_for(&target);
+        self.drawn = None;
+        Ok(())
+    }
+
+    fn new_drawing_stem(&self, doc: &Document, model_path: &Path) -> String {
+        let bodies = self.part_bodies(doc);
+        let picked = doc.model.as_ref().and_then(|model| {
+            let has_selection = doc.model_selection.iter().any(|selection| {
+                matches!(
+                    selection,
+                    ModelSelection::Body(_) | ModelSelection::Element(_) | ModelSelection::Edge(_, _) | ModelSelection::CylinderFace(_, _)
+                )
+            });
+            let has_explicit = !bodies.is_empty() && (bodies.len() < model.bodies.len() || model.bodies.len() == 1);
+            (has_selection || has_explicit).then(|| bodies.first().map(String::as_str)).flatten()
+        });
+        let raw = picked.or_else(|| model_path.file_stem().and_then(std::ffi::OsStr::to_str)).unwrap_or("drawing");
+        sanitize_drawing_stem(raw)
+    }
+
+    fn drawing_doc_references_model(doc: &mcadr_model::drawing::DrawingDocument, drawing_path: &Path, model_path: &Path) -> bool {
+        let Ok(target_model) = link::normalize_path(model_path) else {
+            return false;
+        };
+        let source_matches = |source: &Path| {
+            let resolved = if source.is_absolute() {
+                source.to_path_buf()
+            } else {
+                drawing_path.parent().map_or_else(|| source.to_path_buf(), |dir| dir.join(source))
+            };
+            link::normalize_path(&resolved).ok().as_ref() == Some(&target_model)
+        };
+        doc.source().is_some_and(source_matches)
+            || doc.root_sources().ok().is_some_and(|roots| roots.iter().any(|root| source_matches(&root.source.document)))
+    }
+
+    /// Creates a `.mdw` drawing for the active saved model (named after the selected/sole body,
+    /// falling back to the model file stem) inside the project's drawing folder, and opens it.
+    fn create_drawing_for_active_model(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let Some(model_path) = self.docs.get(self.active).and_then(|doc| doc.path.clone()) else {
+            self.new_drawing(false, ctx);
+            return Ok(());
+        };
+        let Some(dir) = self.drawing_folder().or_else(|| model_path.parent().map(Path::to_path_buf)) else {
+            self.new_drawing(false, ctx);
+            return Ok(());
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let stem = self.new_drawing_stem(&self.docs[self.active], &model_path);
+        let ext = mcadr_model::workspace::DRAWING_EXT;
+        let mut target = dir.join(format!("{stem}.{ext}"));
+        let mut suffix = 2usize;
+        loop {
+            if let Some(index) = self.drawing_index_by_path(&target) {
+                let same_model = self
+                    .drawings
+                    .get(index)
+                    .and_then(crate::drawing::Standalone::doc)
+                    .is_some_and(|doc| Self::drawing_doc_references_model(doc, &target, &model_path));
+                if same_model {
+                    self.activate_drawing(index);
+                    return Ok(());
+                }
+            } else if target.exists() {
+                if let Ok(doc) = mcadr_model::drawing::DrawingDocument::open(&target)
+                    && Self::drawing_doc_references_model(&doc, &target, &model_path)
+                {
+                    self.open_drawing(ctx, target);
+                    return Ok(());
+                }
+            } else {
+                break;
+            }
+            target = dir.join(format!("{stem}-{suffix}.{ext}"));
+            suffix += 1;
+        }
+        self.create_drawing_with(ctx, target, Some(&model_path)).map(|_| ())
     }
 
     fn new_drawing(&mut self, from_model: bool, ctx: &egui::Context) {
@@ -7944,14 +8050,6 @@ impl Viewer {
         if active && m.opened {
             self.reload_library();
             self.reload_library_records();
-            let sheet = m.inspect["features"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|f| matches!(f["op"].as_str(), Some("sheet" | "plate" | "rolled" | "loft")));
-            if sheet && self.stamps.iter().any(|entry| entry.element.get("forming").is_some()) {
-                crate::dock::open(&mut self.dock, crate::dock::Pane::Library);
-            }
         }
         if self.docs[i].part.as_ref().is_some_and(|p| !m.inspect["parts"].as_array().into_iter().flatten().any(|r| r["part"] == *p)) {
             self.docs[i].part = None;
@@ -8245,6 +8343,24 @@ impl Viewer {
     fn side(&mut self, ui: &mut egui::Ui) {
         use crate::sidebar::{Container, HEADER, Section, header};
         self.apply_icon_scale(ui);
+        if self.side_bar.container == Container::Diagnostics {
+            let list = Container::Diagnostics.sections();
+            for (k, s) in list.iter().enumerate() {
+                if header(ui, s.title(&self.i18n), self.side_bar.is_open(*s), "") {
+                    self.side_bar.toggle(*s);
+                }
+                if !self.side_bar.is_open(*s) {
+                    continue;
+                }
+                let room = (ui.available_height() - HEADER * (list.len() - k - 1) as f32).max(HEADER);
+                egui::ScrollArea::vertical()
+                    .id_salt(("datum_section", *s))
+                    .auto_shrink([false, true])
+                    .max_height(room)
+                    .show(ui, |ui| self.diagnostics_section(ui));
+            }
+            return;
+        }
         let local = self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some());
         if !local {
             self.side_bar.container = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
@@ -8301,8 +8417,7 @@ impl Viewer {
             }
             return;
         }
-        if !local {
-            self.status(ui);
+        if !local && self.status(ui) {
             ui.separator();
         }
         let list: Vec<Section> = if local {
@@ -8577,7 +8692,8 @@ impl Viewer {
         use crate::sidebar::Container;
         self.apply_icon_scale(ui);
         let icon_scale = crate::icons::scale(ui.ctx());
-        let active = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
+        let env_container = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
+        let active = if self.side_bar.container == Container::Diagnostics { Container::Diagnostics } else { env_container };
         self.side_bar.container = active;
         // Under the icons: they take clicks, the bar drags.
         let bar = ui.interact(ui.max_rect(), ui.id().with("datum_activity_bar"), egui::Sense::click_and_drag());
@@ -8619,11 +8735,19 @@ impl Viewer {
                                 self.side_bar.container = c;
                                 self.side_bar.visible = true;
                                 ui.ctx().request_repaint();
+                            } else {
+                                self.side_bar.container = c;
+                                self.side_bar.visible = true;
+                                ui.ctx().request_repaint();
                             }
                         }
                         Container::Drawing => {
                             let index = self.active_drawing;
-                            if self.drawings.get(index).is_some() {
+                            if self.drawing_environment_active() {
+                                self.side_bar.container = c;
+                                self.side_bar.visible = true;
+                                ui.ctx().request_repaint();
+                            } else if self.drawings.get(index).is_some() {
                                 self.activate_drawing(index);
                                 self.side_bar.container = c;
                                 self.side_bar.visible = true;
@@ -8639,6 +8763,11 @@ impl Viewer {
                                 self.side_bar.visible = true;
                                 ui.ctx().request_repaint();
                             }
+                        }
+                        Container::Diagnostics => {
+                            self.side_bar.container = c;
+                            self.side_bar.visible = true;
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
@@ -8672,23 +8801,9 @@ impl Viewer {
         }
     }
 
-    /// The model's state over the side bar: the version, the journal of actions, the last error
-    /// and what the last commands changed beyond what they asked.
-    fn status(&mut self, ui: &mut egui::Ui) {
-        let Some(m) = &self.docs[self.active].model else {
-            ui.label(if self.docs[self.active].busy { self.i18n.t("opening", "Opening…") } else { self.i18n.t("no-model", "No model open.") });
-            if !self.docs[self.active].busy {
-                let key = |act| self.keys.get(act).map_or_else(String::new, |k| ui.ctx().format_shortcut(k));
-                ui.weak(self.i18n.f(
-                    "no-model-start",
-                    "Start in the File menu: New ({ $new }) or Open ({ $open }); then S begins a sketch.",
-                    &[("new", &key(Act::New)), ("open", &key(Act::Open))],
-                ));
-                ui.separator();
-                self.lesson_list(ui, false);
-            }
-            return;
-        };
+    /// Diagnostics and agent recording (in its own activity-bar container): version, log path,
+    /// and the action-recording toggle.
+    fn diagnostics_section(&mut self, ui: &mut egui::Ui) {
         ui.weak(self.i18n.f(
             "status-log",
             "MCADR { $version } · problems are logged to { $path }",
@@ -8705,12 +8820,33 @@ impl Viewer {
         if on {
             ui.weak(self.i18n.f("recording-to", "Recording to { $path }", &[("path", &crate::log::actions_path().display().to_string())]));
         }
+    }
+
+    /// The model's state over the side bar: the empty-state prompt or the last error and what the
+    /// last commands changed beyond what they asked. Returns whether anything was drawn.
+    fn status(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(m) = &self.docs[self.active].model else {
+            ui.label(if self.docs[self.active].busy { self.i18n.t("opening", "Opening…") } else { self.i18n.t("no-model", "No model open.") });
+            if !self.docs[self.active].busy {
+                let key = |act| self.keys.get(act).map_or_else(String::new, |k| ui.ctx().format_shortcut(k));
+                ui.weak(self.i18n.f(
+                    "no-model-start",
+                    "Start in the File menu: New ({ $new }) or Open ({ $open }); then S begins a sketch.",
+                    &[("new", &key(Act::New)), ("open", &key(Act::Open))],
+                ));
+                ui.separator();
+                self.lesson_list(ui, false);
+            }
+            return true;
+        };
+        let shown = m.error.is_some() || !m.notes.is_empty();
         if let Some(e) = &m.error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
         for n in &m.notes {
             crate::icons::marked(ui, Icon::Warning, ui.visuals().warn_fg_color, n);
         }
+        shown
     }
 
     /// The sketch being edited: its state, tools, constraints, groups, Done.
@@ -9339,15 +9475,18 @@ impl Viewer {
         let _ = (&changed, &own);
         let params = m.inspect["parameters"].as_object().cloned().unwrap_or_default();
         let (mut send, mut removed, mut added) = (Vec::new(), None, false);
-        let field = |ui: &mut egui::Ui, text: &mut String, hint: &str| {
-            ui.add_sized([170.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(text).hint_text(hint))
+        let formula_note =
+            self.i18n.t("param-formula-note", "A value may be a formula: w / 2 - gap. Sketch dimensions and depths take parameters too");
+        let field = |ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32| {
+            ui.add_sized([width, ui.spacing().interact_size.y], egui::TextEdit::singleline(text).hint_text(hint)).on_hover_text(formula_note)
         };
+        let row_width = (ui.available_width() * 0.42).clamp(72.0, 120.0);
         egui::Grid::new("parameters").num_columns(4).striped(true).show(ui, |ui| {
             for (name, p) in &params {
                 ui.label(name);
                 let text = self.docs[self.active].edits.entry(name.clone()).or_default();
                 // A grid cell is as wide as its column was: sized explicitly, the field widens it.
-                let r = field(ui, text, "");
+                let r = field(ui, text, "", row_width);
                 // Applied when the field is left (Enter, Tab or a click elsewhere) changed. The
                 // field itself takes the Enter key, so asking for it here would never fire.
                 if r.lost_focus() && *text != definition(&p["definition"]) {
@@ -9380,19 +9519,18 @@ impl Viewer {
                 }
                 ui.end_row();
             }
-            // A new parameter: its name, then its value; Enter in the value or Add adds it.
-            self.docs[self.active].new_parameter.resize(2, String::new());
-            let (name, value) = self.docs[self.active].new_parameter.split_at_mut(1);
-            let (name, value) = (&mut name[0], &mut value[0]);
-            ui.add_sized([60.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(name).hint_text(self.i18n.t("param-name", "name")));
-            let r = field(ui, value, self.i18n.t("param-value", "value or formula"));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            added = (ui.button(self.i18n.t("add", "Add")).on_hover_text(self.i18n.t("formulas-hint", FORMULAS)).clicked() || enter)
-                && !name.trim().is_empty();
-            ui.end_row();
         });
-        ui.weak(self.i18n.t("param-formula-note", "A value may be a formula: w / 2 - gap. Sketch dimensions and depths take parameters too"))
-            .on_hover_text(self.i18n.t("formulas-hint", FORMULAS));
+        // A new parameter: its name, then its value; Enter in the value or Add adds it.
+        self.docs[self.active].new_parameter.resize(2, String::new());
+        let (name, value) = self.docs[self.active].new_parameter.split_at_mut(1);
+        let (name, value) = (&mut name[0], &mut value[0]);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized([60.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(name).hint_text(self.i18n.t("param-name", "name")))
+                .on_hover_text(formula_note);
+            let r = field(ui, value, self.i18n.t("param-value", "value or formula"), 110.0);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            added = (ui.button(self.i18n.t("add", "Add")).on_hover_text(formula_note).clicked() || enter) && !name.trim().is_empty();
+        });
         if ui.button(self.i18n.t("table-open", "Open as table")).on_hover_text(self.i18n.about(Act::ParameterTable)).clicked() {
             self.run(ui, Act::ParameterTable);
         }
@@ -9594,7 +9732,7 @@ impl Viewer {
                     // A flat blank: its size, and its DXF for the turret press.
                     None if f["status"]["flat"].is_object() => {
                         let flat = &f["status"]["flat"];
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let (w, h) = (flat["width"].as_f64().unwrap_or(0.0), flat["height"].as_f64().unwrap_or(0.0));
                             tree.label(ui, &self.i18n, f, Icon::Done, &format!("{op}  ·  {w:.1} × {h:.1}"));
                             if ui
@@ -9613,7 +9751,7 @@ impl Viewer {
                     }
                     // A work plane: what it is offset from, and the offset, changed in place.
                     None if op == "plane" => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let from = match (f["inputs"][0].as_str(), f["face"].is_string()) {
                                 (Some(body), true) => self.i18n.f("face-of", "a face of { $body }", &[("body", body)]),
                                 (Some(plane), false) => plane.to_string(),
@@ -9649,7 +9787,7 @@ impl Viewer {
                             | "pattern_cuts"
                     ) =>
                     {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let tail = match op {
                                 "edge_finish" => self.i18n.label(Act::EdgeFinish),
                                 "pattern_cuts" => self.i18n.label(Act::Pattern),
@@ -9665,7 +9803,7 @@ impl Viewer {
                         });
                     }
                     None if op == "sketch" => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if !f["flat"].is_null() {
                                 let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
                                 crate::icons::paint(ui.painter(), rect.center(), crate::icons::Icon::Flat, ui.visuals().text_color());
@@ -13969,6 +14107,15 @@ impl Viewer {
             && self.shown_drawing().is_some_and(|drawing| drawing.wants_3d_pick(self.docs[self.active].path.as_deref()))
     }
 
+    /// Whether clicking the 3D pane in Split mode must keep the drawing tab and side bar active
+    /// instead of switching focus to the model.
+    fn drawing_keeps_split_focus(&self) -> bool {
+        self.drawing_active()
+            && (self.standalone_direction_pick()
+                || self.docs.get(self.active).is_some_and(|doc| doc.picking == Some(Purpose::DrawingDirection))
+                || self.active_drawing().is_some_and(|drawing| drawing.command_active() || drawing.picking_direction()))
+    }
+
     fn drawing_direction(&mut self, pick: crate::drawing::DirectionPick) {
         let doc = &mut self.docs[self.active];
         let Some(Ok(preview)) = doc.model.as_ref().and_then(|m| m.drawing.as_deref()) else { return };
@@ -15480,7 +15627,7 @@ impl Viewer {
         if self.drawing_active() {
             match a.act {
                 Act::Save => return self.active_drawing().is_some_and(|drawing| drawing.session().is_some()),
-                Act::SaveAs => return false,
+                Act::SaveAs => return self.active_drawing().is_some_and(|drawing| drawing.session().is_some()),
                 Act::Undo => {
                     return if let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) {
                         edit.session.can_undo()
@@ -15514,6 +15661,18 @@ impl Viewer {
                 Act::DrawingSplitAxis => return self.workspace_mode == WorkspaceMode::Split,
                 Act::DrawingForPart => return self.drawing_for_part_available(),
                 Act::DrawingToPart => return self.drawing_to_part_available(),
+                Act::DrawingViewAuxiliary
+                | Act::DrawingViewLocal
+                | Act::DrawingViewDetail
+                | Act::DrawingViewCrop
+                | Act::DrawingViewLocalSection
+                | Act::DrawingViewPartBreak
+                | Act::DrawingViewComplexSection => {
+                    return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::view_tool_ready);
+                }
+                Act::DrawingViewFlat => {
+                    return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::flat_tool_ready);
+                }
                 Act::Dimension | Act::Grid => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
                 Act::New
                 | Act::Open
@@ -15562,6 +15721,14 @@ impl Viewer {
             Act::DrawingSplitAxis => self.workspace_mode == WorkspaceMode::Split && self.drawing_present(),
             Act::DrawingForPart => self.drawing_for_part_available(),
             Act::DrawingToPart => self.drawing_to_part_available(),
+            Act::DrawingViewAuxiliary
+            | Act::DrawingViewLocal
+            | Act::DrawingViewDetail
+            | Act::DrawingViewCrop
+            | Act::DrawingViewLocalSection
+            | Act::DrawingViewPartBreak
+            | Act::DrawingViewComplexSection
+            | Act::DrawingViewFlat => false,
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -15657,6 +15824,30 @@ impl Viewer {
                     false
                 }
             }
+            Act::DrawingViewAuxiliary => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Auxiliary))
+            }
+            Act::DrawingViewLocal => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Local))
+            }
+            Act::DrawingViewDetail => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Detail))
+            }
+            Act::DrawingViewCrop => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Crop))
+            }
+            Act::DrawingViewPartBreak => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::PartBreak))
+            }
+            Act::DrawingViewLocalSection => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::LocalSection))
+            }
+            Act::DrawingViewComplexSection => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::ComplexSection))
+            }
+            Act::DrawingViewFlat => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Flat))
+            }
             Act::LibraryPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Library),
             Act::ParameterTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Parameters),
             Act::Rib => self.docs[self.active].rib.is_some(),
@@ -15675,7 +15866,15 @@ impl Viewer {
         match act {
             Act::New => self.new_model(ui.ctx()),
             Act::Open => self.open_by_dialog(ui.ctx()),
-            Act::NewDrawing => self.new_drawing(false, ui.ctx()),
+            Act::NewDrawing => {
+                if !self.drawing_active() && self.docs.get(self.active).is_some_and(|doc| doc.path.is_some()) {
+                    if let Err(error) = self.create_drawing_for_active_model(ui.ctx()) {
+                        rfd::MessageDialog::new().set_title("MCADR").set_description(error).show();
+                    }
+                } else {
+                    self.new_drawing(false, ui.ctx());
+                }
+            }
             Act::DrawingFromModel => self.new_drawing(true, ui.ctx()),
             Act::DrawingSheetAdd => {
                 if let Some(drawing) = self.active_drawing_mut() {
@@ -15725,7 +15924,28 @@ impl Viewer {
                 }
             }
             Act::SaveAs => {
-                if !self.drawing_active() {
+                if self.drawing_active() {
+                    let Some((dir, name)) = self.active_drawing().map(|drawing| {
+                        let dir = drawing.path().parent().map(Path::to_path_buf);
+                        let name = drawing
+                            .path()
+                            .file_name()
+                            .map_or_else(|| format!("drawing.{}", mcadr_model::workspace::DRAWING_EXT), |n| n.to_string_lossy().to_string());
+                        (dir, name)
+                    }) else {
+                        return;
+                    };
+                    let title = self.i18n.t("drawing-save-as-title", "Save drawing as");
+                    let mut dialog = self.drawings().set_title(title).set_file_name(name);
+                    if let Some(dir) = dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(chosen) = dialog.save_file()
+                        && let Err(error) = self.save_drawing_as(chosen)
+                    {
+                        rfd::MessageDialog::new().set_title("MCADR").set_description(error).show();
+                    }
+                } else {
                     self.save(true);
                 }
             }
@@ -15743,6 +15963,46 @@ impl Viewer {
             Act::DrawingSplitAxis => self.toggle_drawing_split_axis(),
             Act::DrawingForPart => self.start_part_drawing(ui.ctx()),
             Act::DrawingToPart => self.start_part_from_drawing(ui.ctx()),
+            Act::DrawingViewAuxiliary => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Auxiliary);
+                }
+            }
+            Act::DrawingViewLocal => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Local);
+                }
+            }
+            Act::DrawingViewDetail => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Detail);
+                }
+            }
+            Act::DrawingViewCrop => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Crop);
+                }
+            }
+            Act::DrawingViewPartBreak => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::PartBreak);
+                }
+            }
+            Act::DrawingViewLocalSection => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::LocalSection);
+                }
+            }
+            Act::DrawingViewComplexSection => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::ComplexSection);
+                }
+            }
+            Act::DrawingViewFlat => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Flat);
+                }
+            }
             Act::ExportPdf => {
                 let target = if self.drawing_active() {
                     self.active_drawing().map(|drawing| PdfExportTarget::Drawing(Self::drawing_document_key(drawing.path())))
@@ -16217,15 +16477,70 @@ impl Viewer {
                     ui.close();
                 }
             });
-            if open_link(ui, format!("MCADR {}", env!("CARGO_PKG_VERSION")), env!("CARGO_PKG_REPOSITORY")).clicked() {
+            ui.separator();
+            if ui.button(self.i18n.t("help-about", "About…")).clicked() {
+                self.about_open = true;
                 ui.close();
-            }
-            ui.weak(self.i18n.f("help-log", "Problems are logged to { $path }", &[("path", &crate::log::path().display().to_string())]));
-            if let Some(p) = &self.settings {
-                ui.weak(self.i18n.f("help-settings", "Keys and other settings: { $path }", &[("path", &p.display().to_string())]));
             }
         });
         self.spots.insert("menu.help", r.response.rect);
+    }
+
+    /// About MCADR dialog: version link, description, developer credit, and paths to log/settings.
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open = self.about_open;
+        let mut close_clicked = false;
+        let log_path = crate::log::path().display().to_string();
+        let settings_path = self.settings.as_ref().map(|p| p.display().to_string());
+        egui::Window::new(self.i18n.t("about-title", "About MCADR").to_string())
+            .id(egui::Id::new("mcadr_about"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(440.0)
+            .max_width(520.0)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                open_link(ui, egui::RichText::new(format!("MCADR {}", env!("CARGO_PKG_VERSION"))).heading().strong(), env!("CARGO_PKG_REPOSITORY"));
+                ui.label(self.i18n.t("about-description", "Open parametric 3D CAD"));
+                ui.label(self.i18n.t("about-lead-dev", "Lead developer: simfali"));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong(self.i18n.t("about-log-label", "Problems are logged to:"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(self.i18n.t("about-copy", "Copy")).clicked() {
+                            ctx.copy_text(log_path.clone());
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(egui::RichText::new(&log_path).monospace().small().weak()).wrap().selectable(true));
+                if let Some(path) = &settings_path {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.strong(self.i18n.t("about-settings-label", "Keys and other settings:"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(self.i18n.t("about-copy", "Copy")).clicked() {
+                                ctx.copy_text(path.clone());
+                            }
+                        });
+                    });
+                    ui.add(egui::Label::new(egui::RichText::new(path).monospace().small().weak()).wrap().selectable(true));
+                }
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(self.i18n.t("about-close", "Close")).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if !open || escape || close_clicked {
+            self.about_open = false;
+        }
     }
 
     /// What in the settings file could not be applied, until dismissed.
@@ -16650,7 +16965,8 @@ impl Viewer {
             Some(
                 crate::drawing::DrawingAction::Create(_)
                 | crate::drawing::DrawingAction::PlaceFragment(..)
-                | crate::drawing::DrawingAction::PlaceSketchView(..),
+                | crate::drawing::DrawingAction::PlaceSketchView(..)
+                | crate::drawing::DrawingAction::ViewTool(..),
             ) => {
                 unreachable!("standalone view in embedded drawing")
             }
@@ -16934,10 +17250,19 @@ impl Viewer {
         self.unsaved_tabs(ui.ctx());
         self.pdf_dialog(ui.ctx());
         // The activity bar at the edge, the side bar beside it (D162).
-        let (activity, side) = if self.side_bar.right {
-            (egui::Panel::right("datum_activity"), egui::Panel::right("datum_side"))
+        let diagnostics_sidebar = self.side_bar.container == crate::sidebar::Container::Diagnostics;
+        let drawing_sidebar = !diagnostics_sidebar && self.drawing_environment_active() && !self.local_sketch_editing();
+        let side_id = if diagnostics_sidebar {
+            "datum_side_diagnostics"
+        } else if drawing_sidebar {
+            "datum_side_drawing"
         } else {
-            (egui::Panel::left("datum_activity"), egui::Panel::left("datum_side"))
+            "datum_side"
+        };
+        let (activity, side) = if self.side_bar.right {
+            (egui::Panel::right("datum_activity"), egui::Panel::right(side_id))
+        } else {
+            (egui::Panel::left("datum_activity"), egui::Panel::left(side_id))
         };
         activity.exact_size((44.0 * self.icon_scale).max(24.0)).resizable(false).show(ui, |ui| self.activity(ui));
         if self.side_bar.visible {
@@ -16947,25 +17272,27 @@ impl Viewer {
                 .min_size(crate::settings::MIN_SIDE_WIDTH)
                 .max_size(crate::settings::MAX_SIDE_WIDTH)
                 .show(ui, |ui| self.side(ui));
-            let width = shown.response.rect.width();
-            let (down, pointer, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
-            let rect = shown.response.rect;
-            let edge = if self.side_bar.right { rect.left() } else { rect.right() };
-            let old_edge = if self.side_bar.right { rect.right() - self.side_width } else { rect.left() + self.side_width };
-            // Only the dragged edge changes the kept width: content wider than a narrow panel
-            // must not overwrite what the engineer chose. The press must have begun at the
-            // side bar's edge so dragging a dock separator near it cannot move the side bar.
-            if down
-                && origin.is_some_and(|p| (p.x - old_edge).abs() <= 12.0)
-                && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0)
-                && (width - self.side_width).abs() > 0.5
-            {
-                self.side_width = width.clamp(crate::settings::MIN_SIDE_WIDTH, crate::settings::MAX_SIDE_WIDTH);
-                self.side_width_dragging = true;
-            }
-            if self.side_width_dragging && !down {
-                self.side_width_dragging = false;
-                self.persist_section("ui");
+            if !drawing_sidebar && !diagnostics_sidebar {
+                let width = shown.response.rect.width();
+                let (down, pointer, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
+                let rect = shown.response.rect;
+                let edge = if self.side_bar.right { rect.left() } else { rect.right() };
+                let old_edge = if self.side_bar.right { rect.right() - self.side_width } else { rect.left() + self.side_width };
+                // Only the dragged edge changes the kept width: content wider than a narrow panel
+                // must not overwrite what the engineer chose. The press must have begun at the
+                // side bar's edge so dragging a dock separator near it cannot move the side bar.
+                if down
+                    && origin.is_some_and(|p| (p.x - old_edge).abs() <= 12.0)
+                    && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0)
+                    && (width - self.side_width).abs() > 0.5
+                {
+                    self.side_width = width.clamp(crate::settings::MIN_SIDE_WIDTH, crate::settings::MAX_SIDE_WIDTH);
+                    self.side_width_dragging = true;
+                }
+                if self.side_width_dragging && !down {
+                    self.side_width_dragging = false;
+                    self.persist_section("ui");
+                }
             }
         }
         self.keep(ui.ctx());
@@ -17020,6 +17347,7 @@ impl Viewer {
                 crate::dock::close(&mut self.dock, crate::dock::Pane::Drawing);
             }
             let mut dock = std::mem::replace(&mut self.dock, egui_dock::DockState::new(Vec::new()));
+            let keep_drawing_focus = self.workspace_mode == WorkspaceMode::Split && self.drawing_keeps_split_focus();
             let style = crate::dock::style(ui.style());
             let rs = frame.and_then(eframe::Frame::wgpu_render_state);
             egui_dock::DockArea::new(&mut dock).style(style).show_add_buttons(false).show_inside(ui, &mut Tabs { v: self, rs });
@@ -17038,18 +17366,27 @@ impl Viewer {
                 {
                     self.split_fraction = fraction;
                 }
-                match self.dock_focused_pane() {
-                    Some(crate::dock::Pane::Drawing) => {
-                        if !self.drawing_active() && self.drawings.get(self.active_drawing).is_some() {
-                            self.activate_drawing(self.active_drawing);
+                if keep_drawing_focus && self.drawings.get(self.active_drawing).is_some() {
+                    // Keep the drawing tab and side bar active while a drawing command interacts
+                    // with the 3D pane (view cube, face/plane pick, orbit).
+                    self.drawing_focus = true;
+                    if self.dock_focused_pane() != Some(crate::dock::Pane::Drawing) {
+                        self.focus_dock_pane(crate::dock::Pane::Drawing);
+                    }
+                } else {
+                    match self.dock_focused_pane() {
+                        Some(crate::dock::Pane::Drawing) => {
+                            if !self.drawing_active() && self.drawings.get(self.active_drawing).is_some() {
+                                self.activate_drawing(self.active_drawing);
+                            }
                         }
+                        Some(_) if self.drawing_active() => {
+                            // The part's half is active: the drawing tab and its command stay as they
+                            // are, the part's environment is the window's.
+                            self.drawing_focus = false;
+                        }
+                        Some(_) | None => {}
                     }
-                    Some(_) if self.drawing_active() => {
-                        // The part's half is active: the drawing tab and its command stay as they
-                        // are, the part's environment is the window's.
-                        self.drawing_focus = false;
-                    }
-                    Some(_) | None => {}
                 }
             }
             if self.dock_focused_pane() != focused {
@@ -17066,6 +17403,7 @@ impl Viewer {
             self.remember_drawing();
         }
         self.link_dialog(ui.ctx());
+        self.about_dialog(ui.ctx());
         self.underlay_window(ui.ctx());
         self.edge_finish_ui(ui.ctx());
         // The flat pattern pane closed on a sketch on the blank finishes the sketch, as Done does.
@@ -17269,6 +17607,7 @@ mod tests {
             i18n: crate::i18n::I18n::default(),
             settings: None,
             settings_problems: Vec::new(),
+            about_open: false,
             table_zoom: 1.0,
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
@@ -18434,20 +18773,32 @@ mod tests {
         assert!(h.query_all_by_label_contains("Сохранить как").count() == 1, "an action's label");
     }
 
-    /// The side bar in Russian: sections, buttons, fields' hints and the status line.
+    /// The side bar in Russian: sections, buttons, fields' hints and diagnostics container.
     #[test]
     fn the_side_bar_speaks_the_language_chosen() {
         let (mut v, _inbox) = viewer("parametric.json");
         v.i18n = crate::i18n::I18n::of("ru");
-        let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui(|ui| {
-            egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
-        });
+        let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
         h.run();
-        for text in ["ДЕТАЛИ", "ПАРАМЕТРЫ", "ОПЕРАЦИИ", "Добавить", "Записывать действия для агента"]
-        {
+        for text in ["ДЕТАЛИ", "ПАРАМЕТРЫ", "ОПЕРАЦИИ", "Добавить"] {
             assert!(h.query_by_label_contains(text).is_some(), "{text}");
         }
+        assert!(h.query_by_label_contains("Записывать действия для агента").is_none(), "moved to Diagnostics container");
+        assert!(h.query_by_label_contains("Значение может быть формулой").is_none(), "moved to hover tooltip");
         for text in ["PARAMETERS", "Add", "Record actions"] {
+            assert!(h.query_by_label_contains(text).is_none(), "{text} stays English");
+        }
+        h.state_mut().side_bar.container = crate::sidebar::Container::Diagnostics;
+        h.run();
+        for text in ["ДИАГНОСТИКА", "Записывать действия для агента", "проблемы пишутся в"] {
+            assert!(h.query_by_label_contains(text).is_some(), "{text}");
+        }
+        for text in ["DIAGNOSTICS", "Record actions", "problems are logged"] {
             assert!(h.query_by_label_contains(text).is_none(), "{text} stays English");
         }
     }
@@ -19857,7 +20208,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_sheet_shows_the_stamp_library_even_if_the_sheet_failed() {
+    fn opening_a_sheet_does_not_force_open_the_stamp_library() {
         let (mut v, _) = viewer("stamp-dimple-sphere.json");
         let project = project_root("stamp-library-on-open");
         v.project = Some(project.clone());
@@ -19868,7 +20219,7 @@ mod tests {
         answer.scene = Scene::default();
         answer.opened = true;
         v.took(0, answer);
-        assert!(crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
+        assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
     }
 
     #[test]
@@ -26196,6 +26547,54 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_container_opens_from_activity_bar_and_keeps_model_sidebar_compact() {
+        use crate::sidebar::Container;
+        let (v, _inbox) = viewer("parametric.json");
+        let en = crate::i18n::I18n::default();
+        let (part_label, diag_label) = (Container::Part.title(&en).to_string(), Container::Diagnostics.title(&en).to_string());
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 700.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
+                if v.side_bar.visible {
+                    egui::Panel::left("datum_side")
+                        .resizable(true)
+                        .min_size(crate::settings::MIN_SIDE_WIDTH)
+                        .exact_size(crate::settings::MIN_SIDE_WIDTH)
+                        .show(ui, |ui| v.side(ui));
+                }
+            },
+            v,
+        );
+        let lit = |h: &egui_kittest::Harness<'_, Viewer>, label: &str| {
+            h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+        };
+        h.run();
+        assert!(lit(&h, &part_label) && !lit(&h, &diag_label));
+        assert!(h.query_by_label_contains("Record actions for an agent").is_none());
+        assert!(h.query_by_label_contains("A value may be a formula").is_none());
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("side bar laid out").outer_rect;
+        assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 30.0, "model side bar stays compact: {panel:?}");
+
+        h.get_by_label(&diag_label).click();
+        h.run();
+        assert_eq!(h.state().side_bar.container, Container::Diagnostics);
+        assert!(lit(&h, &diag_label) && !lit(&h, &part_label));
+        assert!(h.query_by_label("DIAGNOSTICS").is_some());
+        assert!(h.query_by_label_contains("problems are logged to").is_some());
+        assert!(h.query_by_label_contains("Record actions for an agent").is_some());
+
+        h.get_by_label(&diag_label).click();
+        h.run();
+        assert!(!h.state().side_bar.visible, "clicking the active Diagnostics icon hides the side bar");
+
+        h.get_by_label(&part_label).click();
+        h.run();
+        assert!(h.state().side_bar.visible);
+        assert_eq!(h.state().side_bar.container, Container::Part);
+        assert!(h.query_by_label("PARAMETERS").is_some());
+    }
+
+    #[test]
     fn drawing_side_sections_fold_persist_and_drive_sheet_commands_and_refresh() {
         use crate::sidebar::{Section, SideBar};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
@@ -26343,7 +26742,9 @@ mod tests {
         v.side_width = crate::settings::MIN_SIDE_WIDTH;
         let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
-        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side_drawing"))
+            .expect("the drawing side bar was laid out")
+            .outer_rect;
         assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 25.0, "the drawing side bar stays narrow: {panel:?}");
         let title = format!("{long_sheet} — ESKD A4");
         let node = h.query_by_label(&title).unwrap_or_else(|| panic!("`{title}` is shown"));
@@ -29947,5 +30348,164 @@ mod tests {
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drawing_save_as_is_available_rebases_source_and_rejects_other_open_tab() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-save-as-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts_dir = dir.join("parts");
+        let sub_dir = dir.join("drawings").join("sub");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let model_path = parts_dir.join("bracket.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        let first = dir.join("first.mdw");
+        let other = dir.join("other.mdw");
+        v.create_drawing(&ctx, other.clone(), None).unwrap();
+        v.create_drawing(&ctx, first.clone(), Some(&model_path)).unwrap();
+        assert!(v.drawing_active());
+        assert!(v.available(Act::SaveAs.action()), "Save As is enabled on standalone drawings");
+        assert!(v.save_drawing_as(other.clone()).is_err(), "cannot overwrite another open drawing tab");
+        assert_eq!(v.shown_drawing().unwrap().path(), first.as_path());
+        let moved = sub_dir.join("moved.mdw");
+        v.save_drawing_as(moved.clone()).unwrap();
+        assert_eq!(v.shown_drawing().unwrap().path(), moved.as_path());
+        let doc = v.shown_drawing().unwrap().doc().unwrap();
+        let source = doc.source().expect("rebased relative source");
+        assert!(!source.is_absolute());
+        assert_eq!(link::normalize_path(&moved.parent().unwrap().join(source)).unwrap(), link::normalize_path(&model_path).unwrap());
+        assert!(moved.exists());
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_drawing_for_active_model_creates_body_named_mdw_in_project_folder() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-ctrl-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts_dir = dir.join("Parts");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"Чертежи"}}"#).unwrap();
+        let model_path = parts_dir.join("assembly.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path.clone());
+        let model = v.docs[0].model.as_mut().unwrap();
+        model.bodies = vec!["left".into(), "right:1".into()];
+        v.docs[0].model_selection = vec![ModelSelection::Body("right:1".into())];
+        let ctx = egui::Context::default();
+        v.create_drawing_for_active_model(&ctx).unwrap();
+        let expected = dir.join("Чертежи").join("right_1.mdw");
+        assert!(expected.exists(), "created {expected:?}");
+        assert!(v.drawing_active());
+        assert_eq!(v.shown_drawing().unwrap().path(), expected.as_path());
+        let doc = v.shown_drawing().unwrap().doc().unwrap();
+        assert!(Viewer::drawing_doc_references_model(doc, &expected, &model_path));
+        // Invoking again for the same model focuses the existing drawing instead of duplicating.
+        v.focus_model();
+        v.create_drawing_for_active_model(&ctx).unwrap();
+        assert_eq!(v.drawings.len(), 1);
+        assert!(v.drawing_active());
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_mode_click_on_3d_pane_keeps_drawing_focus_while_command_is_active() {
+        use crate::dock::Pane;
+        use crate::sidebar::Container;
+        let dir = std::env::temp_dir().join(format!("mcadr-view-split-focus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("part.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let drawing_path = dir.join("part.mdw");
+        let mut h = link_harness(&dir, &model_path);
+        let ctx = h.ctx.clone();
+        h.state_mut().create_drawing(&ctx, drawing_path, Some(&model_path)).unwrap();
+        step_until(&mut h, "drawing preview ready", |v| v.shown_drawing().is_some_and(|d| d.preview_ready()));
+        settle(&mut h);
+        h.key_press(egui::Key::F11);
+        settle(&mut h);
+        assert_eq!(h.state().workspace_mode, WorkspaceMode::Split);
+        h.get_by_label("Create view").click();
+        step_until(&mut h, "view creation source loaded", |v| v.standalone_direction_pick());
+        settle(&mut h);
+        assert!(h.state().shown_drawing().unwrap().command_active());
+        assert!(h.state().standalone_direction_pick());
+        let rect = h.state().docs[0].viewport;
+        click_with(&mut h, rect.center(), egui::Modifiers::NONE);
+        settle(&mut h);
+        assert!(h.state().drawing_active(), "clicking 3D pane keeps the drawing tab active");
+        assert!(h.state().drawing_environment_active(), "and keeps the drawing environment active");
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
+        assert_eq!(h.state().side_bar.container, Container::Drawing);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drawing_and_model_sidebars_keep_independent_widths() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        let mut h =
+            egui_kittest::Harness::builder().with_size([1400.0, 900.0]).with_max_steps(32).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        let drawing_id = egui::Id::new("datum_side_drawing");
+        let model_id = egui::Id::new("datum_side");
+        let narrow = egui::containers::panel::PanelState { outer_rect: egui::Rect::from_min_size(egui::pos2(44.0, 30.0), egui::vec2(210.0, 800.0)) };
+        let wide = egui::containers::panel::PanelState { outer_rect: egui::Rect::from_min_size(egui::pos2(44.0, 30.0), egui::vec2(460.0, 800.0)) };
+        h.ctx.data_mut(|d| {
+            d.insert_persisted(drawing_id, narrow);
+            d.insert_persisted(model_id, wide);
+        });
+        h.run();
+        let drawing_before = egui::containers::panel::PanelState::load(&h.ctx, drawing_id).expect("drawing panel state").outer_rect.width();
+        assert!((drawing_before - 210.0).abs() < 2.0, "drawing kept narrow width: {drawing_before}");
+        h.state_mut().activate(0);
+        h.run();
+        let model_width = egui::containers::panel::PanelState::load(&h.ctx, model_id).expect("model panel state").outer_rect.width();
+        assert!((model_width - 460.0).abs() < 2.0, "model kept wide width: {model_width}");
+        h.state_mut().activate_drawing(0);
+        h.run();
+        let drawing_after = egui::containers::panel::PanelState::load(&h.ctx, drawing_id).expect("drawing panel state").outer_rect.width();
+        assert!((drawing_after - 210.0).abs() < 2.0, "drawing width preserved after visiting model: {drawing_after}");
+        drop(h);
+    }
+
+    #[test]
+    fn help_menu_opens_and_closes_about_dialog() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.settings = Some(PathBuf::from("/tmp/mcadr-test/settings.json"));
+        let mut h =
+            egui_kittest::Harness::builder().with_size([1280.0, 800.0]).with_max_steps(32).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        h.get_by_label("Help").click();
+        h.run();
+        assert!(h.query_by_label_contains("Lessons").is_some());
+        assert!(h.query_by_label("About…").is_some());
+        assert!(h.query_by_label_contains("Problems are logged to").is_none());
+        h.get_by_label("About…").click();
+        h.run();
+        assert!(h.state().about_open);
+        assert!(h.query_by_label_contains(&format!("MCADR {}", env!("CARGO_PKG_VERSION"))).is_some());
+        assert!(h.query_by_label("Open parametric 3D CAD").is_some());
+        assert!(h.query_by_label("Lead developer: simfali").is_some());
+        assert!(h.query_by_label_contains("settings.json").is_some());
+        h.get_by_label("Close").click();
+        h.run();
+        assert!(!h.state().about_open);
+        // Escape also closes the dialog.
+        h.state_mut().about_open = true;
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().about_open);
     }
 }

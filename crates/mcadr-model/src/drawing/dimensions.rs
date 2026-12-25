@@ -1458,6 +1458,9 @@ impl DimensionGeometry {
                 FlatPiece::Line(start, end) => {
                     insert(id, AnchorKind::Start, [start.into(); 2]);
                     insert(id, AnchorKind::End, [end.into(); 2]);
+                    if start != end {
+                        insert(id, AnchorKind::Edge, [start.into(), end.into()]);
+                    }
                 }
                 FlatPiece::Arc { center, radius, start, end } => {
                     insert(id, AnchorKind::Center, [center.into(); 2]);
@@ -1507,13 +1510,74 @@ impl DimensionGeometry {
                 }
             }
         }
+        // Split bends (e.g. two tabs separated by a V-notch on one bend) emit multiple collinear
+        // segments with the same bend face TopoId. Merge collinear segments into one span while
+        // keeping all visible pieces for hit-testing; non-collinear duplicates remain ambiguous.
+        let mut bend_segments: BTreeMap<TopoId, Option<Vec<[Vec2; 2]>>> = BTreeMap::new();
+        let seg_len = |p: Vec2, q: Vec2| libm::hypot(q.x - p.x, q.y - p.y);
+        let mut add_bend = |id: TopoId, ends: [Vec2; 2]| {
+            if seg_len(ends[0], ends[1]) == 0.0 {
+                return;
+            }
+            match bend_segments.entry(id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Some(vec![ends]));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if let Some(segs) = slot.get_mut() {
+                        let [a, b] = segs[0];
+                        let dir_len = seg_len(a, b);
+                        let on_line = |p: Vec2| {
+                            let scale = dir_len * seg_len(a, p).max(dir_len);
+                            mcadr_ops::within_rounding(orient2d_det(a, b, p), scale)
+                        };
+                        if parallel2d(a, b, ends[0], ends[1]) && on_line(ends[0]) && on_line(ends[1]) {
+                            segs.push(ends);
+                        } else {
+                            *slot.get_mut() = None;
+                        }
+                    }
+                }
+            }
+        };
         for bend in &flat.bend_centers {
-            insert(bend.face, AnchorKind::Bend, bend.ends.map(Into::into));
+            add_bend(bend.face, bend.ends);
         }
         for (index, piece) in flat.bend_curves.iter().enumerate() {
             if let (Some(id), FlatPiece::Line(start, end)) = (flat.bend_curve_id(index), piece) {
-                insert(id, AnchorKind::Bend, [(*start).into(), (*end).into()]);
+                add_bend(id, [*start, *end]);
             }
+        }
+        drop(insert);
+        let mut bend_visible: BTreeMap<TopoId, Vec<[Vec2; 2]>> = BTreeMap::new();
+        for (id, segs) in bend_segments {
+            let Some(segs) = segs else {
+                targets.insert((id, AnchorKind::Bend), None);
+                continue;
+            };
+            let origin = segs[0][0];
+            let dx = segs[0][1].x - origin.x;
+            let dy = segs[0][1].y - origin.y;
+            let mut min_t = f64::INFINITY;
+            let mut max_t = f64::NEG_INFINITY;
+            let mut min_pt = origin;
+            let mut max_pt = segs[0][1];
+            for &[p0, p1] in &segs {
+                for p in [p0, p1] {
+                    let t = (p.x - origin.x) * dx + (p.y - origin.y) * dy;
+                    if t < min_t {
+                        min_t = t;
+                        min_pt = p;
+                    }
+                    if t > max_t {
+                        max_t = t;
+                        max_pt = p;
+                    }
+                }
+            }
+            targets.entry((id, AnchorKind::Bend)).and_modify(|points| *points = None).or_insert(Some([min_pt.into(), max_pt.into()]));
+            targets.entry((id, AnchorKind::Edge)).and_modify(|points| *points = None).or_insert(Some([min_pt.into(), max_pt.into()]));
+            bend_visible.insert(id, segs);
         }
         let targets: BTreeMap<_, _> = targets.into_iter().filter_map(|(key, points)| Some((key, points?))).collect();
         let straight_edges = targets
@@ -1526,7 +1590,9 @@ impl DimensionGeometry {
                 };
                 (ends[0] != ends[1]).then(|| {
                     let endpoints = ends.map(Vec2::from);
-                    (id, ProjectedStraightEdge { endpoints, visible: vec![endpoints] })
+                    let visible =
+                        if kind == AnchorKind::Bend { bend_visible.get(&id).cloned().unwrap_or_else(|| vec![endpoints]) } else { vec![endpoints] };
+                    (id, ProjectedStraightEdge { endpoints, visible })
                 })
             })
             .collect();
@@ -3857,5 +3923,67 @@ mod hole_pattern_tests {
         assert_eq!(endpoints, reversed_endpoints);
         assert_ne!(id, section_edge_line([a, Vec2::new(11.0, 5.0)]).unwrap().0);
         assert!(section_edge_line([a, Vec2::new(0.0, 0.0)]).is_none());
+    }
+
+    #[test]
+    fn split_collinear_bend_line_is_dimensionable() {
+        use crate::drawing::{ViewTransform, load_standard};
+        use mcadr_ops::{BendCenter, Op, Value as Feature};
+        let graph = crate::parse(include_str!("../../../../tests/models/sheet_v_tabs.json")).unwrap();
+        let eval = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let mut flat = graph
+            .nodes()
+            .iter()
+            .zip(&eval.results)
+            .find_map(|(n, r)| match (&n.op, r.as_ref().ok().map(AsRef::as_ref)) {
+                (Op::Unfold { .. }, Some(Feature::Flat(f))) => Some(f.clone()),
+                _ => None,
+            })
+            .expect("sheet_v_tabs should have an unfold");
+        let base = flat.bend_centers.first().cloned().expect("at least one bend center");
+        let mid = Vec2::new((base.ends[0].x + base.ends[1].x) * 0.5, (base.ends[0].y + base.ends[1].y) * 0.5);
+        let q1 = Vec2::new((base.ends[0].x + mid.x) * 0.5, (base.ends[0].y + mid.y) * 0.5);
+        let q3 = Vec2::new((mid.x + base.ends[1].x) * 0.5, (mid.y + base.ends[1].y) * 0.5);
+        let bend_id = base.face;
+        flat.bend_centers = vec![
+            BendCenter { ends: [base.ends[0], q1], direction: base.direction, face: bend_id },
+            BendCenter { ends: [q3, base.ends[1]], direction: base.direction, face: bend_id },
+        ];
+        let template = load_standard("ESKD", None).expect("built-in ESKD");
+        let style = TextStyle::gost(3.5);
+        let geom = DimensionGeometry::flat(&flat, ViewTransform::affine([0.0, 0.0], [0.0, 0.0], 1.0), &template, style);
+        let edge = geom.data.straight_edges.get(&bend_id).expect("split bend should be kept as a dimension target");
+        assert_eq!(edge.visible.len(), 2);
+        assert!(geom.data.targets.contains_key(&(bend_id, AnchorKind::Bend)));
+        assert!(geom.data.targets.contains_key(&(bend_id, AnchorKind::Edge)));
+
+        // Verify smart/linear parallel-edge dimensioning (AnchorKind::Edge to AnchorKind::Edge)
+        // between a contour edge parallel to the split bend line and the bend line itself.
+        let [b0, b1] = edge.endpoints;
+        let parallel_edge = flat
+            .ids
+            .iter()
+            .zip(&flat.pieces)
+            .find_map(|(&id, piece)| match *piece {
+                FlatPiece::Line(s, e) if s != e && parallel2d(b0, b1, s, e) && orient2d_det(b0, b1, s).abs() > 1e-6 => Some(id),
+                _ => None,
+            })
+            .expect("parallel contour edge to bend line");
+        let direction = if (b1.y - b0.y).abs() < (b1.x - b0.x).abs() { LinearDirection::Vertical } else { LinearDirection::Horizontal };
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [
+                Anchor { id: format!("{parallel_edge:?}"), kind: AnchorKind::Edge },
+                Anchor { id: format!("{bend_id:?}"), kind: AnchorKind::Edge },
+            ],
+            direction,
+            placement: [0.0, 0.0],
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        };
+        let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
+        assert!(resolved.nominal_mm > 0.0);
     }
 }

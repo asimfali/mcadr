@@ -104,8 +104,8 @@ mod tests {
         assert_eq!(ru.t("not-translated", "As is"), "As is");
         assert_eq!(I18n::of("de-DE").t("menu-file", "File"), "File");
         assert_eq!(I18n::of("").t("menu-file", "File"), "File");
-        assert_eq!(ru.f("help-log", "x { $path }", &[("path", "C:\\datum.log")]), "Проблемы пишутся в C:\\datum.log");
-        assert_eq!(I18n::default().f("help-log", "Logged to { $path }", &[("path", "p")]), "Logged to p");
+        assert_eq!(ru.f("lessons-none", "x { $path }", &[("path", "C:\\lessons")]), "Нет уроков в C:\\lessons");
+        assert_eq!(I18n::default().f("lessons-none", "No lessons in { $path }", &[("path", "p")]), "No lessons in p");
     }
 
     /// Every text of the catalogs and the lessons is in the window's font: what it lacks shows as
@@ -194,6 +194,7 @@ mod tests {
             include_str!("drawing/placement.rs"),
             include_str!("drawing/creation.rs"),
             include_str!("drawing/sketch_view.rs"),
+            include_str!("drawing/view_tools.rs"),
             include_str!("app/forms/edge_finish.rs"),
             include_str!("app/forms/metadata.rs"),
             include_str!("app/forms/rib.rs"),

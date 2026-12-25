@@ -92,6 +92,14 @@ pub enum Act {
     DrawingSplitAxis,
     DrawingForPart,
     DrawingToPart,
+    DrawingViewAuxiliary,
+    DrawingViewLocal,
+    DrawingViewDetail,
+    DrawingViewCrop,
+    DrawingViewLocalSection,
+    DrawingViewPartBreak,
+    DrawingViewComplexSection,
+    DrawingViewFlat,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
@@ -137,7 +145,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, Sketch};
 
-pub const ACTIONS: [Action; 84] = [
+pub const ACTIONS: [Action; 92] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -571,6 +579,56 @@ pub const ACTIONS: [Action; 84] = [
         None,
         Anywhere,
     ),
+    action(
+        Act::DrawingViewAuxiliary,
+        "drawing.view_auxiliary",
+        "Auxiliary view",
+        "Create an auxiliary view looking perpendicular to a picked edge or inclined surface",
+        None,
+        Drawing,
+    ),
+    action(
+        Act::DrawingViewLocal,
+        "drawing.view_local",
+        "Local view",
+        "Create a local view showing a selected region of a parent view",
+        None,
+        Drawing,
+    ),
+    action(
+        Act::DrawingViewDetail,
+        "drawing.view_detail",
+        "Detail view",
+        "Create an enlarged detail view from a circle or boundary on a parent view",
+        None,
+        Drawing,
+    ),
+    action(Act::DrawingViewCrop, "drawing.view_crop", "Crop view", "Crop a drawing view along a boundary line or closed contour", None, Drawing),
+    action(
+        Act::DrawingViewLocalSection,
+        "drawing.view_local_section",
+        "Local section",
+        "Create a local section cut inside a closed boundary on a parent view",
+        None,
+        Drawing,
+    ),
+    action(
+        Act::DrawingViewPartBreak,
+        "drawing.view_part_break",
+        "Part break",
+        "Shorten a long drawing view by breaking out a segment along an axis",
+        None,
+        Drawing,
+    ),
+    action(
+        Act::DrawingViewComplexSection,
+        "drawing.view_complex_section",
+        "Complex section",
+        "Create a stepped, broken or planar section cut along a polyline",
+        None,
+        Drawing,
+    ),
+    action(Act::DrawingViewFlat, "drawing.view_flat", "Flat pattern view", "Place an unfold flat pattern on the active sheet", None, Drawing),
 ];
 
 impl Act {

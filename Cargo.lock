@@ -1755,6 +1755,7 @@ version = "0.6.4"
 name = "mcadr-view"
 version = "0.6.4"
 dependencies = [
+ "blake3",
  "eframe",
  "egui",
  "egui-wgpu",

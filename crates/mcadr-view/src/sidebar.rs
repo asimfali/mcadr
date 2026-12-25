@@ -8,20 +8,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::I18n;
 
-/// A set of sections, by its icon: the environments, as in Inventor (a part; a drawing).
+/// A set of sections, by its icon: the environments, as in Inventor (a part; a drawing), and
+/// diagnostics/agent tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Container {
     Part,
     Drawing,
+    Diagnostics,
 }
 
 impl Container {
-    pub const ALL: [Container; 2] = [Container::Part, Container::Drawing];
+    pub const ALL: [Container; 3] = [Container::Part, Container::Drawing, Container::Diagnostics];
 
     pub fn title(self, i18n: &I18n) -> &str {
         match self {
             Container::Part => i18n.t("container-part", "Part: its parts, parameters, features and the sketch being edited"),
             Container::Drawing => i18n.t("container-drawing", "Drawing: its sheets, views, dimensions and commands"),
+            Container::Diagnostics => i18n.t("container-diagnostics", "Diagnostics & agent: version, log path and action recording"),
         }
     }
 
@@ -31,6 +34,7 @@ impl Container {
             Container::Drawing => {
                 &[Section::DrawingSheet, Section::DrawingViews, Section::DrawingDimensions, Section::DrawingDecoration, Section::DrawingDocument]
             }
+            Container::Diagnostics => &[Section::Diagnostics],
         }
     }
 }
@@ -48,6 +52,7 @@ pub enum Section {
     DrawingDimensions,
     DrawingDecoration,
     DrawingDocument,
+    Diagnostics,
 }
 
 impl Section {
@@ -63,6 +68,7 @@ impl Section {
             Section::DrawingDimensions => i18n.t("section-drawing-dimensions", "DIMENSIONS"),
             Section::DrawingDecoration => i18n.t("section-drawing-decoration", "DECORATION"),
             Section::DrawingDocument => i18n.t("section-drawing-document", "DOCUMENT"),
+            Section::Diagnostics => i18n.t("section-diagnostics", "DIAGNOSTICS"),
         }
     }
 }
@@ -161,6 +167,9 @@ pub fn icon(painter: &egui::Painter, c: egui::Pos2, container: Container, colour
             painter.line_segment([at(-1.0, 3.0), at(4.5, 3.0)], egui::Stroke::new(title, colour));
             painter.line_segment([at(1.5, 3.0), at(1.5, 4.5)], egui::Stroke::new(title, colour));
         }
+        Container::Diagnostics => {
+            crate::icons::paint(painter, c, crate::icons::Icon::Diagnostics, colour);
+        }
     }
 }
 
@@ -190,6 +199,8 @@ mod tests {
             Container::Drawing.sections().iter().map(|s| s.title(&ru)).collect::<Vec<_>>(),
             ["ЛИСТ", "ВИДЫ", "РАЗМЕРЫ", "ОФОРМЛЕНИЕ", "ДОКУМЕНТ"]
         );
+        assert_eq!(Container::Diagnostics.sections().iter().map(|s| s.title(&en)).collect::<Vec<_>>(), ["DIAGNOSTICS"]);
+        assert_eq!(Container::Diagnostics.sections().iter().map(|s| s.title(&ru)).collect::<Vec<_>>(), ["ДИАГНОСТИКА"]);
     }
 
     use super::*;

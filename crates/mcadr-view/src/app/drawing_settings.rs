@@ -400,14 +400,14 @@ impl DrawingSettings {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("drawing-settings-content").auto_shrink([false, false]).show(ui, |ui| match state.section {
                 DrawingSettingsSection::ScreenColors => {
-                    state.show_screen_colors(ui, i18n, screen_colors, settings_path);
+                    state.show_screen_colors(ui, i18n, screen_colors);
                 }
                 DrawingSettingsSection::Standard => {
                     accept_parent = state.show_standard_section(ui, i18n);
                 }
                 DrawingSettingsSection::SheetFrame => state.show_sheet_frame_section(ui, i18n),
                 DrawingSettingsSection::TitleBlock => state.show_title_block_section(ui, i18n),
-                DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n),
+                DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n, screen_colors),
                 DrawingSettingsSection::Fonts => state.show_fonts_section(ui, i18n),
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n),
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
@@ -420,6 +420,8 @@ impl DrawingSettings {
                 DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
             });
         });
+
+        state.flush_screen_colors(ui, i18n, screen_colors, settings_path);
 
         let mut saved = false;
         if save_clicked || accept_parent {
@@ -448,7 +450,7 @@ impl DrawingSettings {
         saved
     }
 
-    fn show_screen_colors(&mut self, ui: &mut egui::Ui, i18n: &I18n, colors: &mut BTreeMap<String, [u8; 3]>, path: Option<&Path>) {
+    fn show_screen_colors(&mut self, ui: &mut egui::Ui, i18n: &I18n, colors: &mut BTreeMap<String, [u8; 3]>) {
         ui.label(
             i18n.t(
                 "drawing-settings-screen-hint",
@@ -476,6 +478,12 @@ impl DrawingSettings {
             colors.clear();
             self.screen_colors_dirty = true;
         }
+        if let Some(error) = &self.screen_colors_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
+    fn flush_screen_colors(&mut self, ui: &egui::Ui, i18n: &I18n, colors: &BTreeMap<String, [u8; 3]>, path: Option<&Path>) {
         // Apply each drag live, but write the settings file only once on release.
         if self.screen_colors_dirty && !ui.input(|input| input.pointer.any_down()) {
             self.screen_colors_dirty = false;
@@ -484,9 +492,13 @@ impl DrawingSettings {
                 None => Some(i18n.t("presets-no-file", "The settings file is not found").to_owned()),
             };
         }
-        if let Some(error) = &self.screen_colors_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
+    }
+
+    fn editing_builtin_standard(&self) -> bool {
+        self.library.entries.get(self.selected).is_some_and(|entry| {
+            let trimmed = self.name.trim();
+            entry.source == Source::BuiltIn && (trimmed.is_empty() || trimmed == entry.name())
+        })
     }
 
     fn show_tree_item(&mut self, ui: &mut egui::Ui, sec: DrawingSettingsSection, count: usize, i18n: &I18n) {
@@ -886,8 +898,9 @@ impl DrawingSettings {
         }
     }
 
-    fn show_layers_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+    fn show_layers_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, screen_colors: &mut BTreeMap<String, [u8; 3]>) {
         let base = self.provenance.as_ref().and_then(StandardProvenance::base_template).cloned();
+        let edit_screen_colors = self.editing_builtin_standard();
         let thick_origin = self.field_origin(&["strokes_mm", "thick"], &json!(self.draft.strokes_mm.thick));
         let thin_origin = self.field_origin(&["strokes_mm", "thin"], &json!(self.draft.strokes_mm.thin));
 
@@ -925,6 +938,24 @@ impl DrawingSettings {
 
         ui.separator();
         ui.strong(i18n.t("drawing-settings-layers-title", "Named layers"));
+        if edit_screen_colors {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(i18n.t(
+                    "drawing-settings-screen-hint",
+                    "These colors apply to all drawings on this screen. The standard, document and PDF stay unchanged.",
+                ));
+                if ui
+                    .add_enabled(!screen_colors.is_empty(), egui::Button::new(i18n.t("drawing-settings-screen-clear", "Reset all screen colors")))
+                    .clicked()
+                {
+                    screen_colors.clear();
+                    self.screen_colors_dirty = true;
+                }
+            });
+            if let Some(error) = &self.screen_colors_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_layer_name)
@@ -983,20 +1014,37 @@ impl DrawingSettings {
                 shown = true;
 
                 let used = self.draft.layer_assignments.uses_layer(name);
+                let layer_uses_screen = edit_screen_colors && used;
+                let screen_rgb = layer_uses_screen.then(|| layer_assigned_screen_rgb(&self.draft.layer_assignments, name, screen_colors)).flatten();
                 let Some(layer) = self.draft.layers.get_mut(name) else { continue };
                 ui.label(name);
                 ui.horizontal(|ui| {
-                    let mut rgb = parse_hex_color(&layer.color).unwrap_or([0, 0, 0]);
-                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                        layer.color = format_hex_color(rgb);
-                    }
-                    ui.monospace(&layer.color);
-                    if !is_new
-                        && color_origin == Some(ValueOrigin::Overridden)
-                        && let Some(b_layer) = base_layer
-                        && ui.small_button("↺").clicked()
-                    {
-                        layer.color = b_layer.color.clone();
+                    if layer_uses_screen {
+                        let mut rgb = screen_rgb.unwrap_or_else(|| parse_hex_color(&layer.color).unwrap_or([0, 0, 0]));
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            set_layer_screen_color(&self.draft.layer_assignments, name, screen_colors, Some(rgb));
+                            self.screen_colors_dirty = true;
+                        }
+                        ui.monospace(format_hex_color(rgb));
+                        if screen_rgb.is_some()
+                            && ui.small_button("↺").on_hover_text(i18n.t("drawing-settings-screen-follow", "Use standard")).clicked()
+                        {
+                            set_layer_screen_color(&self.draft.layer_assignments, name, screen_colors, None);
+                            self.screen_colors_dirty = true;
+                        }
+                    } else {
+                        let mut rgb = parse_hex_color(&layer.color).unwrap_or([0, 0, 0]);
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            layer.color = format_hex_color(rgb);
+                        }
+                        ui.monospace(&layer.color);
+                        if !is_new
+                            && color_origin == Some(ValueOrigin::Overridden)
+                            && let Some(b_layer) = base_layer
+                            && ui.small_button("↺").clicked()
+                        {
+                            layer.color = b_layer.color.clone();
+                        }
                     }
                 });
                 ui.horizontal(|ui| {
@@ -1027,7 +1075,12 @@ impl DrawingSettings {
                     }
                 });
 
-                if is_new {
+                if layer_uses_screen && screen_rgb.is_some() {
+                    ui.colored_label(ui.visuals().warn_fg_color, i18n.t("drawing-settings-layer-screen-badge", "Screen")).on_hover_text(i18n.t(
+                        "drawing-settings-screen-hint",
+                        "These colors apply to all drawings on this screen. The standard, document and PDF stay unchanged.",
+                    ));
+                } else if is_new {
                     show_origin_badge(ui, &ValueOrigin::Overridden, i18n);
                 } else if let (Some(co), Some(to), Some(wo)) = (&color_origin, &type_origin, &width_origin) {
                     if any_overridden {
@@ -1108,7 +1161,17 @@ impl DrawingSettings {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
         ui.separator();
-        draw_layers_preview(ui, &self.draft.layers, PdfSettings::default(), i18n);
+        if edit_screen_colors && !screen_colors.is_empty() {
+            let mut preview_layers = self.draft.layers.clone();
+            for (name, style) in &mut preview_layers {
+                if let Some(rgb) = layer_assigned_screen_rgb(&self.draft.layer_assignments, name, screen_colors) {
+                    style.color = format_hex_color(rgb);
+                }
+            }
+            draw_layers_preview(ui, &preview_layers, PdfSettings::default(), i18n);
+        } else {
+            draw_layers_preview(ui, &self.draft.layers, PdfSettings::default(), i18n);
+        }
     }
 
     fn show_fonts_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -2566,6 +2629,31 @@ fn element_label(el: DrawingElement, i18n: &I18n) -> &str {
     }
 }
 
+fn layer_assigned_screen_rgb(assignments: &LayerAssignments, layer_name: &str, colors: &BTreeMap<String, [u8; 3]>) -> Option<[u8; 3]> {
+    LayerAssignments::ALL_ELEMENTS
+        .iter()
+        .copied()
+        .filter(|&el| assignments.get(el) == layer_name)
+        .find_map(|el| colors.get(LayerAssignments::field_key(el)).copied())
+}
+
+fn set_layer_screen_color(assignments: &LayerAssignments, layer_name: &str, colors: &mut BTreeMap<String, [u8; 3]>, rgb: Option<[u8; 3]>) {
+    for &el in LayerAssignments::ALL_ELEMENTS {
+        if assignments.get(el) != layer_name {
+            continue;
+        }
+        let key = LayerAssignments::field_key(el);
+        match rgb {
+            Some(rgb) => {
+                colors.insert(key.into(), rgb);
+            }
+            None => {
+                colors.remove(key);
+            }
+        }
+    }
+}
+
 fn valid_layers(draft: &StandardTemplate) -> bool {
     !draft.layers.is_empty()
         && draft.layers.iter().all(|(name, style)| !name.trim().is_empty() && name.trim() == name && style.is_valid())
@@ -3147,5 +3235,80 @@ mod tests {
         render(DrawingSettingsSection::Tables, true);
         render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builtin_eskd_layer_colors_persist_as_screen_overrides_without_stp() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let settings_path = std::env::temp_dir().join(format!("mcadr-layer-screen-colors-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&settings_path);
+        let mut settings = DrawingSettings::new_state(None);
+        settings.section = DrawingSettingsSection::Layers;
+        assert!(settings.editing_builtin_standard());
+        let eskd_layer_color = settings.draft.layers["Размеры"].color.clone();
+
+        let mut screen_colors = BTreeMap::new();
+        let override_rgb = [0, 128, 255];
+        set_layer_screen_color(&settings.draft.layer_assignments, "Размеры", &mut screen_colors, Some(override_rgb));
+        settings.screen_colors_dirty = true;
+        assert_eq!(settings.draft.layers["Размеры"].color, eskd_layer_color, "ESKD draft must stay unchanged");
+        assert_eq!(
+            screen_colors,
+            BTreeMap::from([
+                ("dimension_arrow".into(), override_rgb),
+                ("dimension_line".into(), override_rgb),
+                ("dimension_text".into(), override_rgb),
+                ("extension_line".into(), override_rgb),
+            ])
+        );
+
+        let ctx = egui::Context::default();
+        let i18n = I18n::of("en");
+        let mut state = Some(settings);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                DrawingSettings::show(&mut state, ui, None, &i18n, &mut screen_colors, Some(&settings_path));
+            });
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "#0080ff"), "layer row should display override hex: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Screen"), "layer row should show Screen badge: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Reset all screen colors"), "reset button should be visible: {texts:?}");
+        let preview_has_override = output
+            .shapes
+            .iter()
+            .any(|s| matches!(s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == egui::Color32::from_rgb(0, 128, 255)));
+        assert!(preview_has_override, "layers preview should show screen color override");
+
+        let reloaded = crate::settings::load(Some(&settings_path));
+        assert!(reloaded.problems.is_empty(), "{:?}", reloaded.problems);
+        assert_eq!(reloaded.screen_colors, screen_colors);
+
+        let settings = state.as_mut().unwrap();
+        assert_eq!(settings.draft.layers["Размеры"].color, eskd_layer_color);
+        set_layer_screen_color(&settings.draft.layer_assignments, "Размеры", &mut screen_colors, None);
+        settings.screen_colors_dirty = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                DrawingSettings::show(&mut state, ui, None, &i18n, &mut screen_colors, Some(&settings_path));
+            });
+        });
+        out.textures_delta.clear();
+        assert!(crate::settings::load(Some(&settings_path)).screen_colors.is_empty());
+
+        let settings = state.as_mut().unwrap();
+        settings.name = "СТП".into();
+        assert!(!settings.editing_builtin_standard(), "renaming to a custom STP switches to standard color editing");
+        std::fs::remove_file(&settings_path).unwrap();
     }
 }

@@ -39,8 +39,8 @@ pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, Lookup, PreviewResult, RootSource, SketchChoice, SketchView,
-    ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
+    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatView, LocalFragment, Lookup, PreviewResult, RootSource,
+    SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 mod linked;
 mod standard;
@@ -251,6 +251,44 @@ impl DrawingPage {
         let unbroken = self.unbroken_targets.get(&view)?;
         let transform = &self.dimension_views.get(&view)?.transform;
         Some(dimensions::analyze_part_break_impact(unbroken, &self.dimensions.annotations, view, breaks, transform))
+    }
+
+    /// Maps a point in sheet paper millimetres into `view`'s local model millimetres.
+    pub fn view_paper_to_local(&self, view: DimensionView, paper: [f64; 2]) -> Option<[f64; 2]> {
+        Some(self.dimension_views.get(&view)?.transform.local(paper))
+    }
+
+    /// Returns `(x, y, width, height)` of the usable drawing frame area in paper millimetres.
+    pub fn view_area_mm(&self) -> [f64; 4] {
+        [self.view_area.x, self.view_area.y, self.view_area.w, self.view_area.h]
+    }
+
+    /// Maps a point in `view`'s local model millimetres onto the sheet in paper millimetres.
+    pub fn view_local_to_paper(&self, view: DimensionView, local: [f64; 2]) -> Option<[f64; 2]> {
+        Some(self.dimension_views.get(&view)?.transform.paper(local))
+    }
+
+    /// Returns `(min, max)` bounds of `view` in its local model millimetres (unbroken).
+    pub fn view_local_bounds(&self, view: DimensionView) -> Option<([f64; 2], [f64; 2])> {
+        let (min, size) = if let Some(dv) = self.views.iter().find(|v| v.key() == view) {
+            if let Some(detail) = &dv.detail {
+                ([detail.center[0] - detail.radius, detail.center[1] - detail.radius], [detail.radius * 2.0, detail.radius * 2.0])
+            } else if dv.is_section() {
+                let preview = self.sections.get(&view)?;
+                (preview.geometry.minimum, preview.geometry.size)
+            } else if let Some(preview) = self.view_projection(dv) {
+                (preview.geometry.minimum, preview.geometry.size)
+            } else {
+                let geom = self.dimension_views.get(&view)?;
+                let target_size = self.targets.get(&view)?.size;
+                (geom.transform.minimum, target_size.map(|s| s * geom.transform.scale))
+            }
+        } else {
+            let geom = self.dimension_views.get(&view)?;
+            let target_size = self.targets.get(&view)?.size;
+            (geom.transform.minimum, target_size.map(|s| s * geom.transform.scale))
+        };
+        Some((min, [min[0] + size[0], min[1] + size[1]]))
     }
 
     pub(crate) fn into_annotations(self) -> Vec<DrawingAnnotation> {
@@ -1044,7 +1082,8 @@ fn layout_sources(
         let free = node.inputs.iter().all(|&ix| matches!(graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }))
             && !node.metadata.contains_key(TECHNICAL_REQUIREMENTS_KEY)
             && !node.metadata.contains_key(METADATA_KEY)
-            && !node.metadata.contains_key(VIEWS_KEY);
+            && !node.metadata.contains_key(VIEWS_KEY)
+            && !node.metadata.contains_key(FLAT_KEY);
         if let Some(data) = node.metadata.get(TABLE_KEY) {
             if !free {
                 return Err(format!("sheet `{}`: linked table requires a separate sheet", node.name));
@@ -1197,6 +1236,14 @@ fn layout_sources(
         if views.is_some() && inputs.peek().is_none() && !models.has_sheet(&node.name) {
             return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
         }
+        let title_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
+        let title_block_tpl = if title_name.is_empty() { None } else { template.title_blocks.get(title_name) };
+        let has_scale_cell = title_block_tpl.is_some_and(|tb| tb.cells.iter().any(|c| c.text.contains("{scale}")));
+        let title_width_mm = title_block_tpl.map_or(0.0, |t| t.total_width_mm());
+        let props = merge_properties(&[&merged, &spec.properties]);
+        let explicit_scale = props.get("scale").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut sheet_scale = explicit_scale.clone();
+        let sheet_text_start = page.sheet.texts.len();
         let mut placed = Vec::new();
         for (graph, evaluation, ix, views, model) in inputs {
             page.work_planes.clear();
@@ -1210,7 +1257,7 @@ fn layout_sources(
                         return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
                     }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
-                    layout_flat(flat, area, template, fonts, &mut page)
+                    layout_flat(flat, area, None, None, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
                 }
                 (_, feature) => {
                     page.source_body = Some(Arc::clone(value));
@@ -1222,7 +1269,7 @@ fn layout_sources(
                     let body =
                         feature.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
                     page.body_name = Some(source.name.clone());
-                    layout_body(body, template, &mut page, views, cache, drawing_source.is_some(), &section_letters)
+                    layout_body(body, template, &mut page, views, cache, drawing_source.is_some(), &section_letters, has_scale_cell, &mut sheet_scale)
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
@@ -1232,7 +1279,13 @@ fn layout_sources(
                         continue;
                     }
                     let projection = page.projection(view.direction).ok_or("missing view projection")?.clone();
-                    let size = if let Some(dim_view) = page.dimension_views.get(&view.key())
+                    let size = if let Some(detail) = &view.detail {
+                        let d = 2.0 * detail.radius / view.scale;
+                        [d, d]
+                    } else if let Some(local) = &view.local {
+                        let d = 2.0 * local.radius / view.scale;
+                        [d, d]
+                    } else if let Some(dim_view) = page.dimension_views.get(&view.key())
                         && dim_view.transform.breaks.is_some()
                     {
                         let lo = projection.geometry.minimum;
@@ -1289,6 +1342,35 @@ fn layout_sources(
             page.work_planes.clear();
             page.projections.clear();
         }
+        if let Some(flat_entry) = models.flat(&node.name) {
+            let source = &flat_entry.graph.nodes()[flat_entry.output as usize];
+            let value = flat_entry.evaluation.results[flat_entry.output as usize]
+                .as_ref()
+                .map_err(|e| format!("sheet `{}`, flat `{}`: {e}", node.name, source.name))?;
+            let Feature::Flat(flat) = value.as_ref() else {
+                return Err(format!("sheet `{}`: flat source `{}` is not an unfold", node.name, source.name));
+            };
+            page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
+            page.unfold = source.inputs.first().map(|&body| (source.name.clone(), flat_entry.graph.nodes()[body as usize].name.clone()));
+            layout_flat(flat, page.view_area, flat_entry.origin, flat_entry.scale, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
+                .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+        }
+        if has_scale_cell
+            && explicit_scale.is_none()
+            && let Some(ref scale_text) = sheet_scale
+        {
+            let mut with_scale = merged.clone();
+            with_scale.insert("scale".to_string(), scale_text.clone());
+            let mut updated_spec = spec.clone();
+            updated_spec.properties.remove("scale");
+            let mut updated = layout_sheet(template, &updated_spec, &with_scale, fonts, page.sheet.origin_x_mm)
+                .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            if let Some(table) = table.as_ref() {
+                append_table(&mut updated, template, &updated_spec, table, &with_scale, fonts).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            }
+            updated.texts.extend(page.sheet.texts.drain(sheet_text_start..));
+            page.sheet = updated;
+        }
         page.views = placed;
         page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
         let area = page.view_area;
@@ -1312,11 +1394,8 @@ fn layout_sources(
             }
         }
         page.dimensions.annotations = dimensions;
-        let title_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
-        let title_width_mm = if title_name.is_empty() { 0.0 } else { template.title_blocks.get(title_name).map_or(0.0, |t| t.total_width_mm()) };
         let req_style = view_text_style(template);
         let req_face = fonts.resolve_style(&req_style).map_err(|e| e.to_string())?;
-        let props = merge_properties(&[&merged, &spec.properties]);
         let mut requirements: Vec<_> = page.technical_requirements.iter().map(|s| substitute_placeholders(s, &props)).collect();
         const REFERENCE_NOTE: &str = "* Размеры для справок.";
         if page.dimensions.dimensions.iter().any(|placed| match &placed.geometry {
@@ -1965,6 +2044,8 @@ pub const VIEWS_KEY: &str = "drawing.views";
 pub const FRAGMENTS_KEY: &str = "drawing.fragments";
 /// Sheet metadata: linked model sketch instances placed on a sheet (D481).
 pub const SKETCH_VIEWS_KEY: &str = "drawing.sketch_views";
+/// Sheet metadata: flat pattern (`Op::Unfold`) placed on a standalone drawing sheet.
+pub const FLAT_KEY: &str = "flat";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
@@ -5445,8 +5526,21 @@ impl DrawingPage {
 
     pub fn view_size(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 2]> {
         let view = view.borrow();
+        if let Some(detail) = &view.detail {
+            let d = 2.0 * detail.radius / view.scale;
+            return Some([d, d]);
+        }
+        if let Some(local) = &view.local {
+            let d = 2.0 * local.radius / view.scale;
+            return Some([d, d]);
+        }
         if view.is_section() {
             return self.sections.get(&view.key()).map(|preview| preview.view_size(view));
+        }
+        if let Some(target) = self.targets.get(&view.key())
+            && self.dimension_views.get(&view.key()).is_some_and(|dv| dv.transform.breaks.is_some())
+        {
+            return Some(target.size);
         }
         self.view_projection(view).map(|projection| projection.view_size(view)).or_else(|| self.targets.get(&view.key()).map(|target| target.size))
     }
@@ -5810,6 +5904,8 @@ fn layout_body(
     cache: &mut ProjectionCache,
     editing: bool,
     section_letters: &BTreeMap<(String, u32), String>,
+    has_scale_cell: bool,
+    sheet_scale: &mut Option<String>,
 ) -> Result<(), String> {
     let (lo, hi) = body.bounds();
     let size = hi - lo;
@@ -5857,6 +5953,12 @@ fn layout_body(
         let (automatic, y) = automatic_views(size, page.view_area, &style)?;
         (Vec::from(automatic), Some(y))
     };
+    if sheet_scale.is_none()
+        && let Some(primary) = placements.iter().find(|v| v.parent.is_none()).or_else(|| placements.first()).map(|v| scale_label(v.scale))
+    {
+        *sheet_scale = Some(primary);
+    }
+    let suppressed_scale = if has_scale_cell { sheet_scale.as_deref() } else { None };
     let contour = template.resolved_layer(DrawingElement::Contour);
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let mut directions = if editing { ProjectionDirection::STANDARD[..3].to_vec() } else { Vec::new() };
@@ -5895,7 +5997,13 @@ fn layout_body(
         let (direction, scale) = (placement.direction, placement.scale);
         let index = directions.iter().position(|&d| d == direction).ok_or("missing drawing direction")?;
         let has_breaks = !effective_view_breaks(&placement, placement.parent.and_then(|pk| page.views.iter().find(|v| v.key() == pk))).is_empty();
-        if data.is_some() && !has_breaks && !page.projections[index].fits(page, &placement) {
+        let fits = if let Some(local) = &placement.local {
+            let d = 2.0 * local.radius / scale;
+            placement.origin[0] >= 0.0 && placement.origin[1] >= 0.0 && placement.origin[0] + d <= page.sheet.size_mm[0]
+        } else {
+            page.projections[index].fits(page, &placement)
+        };
+        if data.is_some() && !has_breaks && !fits {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &views[index];
@@ -6410,7 +6518,7 @@ fn layout_body(
                     emit_view_arrow_mark(page, &parent_view, &letter, 1, template, &face);
                 }
             }
-        } else if data.is_some() || view == DimensionView::Left {
+        } else if (data.is_some() || view == DimensionView::Left) && suppressed_scale != Some(scale_label(placement.scale).as_str()) {
             let (text, mut anchor, width_mm) = if active_transform.breaks.is_some() {
                 let short_size = active_transform.shortened_span_mm([p_lo.x, p_lo.y], [p_hi.x, p_hi.y]);
                 preview_label_text(page.label_face.as_ref(), &page.label_style, &placement, short_size)
@@ -7586,7 +7694,18 @@ fn emit_detail_callout_mark(
     });
 }
 
-fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn layout_flat(
+    flat: &Flat,
+    area: SheetRect,
+    explicit_origin: Option<[f64; 2]>,
+    explicit_scale: Option<f64>,
+    template: &StandardTemplate,
+    fonts: &FontStore,
+    page: &mut DrawingPage,
+    has_scale_cell: bool,
+    sheet_scale: &mut Option<String>,
+) -> Result<(), String> {
     let DrawingPage { sheet, strokes, dimension_views, dimensions, .. } = page;
     // GOST 2.307-2011, 5.10 and 5.11: extension overrun and contour-to-dimension clearance.
     let text_height = template.text.height_mm;
@@ -7595,14 +7714,21 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     let text_gap = template.dimensions.text_gap(text_height);
     let gutter = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
     let available = [area.w - 2.0 * gutter, area.h - 2.0 * gutter];
-    let scale = SCALE_DENOMINATORS
-        .into_iter()
-        .find(|&d| flat.size.x / d <= available[0] && flat.size.y / d <= available[1])
-        .ok_or("unfold does not fit in the drawing frame at the supported scales")?;
+    let scale = match explicit_scale {
+        Some(s) if s.is_finite() && s > 0.0 => s,
+        Some(_) => return Err("flat view scale must be positive and finite".into()),
+        None => SCALE_DENOMINATORS
+            .into_iter()
+            .find(|&d| flat.size.x / d <= available[0] && flat.size.y / d <= available[1])
+            .ok_or("unfold does not fit in the drawing frame at the supported scales")?,
+    };
     let w = flat.size.x / scale;
     let h = flat.size.y / scale;
-    let x = area.x + (area.w - w) / 2.0;
-    let y = area.y + (area.h - h) / 2.0;
+    let [x, y] = match explicit_origin {
+        Some(origin) if origin.iter().all(|v| v.is_finite()) => origin,
+        Some(_) => return Err("flat view origin must be finite".into()),
+        None => [area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0],
+    };
     let transform = ViewTransform::affine([x, y], [0.; 2], scale);
     let point = |p: Vec2| transform.paper(p.into());
     let style = view_text_style(template);
@@ -7610,6 +7736,7 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     let bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
     let bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
     let flat_geometry = DimensionGeometry::flat(flat, transform.clone(), template, style.clone());
+    let contour_start = dimensions.contours.len();
     let mut piece_strokes = Vec::new();
     for (index, piece) in flat.pieces.iter().enumerate() {
         let source_id = flat.ids.get(index).copied();
@@ -7643,7 +7770,7 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
         _ => None,
     });
     dimensions.masked_lines.extend(circle_centerlines(&flat_geometry, holes, point, scale, None).map(|stroke| (stroke, None)));
-    dimensions.contour_views.push((DimensionView::Flat, 0..dimensions.contours.len()));
+    dimensions.contour_views.push((DimensionView::Flat, contour_start..dimensions.contours.len()));
     let mut used = [false; 2];
     let mut bend_layer = |direction| {
         let index = usize::from(direction == BendDirection::Down);
@@ -7715,7 +7842,13 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
             compressed: false,
         });
     };
-    label(scale_label(scale), x + w / 2.0, y - 2.0 * text_height);
+    let flat_scale_label = scale_label(scale);
+    if sheet_scale.is_none() {
+        *sheet_scale = Some(flat_scale_label.clone());
+    }
+    if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
+        label(flat_scale_label, x + w / 2.0, y - 2.0 * text_height);
+    }
     let legend_y = y - 4.0 * style.height_mm;
     let sample_length = 18.0;
     let gap = style.height_mm;
@@ -11503,11 +11636,13 @@ mod tests {
         let render = |page: &DrawingPage| {
             assert!(page.unresolved_dimensions.is_empty());
             assert_eq!(page.dimension_views.len(), 2);
-            for (label, center, top, limit) in [("1:2", 106.5, 273., 297.), ("2:1", 106., 217., 238.)] {
-                let text = page.sheet.texts.iter().find(|t| t.text == label).unwrap();
-                assert!(text.anchor[1] > top && text.anchor[1] + text.style.height_mm < limit);
-                assert_eq!(text.anchor[0] + text.width_mm / 2., center);
-            }
+            // Sheet's general scale (from primary root view `Front`) moves into the title block per GOST 2.302-68.
+            let sheet_scale = page.sheet.texts.iter().find(|t| t.text == "1:2").expect("sheet scale in title block");
+            assert!(sheet_scale.anchor[1] < 60.0 && sheet_scale.anchor[0] > 160.0, "1:2 must be in title block: {:?}", sheet_scale.anchor);
+            assert_eq!(page.sheet.texts.iter().filter(|t| t.text == "1:2").count(), 1, "redundant 1:2 view label must be hidden");
+            let text = page.sheet.texts.iter().find(|t| t.text == "2:1").unwrap();
+            assert!(text.anchor[1] > 217. && text.anchor[1] + text.style.height_mm < 238.);
+            assert_eq!(text.anchor[0] + text.width_mm / 2., 106.);
             let labels: Vec<_> = page.sheet.texts.iter().filter(|t| t.text == "⌀70").collect();
             assert_eq!(labels.len(), 2);
             assert_eq!(labels[0].style.height_mm, labels[1].style.height_mm);
@@ -15079,6 +15214,21 @@ mod tests {
             let evaluation = Evaluator::default().evaluate(&graph);
             layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
         };
+        let page_with_sheet_scale = |views: Value, sheet_scale: &str| {
+            let source = format!(
+                r#"{{
+                    "format":"datum/1",
+                    "features":[
+                        {{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}},
+                        {{"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait","properties":{{"scale":"{sheet_scale}"}}}}
+                    ]
+                }}"#
+            );
+            let mut graph = crate::parse(&source).unwrap();
+            graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
         let view = |id, direction, origin| DrawingView {
             legacy_key: None,
             side: None,
@@ -15108,7 +15258,14 @@ mod tests {
             [left, baseline, left + width_mm, baseline + height_mm]
         };
 
-        let page = page_with(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]));
+        // Matching view scale is shown only in the title block (GOST 2.302-68).
+        let default_page = page_with(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]));
+        let title_label = default_page.sheet.texts.iter().find(|text| text.text == "1:1").expect("title block scale");
+        assert!(title_label.anchor[1] < 60.0 && title_label.anchor[0] > 160.0, "1:1 must be in title block: {:?}", title_label.anchor);
+        assert_eq!(default_page.sheet.texts.iter().filter(|text| text.text == "1:1").count(), 1);
+
+        // When the view scale differs from the sheet scale, the label is drawn above the view.
+        let page = page_with_sheet_scale(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]), "1:2");
         let existing = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).cloned().unwrap();
         let preview = page.projection(ProjectionDirection::Front).unwrap();
         let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
@@ -15294,6 +15451,26 @@ mod tests {
         let pages = layout_narrow_a4_views(&fonts, json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}])).unwrap();
         let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
         assert_eq!(page.sheet.size_mm, [210.0, 297.0], "page format stays A4");
+        let title_label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("title block scale");
+        assert!(title_label.anchor[1] < 60.0 && title_label.anchor[0] > 160.0, "matching scale sits in title block: {:?}", title_label.anchor);
+        assert_eq!(page.sheet.texts.iter().filter(|text| text.text == "1:1").count(), 1);
+
+        // With a different explicit sheet scale, the view's 1:1 label overflows above the sheet.
+        let diff_source = r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait","properties":{"scale":"1:2"}}
+            ]
+        }"#;
+        let mut diff_graph = crate::parse(diff_source).unwrap();
+        diff_graph.set_metadata(
+            diff_graph.find("drawing").unwrap(),
+            BTreeMap::from([(VIEWS_KEY.to_owned(), json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}]))]),
+        );
+        let diff_eval = Evaluator::default().evaluate(&diff_graph);
+        let diff_pages = layout_graph_sheets(&diff_graph, &diff_eval, None, &BTreeMap::new(), &fonts).unwrap();
+        let [page] = diff_pages.as_slice() else { panic!("expected one drawing sheet") };
         let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
         assert!(label.anchor[1] > page.sheet.size_mm[1], "label must sit above the sheet: {:?}", label.anchor);
         assert!(

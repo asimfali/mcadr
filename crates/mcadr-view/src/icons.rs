@@ -99,6 +99,8 @@ pub enum Icon {
     PartDrawing,
     /// Three dots: a menu of more choices.
     More,
+    /// A terminal frame with a prompt chevron and cursor: diagnostics and agent recording.
+    Diagnostics,
 }
 
 /// A square button with `paint` drawing its face in the given colour: `name` for screen
@@ -460,7 +462,108 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 painter.circle_filled(at(x, 0.0), 1.5 * s, colour);
             }
         }
+        Icon::Diagnostics => {
+            painter.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 6.0), at(-7.0, 6.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-4.0, -2.5), at(-1.0, 0.0), at(-4.0, 2.5)], stroke));
+            painter.line_segment([at(0.5, 2.5), at(4.0, 2.5)], stroke);
+        }
     }
+}
+
+/// Auxiliary view: a sloped edge with an arrow pointing perpendicular to it toward the view line.
+pub fn view_auxiliary(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.line_segment([at(-6.5, 4.5), at(-1.5, -0.5)], stroke);
+    painter.line_segment([at(-3.5, 1.5), at(2.0, -4.0)], stroke);
+    painter.add(egui::Shape::convex_polygon(vec![at(3.5, -5.5), at(0.2, -4.4), at(2.4, -2.2)], colour, Stroke::NONE));
+    painter.line_segment([at(1.5, -6.5), at(6.5, -1.5)], stroke);
+    painter.line_segment([at(3.5, 5.5), at(6.5, 2.5)], stroke);
+}
+
+/// Local view: a closed wavy boundary around a small view region with a direction tick.
+pub fn view_local(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    let outline = vec![at(-6.0, 1.0), at(-4.5, -3.5), at(-0.5, -5.0), at(3.5, -3.0), at(5.5, 0.5), at(3.5, 4.5), at(-1.0, 5.5), at(-4.5, 4.0)];
+    painter.add(egui::Shape::closed_line(outline, stroke));
+    painter.line_segment([at(-2.5, 0.5), at(2.5, 0.5)], stroke);
+    painter.line_segment([at(0.0, -2.0), at(0.0, 3.0)], stroke);
+}
+
+/// Detail view: a circular callout with a leader extending to an enlarged arc.
+pub fn view_detail(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.circle_stroke(at(-2.0, -1.5), 4.0 * s, stroke);
+    painter.line_segment([at(1.0, 1.5), at(5.5, 6.0)], stroke);
+    painter.line_segment([at(3.0, 6.0), at(6.0, 6.0)], stroke);
+    painter.circle_filled(at(-2.0, -1.5), 1.1 * s, colour);
+}
+
+/// Crop view: a view frame with a wavy crop edge separating the kept side from a dashed cut-off side.
+pub fn view_crop(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let thin = Stroke::new(1.2 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.add(egui::Shape::line(vec![at(0.5, -5.5), at(-6.0, -5.5), at(-6.0, 5.5), at(0.5, 5.5)], stroke));
+    painter.add(egui::Shape::line(vec![at(0.5, -5.5), at(2.0, -2.8), at(-0.5, 0.0), at(2.0, 2.8), at(0.5, 5.5)], stroke));
+    painter.add(egui::Shape::dashed_line(&[at(0.5, -5.5), at(6.0, -5.5), at(6.0, 5.5), at(0.5, 5.5)], thin, 2.0 * s, 1.5 * s));
+}
+
+/// Local section: a view rectangle containing a wavy hatched breakout region.
+pub fn view_local_section(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let hatch = Stroke::new(1.0 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.add(egui::Shape::closed_line(vec![at(-6.5, -5.5), at(6.5, -5.5), at(6.5, 5.5), at(-6.5, 5.5)], stroke));
+    let breakout = vec![at(-3.5, 0.0), at(-1.0, -3.5), at(3.5, -2.5), at(4.0, 2.0), at(1.0, 3.5), at(-2.5, 3.0)];
+    painter.add(egui::Shape::closed_line(breakout, stroke));
+    painter.line_segment([at(-2.0, 1.5), at(1.5, -2.0)], hatch);
+    painter.line_segment([at(-0.5, 2.8), at(3.2, -0.9)], hatch);
+}
+
+/// Part break: two halves separated by a gap with zigzag break lines.
+pub fn view_part_break(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    // Left half
+    painter.add(egui::Shape::line(vec![at(-2.5, -4.5), at(-6.5, -4.5), at(-6.5, 4.5), at(-2.5, 4.5)], stroke));
+    painter.add(egui::Shape::line(vec![at(-2.5, -5.8), at(-2.5, -1.8), at(-4.0, -0.5), at(-1.0, 0.8), at(-2.5, 2.0), at(-2.5, 5.8)], stroke));
+    // Right half
+    painter.add(egui::Shape::line(vec![at(2.5, -4.5), at(6.5, -4.5), at(6.5, 4.5), at(2.5, 4.5)], stroke));
+    painter.add(egui::Shape::line(vec![at(2.5, -5.8), at(2.5, -1.8), at(1.0, -0.5), at(4.0, 0.8), at(2.5, 2.0), at(2.5, 5.8)], stroke));
+}
+
+/// Complex section: a stepped cutting-plane line with thick end bars and arrows.
+pub fn view_complex_section(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let thick = Stroke::new(2.4 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.line_segment([at(-6.0, -4.0), at(-2.0, -4.0)], thick);
+    painter.add(egui::Shape::line(vec![at(-2.0, -4.0), at(-2.0, 0.0), at(2.0, 0.0), at(2.0, 4.0)], stroke));
+    painter.line_segment([at(2.0, 4.0), at(6.0, 4.0)], thick);
+    // Arrows pointing upward from thick bars
+    painter.add(egui::Shape::convex_polygon(vec![at(-5.0, -7.0), at(-6.5, -4.6), at(-3.5, -4.6)], colour, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(vec![at(5.0, 1.0), at(3.5, 3.4), at(6.5, 3.4)], colour, Stroke::NONE));
+}
+
+/// Flat pattern view: unfolded sheet outline with dashed bend lines.
+pub fn view_flat(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.5 * s, colour);
+    let bend = Stroke::new(1.2 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.add(egui::Shape::closed_line(vec![at(-6.5, -4.5), at(6.5, -4.5), at(6.5, 4.5), at(-6.5, 4.5)], stroke));
+    painter.add(egui::Shape::dashed_line(&[at(-2.2, -4.5), at(-2.2, 4.5)], bend, 2.0 * s, 1.5 * s));
+    painter.add(egui::Shape::dashed_line(&[at(2.2, -4.5), at(2.2, 4.5)], bend, 2.0 * s, 1.5 * s));
 }
 
 #[cfg(test)]
