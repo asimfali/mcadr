@@ -179,6 +179,7 @@ act-sketch-import-dxf-about = Импортировать отрезки, дуг�
 
 container-part = Деталь: её части, параметры, операции и редактируемый эскиз
 container-drawing = Чертёж: его листы, виды, размеры и команды
+container-diagnostics = Диагностика и агент: версия, журнал и запись действий
 project-turned-hint = Перетащите, чтобы повернуть · щёлкните ребро, вершину или грань · Esc: назад к плоскости эскиза
 section-parts = ДЕТАЛИ
 section-environment = Окружение
@@ -193,6 +194,7 @@ section-drawing-views = ВИДЫ
 section-drawing-dimensions = РАЗМЕРЫ
 section-drawing-decoration = ОФОРМЛЕНИЕ
 section-drawing-document = ДОКУМЕНТ
+section-diagnostics = ДИАГНОСТИКА
 pane-flat = Развёртка
 pane-library = Библиотека
 opening = Открывается…

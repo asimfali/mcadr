@@ -99,6 +99,8 @@ pub enum Icon {
     PartDrawing,
     /// Three dots: a menu of more choices.
     More,
+    /// A terminal frame with a prompt chevron and cursor: diagnostics and agent recording.
+    Diagnostics,
 }
 
 /// A square button with `paint` drawing its face in the given colour: `name` for screen
@@ -459,6 +461,11 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             for x in [-4.5, 0.0, 4.5] {
                 painter.circle_filled(at(x, 0.0), 1.5 * s, colour);
             }
+        }
+        Icon::Diagnostics => {
+            painter.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 6.0), at(-7.0, 6.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-4.0, -2.5), at(-1.0, 0.0), at(-4.0, 2.5)], stroke));
+            painter.line_segment([at(0.5, 2.5), at(4.0, 2.5)], stroke);
         }
     }
 }

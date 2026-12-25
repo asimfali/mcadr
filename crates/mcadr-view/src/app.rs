@@ -8349,6 +8349,24 @@ impl Viewer {
     fn side(&mut self, ui: &mut egui::Ui) {
         use crate::sidebar::{Container, HEADER, Section, header};
         self.apply_icon_scale(ui);
+        if self.side_bar.container == Container::Diagnostics {
+            let list = Container::Diagnostics.sections();
+            for (k, s) in list.iter().enumerate() {
+                if header(ui, s.title(&self.i18n), self.side_bar.is_open(*s), "") {
+                    self.side_bar.toggle(*s);
+                }
+                if !self.side_bar.is_open(*s) {
+                    continue;
+                }
+                let room = (ui.available_height() - HEADER * (list.len() - k - 1) as f32).max(HEADER);
+                egui::ScrollArea::vertical()
+                    .id_salt(("datum_section", *s))
+                    .auto_shrink([false, true])
+                    .max_height(room)
+                    .show(ui, |ui| self.diagnostics_section(ui));
+            }
+            return;
+        }
         let local = self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some());
         if !local {
             self.side_bar.container = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
@@ -8405,8 +8423,7 @@ impl Viewer {
             }
             return;
         }
-        if !local {
-            self.status(ui);
+        if !local && self.status(ui) {
             ui.separator();
         }
         let list: Vec<Section> = if local {
@@ -8681,7 +8698,8 @@ impl Viewer {
         use crate::sidebar::Container;
         self.apply_icon_scale(ui);
         let icon_scale = crate::icons::scale(ui.ctx());
-        let active = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
+        let env_container = if self.drawing_environment_active() { Container::Drawing } else { Container::Part };
+        let active = if self.side_bar.container == Container::Diagnostics { Container::Diagnostics } else { env_container };
         self.side_bar.container = active;
         // Under the icons: they take clicks, the bar drags.
         let bar = ui.interact(ui.max_rect(), ui.id().with("datum_activity_bar"), egui::Sense::click_and_drag());
@@ -8723,11 +8741,19 @@ impl Viewer {
                                 self.side_bar.container = c;
                                 self.side_bar.visible = true;
                                 ui.ctx().request_repaint();
+                            } else {
+                                self.side_bar.container = c;
+                                self.side_bar.visible = true;
+                                ui.ctx().request_repaint();
                             }
                         }
                         Container::Drawing => {
                             let index = self.active_drawing;
-                            if self.drawings.get(index).is_some() {
+                            if self.drawing_environment_active() {
+                                self.side_bar.container = c;
+                                self.side_bar.visible = true;
+                                ui.ctx().request_repaint();
+                            } else if self.drawings.get(index).is_some() {
                                 self.activate_drawing(index);
                                 self.side_bar.container = c;
                                 self.side_bar.visible = true;
@@ -8743,6 +8769,11 @@ impl Viewer {
                                 self.side_bar.visible = true;
                                 ui.ctx().request_repaint();
                             }
+                        }
+                        Container::Diagnostics => {
+                            self.side_bar.container = c;
+                            self.side_bar.visible = true;
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
@@ -8776,23 +8807,9 @@ impl Viewer {
         }
     }
 
-    /// The model's state over the side bar: the version, the journal of actions, the last error
-    /// and what the last commands changed beyond what they asked.
-    fn status(&mut self, ui: &mut egui::Ui) {
-        let Some(m) = &self.docs[self.active].model else {
-            ui.label(if self.docs[self.active].busy { self.i18n.t("opening", "Opening…") } else { self.i18n.t("no-model", "No model open.") });
-            if !self.docs[self.active].busy {
-                let key = |act| self.keys.get(act).map_or_else(String::new, |k| ui.ctx().format_shortcut(k));
-                ui.weak(self.i18n.f(
-                    "no-model-start",
-                    "Start in the File menu: New ({ $new }) or Open ({ $open }); then S begins a sketch.",
-                    &[("new", &key(Act::New)), ("open", &key(Act::Open))],
-                ));
-                ui.separator();
-                self.lesson_list(ui, false);
-            }
-            return;
-        };
+    /// Diagnostics and agent recording (in its own activity-bar container): version, log path,
+    /// and the action-recording toggle.
+    fn diagnostics_section(&mut self, ui: &mut egui::Ui) {
         ui.weak(self.i18n.f(
             "status-log",
             "MCADR { $version } · problems are logged to { $path }",
@@ -8809,12 +8826,33 @@ impl Viewer {
         if on {
             ui.weak(self.i18n.f("recording-to", "Recording to { $path }", &[("path", &crate::log::actions_path().display().to_string())]));
         }
+    }
+
+    /// The model's state over the side bar: the empty-state prompt or the last error and what the
+    /// last commands changed beyond what they asked. Returns whether anything was drawn.
+    fn status(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(m) = &self.docs[self.active].model else {
+            ui.label(if self.docs[self.active].busy { self.i18n.t("opening", "Opening…") } else { self.i18n.t("no-model", "No model open.") });
+            if !self.docs[self.active].busy {
+                let key = |act| self.keys.get(act).map_or_else(String::new, |k| ui.ctx().format_shortcut(k));
+                ui.weak(self.i18n.f(
+                    "no-model-start",
+                    "Start in the File menu: New ({ $new }) or Open ({ $open }); then S begins a sketch.",
+                    &[("new", &key(Act::New)), ("open", &key(Act::Open))],
+                ));
+                ui.separator();
+                self.lesson_list(ui, false);
+            }
+            return true;
+        };
+        let shown = m.error.is_some() || !m.notes.is_empty();
         if let Some(e) = &m.error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
         for n in &m.notes {
             crate::icons::marked(ui, Icon::Warning, ui.visuals().warn_fg_color, n);
         }
+        shown
     }
 
     /// The sketch being edited: its state, tools, constraints, groups, Done.
@@ -9443,15 +9481,18 @@ impl Viewer {
         let _ = (&changed, &own);
         let params = m.inspect["parameters"].as_object().cloned().unwrap_or_default();
         let (mut send, mut removed, mut added) = (Vec::new(), None, false);
-        let field = |ui: &mut egui::Ui, text: &mut String, hint: &str| {
-            ui.add_sized([170.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(text).hint_text(hint))
+        let formula_note =
+            self.i18n.t("param-formula-note", "A value may be a formula: w / 2 - gap. Sketch dimensions and depths take parameters too");
+        let field = |ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32| {
+            ui.add_sized([width, ui.spacing().interact_size.y], egui::TextEdit::singleline(text).hint_text(hint)).on_hover_text(formula_note)
         };
+        let row_width = (ui.available_width() * 0.42).clamp(72.0, 120.0);
         egui::Grid::new("parameters").num_columns(4).striped(true).show(ui, |ui| {
             for (name, p) in &params {
                 ui.label(name);
                 let text = self.docs[self.active].edits.entry(name.clone()).or_default();
                 // A grid cell is as wide as its column was: sized explicitly, the field widens it.
-                let r = field(ui, text, "");
+                let r = field(ui, text, "", row_width);
                 // Applied when the field is left (Enter, Tab or a click elsewhere) changed. The
                 // field itself takes the Enter key, so asking for it here would never fire.
                 if r.lost_focus() && *text != definition(&p["definition"]) {
@@ -9484,19 +9525,18 @@ impl Viewer {
                 }
                 ui.end_row();
             }
-            // A new parameter: its name, then its value; Enter in the value or Add adds it.
-            self.docs[self.active].new_parameter.resize(2, String::new());
-            let (name, value) = self.docs[self.active].new_parameter.split_at_mut(1);
-            let (name, value) = (&mut name[0], &mut value[0]);
-            ui.add_sized([60.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(name).hint_text(self.i18n.t("param-name", "name")));
-            let r = field(ui, value, self.i18n.t("param-value", "value or formula"));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            added = (ui.button(self.i18n.t("add", "Add")).on_hover_text(self.i18n.t("formulas-hint", FORMULAS)).clicked() || enter)
-                && !name.trim().is_empty();
-            ui.end_row();
         });
-        ui.weak(self.i18n.t("param-formula-note", "A value may be a formula: w / 2 - gap. Sketch dimensions and depths take parameters too"))
-            .on_hover_text(self.i18n.t("formulas-hint", FORMULAS));
+        // A new parameter: its name, then its value; Enter in the value or Add adds it.
+        self.docs[self.active].new_parameter.resize(2, String::new());
+        let (name, value) = self.docs[self.active].new_parameter.split_at_mut(1);
+        let (name, value) = (&mut name[0], &mut value[0]);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized([60.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(name).hint_text(self.i18n.t("param-name", "name")))
+                .on_hover_text(formula_note);
+            let r = field(ui, value, self.i18n.t("param-value", "value or formula"), 110.0);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            added = (ui.button(self.i18n.t("add", "Add")).on_hover_text(formula_note).clicked() || enter) && !name.trim().is_empty();
+        });
         if ui.button(self.i18n.t("table-open", "Open as table")).on_hover_text(self.i18n.about(Act::ParameterTable)).clicked() {
             self.run(ui, Act::ParameterTable);
         }
@@ -17149,8 +17189,15 @@ impl Viewer {
         self.unsaved_tabs(ui.ctx());
         self.pdf_dialog(ui.ctx());
         // The activity bar at the edge, the side bar beside it (D162).
-        let drawing_sidebar = self.drawing_environment_active() && !self.local_sketch_editing();
-        let side_id = if drawing_sidebar { "datum_side_drawing" } else { "datum_side" };
+        let diagnostics_sidebar = self.side_bar.container == crate::sidebar::Container::Diagnostics;
+        let drawing_sidebar = !diagnostics_sidebar && self.drawing_environment_active() && !self.local_sketch_editing();
+        let side_id = if diagnostics_sidebar {
+            "datum_side_diagnostics"
+        } else if drawing_sidebar {
+            "datum_side_drawing"
+        } else {
+            "datum_side"
+        };
         let (activity, side) = if self.side_bar.right {
             (egui::Panel::right("datum_activity"), egui::Panel::right(side_id))
         } else {
@@ -17164,7 +17211,7 @@ impl Viewer {
                 .min_size(crate::settings::MIN_SIDE_WIDTH)
                 .max_size(crate::settings::MAX_SIDE_WIDTH)
                 .show(ui, |ui| self.side(ui));
-            if !drawing_sidebar {
+            if !drawing_sidebar && !diagnostics_sidebar {
                 let width = shown.response.rect.width();
                 let (down, pointer, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
                 let rect = shown.response.rect;
@@ -18663,20 +18710,32 @@ mod tests {
         assert!(h.query_all_by_label_contains("Сохранить как").count() == 1, "an action's label");
     }
 
-    /// The side bar in Russian: sections, buttons, fields' hints and the status line.
+    /// The side bar in Russian: sections, buttons, fields' hints and diagnostics container.
     #[test]
     fn the_side_bar_speaks_the_language_chosen() {
         let (mut v, _inbox) = viewer("parametric.json");
         v.i18n = crate::i18n::I18n::of("ru");
-        let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui(|ui| {
-            egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
-        });
+        let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
         h.run();
-        for text in ["ДЕТАЛИ", "ПАРАМЕТРЫ", "ОПЕРАЦИИ", "Добавить", "Записывать действия для агента"]
-        {
+        for text in ["ДЕТАЛИ", "ПАРАМЕТРЫ", "ОПЕРАЦИИ", "Добавить"] {
             assert!(h.query_by_label_contains(text).is_some(), "{text}");
         }
+        assert!(h.query_by_label_contains("Записывать действия для агента").is_none(), "moved to Diagnostics container");
+        assert!(h.query_by_label_contains("Значение может быть формулой").is_none(), "moved to hover tooltip");
         for text in ["PARAMETERS", "Add", "Record actions"] {
+            assert!(h.query_by_label_contains(text).is_none(), "{text} stays English");
+        }
+        h.state_mut().side_bar.container = crate::sidebar::Container::Diagnostics;
+        h.run();
+        for text in ["ДИАГНОСТИКА", "Записывать действия для агента", "проблемы пишутся в"] {
+            assert!(h.query_by_label_contains(text).is_some(), "{text}");
+        }
+        for text in ["DIAGNOSTICS", "Record actions", "problems are logged"] {
             assert!(h.query_by_label_contains(text).is_none(), "{text} stays English");
         }
     }
@@ -26422,6 +26481,54 @@ mod tests {
         h.run();
         assert!(!h.state().drawing_active(), "no drawing tab: the part tab stays");
         assert!(h.state().side_bar.visible && h.state().side_bar.container == Container::Part);
+    }
+
+    #[test]
+    fn diagnostics_container_opens_from_activity_bar_and_keeps_model_sidebar_compact() {
+        use crate::sidebar::Container;
+        let (v, _inbox) = viewer("parametric.json");
+        let en = crate::i18n::I18n::default();
+        let (part_label, diag_label) = (Container::Part.title(&en).to_string(), Container::Diagnostics.title(&en).to_string());
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 700.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
+                if v.side_bar.visible {
+                    egui::Panel::left("datum_side")
+                        .resizable(true)
+                        .min_size(crate::settings::MIN_SIDE_WIDTH)
+                        .exact_size(crate::settings::MIN_SIDE_WIDTH)
+                        .show(ui, |ui| v.side(ui));
+                }
+            },
+            v,
+        );
+        let lit = |h: &egui_kittest::Harness<'_, Viewer>, label: &str| {
+            h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+        };
+        h.run();
+        assert!(lit(&h, &part_label) && !lit(&h, &diag_label));
+        assert!(h.query_by_label_contains("Record actions for an agent").is_none());
+        assert!(h.query_by_label_contains("A value may be a formula").is_none());
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("side bar laid out").outer_rect;
+        assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 30.0, "model side bar stays compact: {panel:?}");
+
+        h.get_by_label(&diag_label).click();
+        h.run();
+        assert_eq!(h.state().side_bar.container, Container::Diagnostics);
+        assert!(lit(&h, &diag_label) && !lit(&h, &part_label));
+        assert!(h.query_by_label("DIAGNOSTICS").is_some());
+        assert!(h.query_by_label_contains("problems are logged to").is_some());
+        assert!(h.query_by_label_contains("Record actions for an agent").is_some());
+
+        h.get_by_label(&diag_label).click();
+        h.run();
+        assert!(!h.state().side_bar.visible, "clicking the active Diagnostics icon hides the side bar");
+
+        h.get_by_label(&part_label).click();
+        h.run();
+        assert!(h.state().side_bar.visible);
+        assert_eq!(h.state().side_bar.container, Container::Part);
+        assert!(h.query_by_label("PARAMETERS").is_some());
     }
 
     #[test]
