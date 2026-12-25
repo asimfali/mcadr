@@ -12,7 +12,7 @@
 - **UI/UX и чертежи ([план](status/drawing-ui.md)):** завершить ручную проверку оставшихся видов/разрезов на `C:\Users\Simanov\datum-demo\part\views_demo.json` (местный вид, сложный разрез, местный разрез, разрыв) и закрыть чекбокс ручной приёмки.
 - **Умный вид ([план](status/smart-view.md)):** этап 1 (оптимальные точки форматов и настройки поведения, клавиша `A`).
 - **Слои в эскизе ([план](status/sketch-layers.md)):** этап 1 (`mcadr-sketch`).
-- **Производительность эскиза ([план](status/sketch-perf.md)):** этап 0 (профилировщик кадра `MCADR_SKETCH_TIMING=1` и замер на Windows 7 с выключенной сеткой `F5`) → этапы 1–4.
+- **Производительность эскиза ([план](status/sketch-perf.md)):** на ветке `perf/sketch-frame` готовы Этапы 0–2 (профилировщик `MCADR_SKETCH_TIMING=1`, кэш шрифтов/производных/меток/бейджей/кривых+AABB, viewport-culling, батчинг точек, сетка `GRID_MIN_PX = 16.0`); clippy и 76 тестов эскиза зелёные. Далее — Этапы 3–4 (быстрый `drag_to` и решатель `mcadr-sketch`), полный `scripts/check.sh` и замер на Windows 7.
 - **CI ([план](status/ci.md)):** `--locked`/индекс в `lint`, кэш OCP, обёртка `windows-test-rustc` для Linux, A/B-медианы.
 - **Раскладка DXF ([план](status/dxf-nesting.md)):** 32/32; приёмка в Windows. **Эскиз ([план](status/sketch-usability.md)):** приёмка этапов 1–3 в Windows. **Гибка деталей ([план](status/part-bending.md)):** сверить и начать этап 1.
 

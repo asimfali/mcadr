@@ -30,6 +30,7 @@ pub mod palette;
 mod pattern;
 mod polygon;
 mod presets;
+mod profile;
 pub mod render;
 mod rich_text_editor;
 pub mod scene;
