@@ -1057,6 +1057,47 @@ impl DrawingDocument {
         Ok(())
     }
 
+    fn rebase_sources(&mut self, new_path: &Path) -> Result<(), String> {
+        let old_dir = absolute_path(self.path.parent().unwrap_or(Path::new("")))?;
+        let new_dir = absolute_path(new_path.parent().unwrap_or(Path::new("")))?;
+        if old_dir == new_dir {
+            return Ok(());
+        }
+        let old_path = self.path.clone();
+        let rebase = |relative: &Path| -> Result<PathBuf, String> {
+            check_path(&old_path, relative)?;
+            let target = old_path.with_file_name(relative);
+            let rebased = relative_path(new_path, &target)?;
+            check_path(new_path, &rebased)?;
+            Ok(rebased)
+        };
+        if let Some(source) = self.file.source.take() {
+            self.file.source = Some(rebase(&source)?);
+        }
+        for sheet in &mut self.file.sheets {
+            let Some(metadata) = sheet.get_mut("metadata").and_then(Value::as_object_mut) else { continue };
+            if let Some(views) = metadata.get_mut(VIEWS_KEY).and_then(Value::as_array_mut) {
+                for item in views {
+                    if let Some(document) = item.get_mut("source").and_then(Value::as_object_mut).and_then(|source| source.get_mut("document")) {
+                        let current = document.as_str().ok_or("expected string view source document")?;
+                        let rebased = rebase(Path::new(current))?;
+                        *document = serde_json::to_value(rebased).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            if let Some(sketches) = metadata.get_mut(SKETCH_VIEWS_KEY).and_then(Value::as_array_mut) {
+                for item in sketches {
+                    if let Some(document) = item.get_mut("document") {
+                        let current = document.as_str().ok_or("expected string linked sketch source document")?;
+                        let rebased = rebase(Path::new(current))?;
+                        *document = serde_json::to_value(rebased).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate edits before replacing the drawing. Never serialize the PDF graph.
     pub fn save(&self) -> Result<(), String> {
         let mut materialized = self.clone();
@@ -1065,6 +1106,18 @@ impl DrawingDocument {
         let mut bytes = serde_json::to_vec_pretty(&materialized.file).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         write_file_atomic(&self.path, &bytes)
+    }
+
+    /// Save the drawing to `new_path`, rebasing relative source paths when moving to a
+    /// different directory. Leaves `self` unchanged if validation or writing fails.
+    pub fn save_as(&mut self, new_path: &Path) -> Result<(), String> {
+        let mut candidate = self.clone();
+        candidate.rebase_sources(new_path)?;
+        candidate.path = new_path.to_path_buf();
+        candidate.materialize_section_letters()?;
+        candidate.save()?;
+        *self = candidate;
+        Ok(())
     }
 
     /// Resolve only models. A drawing cannot be another drawing's source.
@@ -1337,6 +1390,14 @@ impl DrawingSession {
         let mut candidate = self.doc.clone();
         candidate.materialize_section_letters()?;
         candidate.save()?;
+        self.doc = candidate;
+        self.saved = self.doc.file.clone();
+        Ok(())
+    }
+
+    pub fn save_as(&mut self, new_path: &Path) -> Result<(), String> {
+        let mut candidate = self.doc.clone();
+        candidate.save_as(new_path)?;
         self.doc = candidate;
         self.saved = self.doc.file.clone();
         Ok(())
@@ -3666,6 +3727,144 @@ mod tests {
         assert_eq!(child["complex_section"], serde_json::to_value(&complex).unwrap());
         session.undo().unwrap();
         assert!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][1].get("complex_section").is_none());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_rebases_relative_sources_and_reopens() {
+        let dir = temp_dir("save-as-rebase");
+        let models_dir = dir.join("models");
+        let nested_dir = dir.join("drawings").join("sub");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        let model_path = models_dir.join("part.json");
+        let model_text = json!({
+            "format": "datum/1",
+            "features": [
+                {
+                    "name": "profile",
+                    "op": "sketch",
+                    "sketch": {
+                        "points": {"a": [0, 0], "b": [30, 0], "c": [30, 20], "d": [0, 20]},
+                        "lines": {
+                            "ab": {"from": "a", "to": "b"},
+                            "bc": {"from": "b", "to": "c"},
+                            "cd": {"from": "c", "to": "d"},
+                            "da": {"from": "d", "to": "a"}
+                        }
+                    }
+                },
+                {"name": "plate", "op": "extrude", "inputs": ["profile"], "z0": 0, "z1": 5}
+            ]
+        })
+        .to_string();
+        fs::write(&model_path, &model_text).unwrap();
+        let model_doc = crate::parse_doc(&model_text).unwrap();
+        let model_graph = model_doc.graph(None).unwrap();
+        let plate_id = ViewReference(model_graph.nodes()[model_graph.find("plate").unwrap() as usize].id);
+        let sketch_id = ViewReference(model_graph.nodes()[model_graph.find("profile").unwrap() as usize].id);
+
+        // 1. Legacy document-wide top-level source.
+        let legacy_path = dir.join("legacy.mcadr-drawing");
+        let legacy_target = nested_dir.join("legacy_copy.mcadr-drawing");
+        let mut legacy = DrawingSession::new_from_model(&legacy_path, &model_path).unwrap();
+        legacy.save().unwrap();
+        assert_eq!(legacy.doc().source(), Some(Path::new("models/part.json")));
+        // Failed save_as into a missing directory must leave session path/source unchanged.
+        let bad_target = dir.join("missing_dir").join("copy.mcadr-drawing");
+        assert!(legacy.save_as(&bad_target).is_err());
+        assert_eq!(legacy.doc().path(), legacy_path.as_path());
+        assert_eq!(legacy.doc().source(), Some(Path::new("models/part.json")));
+        // Successful save_as into a nested subdirectory rebases top-level source and marks saved.
+        legacy.rename_sheet(0, "main").unwrap();
+        assert!(legacy.is_modified());
+        legacy.save_as(&legacy_target).unwrap();
+        assert!(!legacy.is_modified());
+        assert_eq!(legacy.doc().path(), legacy_target.as_path());
+        let expected_rel = Path::new("../../models/part.json");
+        assert_eq!(legacy.doc().source(), Some(expected_rel));
+        let reopened_legacy = DrawingDocument::open(&legacy_target).unwrap();
+        assert_eq!(reopened_legacy.source(), Some(expected_rel));
+        let mut preview = DrawingPreview::default();
+        assert_eq!(preview.render(&reopened_legacy).unwrap().pages.len(), 1);
+
+        // 2. Per-view explicit sources and linked sketch views across sheets.
+        let drawing_path = models_dir.join("multi.mcadr-drawing");
+        let target_path = nested_dir.join("multi_copy.mcadr-drawing");
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        let source = ViewSource { document: PathBuf::from("part.json"), level: None, output: plate_id, occurrences: Vec::new() };
+        session
+            .add_view(
+                0,
+                DrawingView {
+                    legacy_key: None,
+                    side: None,
+                    support: None,
+                    plane: None,
+                    parent: None,
+                    section: None,
+                    complex_section: None,
+                    auxiliary: None,
+                    local: None,
+                    detail: None,
+                    crop: None,
+                    local_sections: Vec::new(),
+                    breaks: Vec::new(),
+                    detached: false,
+                    id: Some(1),
+                    direction: ProjectionDirection::Front,
+                    origin: [40.0, 120.0],
+                    scale: 1.0,
+                },
+                Some(&source),
+            )
+            .unwrap();
+        let sketch_view = SketchView::new(&drawing_path, &model_path, None, sketch_id, [120.0, 120.0], 1.0).unwrap();
+        session.place_sketch_view(0, sketch_view).unwrap();
+        session.add_sheet("ESKD", "A4").unwrap();
+        session
+            .add_view(
+                1,
+                DrawingView {
+                    legacy_key: None,
+                    side: None,
+                    support: None,
+                    plane: None,
+                    parent: None,
+                    section: None,
+                    complex_section: None,
+                    auxiliary: None,
+                    local: None,
+                    detail: None,
+                    crop: None,
+                    local_sections: Vec::new(),
+                    breaks: Vec::new(),
+                    detached: false,
+                    id: Some(1),
+                    direction: ProjectionDirection::Top,
+                    origin: [50.0, 120.0],
+                    scale: 1.0,
+                },
+                Some(&source),
+            )
+            .unwrap();
+        session.save_as(&target_path).unwrap();
+        assert!(!session.is_modified());
+        assert_eq!(session.doc().path(), target_path.as_path());
+        for sheet_index in [0, 1] {
+            let view_doc = session.doc().sheets()[sheet_index]["metadata"][VIEWS_KEY][0]["source"]["document"].as_str().unwrap();
+            assert_eq!(Path::new(view_doc), expected_rel);
+        }
+        assert_eq!(session.doc().sketch_views(0).unwrap()[0].document, expected_rel);
+
+        let reopened = DrawingDocument::open(&target_path).unwrap();
+        assert_eq!(reopened.sketch_views(0).unwrap()[0].document, expected_rel);
+        let rendered = preview.render(&reopened).unwrap();
+        assert_eq!(rendered.pages.len(), 2);
+        assert!(rendered.unavailable.is_empty(), "{:?}", rendered.unavailable);
+        assert!(rendered.unavailable_sketches.is_empty(), "{:?}", rendered.unavailable_sketches);
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -1230,6 +1230,14 @@ fn layout_sources(
         if views.is_some() && inputs.peek().is_none() && !models.has_sheet(&node.name) {
             return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
         }
+        let title_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
+        let title_block_tpl = if title_name.is_empty() { None } else { template.title_blocks.get(title_name) };
+        let has_scale_cell = title_block_tpl.is_some_and(|tb| tb.cells.iter().any(|c| c.text.contains("{scale}")));
+        let title_width_mm = title_block_tpl.map_or(0.0, |t| t.total_width_mm());
+        let props = merge_properties(&[&merged, &spec.properties]);
+        let explicit_scale = props.get("scale").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut sheet_scale = explicit_scale.clone();
+        let sheet_text_start = page.sheet.texts.len();
         let mut placed = Vec::new();
         for (graph, evaluation, ix, views, model) in inputs {
             page.work_planes.clear();
@@ -1243,7 +1251,7 @@ fn layout_sources(
                         return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
                     }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
-                    layout_flat(flat, area, template, fonts, &mut page)
+                    layout_flat(flat, area, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
                 }
                 (_, feature) => {
                     page.source_body = Some(Arc::clone(value));
@@ -1255,7 +1263,7 @@ fn layout_sources(
                     let body =
                         feature.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
                     page.body_name = Some(source.name.clone());
-                    layout_body(body, template, &mut page, views, cache, drawing_source.is_some(), &section_letters)
+                    layout_body(body, template, &mut page, views, cache, drawing_source.is_some(), &section_letters, has_scale_cell, &mut sheet_scale)
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
@@ -1328,6 +1336,22 @@ fn layout_sources(
             page.work_planes.clear();
             page.projections.clear();
         }
+        if has_scale_cell
+            && explicit_scale.is_none()
+            && let Some(ref scale_text) = sheet_scale
+        {
+            let mut with_scale = merged.clone();
+            with_scale.insert("scale".to_string(), scale_text.clone());
+            let mut updated_spec = spec.clone();
+            updated_spec.properties.remove("scale");
+            let mut updated = layout_sheet(template, &updated_spec, &with_scale, fonts, page.sheet.origin_x_mm)
+                .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            if let Some(table) = table.as_ref() {
+                append_table(&mut updated, template, &updated_spec, table, &with_scale, fonts).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            }
+            updated.texts.extend(page.sheet.texts.drain(sheet_text_start..));
+            page.sheet = updated;
+        }
         page.views = placed;
         page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
         let area = page.view_area;
@@ -1351,11 +1375,8 @@ fn layout_sources(
             }
         }
         page.dimensions.annotations = dimensions;
-        let title_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
-        let title_width_mm = if title_name.is_empty() { 0.0 } else { template.title_blocks.get(title_name).map_or(0.0, |t| t.total_width_mm()) };
         let req_style = view_text_style(template);
         let req_face = fonts.resolve_style(&req_style).map_err(|e| e.to_string())?;
-        let props = merge_properties(&[&merged, &spec.properties]);
         let mut requirements: Vec<_> = page.technical_requirements.iter().map(|s| substitute_placeholders(s, &props)).collect();
         const REFERENCE_NOTE: &str = "* Размеры для справок.";
         if page.dimensions.dimensions.iter().any(|placed| match &placed.geometry {
@@ -5862,6 +5883,8 @@ fn layout_body(
     cache: &mut ProjectionCache,
     editing: bool,
     section_letters: &BTreeMap<(String, u32), String>,
+    has_scale_cell: bool,
+    sheet_scale: &mut Option<String>,
 ) -> Result<(), String> {
     let (lo, hi) = body.bounds();
     let size = hi - lo;
@@ -5909,6 +5932,12 @@ fn layout_body(
         let (automatic, y) = automatic_views(size, page.view_area, &style)?;
         (Vec::from(automatic), Some(y))
     };
+    if sheet_scale.is_none()
+        && let Some(primary) = placements.iter().find(|v| v.parent.is_none()).or_else(|| placements.first()).map(|v| scale_label(v.scale))
+    {
+        *sheet_scale = Some(primary);
+    }
+    let suppressed_scale = if has_scale_cell { sheet_scale.as_deref() } else { None };
     let contour = template.resolved_layer(DrawingElement::Contour);
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let mut directions = if editing { ProjectionDirection::STANDARD[..3].to_vec() } else { Vec::new() };
@@ -6468,7 +6497,7 @@ fn layout_body(
                     emit_view_arrow_mark(page, &parent_view, &letter, 1, template, &face);
                 }
             }
-        } else if data.is_some() || view == DimensionView::Left {
+        } else if (data.is_some() || view == DimensionView::Left) && suppressed_scale != Some(scale_label(placement.scale).as_str()) {
             let (text, mut anchor, width_mm) = if active_transform.breaks.is_some() {
                 let short_size = active_transform.shortened_span_mm([p_lo.x, p_lo.y], [p_hi.x, p_hi.y]);
                 preview_label_text(page.label_face.as_ref(), &page.label_style, &placement, short_size)
@@ -7644,7 +7673,15 @@ fn emit_detail_callout_mark(
     });
 }
 
-fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
+fn layout_flat(
+    flat: &Flat,
+    area: SheetRect,
+    template: &StandardTemplate,
+    fonts: &FontStore,
+    page: &mut DrawingPage,
+    has_scale_cell: bool,
+    sheet_scale: &mut Option<String>,
+) -> Result<(), String> {
     let DrawingPage { sheet, strokes, dimension_views, dimensions, .. } = page;
     // GOST 2.307-2011, 5.10 and 5.11: extension overrun and contour-to-dimension clearance.
     let text_height = template.text.height_mm;
@@ -7773,7 +7810,13 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
             compressed: false,
         });
     };
-    label(scale_label(scale), x + w / 2.0, y - 2.0 * text_height);
+    let flat_scale_label = scale_label(scale);
+    if sheet_scale.is_none() {
+        *sheet_scale = Some(flat_scale_label.clone());
+    }
+    if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
+        label(flat_scale_label, x + w / 2.0, y - 2.0 * text_height);
+    }
     let legend_y = y - 4.0 * style.height_mm;
     let sample_length = 18.0;
     let gap = style.height_mm;
@@ -11561,11 +11604,13 @@ mod tests {
         let render = |page: &DrawingPage| {
             assert!(page.unresolved_dimensions.is_empty());
             assert_eq!(page.dimension_views.len(), 2);
-            for (label, center, top, limit) in [("1:2", 106.5, 273., 297.), ("2:1", 106., 217., 238.)] {
-                let text = page.sheet.texts.iter().find(|t| t.text == label).unwrap();
-                assert!(text.anchor[1] > top && text.anchor[1] + text.style.height_mm < limit);
-                assert_eq!(text.anchor[0] + text.width_mm / 2., center);
-            }
+            // Sheet's general scale (from primary root view `Front`) moves into the title block per GOST 2.302-68.
+            let sheet_scale = page.sheet.texts.iter().find(|t| t.text == "1:2").expect("sheet scale in title block");
+            assert!(sheet_scale.anchor[1] < 60.0 && sheet_scale.anchor[0] > 160.0, "1:2 must be in title block: {:?}", sheet_scale.anchor);
+            assert_eq!(page.sheet.texts.iter().filter(|t| t.text == "1:2").count(), 1, "redundant 1:2 view label must be hidden");
+            let text = page.sheet.texts.iter().find(|t| t.text == "2:1").unwrap();
+            assert!(text.anchor[1] > 217. && text.anchor[1] + text.style.height_mm < 238.);
+            assert_eq!(text.anchor[0] + text.width_mm / 2., 106.);
             let labels: Vec<_> = page.sheet.texts.iter().filter(|t| t.text == "⌀70").collect();
             assert_eq!(labels.len(), 2);
             assert_eq!(labels[0].style.height_mm, labels[1].style.height_mm);
@@ -15137,6 +15182,21 @@ mod tests {
             let evaluation = Evaluator::default().evaluate(&graph);
             layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
         };
+        let page_with_sheet_scale = |views: Value, sheet_scale: &str| {
+            let source = format!(
+                r#"{{
+                    "format":"datum/1",
+                    "features":[
+                        {{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}},
+                        {{"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait","properties":{{"scale":"{sheet_scale}"}}}}
+                    ]
+                }}"#
+            );
+            let mut graph = crate::parse(&source).unwrap();
+            graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
         let view = |id, direction, origin| DrawingView {
             legacy_key: None,
             side: None,
@@ -15166,7 +15226,14 @@ mod tests {
             [left, baseline, left + width_mm, baseline + height_mm]
         };
 
-        let page = page_with(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]));
+        // Matching view scale is shown only in the title block (GOST 2.302-68).
+        let default_page = page_with(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]));
+        let title_label = default_page.sheet.texts.iter().find(|text| text.text == "1:1").expect("title block scale");
+        assert!(title_label.anchor[1] < 60.0 && title_label.anchor[0] > 160.0, "1:1 must be in title block: {:?}", title_label.anchor);
+        assert_eq!(default_page.sheet.texts.iter().filter(|text| text.text == "1:1").count(), 1);
+
+        // When the view scale differs from the sheet scale, the label is drawn above the view.
+        let page = page_with_sheet_scale(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]), "1:2");
         let existing = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).cloned().unwrap();
         let preview = page.projection(ProjectionDirection::Front).unwrap();
         let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
@@ -15352,6 +15419,26 @@ mod tests {
         let pages = layout_narrow_a4_views(&fonts, json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}])).unwrap();
         let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
         assert_eq!(page.sheet.size_mm, [210.0, 297.0], "page format stays A4");
+        let title_label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("title block scale");
+        assert!(title_label.anchor[1] < 60.0 && title_label.anchor[0] > 160.0, "matching scale sits in title block: {:?}", title_label.anchor);
+        assert_eq!(page.sheet.texts.iter().filter(|text| text.text == "1:1").count(), 1);
+
+        // With a different explicit sheet scale, the view's 1:1 label overflows above the sheet.
+        let diff_source = r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait","properties":{"scale":"1:2"}}
+            ]
+        }"#;
+        let mut diff_graph = crate::parse(diff_source).unwrap();
+        diff_graph.set_metadata(
+            diff_graph.find("drawing").unwrap(),
+            BTreeMap::from([(VIEWS_KEY.to_owned(), json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}]))]),
+        );
+        let diff_eval = Evaluator::default().evaluate(&diff_graph);
+        let diff_pages = layout_graph_sheets(&diff_graph, &diff_eval, None, &BTreeMap::new(), &fonts).unwrap();
+        let [page] = diff_pages.as_slice() else { panic!("expected one drawing sheet") };
         let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
         assert!(label.anchor[1] > page.sheet.size_mm[1], "label must sit above the sheet: {:?}", label.anchor);
         assert!(

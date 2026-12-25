@@ -924,6 +924,24 @@ impl Standalone {
         result
     }
 
+    pub(crate) fn save_as(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        let result = match self.session.as_mut() {
+            Some(session) => session.save_as(&path),
+            None => Err("the drawing is not open".into()),
+        };
+        match &result {
+            Ok(()) => {
+                self.path = path;
+                self.error = None;
+                self.standards = None;
+                self.tree = None;
+                self.render_needed = true;
+            }
+            Err(error) => self.error = Some(error.clone()),
+        }
+        result
+    }
+
     pub(crate) fn undo(&mut self) -> Result<(), String> {
         self.restore_history(DrawingSession::undo)
     }

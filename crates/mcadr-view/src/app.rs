@@ -3159,6 +3159,13 @@ pub(crate) fn normalize_drawing_path(path: PathBuf) -> PathBuf {
     path.with_file_name(format!("{stem}.{}", mcadr_model::workspace::DRAWING_EXT))
 }
 
+fn sanitize_drawing_stem(name: &str) -> String {
+    let cleaned: String =
+        name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() { "drawing".to_string() } else { trimmed.to_string() }
+}
+
 /// A file's modification time and size, when it can be read.
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -4109,6 +4116,103 @@ impl Viewer {
         }
         self.restore_drawing_dock();
         true
+    }
+
+    /// Whether `path` can be chosen for Save As of the active standalone drawing.
+    fn save_drawing_as(&mut self, path: PathBuf) -> Result<(), String> {
+        let target = normalize_drawing_path(path);
+        if let Some(existing) = self.drawing_index_by_path(&target)
+            && existing != self.active_drawing
+        {
+            return Err(self.i18n.t("drawing-same-path", "Choose a different file to keep the current drawing.").to_owned());
+        }
+        if self.local_sketch_editing() && !self.commit_local_sketch_edit() {
+            return Ok(());
+        }
+        let Some(drawing) = self.drawings.get_mut(self.active_drawing) else {
+            return Err("the drawing is not open".into());
+        };
+        let old_path = drawing.path().to_path_buf();
+        drawing.save_as(target.clone())?;
+        self.invalidate_link_for(&old_path);
+        self.invalidate_link_for(&target);
+        self.drawn = None;
+        Ok(())
+    }
+
+    fn new_drawing_stem(&self, doc: &Document, model_path: &Path) -> String {
+        let bodies = self.part_bodies(doc);
+        let picked = doc.model.as_ref().and_then(|model| {
+            let has_selection = doc.model_selection.iter().any(|selection| {
+                matches!(
+                    selection,
+                    ModelSelection::Body(_) | ModelSelection::Element(_) | ModelSelection::Edge(_, _) | ModelSelection::CylinderFace(_, _)
+                )
+            });
+            let has_explicit = !bodies.is_empty() && (bodies.len() < model.bodies.len() || model.bodies.len() == 1);
+            (has_selection || has_explicit).then(|| bodies.first().map(String::as_str)).flatten()
+        });
+        let raw = picked.or_else(|| model_path.file_stem().and_then(std::ffi::OsStr::to_str)).unwrap_or("drawing");
+        sanitize_drawing_stem(raw)
+    }
+
+    fn drawing_doc_references_model(doc: &mcadr_model::drawing::DrawingDocument, drawing_path: &Path, model_path: &Path) -> bool {
+        let Ok(target_model) = link::normalize_path(model_path) else {
+            return false;
+        };
+        let source_matches = |source: &Path| {
+            let resolved = if source.is_absolute() {
+                source.to_path_buf()
+            } else {
+                drawing_path.parent().map_or_else(|| source.to_path_buf(), |dir| dir.join(source))
+            };
+            link::normalize_path(&resolved).ok().as_ref() == Some(&target_model)
+        };
+        doc.source().is_some_and(source_matches)
+            || doc.root_sources().ok().is_some_and(|roots| roots.iter().any(|root| source_matches(&root.source.document)))
+    }
+
+    /// Creates a `.mdw` drawing for the active saved model (named after the selected/sole body,
+    /// falling back to the model file stem) inside the project's drawing folder, and opens it.
+    fn create_drawing_for_active_model(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let Some(model_path) = self.docs.get(self.active).and_then(|doc| doc.path.clone()) else {
+            self.new_drawing(false, ctx);
+            return Ok(());
+        };
+        let Some(dir) = self.drawing_folder().or_else(|| model_path.parent().map(Path::to_path_buf)) else {
+            self.new_drawing(false, ctx);
+            return Ok(());
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let stem = self.new_drawing_stem(&self.docs[self.active], &model_path);
+        let ext = mcadr_model::workspace::DRAWING_EXT;
+        let mut target = dir.join(format!("{stem}.{ext}"));
+        let mut suffix = 2usize;
+        loop {
+            if let Some(index) = self.drawing_index_by_path(&target) {
+                let same_model = self
+                    .drawings
+                    .get(index)
+                    .and_then(crate::drawing::Standalone::doc)
+                    .is_some_and(|doc| Self::drawing_doc_references_model(doc, &target, &model_path));
+                if same_model {
+                    self.activate_drawing(index);
+                    return Ok(());
+                }
+            } else if target.exists() {
+                if let Ok(doc) = mcadr_model::drawing::DrawingDocument::open(&target)
+                    && Self::drawing_doc_references_model(&doc, &target, &model_path)
+                {
+                    self.open_drawing(ctx, target);
+                    return Ok(());
+                }
+            } else {
+                break;
+            }
+            target = dir.join(format!("{stem}-{suffix}.{ext}"));
+            suffix += 1;
+        }
+        self.create_drawing_with(ctx, target, Some(&model_path)).map(|_| ())
     }
 
     fn new_drawing(&mut self, from_model: bool, ctx: &egui::Context) {
@@ -9594,7 +9698,7 @@ impl Viewer {
                     // A flat blank: its size, and its DXF for the turret press.
                     None if f["status"]["flat"].is_object() => {
                         let flat = &f["status"]["flat"];
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let (w, h) = (flat["width"].as_f64().unwrap_or(0.0), flat["height"].as_f64().unwrap_or(0.0));
                             tree.label(ui, &self.i18n, f, Icon::Done, &format!("{op}  ·  {w:.1} × {h:.1}"));
                             if ui
@@ -9613,7 +9717,7 @@ impl Viewer {
                     }
                     // A work plane: what it is offset from, and the offset, changed in place.
                     None if op == "plane" => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let from = match (f["inputs"][0].as_str(), f["face"].is_string()) {
                                 (Some(body), true) => self.i18n.f("face-of", "a face of { $body }", &[("body", body)]),
                                 (Some(plane), false) => plane.to_string(),
@@ -9649,7 +9753,7 @@ impl Viewer {
                             | "pattern_cuts"
                     ) =>
                     {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let tail = match op {
                                 "edge_finish" => self.i18n.label(Act::EdgeFinish),
                                 "pattern_cuts" => self.i18n.label(Act::Pattern),
@@ -9665,7 +9769,7 @@ impl Viewer {
                         });
                     }
                     None if op == "sketch" => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if !f["flat"].is_null() {
                                 let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
                                 crate::icons::paint(ui.painter(), rect.center(), crate::icons::Icon::Flat, ui.visuals().text_color());
@@ -13969,6 +14073,15 @@ impl Viewer {
             && self.shown_drawing().is_some_and(|drawing| drawing.wants_3d_pick(self.docs[self.active].path.as_deref()))
     }
 
+    /// Whether clicking the 3D pane in Split mode must keep the drawing tab and side bar active
+    /// instead of switching focus to the model.
+    fn drawing_keeps_split_focus(&self) -> bool {
+        self.drawing_active()
+            && (self.standalone_direction_pick()
+                || self.docs.get(self.active).is_some_and(|doc| doc.picking == Some(Purpose::DrawingDirection))
+                || self.active_drawing().is_some_and(|drawing| drawing.command_active() || drawing.picking_direction()))
+    }
+
     fn drawing_direction(&mut self, pick: crate::drawing::DirectionPick) {
         let doc = &mut self.docs[self.active];
         let Some(Ok(preview)) = doc.model.as_ref().and_then(|m| m.drawing.as_deref()) else { return };
@@ -15480,7 +15593,7 @@ impl Viewer {
         if self.drawing_active() {
             match a.act {
                 Act::Save => return self.active_drawing().is_some_and(|drawing| drawing.session().is_some()),
-                Act::SaveAs => return false,
+                Act::SaveAs => return self.active_drawing().is_some_and(|drawing| drawing.session().is_some()),
                 Act::Undo => {
                     return if let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) {
                         edit.session.can_undo()
@@ -15712,7 +15825,15 @@ impl Viewer {
         match act {
             Act::New => self.new_model(ui.ctx()),
             Act::Open => self.open_by_dialog(ui.ctx()),
-            Act::NewDrawing => self.new_drawing(false, ui.ctx()),
+            Act::NewDrawing => {
+                if !self.drawing_active() && self.docs.get(self.active).is_some_and(|doc| doc.path.is_some()) {
+                    if let Err(error) = self.create_drawing_for_active_model(ui.ctx()) {
+                        rfd::MessageDialog::new().set_title("MCADR").set_description(error).show();
+                    }
+                } else {
+                    self.new_drawing(false, ui.ctx());
+                }
+            }
             Act::DrawingFromModel => self.new_drawing(true, ui.ctx()),
             Act::DrawingSheetAdd => {
                 if let Some(drawing) = self.active_drawing_mut() {
@@ -15762,7 +15883,28 @@ impl Viewer {
                 }
             }
             Act::SaveAs => {
-                if !self.drawing_active() {
+                if self.drawing_active() {
+                    let Some((dir, name)) = self.active_drawing().map(|drawing| {
+                        let dir = drawing.path().parent().map(Path::to_path_buf);
+                        let name = drawing
+                            .path()
+                            .file_name()
+                            .map_or_else(|| format!("drawing.{}", mcadr_model::workspace::DRAWING_EXT), |n| n.to_string_lossy().to_string());
+                        (dir, name)
+                    }) else {
+                        return;
+                    };
+                    let title = self.i18n.t("drawing-save-as-title", "Save drawing as");
+                    let mut dialog = self.drawings().set_title(title).set_file_name(name);
+                    if let Some(dir) = dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(chosen) = dialog.save_file()
+                        && let Err(error) = self.save_drawing_as(chosen)
+                    {
+                        rfd::MessageDialog::new().set_title("MCADR").set_description(error).show();
+                    }
+                } else {
                     self.save(true);
                 }
             }
@@ -17007,10 +17149,12 @@ impl Viewer {
         self.unsaved_tabs(ui.ctx());
         self.pdf_dialog(ui.ctx());
         // The activity bar at the edge, the side bar beside it (D162).
+        let drawing_sidebar = self.drawing_environment_active() && !self.local_sketch_editing();
+        let side_id = if drawing_sidebar { "datum_side_drawing" } else { "datum_side" };
         let (activity, side) = if self.side_bar.right {
-            (egui::Panel::right("datum_activity"), egui::Panel::right("datum_side"))
+            (egui::Panel::right("datum_activity"), egui::Panel::right(side_id))
         } else {
-            (egui::Panel::left("datum_activity"), egui::Panel::left("datum_side"))
+            (egui::Panel::left("datum_activity"), egui::Panel::left(side_id))
         };
         activity.exact_size((44.0 * self.icon_scale).max(24.0)).resizable(false).show(ui, |ui| self.activity(ui));
         if self.side_bar.visible {
@@ -17020,25 +17164,27 @@ impl Viewer {
                 .min_size(crate::settings::MIN_SIDE_WIDTH)
                 .max_size(crate::settings::MAX_SIDE_WIDTH)
                 .show(ui, |ui| self.side(ui));
-            let width = shown.response.rect.width();
-            let (down, pointer, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
-            let rect = shown.response.rect;
-            let edge = if self.side_bar.right { rect.left() } else { rect.right() };
-            let old_edge = if self.side_bar.right { rect.right() - self.side_width } else { rect.left() + self.side_width };
-            // Only the dragged edge changes the kept width: content wider than a narrow panel
-            // must not overwrite what the engineer chose. The press must have begun at the
-            // side bar's edge so dragging a dock separator near it cannot move the side bar.
-            if down
-                && origin.is_some_and(|p| (p.x - old_edge).abs() <= 12.0)
-                && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0)
-                && (width - self.side_width).abs() > 0.5
-            {
-                self.side_width = width.clamp(crate::settings::MIN_SIDE_WIDTH, crate::settings::MAX_SIDE_WIDTH);
-                self.side_width_dragging = true;
-            }
-            if self.side_width_dragging && !down {
-                self.side_width_dragging = false;
-                self.persist_section("ui");
+            if !drawing_sidebar {
+                let width = shown.response.rect.width();
+                let (down, pointer, origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
+                let rect = shown.response.rect;
+                let edge = if self.side_bar.right { rect.left() } else { rect.right() };
+                let old_edge = if self.side_bar.right { rect.right() - self.side_width } else { rect.left() + self.side_width };
+                // Only the dragged edge changes the kept width: content wider than a narrow panel
+                // must not overwrite what the engineer chose. The press must have begun at the
+                // side bar's edge so dragging a dock separator near it cannot move the side bar.
+                if down
+                    && origin.is_some_and(|p| (p.x - old_edge).abs() <= 12.0)
+                    && pointer.is_some_and(|p| (p.x - edge).abs() <= 12.0)
+                    && (width - self.side_width).abs() > 0.5
+                {
+                    self.side_width = width.clamp(crate::settings::MIN_SIDE_WIDTH, crate::settings::MAX_SIDE_WIDTH);
+                    self.side_width_dragging = true;
+                }
+                if self.side_width_dragging && !down {
+                    self.side_width_dragging = false;
+                    self.persist_section("ui");
+                }
             }
         }
         self.keep(ui.ctx());
@@ -17093,6 +17239,7 @@ impl Viewer {
                 crate::dock::close(&mut self.dock, crate::dock::Pane::Drawing);
             }
             let mut dock = std::mem::replace(&mut self.dock, egui_dock::DockState::new(Vec::new()));
+            let keep_drawing_focus = self.workspace_mode == WorkspaceMode::Split && self.drawing_keeps_split_focus();
             let style = crate::dock::style(ui.style());
             let rs = frame.and_then(eframe::Frame::wgpu_render_state);
             egui_dock::DockArea::new(&mut dock).style(style).show_add_buttons(false).show_inside(ui, &mut Tabs { v: self, rs });
@@ -17111,18 +17258,27 @@ impl Viewer {
                 {
                     self.split_fraction = fraction;
                 }
-                match self.dock_focused_pane() {
-                    Some(crate::dock::Pane::Drawing) => {
-                        if !self.drawing_active() && self.drawings.get(self.active_drawing).is_some() {
-                            self.activate_drawing(self.active_drawing);
+                if keep_drawing_focus && self.drawings.get(self.active_drawing).is_some() {
+                    // Keep the drawing tab and side bar active while a drawing command interacts
+                    // with the 3D pane (view cube, face/plane pick, orbit).
+                    self.drawing_focus = true;
+                    if self.dock_focused_pane() != Some(crate::dock::Pane::Drawing) {
+                        self.focus_dock_pane(crate::dock::Pane::Drawing);
+                    }
+                } else {
+                    match self.dock_focused_pane() {
+                        Some(crate::dock::Pane::Drawing) => {
+                            if !self.drawing_active() && self.drawings.get(self.active_drawing).is_some() {
+                                self.activate_drawing(self.active_drawing);
+                            }
                         }
+                        Some(_) if self.drawing_active() => {
+                            // The part's half is active: the drawing tab and its command stay as they
+                            // are, the part's environment is the window's.
+                            self.drawing_focus = false;
+                        }
+                        Some(_) | None => {}
                     }
-                    Some(_) if self.drawing_active() => {
-                        // The part's half is active: the drawing tab and its command stay as they
-                        // are, the part's environment is the window's.
-                        self.drawing_focus = false;
-                    }
-                    Some(_) | None => {}
                 }
             }
             if self.dock_focused_pane() != focused {
@@ -26416,7 +26572,9 @@ mod tests {
         v.side_width = crate::settings::MIN_SIDE_WIDTH;
         let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
-        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side_drawing"))
+            .expect("the drawing side bar was laid out")
+            .outer_rect;
         assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 25.0, "the drawing side bar stays narrow: {panel:?}");
         let title = format!("{long_sheet} — ESKD A4");
         let node = h.query_by_label(&title).unwrap_or_else(|| panic!("`{title}` is shown"));
@@ -30020,5 +30178,134 @@ mod tests {
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drawing_save_as_is_available_rebases_source_and_rejects_other_open_tab() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-save-as-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts_dir = dir.join("parts");
+        let sub_dir = dir.join("drawings").join("sub");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let model_path = parts_dir.join("bracket.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        let first = dir.join("first.mdw");
+        let other = dir.join("other.mdw");
+        v.create_drawing(&ctx, other.clone(), None).unwrap();
+        v.create_drawing(&ctx, first.clone(), Some(&model_path)).unwrap();
+        assert!(v.drawing_active());
+        assert!(v.available(Act::SaveAs.action()), "Save As is enabled on standalone drawings");
+        assert!(v.save_drawing_as(other.clone()).is_err(), "cannot overwrite another open drawing tab");
+        assert_eq!(v.shown_drawing().unwrap().path(), first.as_path());
+        let moved = sub_dir.join("moved.mdw");
+        v.save_drawing_as(moved.clone()).unwrap();
+        assert_eq!(v.shown_drawing().unwrap().path(), moved.as_path());
+        let doc = v.shown_drawing().unwrap().doc().unwrap();
+        let source = doc.source().expect("rebased relative source");
+        assert!(!source.is_absolute());
+        assert_eq!(link::normalize_path(&moved.parent().unwrap().join(source)).unwrap(), link::normalize_path(&model_path).unwrap());
+        assert!(moved.exists());
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_drawing_for_active_model_creates_body_named_mdw_in_project_folder() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-ctrl-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts_dir = dir.join("Parts");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"Чертежи"}}"#).unwrap();
+        let model_path = parts_dir.join("assembly.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path.clone());
+        let model = v.docs[0].model.as_mut().unwrap();
+        model.bodies = vec!["left".into(), "right:1".into()];
+        v.docs[0].model_selection = vec![ModelSelection::Body("right:1".into())];
+        let ctx = egui::Context::default();
+        v.create_drawing_for_active_model(&ctx).unwrap();
+        let expected = dir.join("Чертежи").join("right_1.mdw");
+        assert!(expected.exists(), "created {expected:?}");
+        assert!(v.drawing_active());
+        assert_eq!(v.shown_drawing().unwrap().path(), expected.as_path());
+        let doc = v.shown_drawing().unwrap().doc().unwrap();
+        assert!(Viewer::drawing_doc_references_model(doc, &expected, &model_path));
+        // Invoking again for the same model focuses the existing drawing instead of duplicating.
+        v.focus_model();
+        v.create_drawing_for_active_model(&ctx).unwrap();
+        assert_eq!(v.drawings.len(), 1);
+        assert!(v.drawing_active());
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_mode_click_on_3d_pane_keeps_drawing_focus_while_command_is_active() {
+        use crate::dock::Pane;
+        use crate::sidebar::Container;
+        let dir = std::env::temp_dir().join(format!("mcadr-view-split-focus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("part.json");
+        std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
+        let drawing_path = dir.join("part.mdw");
+        let mut h = link_harness(&dir, &model_path);
+        let ctx = h.ctx.clone();
+        h.state_mut().create_drawing(&ctx, drawing_path, Some(&model_path)).unwrap();
+        step_until(&mut h, "drawing preview ready", |v| v.shown_drawing().is_some_and(|d| d.preview_ready()));
+        settle(&mut h);
+        h.key_press(egui::Key::F11);
+        settle(&mut h);
+        assert_eq!(h.state().workspace_mode, WorkspaceMode::Split);
+        h.get_by_label("Create view").click();
+        step_until(&mut h, "view creation source loaded", |v| v.standalone_direction_pick());
+        settle(&mut h);
+        assert!(h.state().shown_drawing().unwrap().command_active());
+        assert!(h.state().standalone_direction_pick());
+        let rect = h.state().docs[0].viewport;
+        click_with(&mut h, rect.center(), egui::Modifiers::NONE);
+        settle(&mut h);
+        assert!(h.state().drawing_active(), "clicking 3D pane keeps the drawing tab active");
+        assert!(h.state().drawing_environment_active(), "and keeps the drawing environment active");
+        assert_eq!(h.state().dock_focused_pane(), Some(Pane::Drawing));
+        assert_eq!(h.state().side_bar.container, Container::Drawing);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drawing_and_model_sidebars_keep_independent_widths() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        let mut h =
+            egui_kittest::Harness::builder().with_size([1400.0, 900.0]).with_max_steps(32).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        let drawing_id = egui::Id::new("datum_side_drawing");
+        let model_id = egui::Id::new("datum_side");
+        let narrow = egui::containers::panel::PanelState { outer_rect: egui::Rect::from_min_size(egui::pos2(44.0, 30.0), egui::vec2(210.0, 800.0)) };
+        let wide = egui::containers::panel::PanelState { outer_rect: egui::Rect::from_min_size(egui::pos2(44.0, 30.0), egui::vec2(460.0, 800.0)) };
+        h.ctx.data_mut(|d| {
+            d.insert_persisted(drawing_id, narrow);
+            d.insert_persisted(model_id, wide);
+        });
+        h.run();
+        let drawing_before = egui::containers::panel::PanelState::load(&h.ctx, drawing_id).expect("drawing panel state").outer_rect.width();
+        assert!((drawing_before - 210.0).abs() < 2.0, "drawing kept narrow width: {drawing_before}");
+        h.state_mut().activate(0);
+        h.run();
+        let model_width = egui::containers::panel::PanelState::load(&h.ctx, model_id).expect("model panel state").outer_rect.width();
+        assert!((model_width - 460.0).abs() < 2.0, "model kept wide width: {model_width}");
+        h.state_mut().activate_drawing(0);
+        h.run();
+        let drawing_after = egui::containers::panel::PanelState::load(&h.ctx, drawing_id).expect("drawing panel state").outer_rect.width();
+        assert!((drawing_after - 210.0).abs() < 2.0, "drawing width preserved after visiting model: {drawing_after}");
+        drop(h);
     }
 }
