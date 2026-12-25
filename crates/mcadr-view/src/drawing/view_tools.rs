@@ -4086,11 +4086,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == Color32::WHITE && rect.stroke.color == Color32::from_gray(128) && rect.rect.width() > 100.0 =>
-                {
-                    Some(rect.rect)
-                }
+                egui::Shape::Rect(rect) if crate::drawing::is_paper_rect(rect) && rect.rect.width() > 100.0 => Some(rect.rect),
                 _ => None,
             })
             .collect();

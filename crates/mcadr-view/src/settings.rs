@@ -96,6 +96,7 @@ pub const DEFAULT_SIDE_WIDTH: f32 = 360.0;
 pub const MIN_SIDE_WIDTH: f32 = 180.0;
 pub const MAX_SIDE_WIDTH: f32 = 800.0;
 pub(crate) const SIDE_WIDTH_PROBLEM: &str = "`ui`: `side_width` from 180 to 800 (360 stands)";
+pub(crate) const WHITE_SHEET_IN_DARK_PROBLEM: &str = "`ui`: `white_sheet_in_dark` is true or false (false stands)";
 pub const DEFAULT_GRID_STEP_MM: f64 = 1.0;
 pub const MIN_GRID_STEP_MM: f64 = 0.001;
 pub const MAX_GRID_STEP_MM: f64 = 10_000.0;
@@ -238,6 +239,8 @@ pub struct Settings {
     pub nesting: NestSettings,
     /// Personal drawing colors by element. Missing entries follow each sheet's standard.
     pub screen_colors: BTreeMap<String, [u8; 3]>,
+    /// Keep the drawing sheet white even when the UI uses the dark theme.
+    pub drawing_white_sheet_in_dark: bool,
     /// Personal tab background colors by document kind (`part`, `drawing`, `assembly`).
     pub tab_colors: BTreeMap<String, [u8; 3]>,
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
@@ -265,6 +268,7 @@ impl Default for Settings {
             part_grid: PartGrid::default(),
             nesting: NestSettings::default(),
             screen_colors: BTreeMap::new(),
+            drawing_white_sheet_in_dark: false,
             tab_colors: BTreeMap::new(),
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
@@ -414,6 +418,14 @@ pub(crate) fn parse(text: &str) -> Settings {
             match width_val.as_f64().filter(|v| v.is_finite() && (f64::from(MIN_SIDE_WIDTH)..=f64::from(MAX_SIDE_WIDTH)).contains(v)) {
                 Some(v) => settings.side_width = v as f32,
                 None => settings.problems.push(SIDE_WIDTH_PROBLEM.into()),
+            }
+        }
+        if let Some(white_val) = ui_sec.get("white_sheet_in_dark")
+            && !white_val.is_null()
+        {
+            match white_val.as_bool() {
+                Some(v) => settings.drawing_white_sheet_in_dark = v,
+                None => settings.problems.push(WHITE_SHEET_IN_DARK_PROBLEM.into()),
             }
         }
     }
@@ -654,8 +666,8 @@ fn write_json(path: &std::path::Path, json: &Json) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("not written: {e}"))
 }
 
-/// Writes only `ui.text_color`, keeping the section's other keys.
-pub(crate) fn save_text_color(path: &std::path::Path, color: Option<[u8; 3]>) -> Result<(), String> {
+/// Writes a single key inside the `ui` section, keeping all other keys and sections intact.
+fn save_ui_key(path: &std::path::Path, key: &str, value: Json) -> Result<(), String> {
     let mut json: Json = match std::fs::read_to_string(path).map(|t| serde_json::from_str(&t)) {
         Ok(Ok(json)) => json,
         Ok(Err(e)) => return Err(format!("the file is not read, nothing written: {e}")),
@@ -665,17 +677,27 @@ pub(crate) fn save_text_color(path: &std::path::Path, color: Option<[u8; 3]>) ->
     let Some(object) = json.as_object_mut() else {
         return Err("the file is not a JSON object, nothing written".into());
     };
-    let value = color.map_or(Json::Null, |rgb| Json::String(format_hex_color(rgb)));
     match object.entry("ui").or_insert_with(|| json!({})) {
         Json::Object(ui) => {
-            ui.insert("text_color".into(), value);
+            ui.insert(key.into(), value);
         }
-        other => *other = json!({"text_color": value}),
+        other => *other = json!({key: value}),
     }
     write_json(path, &json)
 }
 
+/// Writes only `ui.text_color`, keeping the section's other keys.
+pub(crate) fn save_text_color(path: &std::path::Path, color: Option<[u8; 3]>) -> Result<(), String> {
+    save_ui_key(path, "text_color", color.map_or(Json::Null, |rgb| Json::String(format_hex_color(rgb))))
+}
+
+/// Writes only `ui.white_sheet_in_dark`, keeping the section's other keys.
+pub(crate) fn save_white_sheet_in_dark(path: &std::path::Path, white: bool) -> Result<(), String> {
+    save_ui_key(path, "white_sheet_in_dark", Json::Bool(white))
+}
+
 /// The `ui` section as the file writes it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ui_json(
     font: Option<&str>,
     font_size: f32,
@@ -684,6 +706,7 @@ pub(crate) fn ui_json(
     icon_scale: f32,
     default_view_mm: f64,
     side_width: f32,
+    white_sheet_in_dark: bool,
 ) -> Json {
     json!({
         "font": font.unwrap_or("auto"),
@@ -693,6 +716,7 @@ pub(crate) fn ui_json(
         "icon_scale": icon_scale,
         "default_view_mm": default_view_mm,
         "side_width": side_width,
+        "white_sheet_in_dark": white_sheet_in_dark,
     })
 }
 
@@ -1026,7 +1050,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
-        let section = ui_json(Some("GOST2.304-81TypeB-Regular.ttf"), 16.0, Slant::Regular, Some([17, 34, 51]), 1.5, 500.0, 420.0);
+        let section = ui_json(Some("GOST2.304-81TypeB-Regular.ttf"), 16.0, Slant::Regular, Some([17, 34, 51]), 1.5, 500.0, 420.0, true);
         save(&path, &[("ui".into(), section)]).unwrap();
         let read = load(Some(&path));
         assert!(read.problems.is_empty(), "{:?}", read.problems);
@@ -1037,6 +1061,7 @@ mod tests {
         assert_eq!(read.icon_scale, 1.5);
         assert_eq!(read.default_view_mm, 500.0);
         assert_eq!(read.side_width, 420.0);
+        assert!(read.drawing_white_sheet_in_dark);
         assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");
         save_text_color(&path, None).unwrap();
         let read = load(Some(&path));
@@ -1048,10 +1073,20 @@ mod tests {
         assert_eq!(read.icon_scale, 1.5);
         assert_eq!(read.default_view_mm, 500.0);
         assert_eq!(read.side_width, 420.0);
+        assert!(read.drawing_white_sheet_in_dark);
+        save_white_sheet_in_dark(&path, false).unwrap();
+        let read = load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert!(!read.drawing_white_sheet_in_dark);
+        assert_eq!(read.side_width, 420.0);
+        let bad = parse(r#"{"ui":{"white_sheet_in_dark":"yes"}}"#);
+        assert!(!bad.drawing_white_sheet_in_dark);
+        assert!(bad.problems.contains(&WHITE_SHEET_IN_DARK_PROBLEM.to_string()));
         let raw: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(raw["ui"]["text_color"], Json::Null);
         assert_eq!(raw["ui"]["slant"], json!("upright"));
         assert_eq!(raw["ui"]["side_width"], json!(420.0));
+        assert_eq!(raw["ui"]["white_sheet_in_dark"], json!(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

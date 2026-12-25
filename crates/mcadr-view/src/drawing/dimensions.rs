@@ -2325,7 +2325,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect) if rect.fill == egui::Color32::WHITE => Some(rect.rect),
+                egui::Shape::Rect(rect) if crate::drawing::is_paper_rect(rect) => Some(rect.rect),
                 _ => None,
             })
             .max_by(|a, b| a.left().total_cmp(&b.left()))
@@ -2525,11 +2525,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == egui::Color32::WHITE && rect.stroke.color == egui::Color32::from_gray(128) && rect.rect.width() > 100. =>
-                {
-                    Some(rect.rect)
-                }
+                egui::Shape::Rect(rect) if crate::drawing::is_paper_rect(rect) && rect.rect.width() > 100. => Some(rect.rect),
                 _ => None,
             })
             .max_by(|a, b| a.left().total_cmp(&b.left()))

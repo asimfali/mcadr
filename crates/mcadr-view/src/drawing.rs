@@ -157,6 +157,8 @@ pub(crate) struct DrawingView {
     sketch_place: Option<mcadr_model::drawing::SketchView>,
     /// Text being edited for the selected section contour's offset.
     section_offset: Option<(String, mcadr_model::drawing::dimensions::DimensionView, u64, String)>,
+    /// Keep the drawing sheet white even when the UI uses the dark theme.
+    pub(crate) white_sheet_in_dark_theme: bool,
     /// Text being edited for the selected section contour's designation letter.
     section_letter: Option<(String, mcadr_model::drawing::dimensions::DimensionView, Option<String>, String)>,
 }
@@ -556,9 +558,57 @@ fn page_area(canvas: Rect, paper: Rect) -> Rect {
     Rect::from_min_max(egui::pos2(paper.left(), canvas.top().min(paper.top())), paper.max)
 }
 
-fn screen_color(page: &DrawingPage, screen_colors: &BTreeMap<String, [u8; 3]>, element: DrawingElement) -> Color32 {
-    let [r, g, b] = screen_colors.get(LayerAssignments::field_key(element)).copied().unwrap_or_else(|| page.sheet.color(element));
-    Color32::from_rgb(r, g, b)
+pub(crate) const DARK_PAPER_FILL: Color32 = Color32::from_rgb(38, 43, 53); // #262B35
+pub(crate) const DARK_PAPER_STROKE: Color32 = Color32::from_rgb(112, 122, 140); // #707A8C
+pub(crate) const LIGHT_PASTEBOARD_FILL: Color32 = Color32::from_rgb(218, 222, 228); // #DADEE4
+pub(crate) const DARK_PASTEBOARD_FILL: Color32 = Color32::from_rgb(16, 18, 22); // #101216
+
+/// Returns true if `rect` is a drawing sheet paper shape in either light or dark theme.
+#[cfg(test)]
+pub(crate) fn is_paper_rect(rect: &egui::epaint::RectShape) -> bool {
+    (rect.fill == Color32::WHITE && rect.stroke.color == Color32::from_gray(128))
+        || (rect.fill == DARK_PAPER_FILL && rect.stroke.color == DARK_PAPER_STROKE)
+}
+
+/// Adapts a drawing layer/element RGB color for legibility on the dark drawing sheet.
+/// PDF export is unaffected and always uses the original colors on white paper.
+pub(crate) fn adapt_color_for_dark_paper(rgb: [u8; 3]) -> Color32 {
+    let mut r = f32::from(rgb[0]) / 255.0;
+    let mut g = f32::from(rgb[1]) / 255.0;
+    let mut b = f32::from(rgb[2]) / 255.0;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let chroma = max - min;
+    if chroma < 0.08 {
+        let t = 1.0 - luma;
+        Color32::from_rgb((56.0 + 170.0 * t).round() as u8, (62.0 + 168.0 * t).round() as u8, (72.0 + 164.0 * t).round() as u8)
+    } else if luma >= 0.42 {
+        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+    } else {
+        let target_luma = 0.52_f32;
+        let scale = (target_luma / luma.max(1e-4)).min(1.0 / max);
+        r *= scale;
+        g *= scale;
+        b *= scale;
+        let luma2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if luma2 < target_luma {
+            let alpha = ((target_luma - luma2) / (1.0 - luma2).max(1e-4)).clamp(0.0, 1.0);
+            r += (1.0 - r) * alpha;
+            g += (1.0 - g) * alpha;
+            b += (1.0 - b) * alpha;
+        }
+        Color32::from_rgb(
+            (r * 255.0).round().clamp(0.0, 255.0) as u8,
+            (g * 255.0).round().clamp(0.0, 255.0) as u8,
+            (b * 255.0).round().clamp(0.0, 255.0) as u8,
+        )
+    }
+}
+
+fn screen_color(page: &DrawingPage, screen_colors: &BTreeMap<String, [u8; 3]>, element: DrawingElement, dark_paper: bool) -> Color32 {
+    let rgb = screen_colors.get(LayerAssignments::field_key(element)).copied().unwrap_or_else(|| page.sheet.color(element));
+    if dark_paper { adapt_color_for_dark_paper(rgb) } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) }
 }
 
 fn same_sheet_point(a: [f64; 2], b: [f64; 2]) -> bool {
@@ -649,18 +699,20 @@ fn same_round_cap_style(a: &mcadr_drawing::pdf::Stroke<'_>, b: &mcadr_drawing::p
 }
 
 /// Paints section designation strokes and texts with the sheet fonts, as `paint_page` does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_section_mark(
     painter: &egui::Painter,
     fonts: &FontStore,
     page: &DrawingPage,
     screen_colors: &BTreeMap<String, [u8; 3]>,
+    dark_paper: bool,
     mark: &SectionMarkGeometry,
     point: impl Fn([f64; 2]) -> Pos2,
     scale: f32,
 ) {
     let mut iter = mark.strokes.iter().peekable();
     while let Some(stroke) = iter.next() {
-        let color = screen_color(page, screen_colors, stroke.element);
+        let color = screen_color(page, screen_colors, stroke.element, dark_paper);
         let width = stroke.width_mm as f32 * scale;
         if let Some((a0, b0)) = butt_line(stroke)
             && let Some(next) = iter.peek()
@@ -709,7 +761,7 @@ pub(crate) fn paint_section_mark(
         let Ok(face) = fonts.resolve_style(&text.style) else { continue };
         let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
         if let Some(family) = family {
-            let color = screen_color(page, screen_colors, text.element);
+            let color = screen_color(page, screen_colors, text.element, dark_paper);
             crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, color);
         }
     }
@@ -1867,6 +1919,10 @@ impl Standalone {
         self.rename = None;
     }
 
+    pub(crate) fn set_white_sheet_in_dark_theme(&mut self, white: bool) {
+        self.view.white_sheet_in_dark_theme = white;
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, mut sources: impl FnMut() -> OpenModels) {
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
@@ -2013,7 +2069,9 @@ impl Preview {
         let fit = view.canvas.fit_scale;
         view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+        let dark_mode = ui.visuals().dark_mode;
+        let dark_paper = dark_mode && !view.white_sheet_in_dark_theme;
+        painter.rect_filled(rect, 0.0, if dark_mode { DARK_PASTEBOARD_FILL } else { LIGHT_PASTEBOARD_FILL });
         let pointer = (response.clicked() && (view.dimension.is_some() || view.creation.is_some() || view_tool_active || !response.double_clicked()))
             .then(|| response.interact_pointer_pos())
             .flatten();
@@ -2168,7 +2226,9 @@ impl Preview {
                 continue;
             }
             let pixel = ui.pixels_per_point().recip();
-            painter.rect(paper, 0.0, Color32::WHITE, Stroke::new(pixel, Color32::from_gray(128)), egui::StrokeKind::Inside);
+            let (paper_fill, paper_stroke) =
+                if dark_paper { (DARK_PAPER_FILL, DARK_PAPER_STROKE) } else { (Color32::WHITE, Color32::from_gray(128)) };
+            painter.rect(paper, 0.0, paper_fill, Stroke::new(pixel, paper_stroke), egui::StrokeKind::Inside);
             if self.pages.len() > 1 && view.active_sheet == Some(index) {
                 painter.rect_stroke(paper.expand(2.0 * pixel), 0.0, Stroke::new(2.0 * pixel, SELECTED), egui::StrokeKind::Outside);
             }
@@ -2259,6 +2319,7 @@ impl Preview {
             if let Some(id) = self.paint_page(
                 page,
                 screen_colors,
+                dark_paper,
                 overlay.as_ref(),
                 &painter,
                 &mut view.cap_texture,
@@ -2303,7 +2364,7 @@ impl Preview {
                     .and_then(|(_, key)| page.views.iter().find(|view| view.key() == key).cloned());
                 let hover_pos = hover.filter(|&p| area.contains(p));
                 if let Some(candidate) =
-                    cmd.preview(page, parent, view.scale, scale, &painter, &self.fonts, screen_colors, point, local, hover_pos, pointer)
+                    cmd.preview(page, parent, view.scale, scale, &painter, &self.fonts, screen_colors, dark_paper, point, local, hover_pos, pointer)
                     && pointer.is_some()
                 {
                     pick = Some(DrawingAction::Create(Box::new(candidate)));
@@ -2357,6 +2418,7 @@ impl Preview {
         &self,
         page: &DrawingPage,
         screen_colors: &BTreeMap<String, [u8; 3]>,
+        dark_paper: bool,
         preview: Option<&DimensionOverlay>,
         painter: &egui::Painter,
         cap: &mut Option<egui::TextureHandle>,
@@ -2372,7 +2434,7 @@ impl Preview {
         let mut pick = None;
         let mut distance = 6.0_f32.powi(2);
         let clip = painter.clip_rect();
-        let color = |element| screen_color(page, screen_colors, element);
+        let color = |element| screen_color(page, screen_colors, element, dark_paper);
         for line in &page.sheet.lines {
             let [from, to] = line.stroke_endpoints().map(&point);
             let width = line.width_mm as f32 * scale;
@@ -3559,7 +3621,9 @@ mod tests {
             preview.show(ui, &mut view, &colors, |_, _| false);
         });
         output.textures_delta.clear();
-        for expected in [Color32::GREEN, Color32::BLUE] {
+        let dark_paper = ctx.theme() == egui::Theme::Dark && !view.white_sheet_in_dark_theme;
+        for rgb in [[0, 255, 0], [0, 0, 255]] {
+            let expected = if dark_paper { adapt_color_for_dark_paper(rgb) } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) };
             assert!(
                 output.shapes.iter().any(|shape| match &shape.shape {
                     egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(expected),
@@ -3590,7 +3654,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect) if rect.fill == Color32::WHITE => Some(rect.rect),
+                egui::Shape::Rect(rect) if is_paper_rect(rect) => Some(rect.rect),
                 _ => None,
             })
             .collect();
@@ -3963,5 +4027,67 @@ mod tests {
         run_show(&mut drawing, &ctx);
         wait_for_preview(&mut drawing);
         assert!(drawing.pages()[1].unresolved_dimensions.is_empty());
+    }
+
+    #[test]
+    fn adapt_color_for_dark_paper_handles_achromatic_dark_and_bright_colors() {
+        let luma = |c: Color32| 0.2126 * f32::from(c.r()) / 255.0 + 0.7152 * f32::from(c.g()) / 255.0 + 0.0722 * f32::from(c.b()) / 255.0;
+
+        assert_eq!(adapt_color_for_dark_paper([0, 0, 0]), Color32::from_rgb(0xE2, 0xE6, 0xEC));
+
+        let dark_blue = adapt_color_for_dark_paper([0, 0, 180]);
+        assert!(luma(dark_blue) >= 0.48, "dark blue luma too low: {dark_blue:?}");
+        assert!(dark_blue.b() > dark_blue.r() && dark_blue.b() > dark_blue.g(), "blue must stay dominant: {dark_blue:?}");
+
+        let dark_red = adapt_color_for_dark_paper([160, 0, 0]);
+        assert!(luma(dark_red) >= 0.48, "dark red luma too low: {dark_red:?}");
+        assert!(dark_red.r() > dark_red.g() && dark_red.r() > dark_red.b(), "red must stay dominant: {dark_red:?}");
+
+        let dark_green = adapt_color_for_dark_paper([0, 140, 0]);
+        assert!(luma(dark_green) >= 0.48, "dark green luma too low: {dark_green:?}");
+        assert!(dark_green.g() > dark_green.r() && dark_green.g() > dark_green.b(), "green must stay dominant: {dark_green:?}");
+
+        assert_eq!(adapt_color_for_dark_paper([255, 255, 0]), Color32::from_rgb(255, 255, 0));
+        assert_eq!(adapt_color_for_dark_paper([0, 255, 255]), Color32::from_rgb(0, 255, 255));
+    }
+
+    #[test]
+    fn dark_theme_uses_dark_paper_and_respects_white_sheet_override() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let preview = &drawing.loaded.as_ref().unwrap().as_ref().unwrap().preview;
+
+        let run = |theme: egui::Theme, white_sheet_in_dark_theme: bool| {
+            ctx.set_theme(theme);
+            let mut view = DrawingView { white_sheet_in_dark_theme, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                preview.show(ui, &mut view, &Default::default(), |_, _| false);
+            });
+            output.textures_delta.clear();
+            let pasteboard = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(rect) if rect.fill == DARK_PASTEBOARD_FILL || rect.fill == LIGHT_PASTEBOARD_FILL => Some(rect.fill),
+                    _ => None,
+                })
+                .expect("pasteboard rect not drawn");
+            let paper = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(rect) if is_paper_rect(rect) => Some((rect.fill, rect.stroke.color)),
+                    _ => None,
+                })
+                .expect("paper rect not drawn");
+            (pasteboard, paper)
+        };
+
+        assert_eq!(run(egui::Theme::Dark, false), (DARK_PASTEBOARD_FILL, (DARK_PAPER_FILL, DARK_PAPER_STROKE)));
+        assert_eq!(run(egui::Theme::Dark, true), (DARK_PASTEBOARD_FILL, (Color32::WHITE, Color32::from_gray(128))));
+        assert_eq!(run(egui::Theme::Light, false), (LIGHT_PASTEBOARD_FILL, (Color32::WHITE, Color32::from_gray(128))));
     }
 }

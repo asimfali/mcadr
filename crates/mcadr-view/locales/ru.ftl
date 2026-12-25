@@ -1378,6 +1378,7 @@ drawing-settings-screen-colors = Личные цвета экрана
 drawing-settings-screen-hint = Личные цвета действуют на экране для всех чертежей. Стандарт, документ и PDF остаются без изменений.
 drawing-settings-screen-follow = По стандарту
 drawing-settings-screen-clear = Сбросить все личные цвета
+drawing-settings-white-sheet-in-dark = Белый лист в тёмной теме
 drawing-settings-el-contour = Видимый контур
 drawing-settings-el-hidden = Невидимые линии
 drawing-settings-el-centerline = Осевые линии

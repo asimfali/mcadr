@@ -2061,6 +2061,7 @@ struct Viewer {
     /// The side bar's edge is being dragged; its width is written once the button is let go.
     side_width_dragging: bool,
     screen_colors: BTreeMap<String, [u8; 3]>,
+    drawing_white_sheet_in_dark: bool,
     /// Personal tab background colours by document kind (`part`, `drawing`, `assembly`).
     tab_colors: BTreeMap<String, [u8; 3]>,
     /// The tab-colour controls changed since the last write; written once the pointer is released.
@@ -3269,6 +3270,7 @@ impl Viewer {
         if self.scene_dark.swap(dark, Ordering::Relaxed) == dark {
             return;
         }
+        self.stamp_thumbnails.clear();
         let palette = crate::palette::Palette::for_dark(dark);
         for doc in &mut self.docs {
             let geometry = doc.model.as_ref().map(|model| Arc::new(Geometry::with_palette(&model.scene, model.scene.anchor(), &palette)));
@@ -3318,6 +3320,7 @@ impl Viewer {
             part_grid,
             nesting,
             screen_colors,
+            drawing_white_sheet_in_dark,
             tab_colors,
             fillet_presets,
             chamfer_presets,
@@ -3418,6 +3421,7 @@ impl Viewer {
             side_width,
             side_width_dragging: false,
             screen_colors,
+            drawing_white_sheet_in_dark,
             tab_colors,
             tab_colors_dirty: false,
             tab_colors_error: None,
@@ -11598,8 +11602,15 @@ impl Viewer {
                         part_result =
                             part_settings::PartSettings::show(part_settings, ui, i18n, grid, fillet_presets, chamfer_presets, nesting, path);
                     } else {
-                        drawing_saved =
-                            drawing_settings::DrawingSettings::show(drawing_settings, ui, project.as_deref(), i18n, &mut self.screen_colors, path);
+                        drawing_saved = drawing_settings::DrawingSettings::show(
+                            drawing_settings,
+                            ui,
+                            project.as_deref(),
+                            i18n,
+                            &mut self.screen_colors,
+                            &mut self.drawing_white_sheet_in_dark,
+                            path,
+                        );
                     }
                 });
                 if let Some(style) = previous_style {
@@ -11839,6 +11850,7 @@ impl Viewer {
                 self.icon_scale,
                 self.default_view_mm,
                 self.side_width,
+                self.drawing_white_sheet_in_dark,
             ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
             "nesting" => crate::settings::nesting_json(&self.nesting),
@@ -16921,6 +16933,7 @@ impl Viewer {
             let before = drawing.selection();
             let docs = &self.docs;
             let active = self.active;
+            drawing.set_white_sheet_in_dark_theme(self.drawing_white_sheet_in_dark);
             drawing.show(ui, &self.screen_colors, || OpenModels::capture(docs, active));
             if before != drawing.selection() {
                 drawing.isolation =
@@ -16958,6 +16971,7 @@ impl Viewer {
                     _ => false,
                 })
         };
+        doc.drawing_view.white_sheet_in_dark_theme = self.drawing_white_sheet_in_dark;
         match preview.show(ui, &mut doc.drawing_view, &self.screen_colors, active) {
             Some(crate::drawing::DrawingAction::Select(page, id)) => {
                 if let Some((unfold, _)) = &page.unfold {
@@ -17631,6 +17645,7 @@ mod tests {
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
             side_width_dragging: false,
             screen_colors: BTreeMap::new(),
+            drawing_white_sheet_in_dark: false,
             tab_colors: BTreeMap::new(),
             tab_colors_dirty: false,
             tab_colors_error: None,

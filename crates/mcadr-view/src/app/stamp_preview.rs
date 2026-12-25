@@ -26,6 +26,7 @@ pub(super) struct StampPreview {
     distance: f64,
     radius: f64,
     texture: Option<TextureHandle>,
+    texture_dark: bool,
 }
 
 impl StampPreview {
@@ -49,7 +50,7 @@ impl StampPreview {
                 points.windows(2).map(|w| [w[0], w[1]]).collect::<Vec<_>>()
             })
             .collect();
-        Some(Self { body, edges, camera, distance, radius, texture: None })
+        Some(Self { body, edges, camera, distance, radius, texture: None, texture_dark: false })
     }
 
     pub(super) fn restore(&mut self, value: &serde_json::Value) {
@@ -66,14 +67,18 @@ impl StampPreview {
     }
 
     pub(super) fn thumbnail(&self, ctx: &egui::Context) -> TextureHandle {
-        ctx.load_texture("stamp thumbnail", self.image(Self::THUMBNAIL_SIZE), TextureOptions::LINEAR)
+        let dark = ctx.theme() == egui::Theme::Dark;
+        ctx.load_texture("stamp thumbnail", self.image(Self::THUMBNAIL_SIZE, dark), TextureOptions::LINEAR)
     }
 
-    fn texture(&mut self, ctx: &egui::Context) -> TextureHandle {
-        if let Some(texture) = &self.texture {
+    fn texture(&mut self, ctx: &egui::Context, dark: bool) -> TextureHandle {
+        if self.texture_dark == dark
+            && let Some(texture) = &self.texture
+        {
             return texture.clone();
         }
-        let texture = ctx.load_texture("stamp preview", self.image(SIZE), TextureOptions::LINEAR);
+        let texture = ctx.load_texture("stamp preview", self.image(SIZE, dark), TextureOptions::LINEAR);
+        self.texture_dark = dark;
         self.texture = Some(texture.clone());
         texture
     }
@@ -90,19 +95,23 @@ impl StampPreview {
             self.camera.zoom(libm::exp(-f64::from(scroll) * 0.006));
             self.camera.distance = self.camera.distance.clamp(self.distance * 0.1, self.distance * 8.0);
         }
-        if previous != self.camera {
+        let dark = ui.visuals().dark_mode;
+        if previous != self.camera || self.texture_dark != dark {
             self.texture = None;
         }
-        Self::paint(ui, rect, &self.texture(ui.ctx()));
+        Self::paint(ui, rect, &self.texture(ui.ctx(), dark));
     }
 
     pub(super) fn paint(ui: &Ui, rect: Rect, image: &TextureHandle) {
         ui.painter().image(image.id(), rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
     }
 
-    fn image(&self, size: [usize; 2]) -> ColorImage {
+    fn image(&self, size: [usize; 2], dark: bool) -> ColorImage {
         let [width, height] = size;
-        let mut image = ColorImage::filled(size, Color32::from_gray(237));
+        let bg = if dark { Color32::from_rgb(38, 42, 50) } else { Color32::from_gray(237) };
+        let (shade_base, shade_span) = if dark { (72.0, 96.0) } else { (116.0, 107.0) };
+        let edge_rgb = if dark { [220.0_f32, 226.0, 236.0] } else { [57.0_f32, 57.0, 57.0] };
+        let mut image = ColorImage::filled(size, bg);
         let mut depth = vec![f32::INFINITY; width * height];
         let (matrix, _) = self.camera.matrices(self.camera.target, ASPECT, self.radius);
         let project = |p| {
@@ -124,7 +133,7 @@ impl StampPreview {
             };
             let shade = normals.map(|[x, y, z]| {
                 let normal = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
-                (116.0 + 107.0 * normal.dot(light).clamp(0.0, 1.0)) as f32
+                (shade_base + shade_span * normal.dot(light).clamp(0.0, 1.0)) as f32
             });
             for y in range(1, height) {
                 for x in range(0, width) {
@@ -170,8 +179,12 @@ impl StampPreview {
                     let xy = if axis == 0 { [pixel, cell as usize] } else { [cell as usize, pixel] };
                     let i = xy[1] * width + xy[0];
                     if z <= depth[i] + bias {
-                        let shade = f32::from(image.pixels[i].r());
-                        image.pixels[i] = Color32::from_gray((shade + (57.0 - shade) * opacity) as u8);
+                        let px = image.pixels[i];
+                        image.pixels[i] = Color32::from_rgb(
+                            (f32::from(px.r()) + (edge_rgb[0] - f32::from(px.r())) * opacity) as u8,
+                            (f32::from(px.g()) + (edge_rgb[1] - f32::from(px.g())) * opacity) as u8,
+                            (f32::from(px.b()) + (edge_rgb[2] - f32::from(px.b())) * opacity) as u8,
+                        );
                     }
                 }
             }
@@ -191,8 +204,26 @@ mod tests {
         let part: mcadr_ops::PartDef = serde_json::from_value(stamp["part"].clone()).unwrap();
         let value = part.forming_preview().unwrap();
         let preview = StampPreview::new(&value, &mut MeshCache::default()).unwrap();
-        let thumbnail = preview.image(StampPreview::THUMBNAIL_SIZE);
+        let thumbnail = preview.image(StampPreview::THUMBNAIL_SIZE, false);
         let outline = thumbnail.pixels.iter().filter(|pixel| pixel.r() == 57).count();
         assert!(outline >= 40, "only {outline} solid contour pixels");
+    }
+
+    #[test]
+    fn dark_theme_uses_dark_background_and_bright_outline() {
+        let model: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+        let stamp = model["features"].as_array().unwrap().iter().find(|feature| feature["op"] == "component").unwrap();
+        let part: mcadr_ops::PartDef = serde_json::from_value(stamp["part"].clone()).unwrap();
+        let value = part.forming_preview().unwrap();
+        let preview = StampPreview::new(&value, &mut MeshCache::default()).unwrap();
+        let dark_thumb = preview.image(StampPreview::THUMBNAIL_SIZE, true);
+        let light_thumb = preview.image(StampPreview::THUMBNAIL_SIZE, false);
+        let mean_luma = |img: &ColorImage| {
+            img.pixels.iter().map(|p| u32::from(p.r()) + u32::from(p.g()) + u32::from(p.b())).sum::<u32>() / (img.pixels.len() as u32 * 3)
+        };
+        assert!(mean_luma(&dark_thumb) < mean_luma(&light_thumb), "dark preview should be darker than light preview");
+        assert!(!dark_thumb.pixels.contains(&Color32::from_gray(237)), "light background leaked into dark preview");
+        let outline = dark_thumb.pixels.iter().filter(|pixel| **pixel == Color32::from_rgb(220, 226, 236)).count();
+        assert!(outline >= 40, "only {outline} bright contour pixels");
     }
 }

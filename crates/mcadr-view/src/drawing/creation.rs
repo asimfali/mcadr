@@ -851,6 +851,7 @@ impl Command {
         painter: &egui::Painter,
         fonts: &FontStore,
         screen_colors: &BTreeMap<String, [u8; 3]>,
+        dark_paper: bool,
         point: impl Fn([f64; 2]) -> Pos2,
         at: [f64; 2],
         hover: Option<Pos2>,
@@ -863,7 +864,7 @@ impl Command {
             if state.mode == SectionSupportMode::Anchors && (state.anchors.len() < 2 || state.anchors.len() > before && click.is_some()) {
                 return None;
             }
-            return self.show(page, painter, fonts, screen_colors, point, at, canvas_scale);
+            return self.show(page, painter, fonts, screen_colors, dark_paper, point, at, canvas_scale);
         }
         if self.source.is_some()
             && let Some(draft) = &mut self.draft
@@ -884,7 +885,7 @@ impl Command {
                 self.error = Some(error);
             }
         }
-        self.show(page, painter, fonts, screen_colors, point, at, canvas_scale)
+        self.show(page, painter, fonts, screen_colors, dark_paper, point, at, canvas_scale)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -894,6 +895,7 @@ impl Command {
         painter: &egui::Painter,
         fonts: &FontStore,
         screen_colors: &BTreeMap<String, [u8; 3]>,
+        dark_paper: bool,
         point: impl Fn([f64; 2]) -> Pos2,
         at: [f64; 2],
         canvas_scale: f32,
@@ -936,7 +938,7 @@ impl Command {
                 }
             }
             if let Some(mark) = draft.preview.section_mark_geometry(page, &view) {
-                super::paint_section_mark(painter, fonts, page, screen_colors, &mark, &point, canvas_scale);
+                super::paint_section_mark(painter, fonts, page, screen_colors, dark_paper, &mark, &point, canvas_scale);
             }
             return valid.then_some(view);
         }
@@ -1711,8 +1713,8 @@ mod tests {
         let mut placed = None;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let screen = |[x, y]: [f64; 2]| egui::pos2(x as f32, y as f32);
-            assert!(cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, [1., 1.], 1.0).is_none());
-            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, at, 1.0);
+            assert!(cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), false, screen, [1., 1.], 1.0).is_none());
+            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), false, screen, at, 1.0);
         });
         output.textures_delta.clear();
         let view = placed.unwrap();
@@ -1845,11 +1847,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == egui::Color32::WHITE && rect.stroke.color == egui::Color32::from_gray(128) && rect.rect.width() > 100. =>
-                {
-                    Some(rect.rect)
-                }
+                egui::Shape::Rect(rect) if crate::drawing::is_paper_rect(rect) && rect.rect.width() > 100. => Some(rect.rect),
                 _ => None,
             })
             .collect();
@@ -1942,9 +1940,13 @@ mod tests {
             .collect()
     }
 
-    fn layer_color(page: &DrawingPage, element: mcadr_drawing::sheet::DrawingElement) -> egui::Color32 {
-        let [r, g, b] = page.sheet.color(element);
-        egui::Color32::from_rgb(r, g, b)
+    fn is_dark_paper_drawn(h: &egui_kittest::Harness<'_, Standalone>) -> bool {
+        h.output().shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == crate::drawing::DARK_PAPER_FILL))
+    }
+
+    fn layer_color(page: &DrawingPage, element: mcadr_drawing::sheet::DrawingElement, dark_paper: bool) -> egui::Color32 {
+        let rgb = page.sheet.color(element);
+        if dark_paper { crate::drawing::adapt_color_for_dark_paper(rgb) } else { egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]) }
     }
 
     fn assert_mark_on_screen(
@@ -1956,7 +1958,7 @@ mod tests {
         let close = |a: egui::Pos2, b: egui::Pos2| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0;
         let size = page.sheet.size_mm;
         let paper = paper_rect(h, index);
-        let segments = color_segments(h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour));
+        let segments = color_segments(h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour, is_dark_paper_drawn(h)));
         let polygons = screen_polygons(h);
         for stroke in &mark.strokes {
             match stroke.geometry {
@@ -1997,7 +1999,7 @@ mod tests {
         let mut placed = None;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let screen = |[x, y]: [f64; 2]| egui::pos2(x as f32, y as f32);
-            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, at, 1.0);
+            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), false, screen, at, 1.0);
         });
         output.textures_delta.clear();
         placed.expect("the draft section must be placeable at the cursor")
@@ -2866,7 +2868,7 @@ mod tests {
         let page = &h.state().pages()[0];
         let texts = screen_texts(&h);
         assert!(texts.iter().all(|(text, _)| text != "А\u{2014}А" && text != "А"), "stale mark texts must not be drawn: {texts:?}");
-        let segments = color_segments(&h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour));
+        let segments = color_segments(&h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour, is_dark_paper_drawn(&h)));
         let paper = paper_rect(&h, 0);
         let close = |a: egui::Pos2, b: egui::Pos2| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0;
         for [from, to] in mark_lines(&new_mark) {
