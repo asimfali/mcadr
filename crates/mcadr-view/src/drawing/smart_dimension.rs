@@ -844,6 +844,7 @@ mod tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         });
         let vertical_dimension = DrawingAnnotation::Linear(DrawingDimension {
             view,
@@ -854,6 +855,7 @@ mod tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         });
 
         let above = page.smart_placement(&horizontal_dimension, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
@@ -888,6 +890,7 @@ mod tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         });
         let pair_placement = page.smart_placement(&pair, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
         assert!((pair_placement[1] - (h_max_y + first)).abs() < 1e-9, "parallel pair: {pair_placement:?}");
@@ -913,6 +916,7 @@ mod tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         });
         let max_vertex_y = first_vertex.1[1].max(last_vertex.1[1]);
         let points_placement = page.smart_placement(&points_dimension, Some([h_mid[0], max_vertex_y + 50.0]), &fonts).unwrap();
@@ -993,6 +997,7 @@ mod tests {
                 from_zero: false,
                 reference: false,
                 label_offset: None,
+                note: None,
             })
         };
         let bottom_mid = midpoint(bottom.1);
@@ -1030,6 +1035,7 @@ mod tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         });
         let saved = layout_with_dimensions(&skewed, &[existing]);
         let annotation = DrawingAnnotation::Linear(DrawingDimension {
@@ -1044,6 +1050,7 @@ mod tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         });
         let placement = saved[0].smart_placement(&annotation, Some([bottom.1[0][0], bottom_y - 50.0]), &fonts).unwrap();
         assert!((placement[1] - (bottom_y - first - 2.0 * spacing)).abs() < 1e-9, "an existing extension line blocks the first level: {placement:?}");
@@ -1077,6 +1084,7 @@ mod tests {
             placement: origin,
             from_zero: false,
             reference: false,
+            note: None,
         });
         let fourth_quadrant = [origin[0] + 100.0, origin[1] - 100.0];
         let placement = page.smart_placement(&annotation, Some(fourth_quadrant), &fonts).unwrap();
@@ -1118,6 +1126,7 @@ mod tests {
             line_style: RadiusStyle::Short,
             shared_arcs: Vec::new(),
             sphere: mcadr_drawing::dimension::SpherePrefix::None,
+            note: None,
         });
         let radius_placement = page.smart_placement(&radius, None, &fonts).unwrap();
         assert_eq!(radius_placement, page.smart_placement(&radius, None, &fonts).unwrap());
@@ -1145,6 +1154,7 @@ mod tests {
             sphere: mcadr_drawing::dimension::SpherePrefix::None,
             hole_group: None,
             label_offset: None,
+            note: None,
         });
         let inside_placement = page.smart_placement(&inside, None, &fonts).unwrap();
         assert_eq!(inside_placement, page.smart_placement(&inside, None, &fonts).unwrap());
@@ -1158,6 +1168,7 @@ mod tests {
             sphere: mcadr_drawing::dimension::SpherePrefix::None,
             hole_group: None,
             label_offset: None,
+            note: None,
         });
         let right_cursor = [center[0] + 100.0, center[1]];
         let outside_placement = page.smart_placement(&outside, Some(right_cursor), &fonts).unwrap();
@@ -1188,6 +1199,7 @@ mod tests {
                 sphere: mcadr_drawing::dimension::SpherePrefix::None,
                 hole_group: None,
                 label_offset: None,
+                note: None,
             });
             let placement = page.smart_placement(&annotation, None, &fonts).unwrap_or_else(|| panic!("cylinder {style:?}"));
             assert_eq!(placement, page.smart_placement(&annotation, None, &fonts).unwrap());
@@ -1210,7 +1222,8 @@ mod tests {
         let center = midpoint(segment);
         let max_x = segment[0][0].max(segment[1][0]);
         let max_y = segment[0][1].max(segment[1][1]);
-        let chamfer = DrawingAnnotation::Chamfer(ChamferDimension { view, chamfer_edge: format!("{id:?}"), omitted: false, placement: [0.0, 0.0] });
+        let chamfer =
+            DrawingAnnotation::Chamfer(ChamferDimension { view, chamfer_edge: format!("{id:?}"), omitted: false, placement: [0.0, 0.0], note: None });
         let horizontal_line = page.smart_placement(&chamfer, Some([center[0] + 30.0, center[1]]), &fonts).unwrap();
         assert!((horizontal_line[0] - (max_x + first)).abs() < 1e-9, "{horizontal_line:?}");
         assert_smart_valid(page, &chamfer, horizontal_line, &fonts);
@@ -1221,7 +1234,8 @@ mod tests {
         let free_chamfer = page.smart_placement(&chamfer, None, &fonts).unwrap();
         assert!((free_chamfer[1] - (max_y + first)).abs() < 1e-9, "free chamfer: {free_chamfer:?}");
         assert!((free_chamfer[0] - center[0]).abs() < 1e-9);
-        let omitted = DrawingAnnotation::Chamfer(ChamferDimension { view, chamfer_edge: format!("{id:?}"), omitted: true, placement: [0.0, 0.0] });
+        let omitted =
+            DrawingAnnotation::Chamfer(ChamferDimension { view, chamfer_edge: format!("{id:?}"), omitted: true, placement: [0.0, 0.0], note: None });
         assert!(geometry.chamfer_targets(true).any(|(chamfer, _)| chamfer == id), "chamfer leg fits the omitted threshold");
         let omitted_placement = page.smart_placement(&omitted, None, &fonts).unwrap();
         assert_eq!(omitted_placement, page.smart_placement(&omitted, None, &fonts).unwrap());
@@ -1307,6 +1321,7 @@ mod tests {
                 sphere: mcadr_drawing::dimension::SpherePrefix::None,
                 hole_group: None,
                 label_offset: None,
+                note: None,
             };
             let annotation = DrawingAnnotation::Diameter(dimension);
             let overlay = page.preview_annotation(&annotation, &fonts()).expect("hole diameter preview");
@@ -1361,6 +1376,7 @@ mod tests {
             sphere: mcadr_drawing::dimension::SpherePrefix::None,
             hole_group: None,
             label_offset: None,
+            note: None,
         };
         let annotation = DrawingAnnotation::Diameter(dimension);
         let placement = page.smart_placement(&annotation, Some(cursor), &fonts()).expect("outer diameter placement");
@@ -1401,6 +1417,7 @@ mod tests {
             sphere: mcadr_drawing::dimension::SpherePrefix::None,
             hole_group: None,
             label_offset: None,
+            note: None,
         });
         let placement = page.smart_placement(&inside, None, &fonts).expect("smart placement for the outer flange circle");
         let mut placed = inside.clone();

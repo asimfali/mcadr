@@ -4002,7 +4002,7 @@ fn rect_fits_sheet(page: &DrawingPage, origin: [f64; 2], size: [f64; 2]) -> bool
     origin[0] >= 0.0 && origin[1] >= 0.0 && origin[0] + size[0] <= sheet_w
 }
 
-fn format_scale_badge(scale: f64) -> String {
+pub(super) fn format_scale_badge(scale: f64) -> String {
     for &(val, label) in &DRAWING_SCALES {
         if (scale - val).abs() < 1e-6 {
             return label.to_owned();
@@ -5428,5 +5428,240 @@ mod tests {
         let undone_view = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap();
         assert_eq!(undone_view.label_offset, Some(label_offset));
         assert_eq!(undone_view.arrow_offset, Some(arrow_offset));
+    }
+
+    fn tree_and_canvas_harness(path: PathBuf, lang: I18n) -> egui_kittest::Harness<'static, Standalone> {
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let mut h = egui_kittest::Harness::builder().with_size([1360., 960.]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                let total = ui.available_size();
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(340.0, total.y.max(1.0)), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        drawing.show_tree(ui, &lang);
+                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((total.x - 340.0).max(1.0), total.y.max(1.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+                        },
+                    );
+                });
+            },
+            drawing,
+        );
+        h.run();
+        h
+    }
+
+    fn add_horizontal_dimension(drawing: &mut Standalone, view_key: DimensionView) {
+        let page = &drawing.pages()[0];
+        let targets: Vec<_> = page.dimension_views[&view_key].targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+        let (a_id, a_kind, a_points) = targets.iter().min_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        let (b_id, b_kind, b_points) = targets.iter().max_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        let mid_x = f64::midpoint(a_points[0][0], b_points[0][0]);
+        let min_y = a_points[0][1].min(b_points[0][1]);
+        let dim = serde_json::from_value(serde_json::json!({
+            "view": view_key,
+            "direction": "horizontal",
+            "placement": [mid_x, min_y - 18.0],
+            "anchors": [
+                { "id": format!("{a_id:?}"), "kind": a_kind },
+                { "id": format!("{b_id:?}"), "kind": b_kind }
+            ]
+        }))
+        .unwrap();
+        let sheet_name = page.name.clone();
+        drawing.add_dimension(&sheet_name, dim).unwrap();
+    }
+
+    #[test]
+    fn tree_shows_specialized_view_labels_callout_subrows_and_clickable_dimensions() {
+        let dir = TempDir::new("rich-tree");
+        let path = flange_drawing(
+            dir.path(),
+            "rich-tree",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 140.0], "scale": 1.0,
+                 "auxiliary": {"letter": "А", "rotation_deg": 15.0}, "label_note": "справочно"},
+                {"id": 3, "direction": "front", "parent": {"instance": 1}, "origin": [220.0, 70.0], "scale": 0.5,
+                 "detail": {"center": [0.0, 0.0], "radius": 8.0, "letter": "Б"}}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("ru"));
+        add_horizontal_dimension(h.state_mut(), DimensionView::Instance(1));
+        wait_ready(&mut h);
+        h.run();
+
+        assert!(h.query_by_label_contains("Доп. вид А \u{21BA} справочно").is_some());
+        assert!(h.query_by_label_contains("Выносной Б (2:1)").is_some());
+        assert!(h.query_by_label("А \u{21BA} справочно").is_some(), "expected view callout sub-row for auxiliary view");
+        assert!(h.query_by_label("Б (2:1)").is_some(), "expected view callout sub-row for detail view");
+        let dim_mark = h.state().pages()[0].dimension_label(0).unwrap();
+        assert!(h.query_by_label_contains(&dim_mark.text).is_some(), "expected clickable dimension row with rendered text {:?}", dim_mark.text);
+        // Clicking the view callout sub-row selects the view and highlights its label.
+        h.get_by_label("А \u{21BA} справочно").click();
+        h.run();
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Instance(2))));
+        assert_eq!(h.state().view.highlighted_view_label(), Some((0, DimensionView::Instance(2))));
+    }
+
+    #[test]
+    fn clicking_dimension_in_tree_selects_and_pans_offscreen_dimension_into_view() {
+        let dir = TempDir::new("tree-pan");
+        let path = flange_drawing(
+            dir.path(),
+            "tree-pan",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("en"));
+        add_horizontal_dimension(h.state_mut(), DimensionView::Instance(1));
+        wait_ready(&mut h);
+        h.run();
+
+        let paper = paper_rect(&h, 0);
+        let size = h.state().pages()[0].sheet.size_mm;
+        let dim_center_mm = h.state().pages()[0].dimension_label(0).unwrap().center;
+        let dim_text = h.state().pages()[0].dimension_label(0).unwrap().text.clone();
+        // Zoom in and pan far away so the dimension is off-screen.
+        let canvas_rect = Rect::from_min_max(egui::pos2(340.0, 0.0), egui::pos2(1360.0, 960.0));
+        let scale_before = h.state().view.canvas.scale;
+        h.state_mut().view.canvas.scale = scale_before * 4.0;
+        h.state_mut().view.canvas.center_on([500.0, 500.0]);
+        h.run();
+        let before_screen = h.state().view.canvas.screen(canvas_rect, dim_center_mm);
+        assert!(!canvas_rect.contains(before_screen), "precondition: dimension should start off-screen: {before_screen:?}");
+
+        h.get_by_label_contains(&dim_text).click();
+        h.run();
+        assert_eq!(h.state().view.selected_dimension(), Some((0, 0)));
+        assert_eq!(h.state().selection(), None);
+        let after_screen = h.state().view.canvas.screen(canvas_rect, dim_center_mm);
+        assert!(canvas_rect.shrink(20.0).contains(after_screen), "dimension should pan into view: {after_screen:?}");
+        let _ = (paper, size);
+    }
+
+    #[test]
+    fn double_click_view_and_dimension_labels_edit_note_with_undo_redo_and_pdf() {
+        let dir = TempDir::new("inline-note-edit");
+        let path = flange_drawing(
+            dir.path(),
+            "inline-note-edit",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 140.0], "scale": 1.0,
+                 "auxiliary": {"letter": "А", "rotation_deg": 15.0}}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("en"));
+        add_horizontal_dimension(h.state_mut(), DimensionView::Instance(1));
+        wait_ready(&mut h);
+        h.run();
+
+        let aux_key = DimensionView::Instance(2);
+        let size = h.state().pages()[0].sheet.size_mm;
+        let label = h.state().pages()[0].view_label(aux_key).cloned().unwrap();
+        let label_pos = screen_on(&h, 0, size, [label.anchor[0] + label.width_mm * 0.5, label.anchor[1] + label.height_mm * 0.5]);
+
+        let dbl_click = |h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2| {
+            h.input_mut().events.push(egui::Event::PointerMoved(pos));
+            for _ in 0..2 {
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run();
+        };
+
+        // 1. Double-click the auxiliary view label on canvas -> type "2 места" + Enter.
+        dbl_click(&mut h, label_pos);
+        assert!(h.state().view.inline_note_edit.is_some(), "double-click on view label should open inline editor");
+        h.input_mut().events.push(egui::Event::Text("2 места".into()));
+        h.run();
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        wait_ready(&mut h);
+        h.run();
+
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA} 2 места");
+        let pdf_view = {
+            let preview = &h.state().loaded.as_ref().unwrap().as_ref().unwrap().preview;
+            mcadr_drawing::pdf::export(
+                &[mcadr_drawing::pdf::Page { sheet: &preview.pages[0].sheet, strokes: &preview.pages[0].strokes }],
+                &preview.fonts,
+            )
+            .unwrap()
+        };
+        assert!(pdf_view.starts_with(b"%PDF-"));
+
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA}");
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA} 2 места");
+
+        // 2. Double-click the dimension label on canvas -> type "2 места" + Enter.
+        let dim_mark = h.state().pages()[0].dimension_label(0).cloned().unwrap();
+        let dim_pos = screen_on(&h, 0, size, dim_mark.center);
+        let base_dim_text = dim_mark.text.clone();
+        dbl_click(&mut h, dim_pos);
+        assert!(h.state().view.inline_note_edit.is_some(), "double-click on dimension label should open inline editor");
+        h.input_mut().events.push(egui::Event::Text("2 места".into()));
+        h.run();
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        wait_ready(&mut h);
+        h.run();
+
+        let updated_dim = h.state().pages()[0].annotations()[0].clone();
+        assert_eq!(updated_dim.note(), Some("2 места"));
+        let updated_dim_text = h.state().pages()[0].dimension_label(0).unwrap().text.clone();
+        assert!(
+            updated_dim_text.contains("2 места"),
+            "expected rendered dimension text to contain note: base={base_dim_text:?}, updated={updated_dim_text:?}"
+        );
+        let pdf_dim = {
+            let preview = &h.state().loaded.as_ref().unwrap().as_ref().unwrap().preview;
+            mcadr_drawing::pdf::export(
+                &[mcadr_drawing::pdf::Page { sheet: &preview.pages[0].sheet, strokes: &preview.pages[0].strokes }],
+                &preview.fonts,
+            )
+            .unwrap()
+        };
+        assert!(pdf_dim.starts_with(b"%PDF-"));
+
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].annotations()[0].note(), None);
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].annotations()[0].note(), Some("2 места"));
     }
 }

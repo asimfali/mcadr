@@ -2906,7 +2906,7 @@ mod tests {
                         drawing.show_tree(ui, &lang);
                         drawing.sections_for_test(ui, &lang, |_| None, OpenModels::default);
                     });
-                    drawing.show(ui, &BTreeMap::new(), OpenModels::default);
+                    drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
                 });
             },
             drawing,

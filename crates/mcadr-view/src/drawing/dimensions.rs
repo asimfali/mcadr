@@ -1045,6 +1045,7 @@ impl DimensionTool {
             line_style,
             shared_arcs: Vec::new(),
             sphere: self.sphere,
+            note: None,
         })
     }
 
@@ -1066,6 +1067,7 @@ impl DimensionTool {
             sphere: self.sphere,
             hole_group,
             label_offset: None,
+            note: None,
         })
     }
 
@@ -1162,6 +1164,7 @@ impl DimensionTool {
             from_zero,
             reference: self.reference,
             label_offset: None,
+            note: None,
         }))
     }
 
@@ -1180,6 +1183,7 @@ impl DimensionTool {
                     from_zero,
                     reference: self.reference,
                     label_offset: None,
+                    note: None,
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
@@ -1191,13 +1195,18 @@ impl DimensionTool {
                     placement,
                     from_zero,
                     reference: self.reference,
+                    note: None,
                 }))
             }
-            (Mode::Chamfer, Target::Edge(id), None) => {
-                Some(DrawingAnnotation::Chamfer(ChamferDimension { view, omitted: self.omitted, chamfer_edge: format!("{id:?}"), placement }))
-            }
+            (Mode::Chamfer, Target::Edge(id), None) => Some(DrawingAnnotation::Chamfer(ChamferDimension {
+                view,
+                omitted: self.omitted,
+                chamfer_edge: format!("{id:?}"),
+                placement,
+                note: None,
+            })),
             (Mode::ArcLength, Target::Arc(id), None) => {
-                Some(DrawingAnnotation::ArcLength(ArcLengthDimension { view, arc: format!("{id:?}"), placement }))
+                Some(DrawingAnnotation::ArcLength(ArcLengthDimension { view, arc: format!("{id:?}"), placement, note: None }))
             }
             _ => None,
         }
@@ -1658,6 +1667,7 @@ impl DimensionTool {
                     line_style: RadiusStyle::Short,
                     shared_arcs: vec![RadiusAnchor { arc: format!("{:?}", second.0), fraction: second.1 }],
                     sphere: SpherePrefix::None,
+                    note: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -1676,6 +1686,7 @@ impl DimensionTool {
                     fraction: *fraction,
                     placement,
                     format,
+                    note: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -1685,6 +1696,7 @@ impl DimensionTool {
                     rect_edges: edges.map(|id| format!("{id:?}")),
                     fraction: *fraction,
                     placement,
+                    note: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -2319,7 +2331,7 @@ mod tests {
         let input = |events| egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
         let mut action = None;
         let mut first_frame = ctx.run_ui(input(Vec::new()), |ui| {
-            action = preview.show(ui, &mut view, &Default::default(), |_, _| false);
+            action = preview.show(ui, &mut view, &Default::default(), &Default::default(), |_, _| false);
         });
         let paper = first_frame
             .shapes
@@ -2341,7 +2353,7 @@ mod tests {
         };
         let mut frame = |events| {
             let mut output = ctx.run_ui(input(events), |ui| {
-                action = preview.show(ui, &mut view, &Default::default(), |_, _| false);
+                action = preview.show(ui, &mut view, &Default::default(), &Default::default(), |_, _| false);
             });
             output.textures_delta.clear();
             (output.shapes, action.take())
@@ -3000,6 +3012,7 @@ mod tests {
             from_zero: false,
             reference: false,
             label_offset: None,
+            note: None,
         };
         let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
 
