@@ -492,6 +492,9 @@ impl DrawingDocument {
             support: None,
             plane: None,
             detached: false,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         let gap = self.sheet_standard(index)?.view_gap_mm;
         let child = projection.view_size(&view);
@@ -788,6 +791,31 @@ impl DrawingDocument {
                 return Ok(false);
             }
             target.complex_section = complex_section;
+            Ok(true)
+        })
+    }
+
+    /// Update the optional label note and label/arrow paper offsets on a view.
+    pub fn set_view_callout(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        label_note: Option<String>,
+        label_offset: Option<[f64; 2]>,
+        arrow_offset: Option<[f64; 2]>,
+    ) -> Result<(), String> {
+        let label_note = label_note.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let normalize_offset =
+            |off: Option<[f64; 2]>| off.filter(|o| o[0].is_finite() && o[1].is_finite() && (o[0].abs() > 1e-6 || o[1].abs() > 1e-6));
+        let label_offset = normalize_offset(label_offset);
+        let arrow_offset = normalize_offset(arrow_offset);
+        self.mutate_view(index, view, |target| {
+            if target.label_note == label_note && target.label_offset == label_offset && target.arrow_offset == arrow_offset {
+                return Ok(false);
+            }
+            target.label_note = label_note;
+            target.label_offset = label_offset;
+            target.arrow_offset = arrow_offset;
             Ok(true)
         })
     }
@@ -1688,6 +1716,18 @@ impl DrawingSession {
         complex_section: Option<super::ComplexSection>,
     ) -> Result<(), String> {
         self.edit(|doc| doc.set_view_complex_section(index, view, complex_section))
+    }
+
+    /// Update the optional label note and label/arrow paper offsets as one undoable edit.
+    pub fn set_view_callout(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        label_note: Option<String>,
+        label_offset: Option<[f64; 2]>,
+        arrow_offset: Option<[f64; 2]>,
+    ) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_callout(index, view, label_note, label_offset, arrow_offset))
     }
 
     /// Delete a view, its linked descendants, and their dimensions as one undoable edit.
@@ -3357,6 +3397,9 @@ mod tests {
             direction: ProjectionDirection::Front,
             origin: [10., 200.],
             scale: 1.0,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         session.add_view(0, body_view, Some(&body_source)).unwrap();
         let local = session.create_local_sketch().unwrap();
@@ -4088,6 +4131,9 @@ mod tests {
                     direction: ProjectionDirection::Front,
                     origin: [40.0, 120.0],
                     scale: 1.0,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
                 },
                 Some(&source),
             )
@@ -4117,6 +4163,9 @@ mod tests {
                     direction: ProjectionDirection::Top,
                     origin: [50.0, 120.0],
                     scale: 1.0,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
                 },
                 Some(&source),
             )
@@ -4187,6 +4236,9 @@ mod tests {
                     direction: ProjectionDirection::Front,
                     origin: [40.0, 100.0],
                     scale: 4.0,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
                 },
                 Some(&body_source),
             )

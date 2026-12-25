@@ -72,6 +72,7 @@ pub(crate) enum ToolCommit {
     SetLocal { sheet: usize, view: DimensionView, local: Option<LocalView>, detached: Option<bool> },
     SetDetail { sheet: usize, view: DimensionView, detail: Option<DetailView>, scale: Option<f64> },
     SetComplexSection { sheet: usize, view: DimensionView, complex_section: Option<ComplexSection> },
+    SetViewCallout { sheet: usize, view: DimensionView, label_note: Option<String>, label_offset: Option<[f64; 2]>, arrow_offset: Option<[f64; 2]> },
     DeleteView { sheet: usize, view: DimensionView },
     SetCrop { sheet: usize, view: DimensionView, crop: Option<ViewBreak> },
     SetPartBreaks { sheet: usize, view: DimensionView, breaks: Vec<PartBreak> },
@@ -88,6 +89,9 @@ impl ToolCommit {
             Self::SetLocal { view, local, detached, .. } => Self::SetLocal { sheet, view, local, detached },
             Self::SetDetail { view, detail, scale, .. } => Self::SetDetail { sheet, view, detail, scale },
             Self::SetComplexSection { view, complex_section, .. } => Self::SetComplexSection { sheet, view, complex_section },
+            Self::SetViewCallout { view, label_note, label_offset, arrow_offset, .. } => {
+                Self::SetViewCallout { sheet, view, label_note, label_offset, arrow_offset }
+            }
             Self::DeleteView { view, .. } => Self::DeleteView { sheet, view },
             Self::SetCrop { view, crop, .. } => Self::SetCrop { sheet, view, crop },
             Self::SetPartBreaks { view, breaks, .. } => Self::SetPartBreaks { sheet, view, breaks },
@@ -664,6 +668,9 @@ impl AuxiliaryTool {
             direction: self.direction,
             origin: [0.0, 0.0],
             scale,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         let size = projection.view_size(&candidate);
         let mut origin = [cursor[0] - size[0] * 0.5, cursor[1] - size[1] * 0.5];
@@ -979,6 +986,9 @@ impl LocalTool {
             direction: parent.direction,
             origin,
             scale,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
 
         let valid = local_view_fits(page, origin, d_mm);
@@ -1364,6 +1374,9 @@ impl DetailTool {
                 direction: if self.as_section { self.section_dir } else { parent.direction },
                 origin,
                 scale: self.scale,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
             };
             return Some(ToolCommit::AddView { sheet: page_index, view: Box::new(candidate) });
         }
@@ -1786,6 +1799,9 @@ impl ComplexSectionTool {
                 direction: parent.direction,
                 origin,
                 scale,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
             };
             return Some(ToolCommit::AddView { sheet: page_index, view: Box::new(candidate) });
         }
@@ -1899,6 +1915,7 @@ pub(crate) struct AuxiliaryEditState {
     key: (usize, DimensionView),
     loaded_gen: u64,
     letter: String,
+    label_note: String,
     rotation_deg: f64,
     detached: bool,
 }
@@ -1911,6 +1928,7 @@ pub(crate) struct LocalEditState {
     radius: f64,
     boundary: LocalBoundary,
     letter: String,
+    label_note: String,
     detached: bool,
 }
 
@@ -1922,6 +1940,7 @@ pub(crate) struct DetailEditState {
     radius: f64,
     scale: f64,
     letter: String,
+    label_note: String,
     custom_shelf: bool,
     shelf_offset: [f64; 2],
     shelf_angle_deg: f64,
@@ -1954,6 +1973,7 @@ pub(crate) struct ComplexSectionEditState {
     loaded_gen: u64,
     path: ComplexSectionPath,
     letter: String,
+    label_note: String,
     auto_unhatch_ribs: bool,
     max_rib_thickness_mm: f64,
     unhatched: Vec<UnhatchedExclusion>,
@@ -2833,6 +2853,9 @@ impl super::Standalone {
             ToolCommit::SetComplexSection { sheet, view, complex_section } => {
                 self.session_edit(|session| session.set_view_complex_section(sheet, view, complex_section))
             }
+            ToolCommit::SetViewCallout { sheet, view, label_note, label_offset, arrow_offset } => {
+                self.session_edit(|session| session.set_view_callout(sheet, view, label_note, label_offset, arrow_offset))
+            }
             ToolCommit::DeleteView { sheet, view } => self.session_edit(|session| session.delete_view(sheet, view)),
             ToolCommit::SetCrop { sheet, view, crop } => self.session_edit(|session| session.set_view_crop(sheet, view, crop)),
             ToolCommit::SetPartBreaks { sheet, view, breaks } => self.session_edit(|session| session.set_view_breaks(sheet, view, breaks)),
@@ -3065,13 +3088,14 @@ impl super::Standalone {
             return;
         };
         let generation = self.pages_generation;
-        let mut commit = None;
+        let mut commits: Vec<ToolCommit> = Vec::new();
 
         if let Some(aux) = &view.auxiliary {
             let state = self.view.aux_edit.get_or_insert_with(|| AuxiliaryEditState {
                 key: (page_index, key),
                 loaded_gen: generation,
                 letter: aux.letter.clone().unwrap_or_default(),
+                label_note: view.label_note.clone().unwrap_or_default(),
                 rotation_deg: aux.rotation_deg,
                 detached: view.detached,
             });
@@ -3080,6 +3104,7 @@ impl super::Standalone {
                     key: (page_index, key),
                     loaded_gen: generation,
                     letter: aux.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     rotation_deg: aux.rotation_deg,
                     detached: view.detached,
                 };
@@ -3100,6 +3125,7 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-aux-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-aux-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(lang.t("drawing-view-param-rotation", "Rotation, °"));
                     ui.add(egui::DragValue::new(&mut state.rotation_deg).speed(1.0).range(-180.0..=180.0).max_decimals(1));
@@ -3112,7 +3138,7 @@ impl super::Standalone {
                     if icons::button(ui, Icon::Done, apply_label, apply_label, true).clicked() {
                         let trimmed = state.letter.trim();
                         let letter = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        commit = Some(ToolCommit::SetAuxiliary {
+                        commits.push(ToolCommit::SetAuxiliary {
                             sheet,
                             view: key,
                             auxiliary: Some(AuxiliaryView { letter, rotation_deg: state.rotation_deg }),
@@ -3121,7 +3147,7 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
@@ -3133,6 +3159,7 @@ impl super::Standalone {
                 radius: local.radius,
                 boundary: local.boundary,
                 letter: local.letter.clone().unwrap_or_default(),
+                label_note: view.label_note.clone().unwrap_or_default(),
                 detached: view.detached,
             });
             if state.key != (page_index, key) || state.loaded_gen != generation {
@@ -3143,6 +3170,7 @@ impl super::Standalone {
                     radius: local.radius,
                     boundary: local.boundary,
                     letter: local.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     detached: view.detached,
                 };
             }
@@ -3186,12 +3214,13 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-local-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-local-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
                 ui.horizontal_wrapped(|ui| {
                     let apply_label = lang.t("drawing-view-apply", "Apply");
                     if icons::button(ui, Icon::Done, apply_label, apply_label, true).clicked() {
                         let trimmed = state.letter.trim();
                         let letter = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        commit = Some(ToolCommit::SetLocal {
+                        commits.push(ToolCommit::SetLocal {
                             sheet,
                             view: key,
                             local: Some(LocalView { center: state.center, radius: state.radius, boundary: state.boundary, letter }),
@@ -3200,7 +3229,7 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
@@ -3220,6 +3249,7 @@ impl super::Standalone {
                     radius: detail.radius,
                     scale: view.scale,
                     letter: detail.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     custom_shelf: detail.shelf_offset.is_some(),
                     shelf_offset,
                     shelf_angle_deg,
@@ -3264,6 +3294,7 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-detail-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-detail-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
                 let min_len = state.callout_radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM;
                 ui.horizontal_wrapped(|ui| {
                     let auto_label = lang.t("drawing-view-param-callout-auto", "Auto");
@@ -3271,7 +3302,7 @@ impl super::Standalone {
                         state.custom_shelf = false;
                         let mut next = detail.clone();
                         next.shelf_offset = None;
-                        commit = Some(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
+                        commits.push(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
                     }
                     ui.label(lang.t("drawing-view-param-callout-angle", "Callout angle, °"));
                     let angle_resp = ui.add(egui::DragValue::new(&mut state.shelf_angle_deg).speed(5.0).range(-180.0..=180.0).max_decimals(1));
@@ -3290,7 +3321,7 @@ impl super::Standalone {
                         state.shelf_offset = shelf_offset_from_polar(state.shelf_angle_deg, state.shelf_length_mm, state.callout_radius_mm);
                         let mut next = detail.clone();
                         next.shelf_offset = Some(state.shelf_offset);
-                        commit = Some(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
+                        commits.push(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -3339,7 +3370,7 @@ impl super::Standalone {
                             rotation_deg: state.section_rotation_deg,
                             half_side: state.section_half_side,
                         });
-                        commit = Some(ToolCommit::SetDetail {
+                        commits.push(ToolCommit::SetDetail {
                             sheet,
                             view: key,
                             detail: Some(DetailView {
@@ -3354,7 +3385,7 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
@@ -3364,6 +3395,7 @@ impl super::Standalone {
                 loaded_gen: generation,
                 path: cs.path.clone(),
                 letter: cs.letter.clone().unwrap_or_default(),
+                label_note: view.label_note.clone().unwrap_or_default(),
                 auto_unhatch_ribs: cs.auto_unhatch_ribs,
                 max_rib_thickness_mm: cs.max_rib_thickness_mm,
                 unhatched: cs.unhatched.clone(),
@@ -3374,6 +3406,7 @@ impl super::Standalone {
                     loaded_gen: generation,
                     path: cs.path.clone(),
                     letter: cs.letter.clone().unwrap_or_default(),
+                    label_note: view.label_note.clone().unwrap_or_default(),
                     auto_unhatch_ribs: cs.auto_unhatch_ribs,
                     max_rib_thickness_mm: cs.max_rib_thickness_mm,
                     unhatched: cs.unhatched.clone(),
@@ -3395,6 +3428,7 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-complex-edit-letter").desired_width(48.0));
                 });
+                view_callout_note_ui(ui, lang, "drawing-complex-edit-label-note", sheet, &view, &mut state.label_note, &mut commits);
                 ui.horizontal_wrapped(|ui| {
                     let ribs_label = lang.t("drawing-view-param-auto-unhatch-ribs", "Auto unhatch ribs");
                     ui.toggle_value(&mut state.auto_unhatch_ribs, ribs_label);
@@ -3412,7 +3446,7 @@ impl super::Standalone {
                     if icons::button(ui, Icon::Done, apply_label, apply_label, true).clicked() {
                         let trimmed = state.letter.trim();
                         let letter = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        commit = Some(ToolCommit::SetComplexSection {
+                        commits.push(ToolCommit::SetComplexSection {
                             sheet,
                             view: key,
                             complex_section: Some(ComplexSection {
@@ -3426,16 +3460,59 @@ impl super::Standalone {
                     }
                     let delete_label = lang.t("drawing-view-delete", "Delete");
                     if icons::button(ui, Icon::Remove, delete_label, delete_label, true).clicked() {
-                        commit = Some(ToolCommit::DeleteView { sheet, view: key });
+                        commits.push(ToolCommit::DeleteView { sheet, view: key });
                     }
                 });
             });
         }
 
-        if let Some(commit) = commit {
+        for commit in commits {
             self.apply_view_tool_commit(commit);
         }
     }
+}
+
+/// Shared UI row for editing a view's extra label note (e.g. "2 места") and resetting moved arrow/label offsets.
+fn view_callout_note_ui(
+    ui: &mut egui::Ui,
+    lang: &I18n,
+    id_salt: &str,
+    sheet: usize,
+    view: &ModelView,
+    note: &mut String,
+    commits: &mut Vec<ToolCommit>,
+) {
+    let has_offset = view.label_offset.is_some() || view.arrow_offset.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(lang.t("drawing-view-param-label-note", "Label note"));
+        let resp = ui.add(
+            egui::TextEdit::singleline(note).id_salt(id_salt).hint_text(lang.t("drawing-view-param-label-note-hint", "2 places")).desired_width(96.0),
+        );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let changed_on_blur = resp.lost_focus() && note.trim() != view.label_note.as_deref().unwrap_or("");
+        if enter || changed_on_blur {
+            let trimmed = note.trim();
+            let label_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            if label_note != view.label_note {
+                commits.push(ToolCommit::SetViewCallout {
+                    sheet,
+                    view: view.key(),
+                    label_note,
+                    label_offset: view.label_offset,
+                    arrow_offset: view.arrow_offset,
+                });
+            }
+        }
+        if has_offset && ui.small_button(lang.t("drawing-view-param-reset-positions", "Reset positions")).clicked() {
+            commits.push(ToolCommit::SetViewCallout {
+                sheet,
+                view: view.key(),
+                label_note: view.label_note.clone(),
+                label_offset: None,
+                arrow_offset: None,
+            });
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -5260,5 +5337,96 @@ mod tests {
         wait_ready(&mut h);
         assert_no_render_errors(&h);
         assert!(h.state().pages()[0].unfold.is_none(), "remove button should clear flat pattern");
+    }
+
+    #[test]
+    fn view_arrow_and_label_drag_and_note_edit_with_undo_redo() {
+        let dir = TempDir::new("view-callout-drag");
+        let path = flange_drawing(
+            dir.path(),
+            "callout-drag",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 140.0], "scale": 1.0,
+                 "auxiliary": {"letter": "А", "rotation_deg": 15.0}}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let aux_key = DimensionView::Instance(2);
+        let size = h.state().pages()[0].sheet.size_mm;
+
+        let initial_arrow = h.state().pages()[0].view_arrow(aux_key).cloned().expect("expected arrow mark for auxiliary view");
+        let initial_label = h.state().pages()[0].view_label(aux_key).cloned().expect("expected label mark for auxiliary view");
+
+        // Select auxiliary view and drag its viewing arrow handle.
+        select_view_by_click(&mut h, aux_key);
+        let arrow_start = screen_on(&h, 0, size, initial_arrow.tail);
+        let arrow_end = screen_on(&h, 0, size, [initial_arrow.tail[0] + 10.0, initial_arrow.tail[1] - 8.0]);
+        drag_between(&mut h, arrow_start, arrow_end);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+
+        let moved_arrow = h.state().pages()[0].view_arrow(aux_key).cloned().unwrap();
+        let arrow_offset = h.state().pages()[0]
+            .views
+            .iter()
+            .find(|v| v.key() == aux_key)
+            .unwrap()
+            .arrow_offset
+            .expect("dragging arrow handle must commit arrow_offset");
+        assert!(arrow_offset[0] > 5.0 && arrow_offset[1] < -4.0, "unexpected arrow offset {arrow_offset:?}");
+        assert!(moved_arrow.tail[0] > initial_arrow.tail[0] + 5.0);
+
+        // Drag its label handle/rect and verify arrow_offset is preserved.
+        select_view_by_click(&mut h, aux_key);
+        let label_center_mm = [initial_label.anchor[0] + initial_label.width_mm * 0.5, initial_label.anchor[1] + initial_label.height_mm * 0.5];
+        let label_start = screen_on(&h, 0, size, label_center_mm);
+        let label_end = screen_on(&h, 0, size, [label_center_mm[0] + 12.0, label_center_mm[1] + 6.0]);
+        drag_between(&mut h, label_start, label_end);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+
+        let after_label_drag = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap().clone();
+        assert_eq!(after_label_drag.arrow_offset, Some(arrow_offset), "label drag must preserve arrow_offset");
+        let label_offset = after_label_drag.label_offset.expect("dragging label must commit label_offset");
+        assert!(label_offset[0] > 6.0 && label_offset[1] > 3.0, "unexpected label offset {label_offset:?}");
+
+        // Set label_note via ToolCommit::SetViewCallout (preserving offsets) and check undo/redo.
+        h.state_mut().apply_view_tool_commit(ToolCommit::SetViewCallout {
+            sheet: 0,
+            view: aux_key,
+            label_note: Some("2 места".into()),
+            label_offset: Some(label_offset),
+            arrow_offset: Some(arrow_offset),
+        });
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert_eq!(h.state().pages()[0].view_label(aux_key).unwrap().text, "А \u{21BA} 2 места");
+
+        // Undo clears label_note, Redo restores it.
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap().label_note, None);
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap().label_note.as_deref(), Some("2 места"));
+
+        // Reset positions button clears both offsets while preserving label_note.
+        select_view_by_click(&mut h, aux_key);
+        h.get_by_label("Reset positions").click();
+        h.run();
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        let reset_view = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap();
+        assert_eq!(reset_view.label_offset, None);
+        assert_eq!(reset_view.arrow_offset, None);
+        assert_eq!(reset_view.label_note.as_deref(), Some("2 места"));
+
+        // Undo restores the moved offsets.
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        let undone_view = h.state().pages()[0].views.iter().find(|v| v.key() == aux_key).unwrap();
+        assert_eq!(undone_view.label_offset, Some(label_offset));
+        assert_eq!(undone_view.arrow_offset, Some(arrow_offset));
     }
 }

@@ -149,6 +149,9 @@ impl DrawingView {
             plane,
             scale,
             origin: [0.; 2],
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         tool.root = Some(Root { sheet: sheet.clone(), view, marker, projection });
         tool.picking = None;
@@ -396,6 +399,9 @@ impl Tool {
                     origin,
                     scale,
                     detached,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
                 });
                 views.last_mut()?
             }

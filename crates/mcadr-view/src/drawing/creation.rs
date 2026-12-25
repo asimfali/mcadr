@@ -559,6 +559,9 @@ impl Command {
                     support: None,
                     plane: None,
                     detached: false,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
                 };
                 state.draft = Some(SectionDraft { sheet: page.name.clone(), view, preview });
             }
@@ -836,6 +839,9 @@ impl Command {
             support: self.support,
             plane: self.plane,
             detached: false,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
         };
         self.draft = Some(Draft { sheet: page.name.clone(), view, projection, output: Arc::clone(output), source: source.cloned() });
         Ok(())
@@ -3371,6 +3377,9 @@ mod tests {
                 direction: parent,
                 origin,
                 scale: 1.,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
             };
             for (side, at, expected) in sides {
                 let child = cursor_direction(&view, size, at).unwrap();

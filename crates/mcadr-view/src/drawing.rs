@@ -137,6 +137,29 @@ struct DetailShelfDrag {
     offset: [f64; 2],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewCalloutKind {
+    Arrow,
+    Label,
+}
+
+struct ViewCalloutDrag {
+    page: usize,
+    view: mcadr_model::drawing::dimensions::DimensionView,
+    kind: ViewCalloutKind,
+    start_paper: [f64; 2],
+    base_offset: [f64; 2],
+    delta: [f64; 2],
+}
+
+fn view_label_handle_mm(label: &mcadr_model::drawing::ViewLabelMark) -> [f64; 2] {
+    [label.anchor[0] - 2.0, label.anchor[1] + label.height_mm * 0.5]
+}
+
+fn view_label_screen_rect(label: &mcadr_model::drawing::ViewLabelMark, point: &impl Fn([f64; 2]) -> Pos2) -> Rect {
+    Rect::from_two_pos(point(label.anchor), point([label.anchor[0] + label.width_mm, label.anchor[1] + label.height_mm]))
+}
+
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
@@ -159,6 +182,7 @@ pub(crate) struct DrawingView {
     move_drag: Option<ViewMove>,
     dimension_drag: Option<DimensionDrag>,
     detail_shelf_drag: Option<DetailShelfDrag>,
+    view_callout_drag: Option<ViewCalloutDrag>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
     /// The scale chosen for new views; `None` lets the sheet's blank pick one.
     pub(crate) scale: Option<f64>,
@@ -2139,6 +2163,7 @@ impl Preview {
             && !placing_sketch;
         if !drag_enabled {
             view.detail_shelf_drag = None;
+            view.view_callout_drag = None;
         }
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
@@ -2153,17 +2178,56 @@ impl Preview {
                 if !page_area(rect, paper).contains(origin) {
                     continue;
                 }
-                if let Some((selected_page, detail_key)) = initial_selection
+                if let Some((selected_page, view_key)) = initial_selection
                     && selected_page == index
-                    && let Some(callout) = page.detail_callout(detail_key)
-                    && point(callout.knee).distance(origin) <= DETAIL_SHELF_HANDLE_HIT_PX
                 {
-                    let offset = [callout.knee[0] - callout.center[0], callout.knee[1] - callout.center[1]];
-                    view.detail_shelf_drag =
-                        Some(DetailShelfDrag { page: index, view: detail_key, center: callout.center, radius_mm: callout.radius_mm, offset });
-                    view.move_drag = None;
-                    view.dimension_drag = None;
-                    break;
+                    let start_paper = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
+                    if let Some(arrow) = page.view_arrow(view_key)
+                        && point(arrow.tail).distance(origin) <= DETAIL_SHELF_HANDLE_HIT_PX
+                    {
+                        let base_offset = page.views.iter().find(|v| v.key() == view_key).and_then(|v| v.arrow_offset).unwrap_or([0.0, 0.0]);
+                        view.view_callout_drag = Some(ViewCalloutDrag {
+                            page: index,
+                            view: view_key,
+                            kind: ViewCalloutKind::Arrow,
+                            start_paper,
+                            base_offset,
+                            delta: [0.0, 0.0],
+                        });
+                        view.move_drag = None;
+                        view.dimension_drag = None;
+                        view.detail_shelf_drag = None;
+                        break;
+                    }
+                    if let Some(label) = page.view_label(view_key)
+                        && (point(view_label_handle_mm(label)).distance(origin) <= DETAIL_SHELF_HANDLE_HIT_PX
+                            || view_label_screen_rect(label, &point).expand(2.0).contains(origin))
+                    {
+                        let base_offset = page.views.iter().find(|v| v.key() == view_key).and_then(|v| v.label_offset).unwrap_or([0.0, 0.0]);
+                        view.view_callout_drag = Some(ViewCalloutDrag {
+                            page: index,
+                            view: view_key,
+                            kind: ViewCalloutKind::Label,
+                            start_paper,
+                            base_offset,
+                            delta: [0.0, 0.0],
+                        });
+                        view.move_drag = None;
+                        view.dimension_drag = None;
+                        view.detail_shelf_drag = None;
+                        break;
+                    }
+                    if let Some(callout) = page.detail_callout(view_key)
+                        && point(callout.knee).distance(origin) <= DETAIL_SHELF_HANDLE_HIT_PX
+                    {
+                        let offset = [callout.knee[0] - callout.center[0], callout.knee[1] - callout.center[1]];
+                        view.detail_shelf_drag =
+                            Some(DetailShelfDrag { page: index, view: view_key, center: callout.center, radius_mm: callout.radius_mm, offset });
+                        view.move_drag = None;
+                        view.dimension_drag = None;
+                        view.view_callout_drag = None;
+                        break;
+                    }
                 }
                 let local = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
                 if let Some(hit) = dimension_hit(page, local, &point, view.canvas.scale as f32) {
@@ -2218,6 +2282,41 @@ impl Preview {
                     });
                 }
                 break;
+            }
+        }
+        if view.view_callout_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.view_callout_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.view_callout_drag) {
+                    drag.delta = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+                }
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.view_callout_drag.take()
+            && let Some(page) = self.pages.get(drag.page)
+        {
+            if let Some(at) = latest_pointer {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+            }
+            if let Some(model_view) = page.views.iter().find(|v| v.key() == drag.view) {
+                let next_offset = [drag.base_offset[0] + drag.delta[0], drag.base_offset[1] + drag.delta[1]];
+                let (label_offset, arrow_offset) = match drag.kind {
+                    ViewCalloutKind::Label => (Some(next_offset), model_view.arrow_offset),
+                    ViewCalloutKind::Arrow => (model_view.label_offset, Some(next_offset)),
+                };
+                pick = Some(DrawingAction::ViewTool(
+                    page,
+                    view_tools::ToolCommit::SetViewCallout {
+                        sheet: 0,
+                        view: drag.view,
+                        label_note: model_view.label_note.clone(),
+                        label_offset,
+                        arrow_offset,
+                    },
+                ));
             }
         }
         if view.detail_shelf_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -2437,6 +2536,60 @@ impl Preview {
                     page.for_each_view_arc(&moved, |(center, radius, start, sweep)| {
                         painter.add(egui::Shape::line(arc_points(center, radius, start, sweep, point), stroke));
                     });
+                }
+            }
+            if drag_enabled
+                && let Some((selected_page, view_key)) = view.selected_view
+                && selected_page == index
+            {
+                let outline = if dark_paper { DARK_PAPER_FILL } else { Color32::WHITE };
+                if let Some(arrow) = page.view_arrow(view_key) {
+                    if let Some(drag) =
+                        view.view_callout_drag.as_ref().filter(|d| d.page == index && d.view == view_key && d.kind == ViewCalloutKind::Arrow)
+                    {
+                        let tip = [arrow.tip[0] + drag.delta[0], arrow.tip[1] + drag.delta[1]];
+                        let tail = [arrow.tail[0] + drag.delta[0], arrow.tail[1] + drag.delta[1]];
+                        let preview_stroke = Stroke::new(1.5, SELECTED);
+                        painter.line_segment([point(tail), point(tip)], preview_stroke);
+                        painter.circle_filled(point(tip), 3.0, SELECTED);
+                        painter.text(point(tail), egui::Align2::CENTER_BOTTOM, &arrow.letter, egui::FontId::proportional(13.0), SELECTED);
+                        painter.circle(point(tail), 4.5, SELECTED, Stroke::new(1.0, outline));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else {
+                        let handle_pos = point(arrow.tail);
+                        let hovered = hover.is_some_and(|at| handle_pos.distance(at) <= DETAIL_SHELF_HANDLE_HIT_PX);
+                        let radius = if hovered { 4.5 } else { 3.5 };
+                        painter.circle(handle_pos, radius, SELECTED, Stroke::new(1.0, outline));
+                        if hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                    }
+                }
+                if let Some(label) = page.view_label(view_key) {
+                    let handle_mm = view_label_handle_mm(label);
+                    if let Some(drag) =
+                        view.view_callout_drag.as_ref().filter(|d| d.page == index && d.view == view_key && d.kind == ViewCalloutKind::Label)
+                    {
+                        let shifted_anchor = [label.anchor[0] + drag.delta[0], label.anchor[1] + drag.delta[1]];
+                        let shifted_handle = [handle_mm[0] + drag.delta[0], handle_mm[1] + drag.delta[1]];
+                        let shifted_rect = Rect::from_two_pos(
+                            point(shifted_anchor),
+                            point([shifted_anchor[0] + label.width_mm, shifted_anchor[1] + label.height_mm]),
+                        );
+                        painter.rect_stroke(shifted_rect.expand(1.5), 2.0, Stroke::new(1.0, SELECTED), egui::StrokeKind::Outside);
+                        painter.text(shifted_rect.center(), egui::Align2::CENTER_CENTER, &label.text, egui::FontId::proportional(13.0), SELECTED);
+                        painter.circle(point(shifted_handle), 4.5, SELECTED, Stroke::new(1.0, outline));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else {
+                        let handle_pos = point(handle_mm);
+                        let label_rect = view_label_screen_rect(label, &point).expand(2.0);
+                        let hovered = hover.is_some_and(|at| handle_pos.distance(at) <= DETAIL_SHELF_HANDLE_HIT_PX || label_rect.contains(at));
+                        let radius = if hovered { 4.5 } else { 3.5 };
+                        painter.circle(handle_pos, radius, SELECTED, Stroke::new(1.0, outline));
+                        if hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                    }
                 }
             }
             if drag_enabled
