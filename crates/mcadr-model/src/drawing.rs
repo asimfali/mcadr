@@ -6188,6 +6188,8 @@ fn layout_body(
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &views[index];
+        let p_lo = Vec2::from(projection.minimum);
+        let p_hi = Vec2::new(p_lo.x + projection.size[0], p_lo.y + projection.size[1]);
         let base_transform = page.projections[index].transform(&placement);
         let base_geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), base_transform.clone(), template, style.clone());
         let (transform, mut geometry, mut draw_lines, mut draw_arcs, mut wavy_boundary) = if let Some(local) = &placement.local {
@@ -6250,7 +6252,7 @@ fn layout_body(
         } else if let Some(aux) = &placement.auxiliary
             && aux.rotation_deg != 0.0
         {
-            let center = Vec2::new(f64::midpoint(lo.x, hi.x), f64::midpoint(lo.y, hi.y));
+            let center = Vec2::new(f64::midpoint(p_lo.x, p_hi.x), f64::midpoint(p_lo.y, p_hi.y));
             let angle = aux.rotation_deg.to_radians();
             let (sin, cos) = libm::sincos(angle);
             let rot = |p: Vec2| rotate_vec2(p, center, sin, cos);
@@ -6281,7 +6283,7 @@ fn layout_body(
 
         // Apply optional partial-view break (GOST 2.305-2008, cl. 9.2, 9.10).
         let crop_poly_local = if let Some(crop) = &placement.crop {
-            let (crop_poly, break_segs) = crop_geometry(Vec2::new(lo.x, lo.y), Vec2::new(hi.x, hi.y), crop, scale);
+            let (crop_poly, break_segs) = crop_geometry(p_lo, p_hi, crop, scale);
             draw_lines = draw_lines
                 .into_iter()
                 .flat_map(|([a, b], source)| clip_segment_to_polygon(a, b, &crop_poly).into_iter().map(move |seg| (seg, source)))
@@ -6468,8 +6470,6 @@ fn layout_body(
         unbroken_dim_views.insert(view, geometry.clone());
         let parent_view_opt = placement.parent.and_then(|pk| page.views.iter().find(|v| v.key() == pk));
         let eff_breaks = effective_view_breaks(&placement, parent_view_opt);
-        let p_lo = Vec2::from(projection.minimum);
-        let p_hi = Vec2::new(p_lo.x + projection.size[0], p_lo.y + projection.size[1]);
         let resolved_breaks = if !eff_breaks.is_empty() && placement.local.is_none() {
             let contour_segs: Vec<[Vec2; 2]> = draw_lines.iter().map(|&(seg, _)| seg).collect();
             match resolve_part_breaks(&eff_breaks, &contour_segs, &draw_arcs, p_lo, p_hi, transform.origin, scale, &template.part_break) {
