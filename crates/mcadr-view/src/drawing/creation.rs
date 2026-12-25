@@ -5184,4 +5184,54 @@ mod tests {
         assert_eq!(h.state().pages()[0].views.len(), 1, "Undo should restore the deleted view");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn delete_key_removes_selected_sheet_when_no_view_selected() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-delete-sheet-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delete_sheet.mdw");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.add_sheet("ESKD", "A4").unwrap();
+        session.save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert_eq!(drawing.pages().len(), 2);
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        // Click second sheet frame to select sheet 2 with no view selected.
+        let second_paper = paper_rect(&h, 1);
+        let second_size = h.state().pages()[1].sheet.size_mm;
+        click_at(&mut h, sheet_screen(second_paper, second_size, [20.0, second_size[1] - 5.0]));
+        h.run();
+        assert_eq!(h.state().selected_sheet(), 1);
+        assert!(h.state().selection().is_none());
+
+        h.key_press(egui::Key::Delete);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages().len(), 1, "Delete should remove the selected second sheet");
+        assert_eq!(h.state().selected_sheet(), 0);
+
+        // Pressing Delete on the last remaining sheet must keep it.
+        h.key_press(egui::Key::Delete);
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages().len(), 1, "last remaining sheet must not be removed");
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().pages().len(), 2, "Undo should restore the removed sheet");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

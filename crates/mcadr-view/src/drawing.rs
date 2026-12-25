@@ -1934,18 +1934,23 @@ impl Standalone {
         {
             return;
         }
-        let Some((page_index, key)) = self.selection() else { return };
-        if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
-            return;
+        if let Some((page_index, key)) = self.selection() {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone()) else { return };
+            let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == page_name)) else { return };
+            let commit = if key == DimensionView::Flat {
+                view_tools::ToolCommit::SetSheetFlat { sheet, flat: None }
+            } else {
+                view_tools::ToolCommit::DeleteView { sheet, view: key }
+            };
+            self.apply_view_tool_commit(commit);
+        } else if self.doc().is_some_and(|doc| doc.sheets().len() > 1)
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+        {
+            let _ = self.remove_selected_sheet();
         }
-        let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone()) else { return };
-        let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == page_name)) else { return };
-        let commit = if key == DimensionView::Flat {
-            view_tools::ToolCommit::SetSheetFlat { sheet, flat: None }
-        } else {
-            view_tools::ToolCommit::DeleteView { sheet, view: key }
-        };
-        self.apply_view_tool_commit(commit);
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, mut sources: impl FnMut() -> OpenModels) {
