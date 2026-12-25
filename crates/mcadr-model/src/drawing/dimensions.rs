@@ -1458,6 +1458,9 @@ impl DimensionGeometry {
                 FlatPiece::Line(start, end) => {
                     insert(id, AnchorKind::Start, [start.into(); 2]);
                     insert(id, AnchorKind::End, [end.into(); 2]);
+                    if start != end {
+                        insert(id, AnchorKind::Edge, [start.into(), end.into()]);
+                    }
                 }
                 FlatPiece::Arc { center, radius, start, end } => {
                     insert(id, AnchorKind::Center, [center.into(); 2]);
@@ -1573,6 +1576,7 @@ impl DimensionGeometry {
                 }
             }
             targets.entry((id, AnchorKind::Bend)).and_modify(|points| *points = None).or_insert(Some([min_pt.into(), max_pt.into()]));
+            targets.entry((id, AnchorKind::Edge)).and_modify(|points| *points = None).or_insert(Some([min_pt.into(), max_pt.into()]));
             bend_visible.insert(id, segs);
         }
         let targets: BTreeMap<_, _> = targets.into_iter().filter_map(|(key, points)| Some((key, points?))).collect();
@@ -3951,5 +3955,35 @@ mod hole_pattern_tests {
         let edge = geom.data.straight_edges.get(&bend_id).expect("split bend should be kept as a dimension target");
         assert_eq!(edge.visible.len(), 2);
         assert!(geom.data.targets.contains_key(&(bend_id, AnchorKind::Bend)));
+        assert!(geom.data.targets.contains_key(&(bend_id, AnchorKind::Edge)));
+
+        // Verify smart/linear parallel-edge dimensioning (AnchorKind::Edge to AnchorKind::Edge)
+        // between a contour edge parallel to the split bend line and the bend line itself.
+        let [b0, b1] = edge.endpoints;
+        let parallel_edge = flat
+            .ids
+            .iter()
+            .zip(&flat.pieces)
+            .find_map(|(&id, piece)| match *piece {
+                FlatPiece::Line(s, e) if s != e && parallel2d(b0, b1, s, e) && orient2d_det(b0, b1, s).abs() > 1e-6 => Some(id),
+                _ => None,
+            })
+            .expect("parallel contour edge to bend line");
+        let direction = if (b1.y - b0.y).abs() < (b1.x - b0.x).abs() { LinearDirection::Vertical } else { LinearDirection::Horizontal };
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [
+                Anchor { id: format!("{parallel_edge:?}"), kind: AnchorKind::Edge },
+                Anchor { id: format!("{bend_id:?}"), kind: AnchorKind::Edge },
+            ],
+            direction,
+            placement: [0.0, 0.0],
+            square: false,
+            from_zero: false,
+            reference: false,
+            label_offset: None,
+        };
+        let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
+        assert!(resolved.nominal_mm > 0.0);
     }
 }
