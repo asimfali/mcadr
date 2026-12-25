@@ -2288,7 +2288,7 @@ impl PartBreakTool {
         self.pick_first = None;
     }
 
-    fn sync_from(&mut self, page_index: usize, page: &DrawingPage, view: &ModelView, generation: u64) {
+    pub(super) fn sync_from(&mut self, page_index: usize, page: &DrawingPage, view: &ModelView, generation: u64) {
         let key = view.key();
         if self.loaded_for == Some((page_index, key)) && self.loaded_gen == generation {
             return;
@@ -2329,7 +2329,7 @@ impl PartBreakTool {
         list
     }
 
-    fn load_for_edit(&mut self, index: usize) {
+    pub(super) fn load_for_edit(&mut self, index: usize) {
         let Some(b) = self.breaks.get(index) else { return };
         self.editing = Some(index);
         self.axis = b.axis;
@@ -2612,7 +2612,7 @@ impl Default for LocalSectionTool {
 }
 
 impl LocalSectionTool {
-    fn sync_from(&mut self, page_index: usize, view: &ModelView, generation: u64) {
+    pub(super) fn sync_from(&mut self, page_index: usize, view: &ModelView, generation: u64) {
         let key = view.key();
         if self.loaded_for == Some((page_index, key)) && self.loaded_gen == generation {
             return;
@@ -2631,7 +2631,7 @@ impl LocalSectionTool {
         self.error = None;
     }
 
-    fn load_for_edit(&mut self, index: usize) {
+    pub(super) fn load_for_edit(&mut self, index: usize) {
         let Some(ls) = self.local_sections.get(index) else { return };
         self.editing = Some(index);
         self.boundary = ls.boundary.clone();
@@ -3001,6 +3001,7 @@ impl super::Standalone {
                 }
             } else if deleted_key.is_some() {
                 self.view.selected_view = None;
+                self.view.selected_modifier = None;
                 self.view.aux_edit = None;
                 self.view.local_edit = None;
                 self.view.detail_edit = None;
@@ -3646,7 +3647,7 @@ fn view_callout_note_ui(
 // Shared geometry & icon drawing helpers
 // ---------------------------------------------------------------------------
 
-fn crop_cut_segment(lo: [f64; 2], hi: [f64; 2], side: CropSide, position: f64, tilt_deg: f64) -> ([f64; 2], [f64; 2], Vec<[f64; 2]>) {
+pub(super) fn crop_cut_segment(lo: [f64; 2], hi: [f64; 2], side: CropSide, position: f64, tilt_deg: f64) -> ([f64; 2], [f64; 2], Vec<[f64; 2]>) {
     let tan_t = libm::tan(tilt_deg.clamp(-45.0, 45.0).to_radians());
     match side {
         CropSide::Right => {
@@ -5999,5 +6000,123 @@ mod tests {
         assert_no_render_errors(&h);
         assert!(!h.state().view_tool_active(ViewToolKind::ComplexSection), "placing complex section should close tool");
         assert!(h.state().pages()[0].views.iter().any(|v| v.complex_section.is_some()));
+    }
+
+    #[test]
+    fn tree_view_modifiers_focus_and_double_click_to_edit() {
+        let dir = TempDir::new("tree-modifiers");
+        let path = flange_drawing(
+            dir.path(),
+            "tree-modifiers",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [70.0, 110.0], "scale": 2.0}
+            ]),
+        );
+        let mut h = tree_and_canvas_harness(path, I18n::of("en"));
+        let root_key = DimensionView::Instance(1);
+        let (lo, hi) = h.state().pages()[0].view_local_bounds(root_key).expect("front view bounds");
+        let cx = f64::midpoint(lo[0], hi[0]);
+        let cy = f64::midpoint(lo[1], hi[1]);
+        let w = hi[0] - lo[0];
+        let ht = hi[1] - lo[1];
+
+        let crop = ViewBreak { side: CropSide::Right, position: cx, style: BreakLineStyle::Wavy, tilt_deg: 0.0 };
+        let brk = PartBreak {
+            axis: BreakAxis::Horizontal,
+            start: cx - w * 0.15,
+            end: cx + w * 0.15,
+            gap_mm: None,
+            style: Some(PartBreakStyle::Zigzag),
+            tilt_deg: 0.0,
+        };
+        let ls = LocalSection {
+            boundary: vec![
+                [cx - w * 0.2, cy - ht * 0.2],
+                [cx + w * 0.2, cy - ht * 0.2],
+                [cx + w * 0.2, cy + ht * 0.2],
+                [cx - w * 0.2, cy + ht * 0.2],
+            ],
+            style: BreakLineStyle::Wavy,
+            depth: LocalSectionDepth::Offset { value: 0.0 },
+        };
+        h.state_mut().session_edit(|s| s.set_view_crop(0, root_key, Some(crop))).unwrap();
+        h.state_mut().session_edit(|s| s.set_view_breaks(0, root_key, vec![brk])).unwrap();
+        h.state_mut().session_edit(|s| s.set_view_local_sections(0, root_key, vec![ls])).unwrap();
+        wait_ready(&mut h);
+        h.run();
+
+        // All 3 modifier child rows appear in the drawing tree.
+        assert!(h.query_by_label("Crop (Right)").is_some(), "missing Crop modifier row in tree");
+        assert!(h.query_by_label("Break #1").is_some(), "missing Break modifier row in tree");
+        assert!(h.query_by_label("Local section #1").is_some(), "missing Local section modifier row in tree");
+
+        // Verify Russian labels as well.
+        h.state_mut().tree = None;
+        let ru_rows = h.state().sheet_tree(&I18n::of("ru"));
+        let ru_labels: Vec<&str> = ru_rows[0].views[0].modifiers.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(ru_labels, vec!["Обрыв (справа)", "Разрыв #1", "Местный разрез #1"]);
+        h.state_mut().tree = None;
+        h.run();
+
+        let dbl_click = |h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2| {
+            h.input_mut().events.push(egui::Event::PointerMoved(pos));
+            for _ in 0..2 {
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run();
+        };
+
+        // Pan canvas far away so single-clicking a modifier row must pan back to show it.
+        h.state_mut().view.canvas.adjusted = true;
+        h.state_mut().view.canvas.center_on([2000.0, 2000.0]);
+        h.run();
+
+        // Single-click Crop row selects view, sets selected_modifier, and pans canvas off [2000, 2000].
+        h.get_by_label("Crop (Right)").click();
+        h.run();
+        assert_eq!(h.state().selection(), Some((0, root_key)));
+        assert_eq!(h.state().view.selected_modifier(), Some((0, root_key, crate::drawing::ViewModifierKind::Crop)));
+        let sample_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let pan_center = h.state().view.canvas.local(sample_rect, sample_rect.center(), [0.0, 0.0]);
+        assert!(pan_center[0] < 1000.0 && pan_center[1] < 1000.0, "expected canvas to pan to crop target, got {pan_center:?}");
+
+        // Single-click Break and Local section rows update selected_modifier.
+        h.get_by_label("Break #1").click();
+        h.run();
+        assert_eq!(h.state().view.selected_modifier(), Some((0, root_key, crate::drawing::ViewModifierKind::PartBreak(0))));
+
+        h.get_by_label("Local section #1").click();
+        h.run();
+        assert_eq!(h.state().view.selected_modifier(), Some((0, root_key, crate::drawing::ViewModifierKind::LocalSection(0))));
+
+        // Double-click each modifier row opens the matching editing tool preloaded for editing.
+        let crop_pos = h.get_by_label("Crop (Right)").rect().center();
+        dbl_click(&mut h, crop_pos);
+        assert!(matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::Crop(_))), "double-click Crop should open Crop tool");
+
+        let break_pos = h.get_by_label("Break #1").rect().center();
+        dbl_click(&mut h, break_pos);
+        assert!(
+            matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::PartBreak(t)) if t.editing == Some(0)),
+            "double-click Break #1 should open PartBreak tool editing index 0"
+        );
+
+        let ls_pos = h.get_by_label("Local section #1").rect().center();
+        dbl_click(&mut h, ls_pos);
+        assert!(
+            matches!(h.state().view.view_tool.as_ref(), Some(ViewTool::LocalSection(t)) if t.editing == Some(0)),
+            "double-click Local section #1 should open LocalSection tool editing index 0"
+        );
     }
 }
