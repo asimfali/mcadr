@@ -99,6 +99,7 @@ pub enum Act {
     DrawingViewLocalSection,
     DrawingViewPartBreak,
     DrawingViewComplexSection,
+    DrawingViewFlat,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
@@ -144,7 +145,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, Sketch};
 
-pub const ACTIONS: [Action; 91] = [
+pub const ACTIONS: [Action; 92] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -627,6 +628,7 @@ pub const ACTIONS: [Action; 91] = [
         None,
         Drawing,
     ),
+    action(Act::DrawingViewFlat, "drawing.view_flat", "Flat pattern view", "Place an unfold flat pattern on the active sheet", None, Drawing),
 ];
 
 impl Act {

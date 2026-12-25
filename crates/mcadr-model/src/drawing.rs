@@ -39,8 +39,8 @@ pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, Lookup, PreviewResult, RootSource, SketchChoice, SketchView,
-    ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
+    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatView, LocalFragment, Lookup, PreviewResult, RootSource,
+    SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 mod linked;
 mod standard;
@@ -256,6 +256,11 @@ impl DrawingPage {
     /// Maps a point in sheet paper millimetres into `view`'s local model millimetres.
     pub fn view_paper_to_local(&self, view: DimensionView, paper: [f64; 2]) -> Option<[f64; 2]> {
         Some(self.dimension_views.get(&view)?.transform.local(paper))
+    }
+
+    /// Returns `(x, y, width, height)` of the usable drawing frame area in paper millimetres.
+    pub fn view_area_mm(&self) -> [f64; 4] {
+        [self.view_area.x, self.view_area.y, self.view_area.w, self.view_area.h]
     }
 
     /// Maps a point in `view`'s local model millimetres onto the sheet in paper millimetres.
@@ -1077,7 +1082,8 @@ fn layout_sources(
         let free = node.inputs.iter().all(|&ix| matches!(graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }))
             && !node.metadata.contains_key(TECHNICAL_REQUIREMENTS_KEY)
             && !node.metadata.contains_key(METADATA_KEY)
-            && !node.metadata.contains_key(VIEWS_KEY);
+            && !node.metadata.contains_key(VIEWS_KEY)
+            && !node.metadata.contains_key(FLAT_KEY);
         if let Some(data) = node.metadata.get(TABLE_KEY) {
             if !free {
                 return Err(format!("sheet `{}`: linked table requires a separate sheet", node.name));
@@ -1251,7 +1257,7 @@ fn layout_sources(
                         return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
                     }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
-                    layout_flat(flat, area, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
+                    layout_flat(flat, area, None, None, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
                 }
                 (_, feature) => {
                     page.source_body = Some(Arc::clone(value));
@@ -1335,6 +1341,19 @@ fn layout_sources(
             page.source_body = None;
             page.work_planes.clear();
             page.projections.clear();
+        }
+        if let Some(flat_entry) = models.flat(&node.name) {
+            let source = &flat_entry.graph.nodes()[flat_entry.output as usize];
+            let value = flat_entry.evaluation.results[flat_entry.output as usize]
+                .as_ref()
+                .map_err(|e| format!("sheet `{}`, flat `{}`: {e}", node.name, source.name))?;
+            let Feature::Flat(flat) = value.as_ref() else {
+                return Err(format!("sheet `{}`: flat source `{}` is not an unfold", node.name, source.name));
+            };
+            page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
+            page.unfold = source.inputs.first().map(|&body| (source.name.clone(), flat_entry.graph.nodes()[body as usize].name.clone()));
+            layout_flat(flat, page.view_area, flat_entry.origin, flat_entry.scale, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
+                .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
         if has_scale_cell
             && explicit_scale.is_none()
@@ -2025,6 +2044,8 @@ pub const VIEWS_KEY: &str = "drawing.views";
 pub const FRAGMENTS_KEY: &str = "drawing.fragments";
 /// Sheet metadata: linked model sketch instances placed on a sheet (D481).
 pub const SKETCH_VIEWS_KEY: &str = "drawing.sketch_views";
+/// Sheet metadata: flat pattern (`Op::Unfold`) placed on a standalone drawing sheet.
+pub const FLAT_KEY: &str = "flat";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
@@ -7673,9 +7694,12 @@ fn emit_detail_callout_mark(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_flat(
     flat: &Flat,
     area: SheetRect,
+    explicit_origin: Option<[f64; 2]>,
+    explicit_scale: Option<f64>,
     template: &StandardTemplate,
     fonts: &FontStore,
     page: &mut DrawingPage,
@@ -7690,14 +7714,21 @@ fn layout_flat(
     let text_gap = template.dimensions.text_gap(text_height);
     let gutter = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
     let available = [area.w - 2.0 * gutter, area.h - 2.0 * gutter];
-    let scale = SCALE_DENOMINATORS
-        .into_iter()
-        .find(|&d| flat.size.x / d <= available[0] && flat.size.y / d <= available[1])
-        .ok_or("unfold does not fit in the drawing frame at the supported scales")?;
+    let scale = match explicit_scale {
+        Some(s) if s.is_finite() && s > 0.0 => s,
+        Some(_) => return Err("flat view scale must be positive and finite".into()),
+        None => SCALE_DENOMINATORS
+            .into_iter()
+            .find(|&d| flat.size.x / d <= available[0] && flat.size.y / d <= available[1])
+            .ok_or("unfold does not fit in the drawing frame at the supported scales")?,
+    };
     let w = flat.size.x / scale;
     let h = flat.size.y / scale;
-    let x = area.x + (area.w - w) / 2.0;
-    let y = area.y + (area.h - h) / 2.0;
+    let [x, y] = match explicit_origin {
+        Some(origin) if origin.iter().all(|v| v.is_finite()) => origin,
+        Some(_) => return Err("flat view origin must be finite".into()),
+        None => [area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0],
+    };
     let transform = ViewTransform::affine([x, y], [0.; 2], scale);
     let point = |p: Vec2| transform.paper(p.into());
     let style = view_text_style(template);
@@ -7705,6 +7736,7 @@ fn layout_flat(
     let bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
     let bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
     let flat_geometry = DimensionGeometry::flat(flat, transform.clone(), template, style.clone());
+    let contour_start = dimensions.contours.len();
     let mut piece_strokes = Vec::new();
     for (index, piece) in flat.pieces.iter().enumerate() {
         let source_id = flat.ids.get(index).copied();
@@ -7738,7 +7770,7 @@ fn layout_flat(
         _ => None,
     });
     dimensions.masked_lines.extend(circle_centerlines(&flat_geometry, holes, point, scale, None).map(|stroke| (stroke, None)));
-    dimensions.contour_views.push((DimensionView::Flat, 0..dimensions.contours.len()));
+    dimensions.contour_views.push((DimensionView::Flat, contour_start..dimensions.contours.len()));
     let mut used = [false; 2];
     let mut bend_layer = |direction| {
         let index = usize::from(direction == BendDirection::Down);

@@ -1385,7 +1385,7 @@ impl Standalone {
             self.view.dimension_drag = None;
             self.cancel_flat_placement();
         }
-        self.view_tools_panel(ui, lang, &mut sources);
+        self.view_tools_panel(ui, lang, &mut pick, &mut sources);
         self.section_panel(ui, lang, &mut sources);
         self.auxiliary_local_edit_panel(ui, lang);
     }
@@ -2293,15 +2293,29 @@ impl Preview {
                 }
             }
             let default_scale = view.scale;
-            if let Some(tool) = &mut view.view_tool
-                && let Some((selected_page, view_key)) = view.selected_view
-                && selected_page == index
-            {
+            if let Some(tool) = &mut view.view_tool {
                 let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 let hover_paper = hover.filter(|&p| area.contains(p)).map(local);
                 let click_paper = pointer.map(local);
-                if let Some(commit) =
-                    tool.preview_and_interact(index, page, view_key, view.pages_generation, default_scale, &painter, point, hover_paper, click_paper)
+                if let view_tools::ViewTool::Flat(flat) = tool {
+                    if (hover_paper.is_some() || click_paper.is_some())
+                        && let Some(commit) = flat.preview_and_interact(index, page, &painter, point, hover_paper, click_paper)
+                    {
+                        pick = Some(DrawingAction::ViewTool(page, commit));
+                    }
+                } else if let Some((selected_page, view_key)) = view.selected_view
+                    && selected_page == index
+                    && let Some(commit) = tool.preview_and_interact(
+                        index,
+                        page,
+                        view_key,
+                        view.pages_generation,
+                        default_scale,
+                        &painter,
+                        point,
+                        hover_paper,
+                        click_paper,
+                    )
                 {
                     pick = Some(DrawingAction::ViewTool(page, commit));
                 }

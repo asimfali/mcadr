@@ -1,6 +1,7 @@
 //! Interactive drawing view tools: Auxiliary (`AuxiliaryView`), Local (`LocalView`),
 //! Crop (`ViewBreak`), Part Break (`PartBreak`), and Local Section (`LocalSection`).
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Color32, Painter, Pos2, Stroke, vec2};
@@ -9,8 +10,9 @@ use mcadr_drawing::sheet::PartBreakStyle;
 use mcadr_model::drawing::dimensions::DimensionView;
 use mcadr_model::drawing::{
     AuxiliaryView, BreakAxis, BreakLineStyle, ComplexSection, ComplexSectionPath, CropSide, DRAWING_SCALES, DetailView, DrawingPage,
-    DrawingView as ModelView, HalfSectionSide, LocalBoundary, LocalSection, LocalSectionDepth, LocalView, PartBreak, ProjectionDirection,
-    ProjectionPreview, ProjectionSide, SectionKind, SectionSupports, SectionView, SupportError, UnhatchedExclusion, ViewBreak, ViewReference,
+    DrawingView as ModelView, FlatChoice, FlatView, HalfSectionSide, LocalBoundary, LocalSection, LocalSectionDepth, LocalView, PartBreak,
+    ProjectionDirection, ProjectionPreview, ProjectionSide, SectionKind, SectionSupports, SectionView, SupportError, UnhatchedExclusion, ViewBreak,
+    ViewReference, ViewSource,
 };
 
 use super::SELECTED;
@@ -45,6 +47,7 @@ pub(crate) enum ViewToolKind {
     PartBreak,
     LocalSection,
     ComplexSection,
+    Flat,
 }
 
 /// Active view tool on the drawing canvas.
@@ -57,6 +60,7 @@ pub(crate) enum ViewTool {
     PartBreak(PartBreakTool),
     LocalSection(LocalSectionTool),
     ComplexSection(ComplexSectionTool),
+    Flat(FlatTool),
 }
 
 /// One undoable document edit emitted by a view tool.
@@ -72,6 +76,7 @@ pub(crate) enum ToolCommit {
     SetCrop { sheet: usize, view: DimensionView, crop: Option<ViewBreak> },
     SetPartBreaks { sheet: usize, view: DimensionView, breaks: Vec<PartBreak> },
     SetLocalSections { sheet: usize, view: DimensionView, local_sections: Vec<LocalSection> },
+    SetSheetFlat { sheet: usize, flat: Option<FlatView> },
 }
 
 impl ToolCommit {
@@ -87,6 +92,7 @@ impl ToolCommit {
             Self::SetCrop { view, crop, .. } => Self::SetCrop { sheet, view, crop },
             Self::SetPartBreaks { view, breaks, .. } => Self::SetPartBreaks { sheet, view, breaks },
             Self::SetLocalSections { view, local_sections, .. } => Self::SetLocalSections { sheet, view, local_sections },
+            Self::SetSheetFlat { flat, .. } => Self::SetSheetFlat { sheet, flat },
         }
     }
 }
@@ -101,6 +107,7 @@ impl ViewTool {
             ViewToolKind::PartBreak => Self::PartBreak(PartBreakTool::default()),
             ViewToolKind::LocalSection => Self::LocalSection(LocalSectionTool::default()),
             ViewToolKind::ComplexSection => Self::ComplexSection(ComplexSectionTool::default()),
+            ViewToolKind::Flat => Self::Flat(FlatTool::default()),
         }
     }
 
@@ -113,6 +120,7 @@ impl ViewTool {
             Self::PartBreak(_) => ViewToolKind::PartBreak,
             Self::LocalSection(_) => ViewToolKind::LocalSection,
             Self::ComplexSection(_) => ViewToolKind::ComplexSection,
+            Self::Flat(_) => ViewToolKind::Flat,
         }
     }
 
@@ -159,7 +167,298 @@ impl ViewTool {
                 tool.sync_from(page_index, model_view, pages_generation, None);
                 tool.preview_and_interact(page_index, page, model_view, default_scale, painter, point, hover_paper, click_paper)
             }
+            Self::Flat(tool) => tool.preview_and_interact(page_index, page, painter, point, hover_paper, click_paper),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flat pattern view tool (FlatView)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FlatTool {
+    initialized: bool,
+    model: Option<PathBuf>,
+    level: Option<String>,
+    levels: Vec<String>,
+    choices: Vec<FlatChoice>,
+    selected: usize,
+    /// `None` = auto-fit scale from standard reductions, `Some(s)` = explicit model mm / paper mm.
+    scale: Option<f64>,
+    error: Option<String>,
+}
+
+impl FlatTool {
+    fn load_model(&mut self, drawing: &Path, model: &Path, sources: &super::OpenModels) -> Result<(), String> {
+        let disk;
+        let doc = match sources.lookup(model) {
+            Some(doc) => doc,
+            None => {
+                disk = mcadr_model::parse_doc(&std::fs::read_to_string(model).map_err(|e| format!("{}: {e}", model.display()))?)
+                    .map_err(|e| e.to_string())?;
+                &disk
+            }
+        };
+        self.levels = doc.levels.keys().cloned().collect();
+        self.level = self.level.take().filter(|name| doc.levels.contains_key(name));
+        self.choices = ViewSource::flat_choices(drawing, model, doc, self.level.as_deref())?;
+        Ok(())
+    }
+
+    fn reload(&mut self, drawing: &Path, sources: &super::OpenModels) {
+        self.error = None;
+        let Some(model) = self.model.clone() else {
+            self.levels.clear();
+            self.choices.clear();
+            self.selected = 0;
+            return;
+        };
+        match self.load_model(drawing, &model, sources) {
+            Ok(()) => {
+                if self.selected >= self.choices.len() {
+                    self.selected = 0;
+                }
+            }
+            Err(error) => {
+                self.levels.clear();
+                self.choices.clear();
+                self.selected = 0;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn init_if_needed(&mut self, drawing: &Path, existing: Option<&FlatView>, sources: &super::OpenModels) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        if let Some(flat) = existing {
+            self.model = Some(drawing.with_file_name(&flat.source.document));
+            self.level = flat.source.level.clone();
+            self.scale = flat.scale;
+            self.reload(drawing, sources);
+            if let Some(pos) = self.choices.iter().position(|c| c.source.output == flat.source.output) {
+                self.selected = pos;
+            }
+            return;
+        }
+        // Auto-discover the first open model that actually has an enabled unfold feature.
+        for open in sources.open_models() {
+            self.model = Some(open.path.clone());
+            self.level = open.level.clone();
+            self.reload(drawing, sources);
+            if !self.choices.is_empty() {
+                return;
+            }
+        }
+        // Otherwise fall back to the default open model (if any) so user sees why none matched.
+        if let Some(default) = sources.default_model() {
+            self.model = Some(default.path.clone());
+            self.level = default.level.clone();
+            self.reload(drawing, sources);
+        } else {
+            self.model = None;
+            self.level = None;
+            self.levels.clear();
+            self.choices.clear();
+            self.error = None;
+        }
+    }
+
+    fn effective_scale(&self, page: &DrawingPage, size: [f64; 2]) -> f64 {
+        if let Some(s) = self.scale {
+            return s;
+        }
+        let margin = 12.0;
+        let [_, _, area_w, area_h] = page.view_area_mm();
+        let avail_w = (area_w - 2.0 * margin).max(1.0);
+        let avail_h = (area_h - 2.0 * margin).max(1.0);
+        DRAWING_SCALES
+            .iter()
+            .copied()
+            .map(|(s, _)| s)
+            .filter(|&s| s >= 1.0)
+            .find(|&s| size[0] / s <= avail_w && size[1] / s <= avail_h)
+            .unwrap_or(1.0)
+    }
+
+    pub(crate) fn preview_and_interact(
+        &mut self,
+        page_index: usize,
+        page: &DrawingPage,
+        painter: &Painter,
+        point: impl Fn([f64; 2]) -> Pos2,
+        hover_paper: Option<[f64; 2]>,
+        click_paper: Option<[f64; 2]>,
+    ) -> Option<ToolCommit> {
+        let choice = self.choices.get(self.selected)?;
+        let scale = self.effective_scale(page, choice.size);
+        let w = choice.size[0] / scale;
+        let h = choice.size[1] / scale;
+
+        if let Some(origin) = hover_paper {
+            let [area_x, area_y, area_w, area_h] = page.view_area_mm();
+            let fits = origin[0] >= area_x && origin[1] >= area_y && origin[0] + w <= area_x + area_w && origin[1] + h <= area_y + area_h;
+            let stroke = super::placement::preview_stroke(fits);
+            let p0 = point([origin[0], origin[1]]);
+            let p1 = point([origin[0] + w, origin[1]]);
+            let p2 = point([origin[0] + w, origin[1] + h]);
+            let p3 = point([origin[0], origin[1] + h]);
+            painter.add(egui::Shape::closed_line(vec![p0, p1, p2, p3], stroke));
+            // Subtle bend-line cues inside the preview box.
+            let b1_a = point([origin[0] + w * 0.33, origin[1]]);
+            let b1_b = point([origin[0] + w * 0.33, origin[1] + h]);
+            let b2_a = point([origin[0] + w * 0.67, origin[1]]);
+            let b2_b = point([origin[0] + w * 0.67, origin[1] + h]);
+            painter.add(egui::Shape::dashed_line(&[b1_a, b1_b], stroke, 4.0, 3.0));
+            painter.add(egui::Shape::dashed_line(&[b2_a, b2_b], stroke, 4.0, 3.0));
+            let label = DRAWING_SCALES
+                .iter()
+                .find(|(s, _)| (*s - scale).abs() <= f64::EPSILON)
+                .map_or_else(|| format!("1:{scale}"), |(_, text)| (*text).to_owned());
+            painter.text(
+                point([origin[0] + w * 0.5, origin[1] + h * 0.5]),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(11.0),
+                stroke.color,
+            );
+        }
+
+        click_paper.map(|origin| ToolCommit::SetSheetFlat {
+            sheet: page_index,
+            flat: Some(FlatView { source: choice.source.clone(), origin: Some(origin), scale: self.scale }),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: &I18n,
+        drawing: &Path,
+        sheet: usize,
+        existing: Option<&FlatView>,
+        pick: &mut impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
+        sources: &mut impl FnMut() -> super::OpenModels,
+    ) -> Option<ToolCommit> {
+        let captured = sources();
+        self.init_if_needed(drawing, existing, &captured);
+        let open: Vec<(PathBuf, Option<String>)> = captured.open_models().iter().map(|m| (m.path.clone(), m.level.clone())).collect();
+        let mut chosen_model = None;
+        let mut chosen_level: Option<Option<String>> = None;
+        let mut commit = None;
+
+        ui.label(lang.t("drawing-view-flat-hint", "Hover over a sheet and click to place · Esc to cancel"));
+        ui.horizontal_wrapped(|ui| {
+            if !open.is_empty() {
+                let current = self.model.as_ref().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
+                egui::ComboBox::from_id_salt("flat-view-model").selected_text(current).show_ui(ui, |ui| {
+                    for (path, level) in &open {
+                        let selected = self.model.as_deref() == Some(path.as_path());
+                        if ui.selectable_label(selected, path.file_name().unwrap_or_default().to_string_lossy()).clicked() {
+                            chosen_model = Some((path.clone(), level.clone()));
+                        }
+                    }
+                });
+            }
+            let choose = lang.t("drawing-view-flat-choose-model", "Choose model file…");
+            if icons::button(ui, Icon::Folder, choose, choose, true).clicked()
+                && let Some(path) = pick(drawing.parent().map(Path::to_owned))
+            {
+                chosen_model = Some((path, None));
+            }
+            if let Some(model) = &self.model {
+                ui.label(model.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(model.display().to_string());
+            }
+        });
+
+        if !self.levels.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("drawing-view-flat-level", "Configuration"));
+                let base = lang.t("drawing-source-base", "Base model");
+                let current = self.level.as_deref().unwrap_or(base).to_owned();
+                egui::ComboBox::from_id_salt("flat-view-level").selected_text(current).show_ui(ui, |ui| {
+                    for name in std::iter::once(None).chain(self.levels.iter().map(Some)) {
+                        let label = name.map_or(base, String::as_str);
+                        if ui.selectable_label(self.level.as_ref() == name, label).clicked() {
+                            chosen_level = Some(name.cloned());
+                        }
+                    }
+                });
+            });
+        }
+
+        if let Some((model, level)) = chosen_model {
+            self.model = Some(model);
+            self.level = level;
+            self.selected = 0;
+            self.reload(drawing, &captured);
+        } else if let Some(level) = chosen_level {
+            self.level = level;
+            self.selected = 0;
+            self.reload(drawing, &captured);
+        }
+
+        if self.choices.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("drawing-view-flat-feature", "Unfold"));
+                let current = self.choices.get(self.selected).map_or("—", |c| c.name.as_str());
+                egui::ComboBox::from_id_salt("flat-view-feature").selected_text(current).show_ui(ui, |ui| {
+                    for (idx, choice) in self.choices.iter().enumerate() {
+                        if ui.selectable_label(self.selected == idx, choice.name.as_str()).clicked() {
+                            self.selected = idx;
+                        }
+                    }
+                });
+            });
+        } else if let Some(choice) = self.choices.first() {
+            ui.weak(format!("{}: {} ({:.1} × {:.1} mm)", lang.t("drawing-view-flat-feature", "Unfold"), choice.name, choice.size[0], choice.size[1]));
+        }
+
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        } else if self.model.is_some() && self.choices.is_empty() {
+            ui.label(lang.t("drawing-view-flat-none", "No unfold features in this configuration."));
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(lang.t("drawing-view-param-scale", "Scale"));
+            let auto_label = lang.t("drawing-view-flat-auto-scale", "Auto");
+            if ui.selectable_label(self.scale.is_none(), auto_label).clicked() {
+                self.scale = None;
+            }
+            for &(scale, label) in &DRAWING_SCALES {
+                if scale < 1.0 {
+                    continue;
+                }
+                let selected = self.scale.is_some_and(|s| (s - scale).abs() <= f64::EPSILON);
+                if ui.selectable_label(selected, label).clicked() {
+                    self.scale = Some(scale);
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let can_place = self.choices.get(self.selected).is_some();
+            let place_label = lang.t("drawing-view-flat-place", "Place on sheet");
+            if ui.add_enabled(can_place, egui::Button::new(place_label)).clicked()
+                && let Some(choice) = self.choices.get(self.selected)
+            {
+                commit =
+                    Some(ToolCommit::SetSheetFlat { sheet, flat: Some(FlatView { source: choice.source.clone(), origin: None, scale: self.scale }) });
+            }
+            if existing.is_some() {
+                let remove_label = lang.t("drawing-view-flat-remove", "Remove flat pattern");
+                if ui.button(remove_label).clicked() {
+                    commit = Some(ToolCommit::SetSheetFlat { sheet, flat: None });
+                }
+            }
+        });
+
+        commit
     }
 }
 
@@ -2476,6 +2775,10 @@ impl super::Standalone {
         self.preview_ready() && self.session.is_some() && self.pages().iter().any(|p| !p.views.is_empty())
     }
 
+    pub(crate) fn flat_tool_ready(&self) -> bool {
+        self.preview_ready() && self.session.is_some() && !self.pages().is_empty()
+    }
+
     pub(crate) fn view_tool_active(&self, kind: ViewToolKind) -> bool {
         self.view.view_tool.as_ref().is_some_and(|tool| tool.kind() == kind)
     }
@@ -2498,6 +2801,7 @@ impl super::Standalone {
             _ => None,
         };
         let prev_page = self.selection().map(|(page, _)| page);
+        let close_tool = matches!(&commit, ToolCommit::AddView { .. } | ToolCommit::SetSheetFlat { .. });
         let result = match commit {
             ToolCommit::AddView { sheet, view } => self.session_edit(|session| session.add_view(sheet, *view, None)),
             ToolCommit::SetAuxiliary { sheet, view, auxiliary, detached } => {
@@ -2516,11 +2820,14 @@ impl super::Standalone {
             ToolCommit::SetLocalSections { sheet, view, local_sections } => {
                 self.session_edit(|session| session.set_view_local_sections(sheet, view, local_sections))
             }
+            ToolCommit::SetSheetFlat { sheet, flat } => self.session_edit(|session| session.set_sheet_flat(sheet, flat)),
         };
         if result.is_ok() {
-            if let Some(new_key) = added_key {
+            if close_tool {
                 self.view.view_tool = None;
-                if let Some(page_index) = prev_page {
+                if let Some(new_key) = added_key
+                    && let Some(page_index) = prev_page
+                {
                     self.view.selected_view = Some((page_index, new_key));
                 }
             } else if deleted_key.is_some() {
@@ -2538,6 +2845,7 @@ impl super::Standalone {
                     ViewTool::PartBreak(t) => t.loaded_gen = u64::MAX,
                     ViewTool::LocalSection(t) => t.loaded_gen = u64::MAX,
                     ViewTool::ComplexSection(t) => t.loaded_gen = u64::MAX,
+                    ViewTool::Flat(_) => {}
                 }
             }
         }
@@ -2602,17 +2910,32 @@ impl super::Standalone {
                 "Create a stepped, broken, or planar section along a cutting path",
                 icons::view_complex_section as fn(&Painter, Pos2, Color32),
             ),
+            (
+                ViewToolKind::Flat,
+                "act-drawing-view-flat",
+                "Flat pattern view",
+                "act-drawing-view-flat-about",
+                "Place an unfold flat pattern on the active sheet",
+                icons::view_flat as fn(&Painter, Pos2, Color32),
+            ),
         ] {
             let active = self.view_tool_active(kind);
+            let tile_enabled = if kind == ViewToolKind::Flat { self.flat_tool_ready() } else { enabled };
             let name = lang.t(name_key, name_en);
             let hint = lang.t(hint_key, hint_en);
-            if icons::tile(ui, name, hint, active, enabled, paint_fn).clicked() {
+            if icons::tile(ui, name, hint, active, tile_enabled, paint_fn).clicked() {
                 self.toggle_view_tool(kind);
             }
         }
     }
 
-    pub(super) fn view_tools_panel(&mut self, ui: &mut egui::Ui, lang: &I18n, sources: &mut impl FnMut() -> super::OpenModels) {
+    pub(super) fn view_tools_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: &I18n,
+        pick: &mut impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
+        sources: &mut impl FnMut() -> super::OpenModels,
+    ) {
         let Some(tool_kind) = self.view.view_tool.as_ref().map(ViewTool::kind) else {
             return;
         };
@@ -2624,7 +2947,23 @@ impl super::Standalone {
             ViewToolKind::PartBreak => lang.t("drawing-view-part-break-title", "Part break"),
             ViewToolKind::LocalSection => lang.t("drawing-view-local-section-title", "Local section"),
             ViewToolKind::ComplexSection => lang.t("drawing-view-complex-section-title", "Complex section"),
+            ViewToolKind::Flat => lang.t("drawing-view-flat-title", "Flat pattern view"),
         };
+        if tool_kind == ViewToolKind::Flat {
+            let sheet = self.selected_sheet();
+            let existing = self.doc().and_then(|d| d.sheet_flat(sheet).ok().flatten());
+            let drawing = self.path.clone();
+            let mut commit = None;
+            egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
+                if let Some(ViewTool::Flat(tool)) = &mut self.view.view_tool {
+                    commit = tool.panel(ui, lang, &drawing, sheet, existing.as_ref(), pick, sources);
+                }
+            });
+            if let Some(commit) = commit {
+                self.apply_view_tool_commit(commit);
+            }
+            return;
+        }
         let pages_generation = self.pages_generation;
         let selection = self.selection();
         let sheet_and_bounds = selection.and_then(|(page_index, key)| {
@@ -2690,6 +3029,7 @@ impl super::Standalone {
                         t.panel(ui, lang, page, view_key);
                         None
                     }
+                    ViewTool::Flat(_) => None,
                 };
             }
         });
@@ -3909,6 +4249,7 @@ mod tests {
             ("Part break", ViewToolKind::PartBreak),
             ("Local section", ViewToolKind::LocalSection),
             ("Complex section", ViewToolKind::ComplexSection),
+            ("Flat pattern view", ViewToolKind::Flat),
         ];
         for (label, kind) in tools {
             assert!(h.query_by_label(label).is_some(), "missing toolbar tile `{label}`");
@@ -4562,5 +4903,67 @@ mod tests {
         }
         assert_eq!(hashes[0].1, hashes[1].1, "PDF hash mismatch between 1 and 4 threads");
         assert_eq!(hashes[0].1, hashes[2].1, "PDF hash mismatch between 1 and 16 threads");
+    }
+
+    #[test]
+    fn flat_tool_place_undo_redo_and_remove_on_empty_sheet() {
+        let dir = TempDir::new("flat-tool");
+        let model_path = dir.path().join("sheet.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_line_cut.json");
+        std::fs::copy(&fixture, &model_path).unwrap();
+        let doc_json = serde_json::json!({
+            "format": "datum-drawing/1",
+            "sheets": [{
+                "op": "drawing_sheet",
+                "name": "sheet1",
+                "standard": "ESKD",
+                "format": "A3",
+                "orientation": "landscape"
+            }]
+        });
+        let drawing_path = dir.path().join("flat.drawing.json");
+        std::fs::write(&drawing_path, serde_json::to_string_pretty(&doc_json).unwrap()).unwrap();
+
+        let mut drawing = Standalone::open(drawing_path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        assert!(drawing.flat_tool_ready(), "flat tool should be ready even on an empty sheet");
+        let lang = I18n::of("en");
+        let pick_model = model_path.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1360., 960.]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                let pick = pick_model.clone();
+                drawing.show_with_sections(ui, &BTreeMap::new(), &lang, move |_| Some(pick.clone()), OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+
+        click_tile(&mut h, "Flat pattern view");
+        assert!(h.state().view_tool_active(ViewToolKind::Flat));
+        h.get_by_label("Choose model file…").click();
+        h.run();
+        h.get_by_label("Place on sheet").click();
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(h.state().pages()[0].unfold.is_some(), "flat pattern should be placed on sheet");
+        assert!(!h.state().view_tool_active(ViewToolKind::Flat), "tool should close after placing");
+
+        // Undo removes the flat pattern in 1 step.
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(h.state().pages()[0].unfold.is_none(), "undo should remove flat pattern");
+
+        // Redo restores the flat pattern in 1 step.
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert!(h.state().pages()[0].unfold.is_some(), "redo should restore flat pattern");
+
+        // Opening the tool again allows removing the flat pattern in 1 step.
+        click_tile(&mut h, "Flat pattern view");
+        h.get_by_label("Remove flat pattern").click();
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert!(h.state().pages()[0].unfold.is_none(), "remove button should clear flat pattern");
     }
 }

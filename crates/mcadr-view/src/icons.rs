@@ -555,6 +555,17 @@ pub fn view_complex_section(painter: &Painter, c: Pos2, colour: Color32) {
     painter.add(egui::Shape::convex_polygon(vec![at(5.0, 1.0), at(3.5, 3.4), at(6.5, 3.4)], colour, Stroke::NONE));
 }
 
+/// Flat pattern view: unfolded sheet outline with dashed bend lines.
+pub fn view_flat(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.5 * s, colour);
+    let bend = Stroke::new(1.2 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.add(egui::Shape::closed_line(vec![at(-6.5, -4.5), at(6.5, -4.5), at(6.5, 4.5), at(-6.5, 4.5)], stroke));
+    painter.add(egui::Shape::dashed_line(&[at(-2.2, -4.5), at(-2.2, 4.5)], bend, 2.0 * s, 1.5 * s));
+    painter.add(egui::Shape::dashed_line(&[at(2.2, -4.5), at(2.2, 4.5)], bend, 2.0 * s, 1.5 * s));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

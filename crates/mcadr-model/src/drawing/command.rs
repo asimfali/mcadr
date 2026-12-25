@@ -141,6 +141,10 @@ pub enum DrawingEdit {
         view: DimensionView,
         complex_section: Option<super::ComplexSection>,
     },
+    SetSheetFlat {
+        index: usize,
+        flat: Option<super::FlatView>,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -218,6 +222,9 @@ pub fn run_drawing(command: &DrawingCommand) -> Result<Value, String> {
             }
             DrawingEdit::SetViewComplexSection { index, view, complex_section } => {
                 session.set_view_complex_section(*index, *view, complex_section.clone())?;
+            }
+            DrawingEdit::SetSheetFlat { index, flat } => {
+                session.set_sheet_flat(*index, flat.clone())?;
             }
         }
     }

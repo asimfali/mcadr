@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    DimensionView, DrawingView, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY, ViewReference,
+    DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY, ViewReference,
     expected_section_side, load_standard, next_free_section_letter, resolve_standard, resolve_view_links, valid_section_letter,
 };
 use crate::session::UNDO_DEPTH;
@@ -42,7 +42,7 @@ pub struct LocalFragment {
 
 /// A root view selects an output in a specific model configuration.
 /// Face and plane IDs on DrawingView are scoped to this reference.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewSource {
     pub document: PathBuf,
@@ -51,6 +51,49 @@ pub struct ViewSource {
     pub output: ViewReference,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occurrences: Vec<ViewReference>,
+}
+
+/// A flat pattern (`Op::Unfold`) placed on a sheet of a standalone drawing.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlatView {
+    pub source: ViewSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+}
+
+impl FlatView {
+    fn validate(&self) -> Result<(), String> {
+        if self.source.document.as_os_str().is_empty()
+            || self.source.document.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
+            return Err("expected a relative flat view source".into());
+        }
+        if self.source.level.as_deref().is_some_and(|level| level.trim().is_empty()) {
+            return Err("flat view level cannot be empty".into());
+        }
+        if let Some(origin) = self.origin
+            && !origin.iter().all(|v| v.is_finite())
+        {
+            return Err("flat view origin must be finite".into());
+        }
+        if let Some(scale) = self.scale
+            && (!scale.is_finite() || scale <= 0.0)
+        {
+            return Err("flat view scale must be positive and finite".into());
+        }
+        Ok(())
+    }
+}
+
+/// An enabled unfold feature offered for placement as a flat pattern view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatChoice {
+    pub name: String,
+    pub source: ViewSource,
+    pub size: [f64; 2],
 }
 
 impl ViewSource {
@@ -180,6 +223,29 @@ fn sheet_fragments(sheet: &Sheet) -> Result<Vec<LocalFragment>, String> {
 
 fn sheet_sketch_views(sheet: &Sheet) -> Result<Vec<SketchView>, String> {
     sheet_items(sheet, SKETCH_VIEWS_KEY)
+}
+
+fn sheet_flat(sheet: &Sheet) -> Result<Option<FlatView>, String> {
+    match sheet.get("metadata").and_then(|metadata| metadata.get(FLAT_KEY)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => FlatView::deserialize(value).map(Some).map_err(|e| format!("{FLAT_KEY}: {e}")),
+    }
+}
+
+fn set_sheet_flat(sheet: &mut Sheet, flat: Option<&FlatView>) -> Result<(), String> {
+    if flat.is_none() && !sheet.get("metadata").is_some_and(|metadata| metadata.get(FLAT_KEY).is_some()) {
+        return Ok(());
+    }
+    let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+    match flat {
+        None => {
+            metadata.remove(FLAT_KEY);
+        }
+        Some(flat) => {
+            metadata.insert(FLAT_KEY.into(), serde_json::to_value(flat).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -772,6 +838,9 @@ impl DrawingDocument {
             for view in sheet_sketch_views(sheet)? {
                 paths.push(self.path.with_file_name(view.document));
             }
+            if let Some(flat) = sheet_flat(sheet)? {
+                paths.push(self.path.with_file_name(flat.source.document));
+            }
         }
         Ok(paths)
     }
@@ -804,6 +873,22 @@ impl DrawingDocument {
     pub fn sketch_views(&self, index: usize) -> Result<Vec<SketchView>, String> {
         let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
         sheet_sketch_views(sheet)
+    }
+
+    /// Flat pattern (`Op::Unfold`) placed on sheet `index`, if any.
+    pub fn sheet_flat(&self, index: usize) -> Result<Option<FlatView>, String> {
+        let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        sheet_flat(sheet)
+    }
+
+    /// Set or clear the flat pattern (`Op::Unfold`) placed on sheet `index`.
+    pub fn set_sheet_flat(&mut self, index: usize, flat: Option<FlatView>) -> Result<(), String> {
+        if let Some(ref flat) = flat {
+            check_path(&self.path, &flat.source.document)?;
+            flat.validate()?;
+        }
+        let target = self.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        set_sheet_flat(target, flat.as_ref())
     }
 
     /// The file this document was opened or will be saved to.
@@ -889,6 +974,11 @@ impl DrawingDocument {
                 check_path(&self.path, &view.document)
                     .and_then(|()| view.validate())
                     .map_err(|e| format!("sheets[{index}]: sketch view {position}: {e}"))?;
+            }
+            if let Some(flat) = sheet_flat(sheet).map_err(|e| format!("sheets[{index}]: {e}"))? {
+                check_path(&self.path, &flat.source.document)
+                    .and_then(|()| flat.validate())
+                    .map_err(|e| format!("sheets[{index}]: flat view: {e}"))?;
             }
             let mut fields = sheet.clone();
             let bound = !take_sources(&mut fields, &self.path).map_err(|e| format!("sheets[{index}]: {e}"))?.roots.is_empty();
@@ -1094,6 +1184,17 @@ impl DrawingDocument {
                     }
                 }
             }
+            if let Some(document) = metadata
+                .get_mut(FLAT_KEY)
+                .and_then(Value::as_object_mut)
+                .and_then(|flat| flat.get_mut("source"))
+                .and_then(Value::as_object_mut)
+                .and_then(|source| source.get_mut("document"))
+            {
+                let current = document.as_str().ok_or("expected string flat view source document")?;
+                let rebased = rebase(Path::new(current))?;
+                *document = serde_json::to_value(rebased).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -1138,6 +1239,15 @@ impl DrawingDocument {
                     return Err(format!("sheets[{index}] {view:?}: multiple sources require write_pdf_files"));
                 }
                 selected = Some(key);
+            }
+            if let Some(flat) = sheet_flat(sheet).map_err(|e| format!("sheets[{index}]: {e}"))? {
+                flat.source.check_pdf(level).map_err(|e| format!("sheets[{index}] flat: {e}"))?;
+                let key = (flat.source.document, flat.source.level);
+                if selected.as_ref().is_some_and(|s| s != &key) || outputs.contains_key(&index) {
+                    return Err(format!("sheets[{index}] flat: multiple sources require write_pdf_files"));
+                }
+                selected = Some(key);
+                outputs.insert(index, flat.source.output);
             }
         }
         let graph = if let Some((source, level)) = selected {
@@ -1825,6 +1935,11 @@ impl DrawingSession {
             set_sheet_items(target, SKETCH_VIEWS_KEY, &views)
         })
     }
+
+    /// Set or clear the flat pattern (`Op::Unfold`) placed on sheet `index` as one history step.
+    pub fn set_sheet_flat(&mut self, index: usize, flat: Option<FlatView>) -> Result<(), String> {
+        self.edit(|doc| doc.set_sheet_flat(index, flat))
+    }
 }
 
 pub(super) type ModelKey = (PathBuf, Option<String>);
@@ -1834,11 +1949,19 @@ pub(super) struct LinkedSketch {
     pub(super) data: usize,
 }
 
+struct FlatEntry {
+    model: ModelKey,
+    output: u32,
+    origin: Option<[f64; 2]>,
+    scale: Option<f64>,
+}
+
 #[derive(Default)]
 pub(super) struct Models {
     pub(super) legacy: Option<ModelKey>,
     loaded: BTreeMap<ModelKey, (Graph, Evaluation)>,
     sheets: BTreeMap<String, Vec<Group>>,
+    flats: BTreeMap<String, FlatEntry>,
     pub(super) sketches: BTreeMap<String, mcadr_sketch::Sketch>,
     pub(super) linked: BTreeMap<String, Vec<LinkedSketch>>,
     pub(super) prepared: Vec<(mcadr_sketch::Sketch, mcadr_ops::Placed)>,
@@ -1852,11 +1975,26 @@ struct Group {
     views: Value,
 }
 
+pub(super) struct ResolvedFlat<'a> {
+    pub(super) graph: &'a Graph,
+    pub(super) evaluation: &'a Evaluation,
+    pub(super) output: u32,
+    pub(super) origin: Option<[f64; 2]>,
+    pub(super) scale: Option<f64>,
+}
+
 impl Models {
     pub(super) fn groups(&self, name: &str) -> impl Iterator<Item = (&Graph, &Evaluation, u32, &Value, &ModelKey)> {
         self.sheets.get(name).into_iter().flatten().map(|group| {
             let (graph, evaluation) = &self.loaded[&group.model];
             (graph, evaluation, group.output, &group.views, &group.model)
+        })
+    }
+
+    pub(super) fn flat(&self, name: &str) -> Option<ResolvedFlat<'_>> {
+        self.flats.get(name).map(|entry| {
+            let (graph, evaluation) = &self.loaded[&entry.model];
+            ResolvedFlat { graph, evaluation, output: entry.output, origin: entry.origin, scale: entry.scale }
         })
     }
 
@@ -1975,6 +2113,26 @@ impl ViewSource {
         Ok(sketches)
     }
 
+    /// Enabled unfold (`Op::Unfold`) features of one configuration offered for a flat pattern view.
+    pub fn flat_choices(drawing: &Path, model: &Path, doc: &crate::levels::Doc, level: Option<&str>) -> Result<Vec<FlatChoice>, String> {
+        let document = relative_path(drawing, model)?;
+        check_path(drawing, &document)?;
+        let graph = crate::build_doc(model, level, doc)?;
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let mut flats = Vec::new();
+        for (node, result) in graph.nodes().iter().zip(evaluation.results) {
+            if !matches!(node.op, Op::Unfold { .. }) {
+                continue;
+            }
+            let Ok(value) = result else { continue };
+            let mcadr_ops::Value::Flat(flat) = value.as_ref() else { continue };
+            let source =
+                Self { document: document.clone(), level: level.map(str::to_owned), output: ViewReference(node.id), occurrences: Vec::new() };
+            flats.push(FlatChoice { name: node.name.clone(), source, size: [flat.size.x, flat.size.y] });
+        }
+        Ok(flats)
+    }
+
     fn check_pdf(&self, level: Option<&str>) -> Result<(), String> {
         if !self.occurrences.is_empty() {
             return Err("occurrence paths are unsupported for PDF".into());
@@ -2057,6 +2215,18 @@ impl DrawingPreview {
                     }
                 }
             }
+            if let Some(document) = sheet
+                .get_mut("metadata")
+                .and_then(|m| m.get_mut(FLAT_KEY))
+                .and_then(Value::as_object_mut)
+                .and_then(|flat| flat.get_mut("source"))
+                .and_then(Value::as_object_mut)
+                .and_then(|source| source.get_mut("document"))
+                && document.as_str().is_some_and(|d| Path::new(d) == old)
+            {
+                affected.insert((name.clone(), DimensionView::Flat));
+                *document = serde_json::to_value(new).map_err(|e| e.to_string())?;
+            }
         }
         if !legacy && affected.is_empty() && affected_sketches.is_empty() {
             return Err(format!("no views reference {}", old.display()));
@@ -2126,6 +2296,28 @@ impl Models {
         Ok(output as u32)
     }
 
+    fn resolve_flat(&mut self, model: &ModelKey, id: mcadr_brep::TopoId, evaluator: &Evaluator, lookup: &Lookup<'_>) -> Result<u32, String> {
+        let (graph, evaluation) = match self.loaded.entry(model.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let graph = self.sketch_graphs.remove(model).unwrap_or_else(|| model_graph(&model.0, model.1.as_deref(), lookup))?;
+                let evaluation = evaluator.evaluate(&graph);
+                entry.insert((graph, evaluation))
+            }
+        };
+        let output =
+            graph.nodes().iter().position(|node| node.id == id).ok_or_else(|| format!("{}: missing unfold output {id:?}", model.0.display()))?;
+        let node = &graph.nodes()[output];
+        if !matches!(node.op, Op::Unfold { .. }) {
+            return Err(format!("{}: `{}` is not an unfold feature", model.0.display(), node.name));
+        }
+        let value = evaluation.results[output].as_ref().map_err(|e| format!("{}: {e}", model.0.display()))?;
+        if !matches!(value.as_ref(), mcadr_ops::Value::Flat(_)) {
+            return Err(format!("{}: expected enabled unfold `{}`", model.0.display(), node.name));
+        }
+        Ok(output as u32)
+    }
+
     pub(super) fn has_sheet(&self, name: &str) -> bool {
         self.sheets.contains_key(name)
     }
@@ -2152,8 +2344,9 @@ impl DrawingDocument {
                 let name = sheet["name"].as_str().ok_or("missing sheet name")?.to_owned();
                 let linked = resolve_sheet_sketches(&drawing_path, index, &name, sheet, evaluator, &mut models, &mut issues, lookup)?;
                 if !linked.is_empty() {
-                    models.linked.insert(name, linked);
+                    models.linked.insert(name.clone(), linked);
                 }
+                resolve_sheet_flat(&drawing_path, index, &name, sheet, level, evaluator, &mut models, &mut issues, lookup)?;
             }
             return Ok((graph, models));
         }
@@ -2163,6 +2356,7 @@ impl DrawingDocument {
             if !linked.is_empty() {
                 models.linked.insert(name.clone(), linked);
             }
+            resolve_sheet_flat(&drawing_path, index, &name, sheet, level, evaluator, &mut models, &mut issues, lookup)?;
             let sources = take_sources(sheet, &drawing_path)?;
             if sources.roots.is_empty() {
                 continue;
@@ -2220,6 +2414,38 @@ fn resolve_sheet_sketches(
         }
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_sheet_flat(
+    drawing: &Path,
+    index: usize,
+    name: &str,
+    sheet: &Sheet,
+    level: Option<&str>,
+    evaluator: &Evaluator,
+    models: &mut Models,
+    issues: &mut Option<&mut Issues>,
+    lookup: &Lookup<'_>,
+) -> Result<(), String> {
+    let Some(flat) = sheet_flat(sheet).map_err(|e| format!("sheets[{index}]: {e}"))? else {
+        return Ok(());
+    };
+    check_path(drawing, &flat.source.document).and_then(|()| flat.validate()).map_err(|e| format!("sheets[{index}]: flat view: {e}"))?;
+    let key = (drawing.with_file_name(&flat.source.document), flat.source.level.clone());
+    match flat.source.check_pdf(level).and_then(|()| models.resolve_flat(&key, flat.source.output.0, evaluator, lookup)) {
+        Ok(output) => {
+            models.flats.insert(name.to_owned(), FlatEntry { model: key, output, origin: flat.origin, scale: flat.scale });
+        }
+        Err(reason) => {
+            if let Some(errors) = issues.as_deref_mut() {
+                errors.views.insert((name.to_owned(), DimensionView::Flat), reason);
+            } else {
+                return Err(format!("sheets[{index}] flat: {reason}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn load_row(path: &Path, level: Option<&str>, evaluator: &Evaluator) -> Result<(Graph, Models), String> {
@@ -3865,6 +4091,100 @@ mod tests {
         assert_eq!(rendered.pages.len(), 2);
         assert!(rendered.unavailable.is_empty(), "{:?}", rendered.unavailable);
         assert!(rendered.unavailable_sketches.is_empty(), "{:?}", rendered.unavailable_sketches);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sheet_flat_on_second_sheet_and_alongside_views_with_save_as_and_pdf() {
+        let dir = temp_dir("sheet-flat-any-sheet");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        let moved = drawings.join("nested");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&moved).unwrap();
+        let model_path = models.join("sheet.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_line_cut.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let model_text = fs::read_to_string(&model_path).unwrap();
+        let doc = crate::parse_doc(&model_text).unwrap();
+
+        let drawing_path = drawings.join("sheet.drawing.json");
+        let target_path = moved.join("sheet.drawing.json");
+        let flats = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap();
+        assert!(!flats.is_empty(), "expected at least one unfold output");
+        let flat_choice = &flats[0];
+        let choices = ViewSource::choices(&drawing_path, &model_path, &doc, None).unwrap();
+        let body_source = choices.outputs[0].1.clone();
+
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        // Sheet 1 has an orthographic view AND a flat pattern at an explicit origin/scale.
+        session
+            .add_view(
+                0,
+                DrawingView {
+                    legacy_key: None,
+                    side: None,
+                    support: None,
+                    plane: None,
+                    parent: None,
+                    section: None,
+                    complex_section: None,
+                    auxiliary: None,
+                    local: None,
+                    detail: None,
+                    crop: None,
+                    local_sections: Vec::new(),
+                    breaks: Vec::new(),
+                    detached: false,
+                    id: Some(1),
+                    direction: ProjectionDirection::Front,
+                    origin: [40.0, 100.0],
+                    scale: 4.0,
+                },
+                Some(&body_source),
+            )
+            .unwrap();
+        let flat_on_sheet1 = FlatView { source: flat_choice.source.clone(), origin: Some([240.0, 100.0]), scale: Some(4.0) };
+        session.set_sheet_flat(0, Some(flat_on_sheet1.clone())).unwrap();
+        // Undo/redo on sheet flat.
+        session.undo().unwrap();
+        assert!(session.doc().sheet_flat(0).unwrap().is_none());
+        session.redo().unwrap();
+        assert_eq!(session.doc().sheet_flat(0).unwrap(), Some(flat_on_sheet1));
+
+        // Sheet 2 is empty except for an auto-fitted flat pattern.
+        session.add_sheet("ESKD", "A3").unwrap();
+        let flat_on_sheet2 = FlatView { source: flat_choice.source.clone(), origin: None, scale: None };
+        session.set_sheet_flat(1, Some(flat_on_sheet2)).unwrap();
+
+        let mut preview = DrawingPreview::default();
+        let rendered = preview.render(session.doc()).unwrap();
+        assert_eq!(rendered.pages.len(), 2);
+        assert!(rendered.unavailable.is_empty(), "{:?}", rendered.unavailable);
+        assert_eq!(rendered.pages[0].views.len(), 1);
+        assert!(rendered.pages[0].unfold.is_some());
+        assert!(rendered.pages[0].dimension_views.contains_key(&DimensionView::Flat));
+        assert!(rendered.pages[0].dimension_views.contains_key(&DimensionView::Instance(1)));
+        assert!(rendered.pages[1].views.is_empty());
+        assert!(rendered.pages[1].unfold.is_some());
+        assert!(rendered.pages[1].dimension_views.contains_key(&DimensionView::Flat));
+
+        // Check save_as rebases metadata["flat"]["source"]["document"].
+        session.save_as(&target_path).unwrap();
+        let expected_rel = Path::new("../../models/sheet.json");
+        for sheet_index in [0, 1] {
+            let flat_doc = session.doc().sheets()[sheet_index]["metadata"][crate::drawing::FLAT_KEY]["source"]["document"].as_str().unwrap();
+            assert_eq!(Path::new(flat_doc), expected_rel);
+        }
+
+        // Export PDF for both sheets.
+        let pdf_path = moved.join("sheet.pdf");
+        let page_count = crate::drawing::write_pdf_files([target_path.as_path()], None, None, &pdf_path, Default::default()).unwrap();
+        assert_eq!(page_count, 2);
+        let pdf_bytes = fs::read(&pdf_path).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
 
         fs::remove_dir_all(dir).unwrap();
     }

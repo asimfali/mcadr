@@ -8050,14 +8050,6 @@ impl Viewer {
         if active && m.opened {
             self.reload_library();
             self.reload_library_records();
-            let sheet = m.inspect["features"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|f| matches!(f["op"].as_str(), Some("sheet" | "plate" | "rolled" | "loft")));
-            if sheet && self.stamps.iter().any(|entry| entry.element.get("forming").is_some()) {
-                crate::dock::open(&mut self.dock, crate::dock::Pane::Library);
-            }
         }
         if self.docs[i].part.as_ref().is_some_and(|p| !m.inspect["parts"].as_array().into_iter().flatten().any(|r| r["part"] == *p)) {
             self.docs[i].part = None;
@@ -15678,6 +15670,9 @@ impl Viewer {
                 | Act::DrawingViewComplexSection => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::view_tool_ready);
                 }
+                Act::DrawingViewFlat => {
+                    return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::flat_tool_ready);
+                }
                 Act::Dimension | Act::Grid => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
                 Act::New
                 | Act::Open
@@ -15732,7 +15727,8 @@ impl Viewer {
             | Act::DrawingViewCrop
             | Act::DrawingViewLocalSection
             | Act::DrawingViewPartBreak
-            | Act::DrawingViewComplexSection => false,
+            | Act::DrawingViewComplexSection
+            | Act::DrawingViewFlat => false,
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -15848,6 +15844,9 @@ impl Viewer {
             }
             Act::DrawingViewComplexSection => {
                 self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::ComplexSection))
+            }
+            Act::DrawingViewFlat => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Flat))
             }
             Act::LibraryPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Library),
             Act::ParameterTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Parameters),
@@ -15997,6 +15996,11 @@ impl Viewer {
             Act::DrawingViewComplexSection => {
                 if let Some(drawing) = self.active_drawing_mut() {
                     drawing.toggle_view_tool(crate::drawing::ViewToolKind::ComplexSection);
+                }
+            }
+            Act::DrawingViewFlat => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Flat);
                 }
             }
             Act::ExportPdf => {
@@ -20204,7 +20208,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_sheet_shows_the_stamp_library_even_if_the_sheet_failed() {
+    fn opening_a_sheet_does_not_force_open_the_stamp_library() {
         let (mut v, _) = viewer("stamp-dimple-sphere.json");
         let project = project_root("stamp-library-on-open");
         v.project = Some(project.clone());
@@ -20215,7 +20219,7 @@ mod tests {
         answer.scene = Scene::default();
         answer.opened = true;
         v.took(0, answer);
-        assert!(crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
+        assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
     }
 
     #[test]
