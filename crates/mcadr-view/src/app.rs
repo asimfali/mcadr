@@ -51,6 +51,14 @@ pub(crate) fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
     Some(std::sync::Arc::new(egui::IconData { rgba, width: info.width, height: info.height }))
 }
 
+fn open_link(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, url: &str) -> egui::Response {
+    let response = ui.link(label);
+    if response.clicked() {
+        crate::update::open_url(url);
+    }
+    response
+}
+
 /// Opens the viewer window, on the model at `path` if given; models open from the window too.
 pub fn run(path: Option<PathBuf>) -> Result<(), String> {
     crate::log::install();
@@ -7290,8 +7298,9 @@ impl Viewer {
                     self.newer = Some(n);
                 }
                 if let Some((version, url)) = &self.newer {
-                    ui.hyperlink_to(self.i18n.f("update-out", "MCADR { $version } is out", &[("version", version)]), url)
-                        .on_hover_text(self.i18n.t("update-hint", "Its page: what is new, and the download"));
+                    let label = self.i18n.f("update-out", "MCADR { $version } is out", &[("version", version)]);
+                    let hint = self.i18n.t("update-hint", "Its page: what is new, and the download");
+                    open_link(ui, label, url).on_hover_text(hint);
                     ui.separator();
                 }
                 use crate::icons::button;
@@ -16208,7 +16217,9 @@ impl Viewer {
                     ui.close();
                 }
             });
-            ui.hyperlink_to(format!("MCADR {}", env!("CARGO_PKG_VERSION")), env!("CARGO_PKG_REPOSITORY"));
+            if open_link(ui, format!("MCADR {}", env!("CARGO_PKG_VERSION")), env!("CARGO_PKG_REPOSITORY")).clicked() {
+                ui.close();
+            }
             ui.weak(self.i18n.f("help-log", "Problems are logged to { $path }", &[("path", &crate::log::path().display().to_string())]));
             if let Some(p) = &self.settings {
                 ui.weak(self.i18n.f("help-settings", "Keys and other settings: { $path }", &[("path", &p.display().to_string())]));
