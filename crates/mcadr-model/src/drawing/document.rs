@@ -541,8 +541,12 @@ impl DrawingDocument {
         Ok(())
     }
 
-    /// Replace the long-part breaks on a view (empty `breaks` restores the full view length).
-    pub fn set_view_breaks(&mut self, index: usize, view: DimensionView, breaks: Vec<super::PartBreak>) -> Result<(), String> {
+    fn mutate_view(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        mutate: impl FnOnce(&mut DrawingView) -> Result<bool, String>,
+    ) -> Result<(), String> {
         let sheet = self.file.sheets.get(index).ok_or("unknown drawing sheet")?;
         let entries = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?;
         let mut views = Vec::with_capacity(entries.len());
@@ -555,10 +559,10 @@ impl DrawingDocument {
         }
         resolve_view_links(&mut views)?;
         let position = views.iter().position(|candidate| candidate.key() == view).ok_or("unknown view")?;
-        if views[position].breaks == breaks {
+        if !mutate(&mut views[position])? {
             return Ok(());
         }
-        views[position].breaks = breaks;
+        resolve_view_links(&mut views)?;
         let target = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
         let entries =
             target.get_mut("metadata").and_then(|metadata| metadata.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
@@ -568,6 +572,152 @@ impl DrawingDocument {
             entries[position]["source"] = source;
         }
         Ok(())
+    }
+
+    /// Replace the long-part breaks on a view (empty `breaks` restores the full view length).
+    pub fn set_view_breaks(&mut self, index: usize, view: DimensionView, breaks: Vec<super::PartBreak>) -> Result<(), String> {
+        self.mutate_view(index, view, |target| {
+            if target.breaks == breaks {
+                return Ok(false);
+            }
+            target.breaks = breaks;
+            Ok(true)
+        })
+    }
+
+    /// Replace the partial-view crop break on a view (`None` clears the crop).
+    pub fn set_view_crop(&mut self, index: usize, view: DimensionView, crop: Option<super::ViewBreak>) -> Result<(), String> {
+        self.mutate_view(index, view, |target| {
+            if target.crop == crop {
+                return Ok(false);
+            }
+            target.crop = crop;
+            Ok(true)
+        })
+    }
+
+    /// Replace the local sections on a view (empty clears all local sections).
+    pub fn set_view_local_sections(&mut self, index: usize, view: DimensionView, local_sections: Vec<super::LocalSection>) -> Result<(), String> {
+        self.mutate_view(index, view, |target| {
+            if target.local_sections == local_sections {
+                return Ok(false);
+            }
+            target.local_sections = local_sections;
+            Ok(true)
+        })
+    }
+
+    /// Update the auxiliary view parameters and optional `detached` flag on a view.
+    pub fn set_view_auxiliary(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        auxiliary: Option<super::AuxiliaryView>,
+        detached: Option<bool>,
+    ) -> Result<(), String> {
+        self.mutate_view(index, view, |target| {
+            let new_detached = detached.unwrap_or(target.detached);
+            if target.auxiliary == auxiliary && target.detached == new_detached {
+                return Ok(false);
+            }
+            target.auxiliary = auxiliary;
+            target.detached = new_detached;
+            Ok(true)
+        })
+    }
+
+    /// Update the local view parameters and optional `detached` flag on a view.
+    pub fn set_view_local(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        local: Option<super::LocalView>,
+        detached: Option<bool>,
+    ) -> Result<(), String> {
+        self.mutate_view(index, view, |target| {
+            let new_detached = detached.unwrap_or(target.detached);
+            if target.local == local && target.detached == new_detached {
+                return Ok(false);
+            }
+            target.local = local;
+            target.detached = new_detached;
+            Ok(true)
+        })
+    }
+
+    /// Update the detail view parameters and optional scale on a view.
+    pub fn set_view_detail(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        detail: Option<super::DetailView>,
+        scale: Option<f64>,
+    ) -> Result<(), String> {
+        if let Some(scale) = scale
+            && (!scale.is_finite() || scale <= 0.0)
+        {
+            return Err("view scale must be positive and finite".into());
+        }
+        self.mutate_view(index, view, |target| {
+            let new_scale = scale.unwrap_or(target.scale);
+            if target.detail == detail && target.scale == new_scale {
+                return Ok(false);
+            }
+            target.detail = detail;
+            target.scale = new_scale;
+            Ok(true)
+        })
+    }
+
+    /// Remove a view, its linked descendants, and all dimensions attached to them.
+    pub fn delete_view(&mut self, index: usize, view: DimensionView) -> Result<(), String> {
+        let sheet = self.file.sheets.get(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?;
+        let mut views = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut value = entry.clone();
+            if let Some(object) = value.as_object_mut() {
+                object.remove("source");
+            }
+            views.push(serde::Deserialize::deserialize(&value).map_err(|e: serde_json::Error| e.to_string())?);
+        }
+        resolve_view_links(&mut views)?;
+        let branch = super::deletion::view_branch(&views, view).ok_or("unknown view")?;
+        let keys: BTreeSet<DimensionView> = branch.iter().map(DrawingView::key).collect();
+        let keep: Vec<bool> = views.iter().map(|v| !keys.contains(&v.key())).collect();
+        let target = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
+        let metadata = target.get_mut("metadata").and_then(Value::as_object_mut).ok_or("invalid sheet metadata")?;
+        if let Some(arr) = metadata.get_mut(VIEWS_KEY).and_then(Value::as_array_mut) {
+            let mut idx = 0;
+            arr.retain(|_| {
+                let retain = keep.get(idx).copied().unwrap_or(false);
+                idx += 1;
+                retain
+            });
+        }
+        if let Some(dims) = metadata.get_mut(super::dimensions::METADATA_KEY).and_then(Value::as_array_mut) {
+            dims.retain(|entry| match serde_json::from_value::<super::DrawingAnnotation>(entry.clone()) {
+                Ok(ann) => !keys.contains(&ann.view()),
+                Err(_) => true,
+            });
+        }
+        Ok(())
+    }
+
+    /// Replace the complex section definition on a view (`None` clears it).
+    pub fn set_view_complex_section(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        complex_section: Option<super::ComplexSection>,
+    ) -> Result<(), String> {
+        self.mutate_view(index, view, |target| {
+            if target.complex_section == complex_section {
+                return Ok(false);
+            }
+            target.complex_section = complex_section;
+            Ok(true)
+        })
     }
 
     /// Every root view and its explicit source on every sheet, in sheet order and root key
@@ -824,22 +974,26 @@ impl DrawingDocument {
         Ok(())
     }
 
-    /// Explicit section letters used across all sheets of the document.
+    /// Explicit view/section letters used across all sheets of the document.
     pub fn used_section_letters(&self) -> Result<BTreeSet<String>, String> {
         let mut used = BTreeSet::new();
         for (index, sheet) in self.file.sheets.iter().enumerate() {
             let Some(views) = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else { continue };
             let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
             for (position, view) in views.iter().enumerate() {
-                let Some(section) = view.get("section").or_else(|| view.get("complex_section")).and_then(Value::as_object) else { continue };
-                let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
-                let Some(letter) = letter.as_str() else {
-                    return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
-                };
-                if !valid_section_letter(letter, &allowed) {
-                    return Err(format!("sheets[{index}]: views[{position}]: invalid section letter `{letter}`"));
+                for field in ["section", "complex_section", "auxiliary", "local", "detail"] {
+                    let Some(obj) = view.get(field).and_then(Value::as_object) else { continue };
+                    let Some(letter) = obj.get("letter").filter(|value| !value.is_null()) else { continue };
+                    let Some(letter) = letter.as_str() else {
+                        return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
+                    };
+                    if matches!(field, "section" | "complex_section") && !valid_section_letter(letter, &allowed) {
+                        return Err(format!("sheets[{index}]: views[{position}]: invalid section letter `{letter}`"));
+                    }
+                    if valid_section_letter(letter, &allowed) {
+                        used.insert(letter.to_owned());
+                    }
                 }
-                used.insert(letter.to_owned());
             }
         }
         Ok(used)
@@ -1304,6 +1458,64 @@ impl DrawingSession {
     /// Replace the long-part breaks on a view as one undoable edit (empty clears breaks).
     pub fn set_view_breaks(&mut self, index: usize, view: DimensionView, breaks: Vec<super::PartBreak>) -> Result<(), String> {
         self.edit(|doc| doc.set_view_breaks(index, view, breaks))
+    }
+
+    /// Replace the partial-view crop break on a view as one undoable edit.
+    pub fn set_view_crop(&mut self, index: usize, view: DimensionView, crop: Option<super::ViewBreak>) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_crop(index, view, crop))
+    }
+
+    /// Replace the local sections on a view as one undoable edit.
+    pub fn set_view_local_sections(&mut self, index: usize, view: DimensionView, local_sections: Vec<super::LocalSection>) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_local_sections(index, view, local_sections))
+    }
+
+    /// Update the auxiliary view parameters and optional `detached` flag as one undoable edit.
+    pub fn set_view_auxiliary(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        auxiliary: Option<super::AuxiliaryView>,
+        detached: Option<bool>,
+    ) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_auxiliary(index, view, auxiliary, detached))
+    }
+
+    /// Update the local view parameters and optional `detached` flag as one undoable edit.
+    pub fn set_view_local(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        local: Option<super::LocalView>,
+        detached: Option<bool>,
+    ) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_local(index, view, local, detached))
+    }
+
+    /// Update the detail view parameters and optional scale as one undoable edit.
+    pub fn set_view_detail(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        detail: Option<super::DetailView>,
+        scale: Option<f64>,
+    ) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_detail(index, view, detail, scale))
+    }
+
+    /// Replace the complex section definition on a view as one undoable edit.
+    pub fn set_view_complex_section(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        complex_section: Option<super::ComplexSection>,
+    ) -> Result<(), String> {
+        self.edit(|doc| doc.set_view_complex_section(index, view, complex_section))
+    }
+
+    /// Delete a view, its linked descendants, and their dimensions as one undoable edit.
+    pub fn delete_view(&mut self, index: usize, view: DimensionView) -> Result<(), String> {
+        self.edit(|doc| doc.delete_view(index, view))
     }
 
     pub fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
@@ -3352,6 +3564,109 @@ mod tests {
         let drawing = dir.join("drawings").join("sheet.drawing.json");
         assert_eq!(source.resolved_document(&drawing).unwrap(), dir.join("models").join("part.json"));
         assert!(!dir.join("models").join("part.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn view_mutators_update_undo_redo_and_preserve_source() {
+        use super::super::{
+            AuxiliaryView, BreakLineStyle, ComplexSection, ComplexSectionPath, CropSide, DetailView, LocalBoundary, LocalSection, LocalSectionDepth,
+            LocalView, ViewBreak,
+        };
+        let dir = temp_dir("view-mutators");
+        let path = dir.join("sheet.drawing.json");
+        let source = json!({
+            "document": "part.json",
+            "output": ViewReference::feature("body"),
+            "occurrences": []
+        });
+        let file = json!({
+            "format": "datum-drawing/1",
+            "sheets": [{
+                "name": "sheet",
+                "op": "drawing_sheet",
+                "standard": "ESKD",
+                "format": "A4",
+                "metadata": {
+                    (VIEWS_KEY): [
+                        {"direction": "front", "origin": [40.0, 120.0], "scale": 1.0, "source": source},
+                        {"id": 2, "parent": "front", "direction": "top", "side": "below", "origin": [40.0, 60.0], "scale": 1.0}
+                    ]
+                }
+            }]
+        });
+        fs::write(&path, file.to_string()).unwrap();
+        let mut session = DrawingSession::open(&path).unwrap();
+        let original = session.doc().sheets()[0]["metadata"][VIEWS_KEY].clone();
+
+        // Crop on root view preserves `source`.
+        let crop = Some(ViewBreak { side: CropSide::Right, position: 12.5, style: BreakLineStyle::Wavy, tilt_deg: 0.0 });
+        session.set_view_crop(0, DimensionView::Front, crop.clone()).unwrap();
+        let front = &session.doc().sheets()[0]["metadata"][VIEWS_KEY][0];
+        assert_eq!(front["source"], source);
+        assert_eq!(front["crop"], serde_json::to_value(&crop).unwrap());
+        session.undo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][VIEWS_KEY], original);
+        session.redo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][0]["crop"], serde_json::to_value(&crop).unwrap());
+
+        // Local sections on root view preserve `source`.
+        let local_sections = vec![LocalSection {
+            boundary: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+            style: BreakLineStyle::Zigzag,
+            depth: LocalSectionDepth::Offset { value: 5.0 },
+        }];
+        session.set_view_local_sections(0, DimensionView::Front, local_sections.clone()).unwrap();
+        let front = &session.doc().sheets()[0]["metadata"][VIEWS_KEY][0];
+        assert_eq!(front["source"], source);
+        assert_eq!(front["local_sections"], serde_json::to_value(&local_sections).unwrap());
+        session.undo().unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][0].get("local_sections").is_none());
+
+        // Auxiliary view on child view with detached flag.
+        let auxiliary = Some(AuxiliaryView { letter: Some("А".into()), rotation_deg: 15.0 });
+        session.set_view_auxiliary(0, DimensionView::Instance(2), auxiliary.clone(), Some(true)).unwrap();
+        let child = &session.doc().sheets()[0]["metadata"][VIEWS_KEY][1];
+        assert_eq!(child["auxiliary"], serde_json::to_value(&auxiliary).unwrap());
+        assert_eq!(child["detached"], true);
+        session.undo().unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][1].get("auxiliary").is_none());
+        assert!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][1].get("detached").is_none());
+
+        // Local view on child view with detached flag.
+        let local = Some(LocalView { center: [1.0, 2.0], radius: 6.0, boundary: LocalBoundary::Wavy, letter: Some("Б".into()) });
+        session.set_view_local(0, DimensionView::Instance(2), local.clone(), Some(true)).unwrap();
+        let child = &session.doc().sheets()[0]["metadata"][VIEWS_KEY][1];
+        assert_eq!(child["local"], serde_json::to_value(&local).unwrap());
+        assert_eq!(child["detached"], true);
+        session.undo().unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][1].get("local").is_none());
+
+        // Detail view on child view with scale override and invalid-scale rejection.
+        let detail = Some(DetailView { center: [3.0, 4.0], radius: 5.0, letter: Some("В".into()), shelf_offset: None, as_section: None });
+        assert!(session.set_view_detail(0, DimensionView::Instance(2), detail.clone(), Some(0.0)).is_err());
+        session.set_view_detail(0, DimensionView::Instance(2), detail.clone(), Some(2.0)).unwrap();
+        let child = &session.doc().sheets()[0]["metadata"][VIEWS_KEY][1];
+        assert_eq!(child["detail"], serde_json::to_value(&detail).unwrap());
+        assert_eq!(child["scale"], 2.0);
+        session.undo().unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][1].get("detail").is_none());
+        assert_eq!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][1]["scale"], 1.0);
+
+        // Complex section on child view.
+        let complex = Some(ComplexSection {
+            path: ComplexSectionPath::Planar { points: [[0.0, 0.0], [10.0, 0.0]], arrow_dir: [0.0, 1.0] },
+            letter: Some("Г".into()),
+            auto_unhatch_ribs: true,
+            max_rib_thickness_mm: 8.0,
+            unhatched: Vec::new(),
+        });
+        session.set_view_complex_section(0, DimensionView::Instance(2), complex.clone()).unwrap();
+        let child = &session.doc().sheets()[0]["metadata"][VIEWS_KEY][1];
+        assert_eq!(child["complex_section"], serde_json::to_value(&complex).unwrap());
+        session.undo().unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][VIEWS_KEY][1].get("complex_section").is_none());
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

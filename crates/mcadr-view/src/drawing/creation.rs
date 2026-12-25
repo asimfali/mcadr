@@ -946,7 +946,7 @@ impl Command {
     }
 }
 
-fn camera_direction(camera: &Camera) -> ProjectionDirection {
+pub(super) fn camera_direction(camera: &Camera) -> ProjectionDirection {
     ProjectionDirection::from_frame([camera.right, camera.up, camera.back()])
 }
 
@@ -1053,7 +1053,7 @@ fn paint_section_support(painter: &egui::Painter, c: Pos2, anchors: bool, colour
     }
 }
 
-fn paint_section_kind(painter: &egui::Painter, c: Pos2, kind: SectionKind, colour: egui::Color32) {
+pub(super) fn paint_section_kind(painter: &egui::Painter, c: Pos2, kind: SectionKind, colour: egui::Color32) {
     let s = crate::icons::scale(painter.ctx());
     let stroke = Stroke::new(1.3 * s, colour);
     let at = |x: f32, y: f32| c + egui::vec2(x * s, y * s);

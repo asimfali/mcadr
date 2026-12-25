@@ -105,6 +105,42 @@ pub enum DrawingEdit {
         view: DimensionView,
         breaks: Vec<super::PartBreak>,
     },
+    SetViewCrop {
+        index: usize,
+        view: DimensionView,
+        crop: Option<super::ViewBreak>,
+    },
+    SetViewLocalSections {
+        index: usize,
+        view: DimensionView,
+        local_sections: Vec<super::LocalSection>,
+    },
+    SetViewAuxiliary {
+        index: usize,
+        view: DimensionView,
+        auxiliary: Option<super::AuxiliaryView>,
+        #[serde(default)]
+        detached: Option<bool>,
+    },
+    SetViewLocal {
+        index: usize,
+        view: DimensionView,
+        local: Option<super::LocalView>,
+        #[serde(default)]
+        detached: Option<bool>,
+    },
+    SetViewDetail {
+        index: usize,
+        view: DimensionView,
+        detail: Option<super::DetailView>,
+        #[serde(default)]
+        scale: Option<f64>,
+    },
+    SetViewComplexSection {
+        index: usize,
+        view: DimensionView,
+        complex_section: Option<super::ComplexSection>,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -164,6 +200,24 @@ pub fn run_drawing(command: &DrawingCommand) -> Result<Value, String> {
             }
             DrawingEdit::SetViewBreaks { index, view, breaks } => {
                 session.set_view_breaks(*index, *view, breaks.clone())?;
+            }
+            DrawingEdit::SetViewCrop { index, view, crop } => {
+                session.set_view_crop(*index, *view, crop.clone())?;
+            }
+            DrawingEdit::SetViewLocalSections { index, view, local_sections } => {
+                session.set_view_local_sections(*index, *view, local_sections.clone())?;
+            }
+            DrawingEdit::SetViewAuxiliary { index, view, auxiliary, detached } => {
+                session.set_view_auxiliary(*index, *view, auxiliary.clone(), *detached)?;
+            }
+            DrawingEdit::SetViewLocal { index, view, local, detached } => {
+                session.set_view_local(*index, *view, local.clone(), *detached)?;
+            }
+            DrawingEdit::SetViewDetail { index, view, detail, scale } => {
+                session.set_view_detail(*index, *view, detail.clone(), *scale)?;
+            }
+            DrawingEdit::SetViewComplexSection { index, view, complex_section } => {
+                session.set_view_complex_section(*index, *view, complex_section.clone())?;
             }
         }
     }

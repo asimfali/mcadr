@@ -15514,6 +15514,15 @@ impl Viewer {
                 Act::DrawingSplitAxis => return self.workspace_mode == WorkspaceMode::Split,
                 Act::DrawingForPart => return self.drawing_for_part_available(),
                 Act::DrawingToPart => return self.drawing_to_part_available(),
+                Act::DrawingViewAuxiliary
+                | Act::DrawingViewLocal
+                | Act::DrawingViewDetail
+                | Act::DrawingViewCrop
+                | Act::DrawingViewLocalSection
+                | Act::DrawingViewPartBreak
+                | Act::DrawingViewComplexSection => {
+                    return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::view_tool_ready);
+                }
                 Act::Dimension | Act::Grid => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
                 Act::New
                 | Act::Open
@@ -15562,6 +15571,13 @@ impl Viewer {
             Act::DrawingSplitAxis => self.workspace_mode == WorkspaceMode::Split && self.drawing_present(),
             Act::DrawingForPart => self.drawing_for_part_available(),
             Act::DrawingToPart => self.drawing_to_part_available(),
+            Act::DrawingViewAuxiliary
+            | Act::DrawingViewLocal
+            | Act::DrawingViewDetail
+            | Act::DrawingViewCrop
+            | Act::DrawingViewLocalSection
+            | Act::DrawingViewPartBreak
+            | Act::DrawingViewComplexSection => false,
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -15657,6 +15673,27 @@ impl Viewer {
                     false
                 }
             }
+            Act::DrawingViewAuxiliary => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Auxiliary))
+            }
+            Act::DrawingViewLocal => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Local))
+            }
+            Act::DrawingViewDetail => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Detail))
+            }
+            Act::DrawingViewCrop => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Crop))
+            }
+            Act::DrawingViewPartBreak => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::PartBreak))
+            }
+            Act::DrawingViewLocalSection => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::LocalSection))
+            }
+            Act::DrawingViewComplexSection => {
+                self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::ComplexSection))
+            }
             Act::LibraryPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Library),
             Act::ParameterTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Parameters),
             Act::Rib => self.docs[self.active].rib.is_some(),
@@ -15743,6 +15780,41 @@ impl Viewer {
             Act::DrawingSplitAxis => self.toggle_drawing_split_axis(),
             Act::DrawingForPart => self.start_part_drawing(ui.ctx()),
             Act::DrawingToPart => self.start_part_from_drawing(ui.ctx()),
+            Act::DrawingViewAuxiliary => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Auxiliary);
+                }
+            }
+            Act::DrawingViewLocal => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Local);
+                }
+            }
+            Act::DrawingViewDetail => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Detail);
+                }
+            }
+            Act::DrawingViewCrop => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::Crop);
+                }
+            }
+            Act::DrawingViewPartBreak => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::PartBreak);
+                }
+            }
+            Act::DrawingViewLocalSection => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::LocalSection);
+                }
+            }
+            Act::DrawingViewComplexSection => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_view_tool(crate::drawing::ViewToolKind::ComplexSection);
+                }
+            }
             Act::ExportPdf => {
                 let target = if self.drawing_active() {
                     self.active_drawing().map(|drawing| PdfExportTarget::Drawing(Self::drawing_document_key(drawing.path())))
@@ -16650,7 +16722,8 @@ impl Viewer {
             Some(
                 crate::drawing::DrawingAction::Create(_)
                 | crate::drawing::DrawingAction::PlaceFragment(..)
-                | crate::drawing::DrawingAction::PlaceSketchView(..),
+                | crate::drawing::DrawingAction::PlaceSketchView(..)
+                | crate::drawing::DrawingAction::ViewTool(..),
             ) => {
                 unreachable!("standalone view in embedded drawing")
             }

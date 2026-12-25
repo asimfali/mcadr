@@ -253,6 +253,39 @@ impl DrawingPage {
         Some(dimensions::analyze_part_break_impact(unbroken, &self.dimensions.annotations, view, breaks, transform))
     }
 
+    /// Maps a point in sheet paper millimetres into `view`'s local model millimetres.
+    pub fn view_paper_to_local(&self, view: DimensionView, paper: [f64; 2]) -> Option<[f64; 2]> {
+        Some(self.dimension_views.get(&view)?.transform.local(paper))
+    }
+
+    /// Maps a point in `view`'s local model millimetres onto the sheet in paper millimetres.
+    pub fn view_local_to_paper(&self, view: DimensionView, local: [f64; 2]) -> Option<[f64; 2]> {
+        Some(self.dimension_views.get(&view)?.transform.paper(local))
+    }
+
+    /// Returns `(min, max)` bounds of `view` in its local model millimetres (unbroken).
+    pub fn view_local_bounds(&self, view: DimensionView) -> Option<([f64; 2], [f64; 2])> {
+        let (min, size) = if let Some(dv) = self.views.iter().find(|v| v.key() == view) {
+            if let Some(detail) = &dv.detail {
+                ([detail.center[0] - detail.radius, detail.center[1] - detail.radius], [detail.radius * 2.0, detail.radius * 2.0])
+            } else if dv.is_section() {
+                let preview = self.sections.get(&view)?;
+                (preview.geometry.minimum, preview.geometry.size)
+            } else if let Some(preview) = self.view_projection(dv) {
+                (preview.geometry.minimum, preview.geometry.size)
+            } else {
+                let geom = self.dimension_views.get(&view)?;
+                let target_size = self.targets.get(&view)?.size;
+                (geom.transform.minimum, target_size.map(|s| s * geom.transform.scale))
+            }
+        } else {
+            let geom = self.dimension_views.get(&view)?;
+            let target_size = self.targets.get(&view)?.size;
+            (geom.transform.minimum, target_size.map(|s| s * geom.transform.scale))
+        };
+        Some((min, [min[0] + size[0], min[1] + size[1]]))
+    }
+
     pub(crate) fn into_annotations(self) -> Vec<DrawingAnnotation> {
         self.dimensions.annotations
     }
@@ -1232,7 +1265,13 @@ fn layout_sources(
                         continue;
                     }
                     let projection = page.projection(view.direction).ok_or("missing view projection")?.clone();
-                    let size = if let Some(dim_view) = page.dimension_views.get(&view.key())
+                    let size = if let Some(detail) = &view.detail {
+                        let d = 2.0 * detail.radius / view.scale;
+                        [d, d]
+                    } else if let Some(local) = &view.local {
+                        let d = 2.0 * local.radius / view.scale;
+                        [d, d]
+                    } else if let Some(dim_view) = page.dimension_views.get(&view.key())
                         && dim_view.transform.breaks.is_some()
                     {
                         let lo = projection.geometry.minimum;
@@ -5445,8 +5484,21 @@ impl DrawingPage {
 
     pub fn view_size(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 2]> {
         let view = view.borrow();
+        if let Some(detail) = &view.detail {
+            let d = 2.0 * detail.radius / view.scale;
+            return Some([d, d]);
+        }
+        if let Some(local) = &view.local {
+            let d = 2.0 * local.radius / view.scale;
+            return Some([d, d]);
+        }
         if view.is_section() {
             return self.sections.get(&view.key()).map(|preview| preview.view_size(view));
+        }
+        if let Some(target) = self.targets.get(&view.key())
+            && self.dimension_views.get(&view.key()).is_some_and(|dv| dv.transform.breaks.is_some())
+        {
+            return Some(target.size);
         }
         self.view_projection(view).map(|projection| projection.view_size(view)).or_else(|| self.targets.get(&view.key()).map(|target| target.size))
     }
@@ -5895,7 +5947,13 @@ fn layout_body(
         let (direction, scale) = (placement.direction, placement.scale);
         let index = directions.iter().position(|&d| d == direction).ok_or("missing drawing direction")?;
         let has_breaks = !effective_view_breaks(&placement, placement.parent.and_then(|pk| page.views.iter().find(|v| v.key() == pk))).is_empty();
-        if data.is_some() && !has_breaks && !page.projections[index].fits(page, &placement) {
+        let fits = if let Some(local) = &placement.local {
+            let d = 2.0 * local.radius / scale;
+            placement.origin[0] >= 0.0 && placement.origin[1] >= 0.0 && placement.origin[0] + d <= page.sheet.size_mm[0]
+        } else {
+            page.projections[index].fits(page, &placement)
+        };
+        if data.is_some() && !has_breaks && !fits {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &views[index];

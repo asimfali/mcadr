@@ -22,9 +22,11 @@ mod dimensions;
 mod placement;
 mod sketch_view;
 mod smart_dimension;
+mod view_tools;
 use dimensions::DimensionTool;
 pub(crate) use dimensions::view_label;
 pub(crate) use placement::{Control, DirectionPick};
+pub(crate) use view_tools::ViewToolKind;
 
 use mcadr_drawing::sheet::{DrawingElement, LayerAssignments};
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
@@ -134,6 +136,12 @@ pub(crate) struct DrawingView {
     text_galleys: crate::fonts::GalleyCache,
     dimension: Option<DimensionTool>,
     creation: Option<creation::Command>,
+    pub(crate) view_tool: Option<view_tools::ViewTool>,
+    pub(crate) aux_edit: Option<view_tools::AuxiliaryEditState>,
+    pub(crate) local_edit: Option<view_tools::LocalEditState>,
+    pub(crate) detail_edit: Option<view_tools::DetailEditState>,
+    pub(crate) complex_edit: Option<view_tools::ComplexSectionEditState>,
+    pages_generation: u64,
     linear: Option<mcadr_drawing::dimension::LinearDirection>,
     placement: Option<placement::Tool>,
     move_drag: Option<ViewMove>,
@@ -172,6 +180,7 @@ pub(crate) enum DrawingAction<'a> {
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     PlaceFragment(&'a DrawingPage, [f64; 2]),
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
+    ViewTool(&'a DrawingPage, view_tools::ToolCommit),
 }
 
 pub struct Preview {
@@ -1098,12 +1107,13 @@ impl Standalone {
     }
 
     pub(crate) fn command_active(&self) -> bool {
-        self.view.dimension.is_some() || self.view.creation.is_some()
+        self.view.dimension.is_some() || self.view.creation.is_some() || self.view.view_tool.is_some()
     }
 
     pub(crate) fn cancel_command(&mut self) {
         self.view.creation = None;
         self.view.dimension = None;
+        self.view.view_tool = None;
         self.view.move_drag = None;
         self.view.dimension_drag = None;
         self.cancel_flat_placement();
@@ -1331,6 +1341,7 @@ impl Standalone {
     ) {
         ui.horizontal_wrapped(|ui| {
             self.view_toolbar(ui, lang);
+            self.view_tools_toolbar(ui, lang);
             self.orientation_tiles(ui, lang, &mut sources);
             self.sketch_tool.button(ui, lang, &self.path, &mut sources);
         });
@@ -1339,15 +1350,26 @@ impl Standalone {
         if self.sketch_tool.is_active() {
             self.view.creation = None;
             self.view.dimension = None;
+            self.view.view_tool = None;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.fragment_place = None;
         }
         self.creation_panel(ui, lang, &mut pick, &mut sources);
         if self.view.creation.is_some() {
+            self.view.view_tool = None;
             self.cancel_flat_placement();
         }
+        if self.view.view_tool.is_some() {
+            self.view.creation = None;
+            self.view.dimension = None;
+            self.view.move_drag = None;
+            self.view.dimension_drag = None;
+            self.cancel_flat_placement();
+        }
+        self.view_tools_panel(ui, lang, &mut sources);
         self.section_panel(ui, lang, &mut sources);
+        self.auxiliary_local_edit_panel(ui, lang);
     }
 
     /// The "Dimensions" section: dimension tools and the active tool's parameters.
@@ -1356,6 +1378,7 @@ impl Standalone {
         ui.add_enabled_ui(ready, |ui| self.view.dimension_toolbar(ui, lang, keys));
         if self.view.dimension.is_some() {
             self.view.creation = None;
+            self.view.view_tool = None;
         }
         if self.view.dimension.is_some() || self.view.creation.is_some() {
             self.cancel_flat_placement();
@@ -1841,6 +1864,7 @@ impl Standalone {
             self.tree = None;
         }
         self.poll_preview();
+        self.view.pages_generation = self.pages_generation;
         self.view.handle_smart_keys(ui);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cancel_command();
@@ -1902,6 +1926,13 @@ impl Standalone {
                     if let Err(error) = self.place_sketch_view(sheet, view) {
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::ViewTool(page, commit)) = action {
+                    let name = page.name.clone();
+                    let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == name)) else {
+                        self.error = Some(format!("unknown drawing sheet `{name}`"));
+                        return;
+                    };
+                    self.apply_view_tool_commit(commit.with_sheet(sheet));
                 }
             }
             Some(Err(_)) => {}
@@ -1944,14 +1975,15 @@ impl Preview {
             view.dimension_drag = None;
             ui.ctx().request_repaint();
         }
-        if !view.canvas.adjusted || view.dimension.is_none() && view.creation.is_none() && response.double_clicked() {
+        let view_tool_active = view.view_tool.is_some();
+        if !view.canvas.adjusted || view.dimension.is_none() && view.creation.is_none() && !view_tool_active && response.double_clicked() {
             view.canvas.fit(size, rect);
         }
         let fit = view.canvas.fit_scale;
         view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-        let pointer = (response.clicked() && (view.dimension.is_some() || view.creation.is_some() || !response.double_clicked()))
+        let pointer = (response.clicked() && (view.dimension.is_some() || view.creation.is_some() || view_tool_active || !response.double_clicked()))
             .then(|| response.interact_pointer_pos())
             .flatten();
         let initial_selection = view.selected_view;
@@ -1959,7 +1991,7 @@ impl Preview {
         let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
         let placing_fragment = view.fragment_place.is_some();
         let placing_sketch = view.sketch_place.is_some();
-        if response.clicked() && !placing && !placing_fragment && !placing_sketch {
+        if response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active {
             view.selected_view = None;
             view.selected_edge = None;
             view.section_offset = None;
@@ -1968,7 +2000,12 @@ impl Preview {
         }
         let hover = response.hover_pos();
         let mut pick = None;
-        let drag_enabled = view.creation.is_none() && view.dimension.is_none() && view.placement.is_none() && !placing_fragment && !placing_sketch;
+        let drag_enabled = view.creation.is_none()
+            && view.dimension.is_none()
+            && view.placement.is_none()
+            && !view_tool_active
+            && !placing_fragment
+            && !placing_sketch;
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
@@ -2104,7 +2141,13 @@ impl Preview {
             let painter = painter.with_clip_rect(area);
             let pointer = pointer.filter(|&at| area.contains(at));
             let scale = view.canvas.scale as f32;
-            let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none() && !placing && !placing_fragment);
+            let select_pointer = pointer.filter(|_| {
+                view.dimension.is_none()
+                    && view.placement.is_none()
+                    && !placing
+                    && !placing_fragment
+                    && (!view_tool_active || view.selected_view.is_none())
+            });
             if placing_fragment
                 && response.clicked()
                 && let Some(at) = response.interact_pointer_pos().filter(|&at| paper.contains(at))
@@ -2229,6 +2272,20 @@ impl Preview {
                 if let Some(views) = tool.show(page, &painter, point, hover.filter(|&p| area.contains(p)).map(local), pointer.map(local)) {
                     pick = Some(DrawingAction::Views(page, views));
                     view.placement = None;
+                }
+            }
+            let default_scale = view.scale;
+            if let Some(tool) = &mut view.view_tool
+                && let Some((selected_page, view_key)) = view.selected_view
+                && selected_page == index
+            {
+                let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                let hover_paper = hover.filter(|&p| area.contains(p)).map(local);
+                let click_paper = pointer.map(local);
+                if let Some(commit) =
+                    tool.preview_and_interact(index, page, view_key, view.pages_generation, default_scale, &painter, point, hover_paper, click_paper)
+                {
+                    pick = Some(DrawingAction::ViewTool(page, commit));
                 }
             }
             let blocked = overlay.as_ref().map_or_else(|| page.blocked_dimensions(), |overlay| overlay.blocked.as_slice());
