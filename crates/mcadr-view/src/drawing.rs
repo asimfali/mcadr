@@ -288,6 +288,8 @@ pub(crate) struct DrawingView {
     dimension: Option<DimensionTool>,
     creation: Option<creation::Command>,
     pub(crate) view_tool: Option<view_tools::ViewTool>,
+    pending_view_tool_tab: bool,
+    pending_view_tool_enter: bool,
     pub(crate) aux_edit: Option<view_tools::AuxiliaryEditState>,
     pub(crate) local_edit: Option<view_tools::LocalEditState>,
     pub(crate) detail_edit: Option<view_tools::DetailEditState>,
@@ -1529,6 +1531,8 @@ impl Standalone {
         self.view.creation = None;
         self.view.dimension = None;
         self.view.view_tool = None;
+        self.view.pending_view_tool_tab = false;
+        self.view.pending_view_tool_enter = false;
         self.view.move_drag = None;
         self.view.dimension_drag = None;
         self.view.inline_note_edit = None;
@@ -1744,8 +1748,24 @@ impl Standalone {
     }
 
     /// The "Sheet" section: add, remove and rename a sheet, and its standard.
+    fn capture_view_tool_keys(&mut self, ui: &mut egui::Ui) {
+        if let Some(tool) = self.view.view_tool.as_ref()
+            && !ui.ctx().text_edit_focused()
+            && self.selection().is_some()
+        {
+            let (tab, enter) = ui.input_mut(|i| {
+                let tab = tool.wants_tab() && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                let enter = tool.wants_enter() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                (tab, enter)
+            });
+            self.view.pending_view_tool_tab |= tab;
+            self.view.pending_view_tool_enter |= enter;
+        }
+    }
+
     pub(crate) fn sheet_controls(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
         use crate::icons::{self, Icon};
+        self.capture_view_tool_keys(ui);
         if self.session.is_none() {
             return;
         }
@@ -1844,6 +1864,7 @@ impl Standalone {
         mut pick: impl FnMut(Option<PathBuf>) -> Option<PathBuf>,
         mut sources: impl FnMut() -> OpenModels,
     ) {
+        self.capture_view_tool_keys(ui);
         ui.horizontal_wrapped(|ui| {
             self.view_toolbar(ui, lang);
             self.view_tools_toolbar(ui, lang);
@@ -1856,6 +1877,8 @@ impl Standalone {
             self.view.creation = None;
             self.view.dimension = None;
             self.view.view_tool = None;
+            self.view.pending_view_tool_tab = false;
+            self.view.pending_view_tool_enter = false;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.fragment_place = None;
@@ -1863,6 +1886,8 @@ impl Standalone {
         self.creation_panel(ui, lang, &mut pick, &mut sources);
         if self.view.creation.is_some() {
             self.view.view_tool = None;
+            self.view.pending_view_tool_tab = false;
+            self.view.pending_view_tool_enter = false;
             self.cancel_flat_placement();
         }
         if self.view.view_tool.is_some() {
@@ -1884,6 +1909,8 @@ impl Standalone {
         if self.view.dimension.is_some() {
             self.view.creation = None;
             self.view.view_tool = None;
+            self.view.pending_view_tool_tab = false;
+            self.view.pending_view_tool_enter = false;
         }
         if self.view.dimension.is_some() || self.view.creation.is_some() {
             self.cancel_flat_placement();
@@ -2626,6 +2653,18 @@ impl Preview {
             view.label_context_menu = self.hit_label_at(view, rect, pos).map(|hit| (hit, pos));
         }
         let hover = response.hover_pos();
+        let text_focused = ui.ctx().text_edit_focused();
+        let view_tool_double_clicked = view_tool_active && response.double_clicked();
+        let pending_tab = std::mem::take(&mut view.pending_view_tool_tab);
+        let pending_enter = std::mem::take(&mut view.pending_view_tool_enter);
+        let (view_tool_tab, view_tool_enter) = match view.view_tool.as_ref() {
+            Some(tool) if !text_focused && view.selected_view.is_some() => ui.input_mut(|i| {
+                let tab = pending_tab || (tool.wants_tab() && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+                let enter = pending_enter || (tool.wants_enter() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                (tab, enter)
+            }),
+            _ => (false, false),
+        };
         let mut pick = None;
         let drag_enabled = view.creation.is_none()
             && view.dimension.is_none()
@@ -3136,6 +3175,9 @@ impl Preview {
                         point,
                         hover_paper,
                         click_paper,
+                        view_tool_enter,
+                        view_tool_tab,
+                        view_tool_double_clicked,
                     )
                 {
                     pick = Some(DrawingAction::ViewTool(page, commit));

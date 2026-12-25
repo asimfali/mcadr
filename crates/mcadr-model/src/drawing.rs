@@ -8280,18 +8280,29 @@ fn zero_point(center: [f64; 2], width_mm: f64) -> Stroke<'static> {
     }
 }
 
+/// Compact dash-dot pattern for small circles (`radius < 6 mm`) so the centre cross and
+/// dash-dot ends remain legible even on Ø4..Ø10 holes.
+const SMALL_CENTERLINE_DASH: &[f64] = &[3.2, 1.0, 1.0, 1.0];
+
 fn centerline(center: [f64; 2], radius: f64, vertical: bool, width_mm: f64, dash: &'static [f64]) -> Stroke<'static> {
     let mut end = radius + 2.0;
-    // GOST 2.303-68: small circles use solid centre lines. For larger circles the
-    // two long dashes cross at the centre and both ends terminate in ink.
-    let (dash_mm, dash_phase_mm): (&[f64], f64) = if radius < 6.0 || dash.is_empty() {
+    // Two long dashes always cross at the centre and both ends terminate in ink, using a compact
+    // dash-dot pattern on small circles (`radius < 6 mm`) instead of falling back to solid lines.
+    let active_dash: &'static [f64] = if dash.is_empty() {
+        &[]
+    } else if radius < 6.0 {
+        SMALL_CENTERLINE_DASH
+    } else {
+        dash
+    };
+    let (dash_mm, dash_phase_mm): (&[f64], f64) = if active_dash.is_empty() {
         (&[], 0.0)
     } else {
-        let period: f64 = dash.iter().sum();
-        let mid_dash = dash[0] / 2.0;
+        let period: f64 = active_dash.iter().sum();
+        let mid_dash = active_dash[0] / 2.0;
         let at_end = (mid_dash + end).rem_euclid(period);
         let mut acc = 0.0;
-        for (idx, &seg) in dash.iter().enumerate() {
+        for (idx, &seg) in active_dash.iter().enumerate() {
             let next = acc + seg;
             if at_end <= next {
                 if idx % 2 == 1 {
@@ -8301,7 +8312,7 @@ fn centerline(center: [f64; 2], radius: f64, vertical: bool, width_mm: f64, dash
             }
             acc = next;
         }
-        (dash, (mid_dash - end).rem_euclid(period))
+        (active_dash, (mid_dash - end).rem_euclid(period))
     };
     let [x, y] = center;
     let geometry =
@@ -12930,7 +12941,7 @@ mod tests {
             .filter(|(stroke, source)| {
                 source.is_none()
                     && stroke.width_mm == geometry.width_mm()
-                    && stroke.dash_mm.is_empty()
+                    && stroke.dash_mm == SMALL_CENTERLINE_DASH
                     && matches!(stroke.geometry, Geometry::Line { from, to } if centers.iter().any(|(_, _, [center, _])|
                     from.iter().zip(to).zip(center).all(|((&a, b), &c)| ((a + b) / 2.0 - c).abs() < 1e-10)))
             })
