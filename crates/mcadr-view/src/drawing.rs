@@ -132,6 +132,8 @@ pub(crate) struct DrawingView {
     canvas: Canvas,
     selected_edge: Option<TopoId>,
     selected_view: Option<(usize, mcadr_model::drawing::dimensions::DimensionView)>,
+    /// Active sheet index mirrored from `Standalone` to highlight the active sheet border when multiple sheets are open.
+    active_sheet: Option<usize>,
     cap_texture: Option<egui::TextureHandle>,
     text_galleys: crate::fonts::GalleyCache,
     dimension: Option<DimensionTool>,
@@ -176,6 +178,7 @@ pub(crate) enum DrawingAction<'a> {
     Views(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
     Move(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
     Select(&'a DrawingPage, TopoId),
+    SelectSheet(&'a DrawingPage),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     PlaceFragment(&'a DrawingPage, [f64; 2]),
@@ -1896,6 +1899,7 @@ impl Standalone {
         match &self.loaded {
             Some(Ok(drawing)) => {
                 let ready = self.preview_ready();
+                self.view.active_sheet = Some(self.selected_sheet());
                 let action = ui.add_enabled_ui(ready, |ui| drawing.preview.show(ui, &mut self.view, colors, |_, _| false)).inner;
                 if let Some(DrawingAction::Create(view)) = action {
                     let models = sources();
@@ -1955,6 +1959,11 @@ impl Standalone {
                         return;
                     };
                     self.apply_view_tool_commit(commit.with_sheet(sheet));
+                } else if let Some(DrawingAction::SelectSheet(page)) = action {
+                    let name = page.name.clone();
+                    if let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == name)) {
+                        self.select_sheet(sheet);
+                    }
                 }
             }
             Some(Err(_)) => {}
@@ -2160,6 +2169,9 @@ impl Preview {
             }
             let pixel = ui.pixels_per_point().recip();
             painter.rect(paper, 0.0, Color32::WHITE, Stroke::new(pixel, Color32::from_gray(128)), egui::StrokeKind::Inside);
+            if self.pages.len() > 1 && view.active_sheet == Some(index) {
+                painter.rect_stroke(paper.expand(2.0 * pixel), 0.0, Stroke::new(2.0 * pixel, SELECTED), egui::StrokeKind::Outside);
+            }
             let painter = painter.with_clip_rect(area);
             let pointer = pointer.filter(|&at| area.contains(at));
             let scale = view.canvas.scale as f32;
@@ -2184,6 +2196,7 @@ impl Preview {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 pick = Some(DrawingAction::PlaceSketchView(page, local));
             }
+            let mut hit_view = false;
             if !page.views.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
                 if let Some(at) = select_pointer {
@@ -2191,6 +2204,7 @@ impl Preview {
                     if let Some(v) = hits.next()
                         && hits.next().is_none()
                     {
+                        hit_view = true;
                         if view.selected_view != Some((index, v.key())) {
                             view.section_offset = None;
                             view.section_letter = None;
@@ -2260,6 +2274,12 @@ impl Preview {
                 } else {
                     pick = Some(DrawingAction::Select(page, id));
                 }
+            } else if !hit_view
+                && pick.is_none()
+                && let Some(at) = select_pointer
+                && paper.contains(at)
+            {
+                pick = Some(DrawingAction::SelectSheet(page));
             }
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
                 let keys = drag.keys();

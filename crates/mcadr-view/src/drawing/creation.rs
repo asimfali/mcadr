@@ -5080,4 +5080,49 @@ mod tests {
         assert_eq!(drawing.selected_sheet(), 0, "selected sheet should follow the placed view");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn clicking_sheet_frame_selects_sheet_for_format_change() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-click-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sheets.mdw");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.add_sheet("ESKD", "A4").unwrap();
+        session.save().unwrap();
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert_eq!(drawing.pages().len(), 2);
+        assert_eq!(drawing.selected_sheet(), 0);
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 800.]).build_ui_state(
+            |ui, d: &mut Standalone| {
+                d.show_with_sections(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        // Click on the frame of the second sheet (near its top-left border).
+        let second_paper = paper_rect(&h, 1);
+        let second_size = h.state().pages()[1].sheet.size_mm;
+        let frame_click = sheet_screen(second_paper, second_size, [20.0, second_size[1] - 5.0]);
+        click_at(&mut h, frame_click);
+        h.run();
+        assert_eq!(h.state().selected_sheet(), 1, "clicking second sheet frame selects sheet 2");
+        let selected = h.state().selected_sheet();
+        h.state_mut().update_sheet_format(selected, "A3", None).unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["format"], "A4", "sheet 1 format stays A4");
+        assert_eq!(h.state().doc().unwrap().sheets()[1]["format"], "A3", "sheet 2 format changed to A3");
+        // Click back on the frame of the first sheet.
+        let first_paper = paper_rect(&h, 0);
+        let first_size = h.state().pages()[0].sheet.size_mm;
+        let first_frame_click = sheet_screen(first_paper, first_size, [20.0, first_size[1] - 5.0]);
+        click_at(&mut h, first_frame_click);
+        h.run();
+        assert_eq!(h.state().selected_sheet(), 0, "clicking first sheet frame selects sheet 1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
