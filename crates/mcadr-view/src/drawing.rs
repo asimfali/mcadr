@@ -127,6 +127,16 @@ impl DimensionDrag {
     }
 }
 
+const DETAIL_SHELF_HANDLE_HIT_PX: f32 = 8.0;
+
+struct DetailShelfDrag {
+    page: usize,
+    view: mcadr_model::drawing::dimensions::DimensionView,
+    center: [f64; 2],
+    radius_mm: f64,
+    offset: [f64; 2],
+}
+
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
@@ -148,6 +158,7 @@ pub(crate) struct DrawingView {
     placement: Option<placement::Tool>,
     move_drag: Option<ViewMove>,
     dimension_drag: Option<DimensionDrag>,
+    detail_shelf_drag: Option<DetailShelfDrag>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
     /// The scale chosen for new views; `None` lets the sheet's blank pick one.
     pub(crate) scale: Option<f64>,
@@ -2126,6 +2137,9 @@ impl Preview {
             && !view_tool_active
             && !placing_fragment
             && !placing_sketch;
+        if !drag_enabled {
+            view.detail_shelf_drag = None;
+        }
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
@@ -2138,6 +2152,18 @@ impl Preview {
                 let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
                 if !page_area(rect, paper).contains(origin) {
                     continue;
+                }
+                if let Some((selected_page, detail_key)) = initial_selection
+                    && selected_page == index
+                    && let Some(callout) = page.detail_callout(detail_key)
+                    && point(callout.knee).distance(origin) <= DETAIL_SHELF_HANDLE_HIT_PX
+                {
+                    let offset = [callout.knee[0] - callout.center[0], callout.knee[1] - callout.center[1]];
+                    view.detail_shelf_drag =
+                        Some(DetailShelfDrag { page: index, view: detail_key, center: callout.center, radius_mm: callout.radius_mm, offset });
+                    view.move_drag = None;
+                    view.dimension_drag = None;
+                    break;
                 }
                 let local = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
                 if let Some(hit) = dimension_hit(page, local, &point, view.canvas.scale as f32) {
@@ -2192,6 +2218,33 @@ impl Preview {
                     });
                 }
                 break;
+            }
+        }
+        if view.detail_shelf_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.detail_shelf_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.detail_shelf_drag) {
+                    let raw = [local[0] - drag.center[0], local[1] - drag.center[1]];
+                    drag.offset = mcadr_model::drawing::detail_callout_leader(drag.center, drag.radius_mm, raw).2;
+                }
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.detail_shelf_drag.take()
+            && let Some(page) = self.pages.get(drag.page)
+        {
+            if let Some(at) = latest_pointer {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                let raw = [local[0] - drag.center[0], local[1] - drag.center[1]];
+                drag.offset = mcadr_model::drawing::detail_callout_leader(drag.center, drag.radius_mm, raw).2;
+            }
+            if let Some(mut detail) = page.views.iter().find(|v| v.key() == drag.view).and_then(|v| v.detail.clone()) {
+                detail.shelf_offset = Some(drag.offset);
+                pick = Some(DrawingAction::ViewTool(
+                    page,
+                    view_tools::ToolCommit::SetDetail { sheet: 0, view: drag.view, detail: Some(detail), scale: None },
+                ));
             }
         }
         if view.dimension_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -2384,6 +2437,34 @@ impl Preview {
                     page.for_each_view_arc(&moved, |(center, radius, start, sweep)| {
                         painter.add(egui::Shape::line(arc_points(center, radius, start, sweep, point), stroke));
                     });
+                }
+            }
+            if drag_enabled
+                && let Some((selected_page, detail_key)) = view.selected_view
+                && selected_page == index
+                && let Some(callout) = page.detail_callout(detail_key)
+            {
+                let outline = if dark_paper { DARK_PAPER_FILL } else { Color32::WHITE };
+                if let Some(drag) = view.detail_shelf_drag.as_ref().filter(|d| d.page == index && d.view == detail_key) {
+                    let (start, knee, _) = mcadr_model::drawing::detail_callout_leader(drag.center, drag.radius_mm, drag.offset);
+                    let dir_x = if knee[0] >= drag.center[0] { 1.0 } else { -1.0 };
+                    let shelf_len = (callout.shelf_end[0] - callout.knee[0]).abs().max(8.0);
+                    let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
+                    let preview_stroke = Stroke::new(1.5, SELECTED);
+                    painter.line_segment([point(start), point(knee)], preview_stroke);
+                    painter.line_segment([point(knee), point(shelf_end)], preview_stroke);
+                    let text_pos = point([f64::midpoint(knee[0], shelf_end[0]), knee[1] + 0.8]);
+                    painter.text(text_pos, egui::Align2::CENTER_BOTTOM, &callout.letter, egui::FontId::proportional(13.0), SELECTED);
+                    painter.circle(point(knee), 4.5, SELECTED, Stroke::new(1.0, outline));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else {
+                    let handle_pos = point(callout.knee);
+                    let hovered = hover.is_some_and(|at| handle_pos.distance(at) <= DETAIL_SHELF_HANDLE_HIT_PX);
+                    let radius = if hovered { 5.0 } else { 4.0 };
+                    painter.circle(handle_pos, radius, SELECTED, Stroke::new(1.0, outline));
+                    if hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
                 }
             }
             if let Some(cmd) = &mut view.creation

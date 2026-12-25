@@ -18,7 +18,7 @@ use mcadr_drawing::dimension::{
     stroke_intersects_rect, strokes_conflict, text_clearances,
 };
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
-use mcadr_drawing::hatch::{HatchRegion, hatch_regions, text_masks};
+use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 use mcadr_drawing::sheet::{
     Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec, StandardTemplate,
@@ -117,6 +117,36 @@ pub struct ViewTarget {
 type LocalSectionHatch = (Vec<HatchRegion>, Vec<Vec2>, Option<Vec<Vec2>>);
 type SectionBreakCell = (Vec<Vec<Vec2>>, ViewTransform);
 
+/// Minimum radial clearance from a detail callout circle to its leader knee in paper millimetres.
+pub const DETAIL_SHELF_MIN_CLEARANCE_MM: f64 = 4.0;
+
+/// Rendered paper geometry of a detail view callout mark on its parent view (GOST 2.305-2008, fig. 42).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailCalloutMark {
+    pub center: [f64; 2],
+    pub radius_mm: f64,
+    pub start: [f64; 2],
+    pub knee: [f64; 2],
+    pub shelf_end: [f64; 2],
+    pub letter: String,
+}
+
+/// Computes `(start, knee, clamped_offset)` on paper for a detail callout leader.
+///
+/// `offset` is the vector from `center` to `knee` in paper millimetres; its length is clamped to
+/// at least `radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM` along its direction so the knee always lies
+/// outside the detail circle.
+pub fn detail_callout_leader(center: [f64; 2], radius_mm: f64, offset: [f64; 2]) -> ([f64; 2], [f64; 2], [f64; 2]) {
+    let raw_len = libm::hypot(offset[0], offset[1]);
+    let angle = if raw_len > 1e-12 { libm::atan2(offset[1], offset[0]) } else { std::f64::consts::FRAC_PI_4 };
+    let (sin, cos) = libm::sincos(angle);
+    let len = raw_len.max(radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM);
+    let clamped = [len * cos, len * sin];
+    let start = [center[0] + radius_mm * cos, center[1] + radius_mm * sin];
+    let knee = [center[0] + clamped[0], center[1] + clamped[1]];
+    (start, knee, clamped)
+}
+
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
     pub targets: BTreeMap<DimensionView, ViewTarget>,
@@ -128,6 +158,7 @@ pub struct DrawingPage {
     projections: Vec<Arc<ProjectionPreview>>,
     sections: BTreeMap<DimensionView, Arc<SectionPreview>>,
     section_marks: BTreeMap<DimensionView, SectionMarkGeometry>,
+    detail_callouts: BTreeMap<DimensionView, DetailCalloutMark>,
     section_break_cells: BTreeMap<DimensionView, Vec<SectionBreakCell>>,
     unbroken_targets: BTreeMap<DimensionView, Arc<dimensions::ProjectionTargets>>,
     local_section_hatches: Vec<LocalSectionHatch>,
@@ -261,6 +292,11 @@ impl DrawingPage {
     /// Returns `(x, y, width, height)` of the usable drawing frame area in paper millimetres.
     pub fn view_area_mm(&self) -> [f64; 4] {
         [self.view_area.x, self.view_area.y, self.view_area.w, self.view_area.h]
+    }
+
+    /// Returns the rendered callout mark geometry on the parent view for a detail view, if any.
+    pub fn detail_callout(&self, view: DimensionView) -> Option<&DetailCalloutMark> {
+        self.detail_callouts.get(&view)
     }
 
     /// Maps a point in `view`'s local model millimetres onto the sheet in paper millimetres.
@@ -1188,6 +1224,7 @@ fn layout_sources(
             projections: Vec::new(),
             sections: BTreeMap::new(),
             section_marks: BTreeMap::new(),
+            detail_callouts: BTreeMap::new(),
             section_break_cells: BTreeMap::new(),
             unbroken_targets: BTreeMap::new(),
             local_section_hatches: Vec::new(),
@@ -7029,7 +7066,12 @@ fn layout_body(
             } else {
                 let p_center = parent_transform.paper(center.into());
                 let p_radius = radius / parent_transform.scale;
-                emit_detail_callout_mark(page, p_center, p_radius, detail.shelf_offset, &letter, template, &face);
+                let parent_bounds = page.view_local_bounds(parent_key).map(|(lo, hi)| {
+                    let p0 = parent_transform.paper(lo);
+                    let p1 = parent_transform.paper(hi);
+                    [p0[0].min(p1[0]), p0[1].min(p1[1]), p0[0].max(p1[0]), p0[1].max(p1[1])]
+                });
+                emit_detail_callout_mark(page, view, p_center, p_radius, parent_bounds, detail.shelf_offset, &letter, template, &face);
             }
         }
     }
@@ -7688,16 +7730,120 @@ fn emit_view_arrow_mark(
     });
 }
 
-fn emit_detail_callout_mark(
-    page: &mut DrawingPage,
+fn auto_detail_shelf_offset(
+    page: &DrawingPage,
     center: [f64; 2],
     radius_mm: f64,
+    parent_bounds: Option<[f64; 4]>,
+    letter_width_mm: f64,
+    letter_height_mm: f64,
+    line_width_mm: f64,
+) -> [f64; 2] {
+    const ANGLES_DEG: [f64; 16] = [45.0, 135.0, -45.0, -135.0, 30.0, 150.0, -30.0, -150.0, 60.0, 120.0, -60.0, -120.0, 0.0, 180.0, 90.0, -90.0];
+    let lengths = [radius_mm + 8.0, radius_mm + 16.0, radius_mm + 26.0];
+    let shelf_len = letter_width_mm + 4.0;
+    let area = page.view_area;
+    let text_masks = nominal_text_masks(page.sheet.texts.iter());
+    let mut best_score = f64::INFINITY;
+    let mut best_offset = {
+        let (sin, cos) = libm::sincos(ANGLES_DEG[0].to_radians());
+        [lengths[0] * cos, lengths[0] * sin]
+    };
+
+    for angle_deg in ANGLES_DEG {
+        let (sin, cos) = libm::sincos(angle_deg.to_radians());
+        for len in lengths {
+            let offset = [len * cos, len * sin];
+            let (start, knee, clamped) = detail_callout_leader(center, radius_mm, offset);
+            let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
+            let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
+            let text_x = knee[0].min(shelf_end[0]) + 2.0;
+            let text_box = [text_x - 1.0, knee[1] - 0.5, text_x + letter_width_mm + 1.0, knee[1] + 0.8 + letter_height_mm + 1.0];
+            let text_rect = SheetRect { x: text_box[0], y: text_box[1], w: text_box[2] - text_box[0], h: text_box[3] - text_box[1] };
+
+            let mut score = 0.0;
+            let text_outside = text_box[0] < area.x || text_box[2] > area.x + area.w || text_box[1] < area.y || text_box[3] > area.y + area.h;
+            let shelf_outside = shelf_end[0] < area.x || shelf_end[0] > area.x + area.w || shelf_end[1] < area.y || shelf_end[1] > area.y + area.h;
+            if text_outside || shelf_outside {
+                score += 10_000.0;
+            }
+
+            let leader_stroke = Stroke {
+                element: DrawingElement::Thin,
+                geometry: Geometry::Line { from: start, to: knee },
+                width_mm: line_width_mm,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            };
+            let shelf_stroke = Stroke {
+                element: DrawingElement::Thin,
+                geometry: Geometry::Line { from: knee, to: shelf_end },
+                width_mm: line_width_mm,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            };
+            for stroke in page
+                .strokes
+                .iter()
+                .chain(page.dimensions.contours.iter().map(|(stroke, _)| stroke))
+                .chain(page.dimensions.masked_lines.iter().map(|(stroke, _)| stroke))
+            {
+                if stroke_intersects_rect(*stroke, text_rect) {
+                    score += 100.0;
+                }
+                if strokes_conflict(stroke, &leader_stroke) || strokes_conflict(stroke, &shelf_stroke) {
+                    score += 15.0;
+                }
+            }
+
+            for mask in &text_masks {
+                if rects_overlap(text_box, *mask) {
+                    score += 25.0;
+                }
+            }
+
+            if let Some([min_x, min_y, max_x, max_y]) = parent_bounds {
+                let cx = f64::midpoint(text_box[0], text_box[2]);
+                let cy = f64::midpoint(text_box[1], text_box[3]);
+                if cx >= min_x && cx <= max_x && cy >= min_y && cy <= max_y {
+                    score += 12.0;
+                }
+            }
+
+            score += 0.2 * (len - (radius_mm + 8.0));
+            if score < best_score {
+                best_score = score;
+                best_offset = clamped;
+            }
+        }
+    }
+
+    best_offset
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_detail_callout_mark(
+    page: &mut DrawingPage,
+    view: DimensionView,
+    center: [f64; 2],
+    radius_mm: f64,
+    parent_bounds: Option<[f64; 4]>,
     shelf_offset: Option<[f64; 2]>,
     letter: &str,
     template: &StandardTemplate,
     face: &FontFace,
 ) {
     let thin = template.resolved_layer(DrawingElement::Thin);
+    let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    let offset =
+        shelf_offset.unwrap_or_else(|| auto_detail_shelf_offset(page, center, radius_mm, parent_bounds, lw, letter_style.height_mm, thin.width_mm));
+    let (start, knee, _) = detail_callout_leader(center, radius_mm, offset);
+    let shelf_len = lw + 4.0;
+    let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
+    let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
     page.dimensions.masked_lines.push((
         Stroke {
             element: DrawingElement::Thin,
@@ -7709,16 +7855,6 @@ fn emit_detail_callout_mark(
         },
         None,
     ));
-    let offset = shelf_offset.unwrap_or([radius_mm * 0.9, radius_mm * 0.9]);
-    let angle = libm::atan2(offset[1], offset[0]);
-    let (sin, cos) = libm::sincos(angle);
-    let start = [center[0] + radius_mm * cos, center[1] + radius_mm * sin];
-    let knee = [center[0] + offset[0] + radius_mm * 0.5, center[1] + offset[1] + radius_mm * 0.5];
-    let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
-    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
-    let shelf_len = lw + 4.0;
-    let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
-    let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
     for (from, to) in [(start, knee), (knee, shelf_end)] {
         page.dimensions.masked_lines.push((
             Stroke {
@@ -7742,6 +7878,7 @@ fn emit_detail_callout_mark(
         align: Align::Left,
         compressed: false,
     });
+    page.detail_callouts.insert(view, DetailCalloutMark { center, radius_mm, start, knee, shelf_end, letter: letter.to_owned() });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16740,6 +16877,91 @@ mod tests {
                 mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
             });
             assert_eq!(pdf_n, pdf_1, "detail view PDF differs at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn detail_callout_auto_placement_avoids_blocking_strokes_and_explicit_quadrant() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let views = json!([
+            {"id": 1, "direction": "front", "origin": [100.0, 140.0], "scale": 1.0},
+            {"id": 2, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [200.0, 180.0], "scale": 0.5,
+             "detail": {"center": [0.0, 0.0], "radius": 9.0, "letter": "А", "shelf_offset": [-15.0, -15.0]}}
+        ]);
+        let (graph, eval) = flange_with_views(views);
+        let mut page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+
+        // Regression test: explicit [-15, -15] places knee in bottom-left quadrant (no +0.5*radius bias).
+        let explicit = page.detail_callout(DimensionView::Instance(2)).expect("expected callout mark for detail view");
+        assert!((explicit.knee[0] - (explicit.center[0] - 15.0)).abs() < 1e-9, "unexpected knee X: {:?}", explicit);
+        assert!((explicit.knee[1] - (explicit.center[1] - 15.0)).abs() < 1e-9, "unexpected knee Y: {:?}", explicit);
+
+        // Short explicit offset is clamped along its direction to at least radius_mm + 4.0.
+        let (short_start, short_knee, short_clamped) = detail_callout_leader([100.0, 100.0], 9.0, [1.0, 0.0]);
+        assert!((short_start[0] - 109.0).abs() < 1e-9 && (short_start[1] - 100.0).abs() < 1e-9);
+        assert!((short_knee[0] - 113.0).abs() < 1e-9 && (short_knee[1] - 100.0).abs() < 1e-9);
+        assert!((short_clamped[0] - 13.0).abs() < 1e-9 && short_clamped[1].abs() < 1e-9);
+
+        // Auto-placement avoids a dense cluster of blocking strokes along the default +45 deg direction.
+        let template = load_standard(&page.standard_name, None).unwrap();
+        let face = page.label_face.clone().unwrap();
+        let center = [120.0, 140.0];
+        let radius_mm = 9.0;
+        let blocking: Vec<Stroke<'static>> = (0..12)
+            .map(|i| {
+                let offset = i as f64 * 2.5;
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Line { from: [center[0] + 6.0, center[1] + 6.0 + offset], to: [center[0] + 45.0, center[1] + 6.0 + offset] },
+                    width_mm: 0.5,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                }
+            })
+            .collect();
+        page.strokes.clear();
+        page.dimensions.contours.clear();
+        page.dimensions.masked_lines.clear();
+        page.sheet.texts.clear();
+        page.strokes.extend(blocking.iter().copied());
+
+        let auto_key = DimensionView::Instance(99);
+        emit_detail_callout_mark(&mut page, auto_key, center, radius_mm, None, None, "Б", &template, &face);
+        let placed = page.detail_callout(auto_key).expect("expected auto-placed callout mark");
+        let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
+        let lw = face.measure_width_mm("Б", letter_style.height_mm, letter_style.width_factor);
+        let text_x = placed.knee[0].min(placed.shelf_end[0]) + 2.0;
+        let text_rect = SheetRect { x: text_x - 1.0, y: placed.knee[1] - 0.5, w: lw + 2.0, h: 0.8 + letter_style.height_mm + 1.5 };
+        assert!(
+            !(placed.knee[0] > center[0]
+                && placed.knee[1] > center[1]
+                && libm::hypot(placed.knee[0] - center[0], placed.knee[1] - center[1]) < radius_mm + 20.0),
+            "expected auto-placement to avoid blocked +45 deg zone, got {:?}",
+            placed
+        );
+        let leader = Stroke {
+            element: DrawingElement::Thin,
+            geometry: Geometry::Line { from: placed.start, to: placed.knee },
+            width_mm: 0.25,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: true,
+        };
+        let shelf = Stroke {
+            element: DrawingElement::Thin,
+            geometry: Geometry::Line { from: placed.knee, to: placed.shelf_end },
+            width_mm: 0.25,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: true,
+        };
+        for stroke in &blocking {
+            assert!(!stroke_intersects_rect(*stroke, text_rect), "auto-placed text intersects blocking stroke: {placed:?}");
+            assert!(!strokes_conflict(stroke, &leader), "auto-placed leader intersects blocking stroke: {placed:?}");
+            assert!(!strokes_conflict(stroke, &shelf), "auto-placed shelf intersects blocking stroke: {placed:?}");
         }
     }
 

@@ -9,10 +9,10 @@ use mcadr_brep::TopoId;
 use mcadr_drawing::sheet::PartBreakStyle;
 use mcadr_model::drawing::dimensions::DimensionView;
 use mcadr_model::drawing::{
-    AuxiliaryView, BreakAxis, BreakLineStyle, ComplexSection, ComplexSectionPath, CropSide, DRAWING_SCALES, DetailView, DrawingPage,
-    DrawingView as ModelView, FlatChoice, FlatView, HalfSectionSide, LocalBoundary, LocalSection, LocalSectionDepth, LocalView, PartBreak,
-    ProjectionDirection, ProjectionPreview, ProjectionSide, SectionKind, SectionSupports, SectionView, SupportError, UnhatchedExclusion, ViewBreak,
-    ViewReference, ViewSource,
+    AuxiliaryView, BreakAxis, BreakLineStyle, ComplexSection, ComplexSectionPath, CropSide, DETAIL_SHELF_MIN_CLEARANCE_MM, DRAWING_SCALES,
+    DetailView, DrawingPage, DrawingView as ModelView, FlatChoice, FlatView, HalfSectionSide, LocalBoundary, LocalSection, LocalSectionDepth,
+    LocalView, PartBreak, ProjectionDirection, ProjectionPreview, ProjectionSide, SectionKind, SectionSupports, SectionView, SupportError,
+    UnhatchedExclusion, ViewBreak, ViewReference, ViewSource, detail_callout_leader,
 };
 
 use super::SELECTED;
@@ -1924,12 +1924,28 @@ pub(crate) struct DetailEditState {
     letter: String,
     custom_shelf: bool,
     shelf_offset: [f64; 2],
+    shelf_angle_deg: f64,
+    shelf_length_mm: f64,
+    callout_radius_mm: f64,
     as_section: bool,
     section_kind: SectionKind,
     section_offset: f64,
     section_supports: SectionSupports,
     section_rotation_deg: f64,
     section_half_side: HalfSectionSide,
+}
+
+fn shelf_polar(offset: [f64; 2], radius_mm: f64) -> (f64, f64) {
+    let min_len = radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM;
+    let raw_len = libm::hypot(offset[0], offset[1]);
+    let angle_deg = if raw_len > 1e-12 { libm::atan2(offset[1], offset[0]).to_degrees() } else { 45.0 };
+    (angle_deg, raw_len.max(min_len))
+}
+
+fn shelf_offset_from_polar(angle_deg: f64, length_mm: f64, radius_mm: f64) -> [f64; 2] {
+    let len = length_mm.max(radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM);
+    let (sin, cos) = libm::sincos(angle_deg.to_radians());
+    [len * cos, len * sin]
 }
 
 #[derive(Clone, Debug)]
@@ -3039,11 +3055,12 @@ impl super::Standalone {
             return;
         }
         let Some((page_index, key)) = self.selection() else { return };
-        let Some((sheet, view)) = (|| {
+        let Some((sheet, view, callout_info)) = (|| {
             let page = self.pages().get(page_index)?;
             let view = page.views.iter().find(|v| v.key() == key)?.clone();
             let sheet = self.doc()?.sheets().iter().position(|s| s["name"] == page.name)?;
-            Some((sheet, view))
+            let callout_info = page.detail_callout(key).map(|c| (c.radius_mm, [c.knee[0] - c.center[0], c.knee[1] - c.center[1]]));
+            Some((sheet, view, callout_info))
         })() else {
             return;
         };
@@ -3188,24 +3205,15 @@ impl super::Standalone {
                 });
             });
         } else if let Some(detail) = &view.detail {
-            let state = self.view.detail_edit.get_or_insert_with(|| DetailEditState {
-                key: (page_index, key),
-                loaded_gen: generation,
-                center: detail.center,
-                radius: detail.radius,
-                scale: view.scale,
-                letter: detail.letter.clone().unwrap_or_default(),
-                custom_shelf: detail.shelf_offset.is_some(),
-                shelf_offset: detail.shelf_offset.unwrap_or([detail.radius * 0.9, detail.radius * 0.9]),
-                as_section: detail.as_section.is_some(),
-                section_kind: detail.as_section.as_ref().map_or(SectionKind::Full, |s| s.kind),
-                section_offset: detail.as_section.as_ref().map_or(0.0, |s| s.offset),
-                section_supports: detail.as_section.as_ref().map_or(SectionSupports::Axis, |s| s.supports.clone()),
-                section_rotation_deg: detail.as_section.as_ref().map_or(0.0, |s| s.rotation_deg),
-                section_half_side: detail.as_section.as_ref().map_or(HalfSectionSide::Right, |s| s.half_side),
-            });
-            if state.key != (page_index, key) || state.loaded_gen != generation {
-                *state = DetailEditState {
+            let make_detail_state = || {
+                let callout_radius_mm = callout_info.map_or(detail.radius, |(r, _)| r);
+                let raw_offset = detail
+                    .shelf_offset
+                    .or_else(|| callout_info.map(|(_, offset)| offset))
+                    .unwrap_or([callout_radius_mm + 8.0, callout_radius_mm + 8.0]);
+                let (_, _, shelf_offset) = detail_callout_leader([0.0, 0.0], callout_radius_mm, raw_offset);
+                let (shelf_angle_deg, shelf_length_mm) = shelf_polar(shelf_offset, callout_radius_mm);
+                DetailEditState {
                     key: (page_index, key),
                     loaded_gen: generation,
                     center: detail.center,
@@ -3213,14 +3221,21 @@ impl super::Standalone {
                     scale: view.scale,
                     letter: detail.letter.clone().unwrap_or_default(),
                     custom_shelf: detail.shelf_offset.is_some(),
-                    shelf_offset: detail.shelf_offset.unwrap_or([detail.radius * 0.9, detail.radius * 0.9]),
+                    shelf_offset,
+                    shelf_angle_deg,
+                    shelf_length_mm,
+                    callout_radius_mm,
                     as_section: detail.as_section.is_some(),
                     section_kind: detail.as_section.as_ref().map_or(SectionKind::Full, |s| s.kind),
                     section_offset: detail.as_section.as_ref().map_or(0.0, |s| s.offset),
                     section_supports: detail.as_section.as_ref().map_or(SectionSupports::Axis, |s| s.supports.clone()),
                     section_rotation_deg: detail.as_section.as_ref().map_or(0.0, |s| s.rotation_deg),
                     section_half_side: detail.as_section.as_ref().map_or(HalfSectionSide::Right, |s| s.half_side),
-                };
+                }
+            };
+            let state = self.view.detail_edit.get_or_insert_with(make_detail_state);
+            if state.key != (page_index, key) || state.loaded_gen != generation {
+                *state = make_detail_state();
             }
             let title = lang.t("drawing-view-detail-title", "Detail view");
             egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
@@ -3249,14 +3264,33 @@ impl super::Standalone {
                     ui.label(lang.t("drawing-view-param-letter", "Letter"));
                     ui.add(egui::TextEdit::singleline(&mut state.letter).id_salt("drawing-detail-edit-letter").desired_width(48.0));
                 });
+                let min_len = state.callout_radius_mm + DETAIL_SHELF_MIN_CLEARANCE_MM;
                 ui.horizontal_wrapped(|ui| {
-                    let shelf_label = lang.t("drawing-view-param-shelf-offset", "Shelf offset, mm");
-                    ui.toggle_value(&mut state.custom_shelf, shelf_label);
-                    if state.custom_shelf {
-                        ui.label("X");
-                        ui.add(egui::DragValue::new(&mut state.shelf_offset[0]).speed(0.5).max_decimals(1));
-                        ui.label("Y");
-                        ui.add(egui::DragValue::new(&mut state.shelf_offset[1]).speed(0.5).max_decimals(1));
+                    let auto_label = lang.t("drawing-view-param-callout-auto", "Auto");
+                    if ui.selectable_label(!state.custom_shelf, auto_label).clicked() && state.custom_shelf {
+                        state.custom_shelf = false;
+                        let mut next = detail.clone();
+                        next.shelf_offset = None;
+                        commit = Some(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
+                    }
+                    ui.label(lang.t("drawing-view-param-callout-angle", "Callout angle, °"));
+                    let angle_resp = ui.add(egui::DragValue::new(&mut state.shelf_angle_deg).speed(5.0).range(-180.0..=180.0).max_decimals(1));
+                    ui.label(lang.t("drawing-view-param-callout-length", "Callout length, mm"));
+                    let len_resp = ui.add(egui::DragValue::new(&mut state.shelf_length_mm).speed(0.5).range(min_len..=200.0).max_decimals(1));
+                    if angle_resp.changed() || len_resp.changed() {
+                        state.custom_shelf = true;
+                        state.shelf_offset = shelf_offset_from_polar(state.shelf_angle_deg, state.shelf_length_mm, state.callout_radius_mm);
+                    }
+                    let should_commit_shelf = angle_resp.drag_stopped()
+                        || len_resp.drag_stopped()
+                        || (angle_resp.changed() && !angle_resp.dragged())
+                        || (len_resp.changed() && !len_resp.dragged());
+                    if should_commit_shelf {
+                        state.custom_shelf = true;
+                        state.shelf_offset = shelf_offset_from_polar(state.shelf_angle_deg, state.shelf_length_mm, state.callout_radius_mm);
+                        let mut next = detail.clone();
+                        next.shelf_offset = Some(state.shelf_offset);
+                        commit = Some(ToolCommit::SetDetail { sheet, view: key, detail: Some(next), scale: None });
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -3954,10 +3988,7 @@ fn paint_detail_callout_on_parent(
     };
     let r_mm = radius / parent_scale.max(1e-6);
     let offset = shelf_offset.unwrap_or([r_mm * 0.9, r_mm * 0.9]);
-    let angle = libm::atan2(offset[1], offset[0]);
-    let (sin_a, cos_a) = libm::sincos(angle);
-    let start = [p_center[0] + r_mm * cos_a, p_center[1] + r_mm * sin_a];
-    let knee = [p_center[0] + offset[0] + r_mm * 0.5, p_center[1] + offset[1] + r_mm * 0.5];
+    let (start, knee, _) = detail_callout_leader(p_center, r_mm, offset);
     let dir_x = if knee[0] >= p_center[0] { 1.0 } else { -1.0 };
     let shelf_end = [knee[0] + dir_x * 9.0, knee[1]];
     let stroke = Stroke::new(1.4, color);
@@ -4911,6 +4942,72 @@ mod tests {
         click_tile(&mut h, "Delete");
         wait_ready(&mut h);
         assert_eq!(h.state().pages()[0].views.iter().filter(|v| v.detail.is_some()).count(), 1);
+    }
+
+    #[test]
+    fn detail_callout_shelf_drag_and_auto_reset_with_undo_redo() {
+        let dir = TempDir::new("detail-shelf");
+        let path = flange_drawing(
+            dir.path(),
+            "detail-shelf",
+            serde_json::json!([
+                {"id": 1, "direction": "front", "origin": [80.0, 120.0], "scale": 1.0},
+                {"id": 2, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [180.0, 150.0], "scale": 0.5,
+                 "detail": {"center": [0.0, 0.0], "radius": 9.0, "letter": "А"}}
+            ]),
+        );
+        let mut h = drawing_harness(path);
+        let detail_key = DimensionView::Instance(2);
+        let size = h.state().pages()[0].sheet.size_mm;
+
+        let initial = h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.clone().unwrap();
+        assert_eq!(initial.shelf_offset, None);
+        let callout = h.state().pages()[0].detail_callout(detail_key).cloned().expect("expected rendered detail callout");
+
+        // Select detail view and drag its callout shelf handle into the bottom-left quadrant.
+        select_view_by_click(&mut h, detail_key);
+        let handle_screen = screen_on(&h, 0, size, callout.knee);
+        let target_paper = [callout.center[0] - 20.0, callout.center[1] - 18.0];
+        let target_screen = screen_on(&h, 0, size, target_paper);
+        drag_between(&mut h, handle_screen, target_screen);
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+
+        let dragged = h.state().pages()[0]
+            .views
+            .iter()
+            .find(|v| v.key() == detail_key)
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap()
+            .shelf_offset
+            .expect("dragging shelf handle must commit explicit shelf_offset");
+        assert!(dragged[0] < -10.0 && dragged[1] < -10.0, "expected bottom-left dragged offset, got {dragged:?}");
+        let dragged_callout = h.state().pages()[0].detail_callout(detail_key).cloned().unwrap();
+        assert!(
+            dragged_callout.knee[0] < dragged_callout.center[0] && dragged_callout.knee[1] < dragged_callout.center[1],
+            "expected rendered knee in bottom-left quadrant, got {dragged_callout:?}"
+        );
+
+        // Undo restores Auto (None), Redo restores the dragged offset.
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, None);
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, Some(dragged));
+
+        // Clicking Auto in the panel resets shelf_offset to None with Undo support.
+        select_view_by_click(&mut h, detail_key);
+        h.get_by_label("Auto").click();
+        h.run();
+        wait_ready(&mut h);
+        assert_no_render_errors(&h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, None);
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.iter().find(|v| v.key() == detail_key).unwrap().detail.as_ref().unwrap().shelf_offset, Some(dragged));
     }
 
     #[test]
