@@ -529,7 +529,14 @@ pub const ACTIONS: [Action; 92] = [
         None,
         Anywhere,
     ),
-    action(Act::DrawingSheetAdd, "drawing.sheet_add", "Add sheet", "A new sheet with the selected sheet's standard and format", None, Anywhere),
+    action(
+        Act::DrawingSheetAdd,
+        "drawing.sheet_add",
+        "Add sheet",
+        "A new sheet with the selected sheet's standard and format",
+        plain(Key::S),
+        Drawing,
+    ),
     action(Act::DrawingSheetRemove, "drawing.sheet_remove", "Remove sheet", "The selected sheet; the last sheet cannot be removed", None, Anywhere),
     action(
         Act::DrawingReload,
@@ -767,7 +774,7 @@ mod tests {
         let mut keys = Keys::default();
         let s = KeyboardShortcut::new(Modifiers::NONE, Key::S);
         assert_eq!(keys.set(Act::Line, Some(s)), [], "S of the model is not the sketch's");
-        assert_eq!(keys.with(&s), [Act::NewSketch, Act::Line]);
+        assert_eq!(keys.with(&s), [Act::NewSketch, Act::Line, Act::DrawingSheetAdd]);
         let ctrl_s = Act::Save.action().key;
         assert_eq!(keys.set(Act::Line, ctrl_s), [Act::Save], "Ctrl+S works in a sketch too");
         assert_eq!((keys.get(Act::Save), keys.get(Act::Line)), (None, ctrl_s.as_ref()));
