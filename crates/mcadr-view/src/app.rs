@@ -7513,10 +7513,20 @@ impl Viewer {
                 }
                 if self.drawing_environment_active() {
                     self.drawing_to_part_button(ui);
-                } else if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
+                } else if has_model {
                     self.drawing_for_part_button(ui);
                 }
                 if show_part {
+                    for (act, icon) in [(Act::FlatPane, Icon::Flat), (Act::LibraryPane, Icon::Library)] {
+                        let hint = format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act));
+                        let (on, enabled) = (self.checked(act), self.available(act.action()));
+                        let r =
+                            crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
+                        self.spots.insert(act.action().name, r.rect);
+                        if r.clicked() {
+                            self.run(ui, act);
+                        }
+                    }
                     ui.separator();
                     // Global commands of the part environment, as undo and redo: the name and what
                     // it does on hover. The part's own four (loft, edge finish, group, mirror) stay
@@ -7526,7 +7536,6 @@ impl Viewer {
                         (Act::Extrude, Icon::Extrude),
                         (Act::Revolve, Icon::Revolve),
                         (Act::Pattern, Icon::Pattern),
-                        (Act::FlatPane, Icon::Flat),
                         (Act::WorkPlane, Icon::WorkPlane),
                         (Act::WorkAxis, Icon::WorkAxis),
                         (Act::LookAt, Icon::LookAt),
@@ -28159,11 +28168,21 @@ mod tests {
         v.docs[0].part = Some("plate".into());
         v.docs[0].material = Some((Some("plate".into()), "steel".into()));
         let label = |act| v.i18n.label(act).to_owned();
-        let global: Vec<String> =
-            [Act::NewSketch, Act::Extrude, Act::Revolve, Act::Pattern, Act::FlatPane, Act::WorkPlane, Act::WorkAxis, Act::LookAt, Act::Measure]
-                .into_iter()
-                .map(label)
-                .collect();
+        let global: Vec<String> = [
+            Act::FlatPane,
+            Act::LibraryPane,
+            Act::NewSketch,
+            Act::Extrude,
+            Act::Revolve,
+            Act::Pattern,
+            Act::WorkPlane,
+            Act::WorkAxis,
+            Act::LookAt,
+            Act::Measure,
+        ]
+        .into_iter()
+        .map(label)
+        .collect();
         let part: Vec<String> = [Act::Loft, Act::EdgeFinish, Act::Group, Act::MirrorPart].into_iter().map(label).collect();
         let nesting = v.i18n.t("nest-dialog-open", "DXF nesting…").to_owned();
 

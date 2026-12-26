@@ -62,6 +62,8 @@ pub enum Icon {
     Extrude,
     /// A blank with its bend lines dashed: the flat pattern.
     Flat,
+    /// Books on a shelf: the library pane.
+    Library,
     /// An axis dashed, a turn around it with an arrow: revolve.
     Revolve,
     /// A transition between two profiles of different widths.
@@ -385,6 +387,13 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             for x in [-2.0, 2.0] {
                 painter.add(egui::Shape::dashed_line(&[at(x, -5.0), at(x, 5.0)], stroke, 1.5 * s, 1.5 * s));
             }
+        }
+        Icon::Library => {
+            // Two upright books and a leaning one on a shelf.
+            painter.line_segment([at(-6.5, 5.5), at(6.5, 5.5)], stroke);
+            painter.add(egui::Shape::closed_line(vec![at(-6.0, -5.5), at(-3.0, -5.5), at(-3.0, 5.5), at(-6.0, 5.5)], stroke));
+            painter.add(egui::Shape::closed_line(vec![at(-1.5, -3.5), at(1.5, -3.5), at(1.5, 5.5), at(-1.5, 5.5)], stroke));
+            painter.line_segment([at(3.0, -5.0), at(5.8, 5.5)], stroke);
         }
         Icon::Done => {
             painter.add(egui::Shape::line(vec![at(-5.5, 0.5), at(-2.0, 4.0), at(5.5, -4.5)], stroke));
