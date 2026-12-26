@@ -31,7 +31,7 @@ fn round_trip_is_exact_and_canonical() {
 #[test]
 fn defaults_and_input_order() {
     let g = parse(
-        r#"{"format": "datum/1", "features": [
+        r#"{"format": "mcadr/1", "features": [
         {"name": "a", "op": "prism", "polygon": [[0, 0], [1, 0], [0, 1]], "z0": 0, "z1": 1},
         {"name": "b", "op": "transform", "inputs": ["a"]}
     ]}"#,
@@ -45,11 +45,18 @@ fn defaults_and_input_order() {
 
 #[test]
 fn mistakes_are_reported_with_the_feature() {
-    let case = |features: &str| parse(&format!(r#"{{"format": "datum/1", "features": [{features}]}}"#)).unwrap_err().to_string();
+    let case = |features: &str| parse(&format!(r#"{{"format": "mcadr/1", "features": [{features}]}}"#)).unwrap_err().to_string();
     assert!(case(r#"{"name": "b", "op": "transform", "inputs": ["a"]}"#).contains("unknown input `a`"));
     assert!(case(r#"{"name": "a", "op": "prism", "polygon": [], "z0": 0, "z1": 1, "z2": 5}"#).contains("z2"));
     assert!(case(r#"{"name": "a", "op": "cylinder"}"#).contains("cylinder"));
-    assert!(matches!(parse(r#"{"format": "datum/2", "features": []}"#), Err(ModelError::Format(_))));
+    assert!(matches!(parse(r#"{"format": "mcadr/2", "features": []}"#), Err(ModelError::Format(_))));
+}
+
+#[test]
+fn parses_legacy_datum_model_format() {
+    let g =
+        parse(r#"{"format": "datum/1", "features": [{"name": "a", "op": "prism", "polygon": [[0, 0], [1, 0], [0, 1]], "z0": 0, "z1": 1}]}"#).unwrap();
+    assert_eq!(g.nodes().len(), 1);
 }
 
 /// A file from before patterns in sketches (D128): a cut's `pattern` becomes a pattern of its
@@ -57,7 +64,7 @@ fn mistakes_are_reported_with_the_feature() {
 /// before extrusion modes (D187), the cut an extrusion cutting through.
 #[test]
 fn a_cut_pattern_moves_into_its_sketch() {
-    let old = r#"{"format": "datum/1", "features": [
+    let old = r#"{"format": "mcadr/1", "features": [
         {"name": "s", "op": "sketch", "sketch": {"points": {"h": [5, 5]}, "circles": {"hole": {"center": "h", "diameter": 2}}}},
         {"name": "perf", "op": "cut", "inputs": ["s", "s"], "pattern": {"count": [3, 2], "step": [[4, 0], [0, 4]]}}]}"#;
     let g = parse(old).unwrap();

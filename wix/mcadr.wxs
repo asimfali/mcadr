@@ -10,7 +10,7 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of MCADR is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <Icon Id="McadrIcon" SourceFile="assets\icon\datum.ico" />
+    <Icon Id="McadrIcon" SourceFile="assets\icon\mcadr.ico" />
     <Property Id="ARPPRODUCTICON" Value="McadrIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/asimfali/mcadr" />
 

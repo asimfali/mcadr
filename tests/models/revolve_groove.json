@@ -1,5 +1,5 @@
 {
-  "format": "datum/1",
+  "format": "mcadr/1",
   "features": [
     {
       "name": "section",

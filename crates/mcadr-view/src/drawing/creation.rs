@@ -1783,7 +1783,7 @@ mod tests {
 
     #[test]
     fn standalone_views_from_model_place_undo_save_and_reopen() {
-        let dir = std::env::temp_dir().join(format!("datum-place-view-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-place-view-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
         let original = include_str!("../../../../tests/drawings/variants/b.json");
@@ -2058,13 +2058,13 @@ mod tests {
     }
 
     fn flange_section_drawing(name: &str, views: serde_json::Value) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("datum-section-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-section-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings");
         std::fs::copy(root.join("flange-drill.json"), dir.join("flange-drill.json")).unwrap();
         let doc = serde_json::json!({
-            "format":"datum-drawing/1",
+            "format":"mcadr-drawing/1",
             "source":"flange-drill.json",
             "sheets":[{
                 "name":"drawing","op":"drawing_sheet","inputs":["drill"],"standard":"ESKD","format":"A4","orientation":"landscape",
@@ -2946,7 +2946,7 @@ mod tests {
     }
 
     fn temp_drawing(name: &str, views: serde_json::Value) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("datum-views-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings");
@@ -2960,20 +2960,20 @@ mod tests {
     }
 
     fn local_model_drawing(name: &str, views: serde_json::Value) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("datum-views-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("part.json"),
             serde_json::json!({
-                "format": "datum/1",
+                "format": "mcadr/1",
                 "features": [{"name": "part", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
             })
             .to_string(),
         )
         .unwrap();
         let drawing = serde_json::json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": "part.json",
             "sheets": [{
                 "name": "sheet", "op": "drawing_sheet", "inputs": ["part"], "standard": "ESKD", "format": "A4",
@@ -3005,17 +3005,17 @@ mod tests {
     }
 
     fn narrow_drawing(name: &str, views: serde_json::Value) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("datum-views-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("narrow.json"),
-            r#"{"format":"datum/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
+            r#"{"format":"mcadr/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
         )
         .unwrap();
         let path = dir.join(format!("{name}.drawing.json"));
         let drawing = serde_json::json!({
-            "format":"datum-drawing/1",
+            "format":"mcadr-drawing/1",
             "source":"narrow.json",
             "sheets":[{
                 "name":"sheet","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4",
@@ -3758,14 +3758,14 @@ mod tests {
 
     #[test]
     fn standalone_views_create_free_view_above_sheet_top_with_cursor_above_paper() {
-        let dir = std::env::temp_dir().join(format!("datum-views-create-above-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-create-above-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
         std::fs::write(
             &model,
             serde_json::json!({
-                "format": "datum/1",
+                "format": "mcadr/1",
                 "features": [{"name": "part", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
             })
             .to_string(),
@@ -4443,7 +4443,7 @@ mod tests {
 
     #[test]
     fn standalone_views_default_to_open_model_active_body_without_dialog() {
-        let dir = std::env::temp_dir().join(format!("datum-views-default-open-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-default-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4496,7 +4496,7 @@ mod tests {
 
     #[test]
     fn standalone_views_default_to_open_model_active_level() {
-        let dir = std::env::temp_dir().join(format!("datum-views-default-level-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-default-level-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4522,7 +4522,7 @@ mod tests {
 
     #[test]
     fn standalone_views_linked_drawing_keeps_its_source_over_open_models() {
-        let dir = std::env::temp_dir().join(format!("datum-views-linked-default-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-linked-default-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let linked = dir.join("linked.json");
@@ -4573,7 +4573,7 @@ mod tests {
 
     #[test]
     fn standalone_views_open_models_list_remains_after_first_source_error() {
-        let dir = std::env::temp_dir().join(format!("datum-views-source-error-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-source-error-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing.json");
@@ -4624,7 +4624,7 @@ mod tests {
 
     #[test]
     fn standalone_views_default_direction_is_left_from_open_model_camera_and_reopens() {
-        let dir = std::env::temp_dir().join(format!("datum-views-camera-left-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-camera-left-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4662,7 +4662,7 @@ mod tests {
 
     #[test]
     fn standalone_views_default_direction_keeps_rolled_camera_as_inclined() {
-        let dir = std::env::temp_dir().join(format!("datum-views-camera-rolled-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-camera-rolled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4689,7 +4689,7 @@ mod tests {
 
     #[test]
     fn standalone_views_direction_picks_face_plane_and_origin_update_preview_before_placement() {
-        let dir = std::env::temp_dir().join(format!("datum-views-direction-picks-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-direction-picks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4772,7 +4772,7 @@ mod tests {
 
     #[test]
     fn standalone_views_open_model_escape_cancels_without_changes() {
-        let dir = std::env::temp_dir().join(format!("datum-views-open-cancel-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-open-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4802,7 +4802,7 @@ mod tests {
 
     #[test]
     fn standalone_views_work_plane_direction_and_reference_survive_reopen() {
-        let dir = std::env::temp_dir().join(format!("datum-views-work-plane-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-work-plane-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4849,7 +4849,7 @@ mod tests {
 
     #[test]
     fn standalone_views_source_changes_reset_support_plane_and_draft() {
-        let dir = std::env::temp_dir().join(format!("datum-views-source-reset-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-source-reset-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4919,7 +4919,7 @@ mod tests {
 
     #[test]
     fn standalone_views_direct_3d_ignores_stale_selected_view_isolation() {
-        let dir = std::env::temp_dir().join(format!("datum-views-stale-isolation-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-views-stale-isolation-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
@@ -4948,11 +4948,11 @@ mod tests {
 
     #[test]
     fn standalone_model_sketch_window_selects_places_updates_undoes_and_exports_pdf() {
-        let dir = std::env::temp_dir().join(format!("datum-view-linked-sketch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-view-linked-sketch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
-        let model_text = r#"{"format":"datum/1","parameters":{"d":10},"features":[{"name":"outline","op":"sketch","sketch":{"points":{"o":[0,0]},"circles":{"c":{"center":"o","diameter":"d"}}}}]}"#;
+        let model_text = r#"{"format":"mcadr/1","parameters":{"d":10},"features":[{"name":"outline","op":"sketch","sketch":{"points":{"o":[0,0]},"circles":{"c":{"center":"o","diameter":"d"}}}}]}"#;
         std::fs::write(&model, model_text).unwrap();
         let path = dir.join("linked.drawing.json");
         DrawingSession::new_empty(&path).unwrap().save().unwrap();

@@ -1163,7 +1163,7 @@ impl UnderlayState {
         let mut cache = self.texture.borrow_mut();
         if cache.as_ref().is_none_or(|t| t.key != decoded.key || t.nearest != nearest) {
             let opts = if nearest { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
-            let handle = ctx.load_texture("datum_underlay", (*decoded.image).clone(), opts);
+            let handle = ctx.load_texture("mcadr_underlay", (*decoded.image).clone(), opts);
             *cache = Some(TextureCache { key: decoded.key.clone(), nearest, handle });
         }
         cache.as_ref().map(|t| t.handle.id())
@@ -1299,7 +1299,7 @@ impl UnderlayState {
             let mut rgba_buf = mask_cache.take().map(|c| c.rgba_buf).unwrap_or_default();
             field.build_overlay_rgba(settings.width_px, settings.width_tol_pct, self.mask_color, 170, &mut rgba_buf);
             let img = egui::ColorImage::from_rgba_unmultiplied([field.width as usize, field.height as usize], &rgba_buf);
-            let handle = ctx.load_texture("datum_underlay_mask", img, egui::TextureOptions::NEAREST);
+            let handle = ctx.load_texture("mcadr_underlay_mask", img, egui::TextureOptions::NEAREST);
             *mask_cache = Some(MaskTextureCache { key: mask_key, rgba_buf, handle });
         }
         mask_cache.as_ref().map(|c| c.handle.id())
@@ -2564,7 +2564,7 @@ mod tests {
         for bad in [&b""[..], b"not an image", &png[..20], &JPEG_8X8[..40]] {
             assert!(decode_bytes_with_options(bad, None, None).is_err());
         }
-        let dir = std::env::temp_dir().join(format!("datum-underlay-decode-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-decode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(decode_file(&dir.join("missing.png")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2572,7 +2572,7 @@ mod tests {
 
     #[test]
     fn state_keeps_config_with_missing_or_broken_file_diagnostic() {
-        let dir = std::env::temp_dir().join(format!("datum-underlay-state-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-state-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let missing = Underlay { file: dir.join("missing.png").display().to_string(), ..sample() };
         let mut state = UnderlayState::default();
@@ -2604,7 +2604,7 @@ mod tests {
 
     #[test]
     fn metadata_underlay_changes_no_pdf_export() {
-        let dir = std::env::temp_dir().join(format!("datum-underlay-pdf-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-pdf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (models, drawings) = (dir.join("models"), dir.join("drawings"));
         std::fs::create_dir_all(&models).unwrap();
@@ -2655,7 +2655,7 @@ mod tests {
         let inspect = run(&mut s, "inspect", json!({}));
         let feature = |inspect: &Json, name: &str| inspect["features"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap().clone();
         let before = (feature(&inspect, "outline")["status"]["hash"].clone(), feature(&inspect, "plate")["status"]["hash"].clone());
-        let dir = std::env::temp_dir().join(format!("datum-underlay-export-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (before_dxf, after_dxf) = (dir.join("before.dxf"), dir.join("after.dxf"));
         run(&mut s, "export_sketch_dxf", json!({"name": "outline", "path": before_dxf.display().to_string()}));
@@ -2856,7 +2856,7 @@ mod tests {
 
     #[test]
     fn pdf_generated_by_mcadr_drawing_renders_as_underlay() {
-        let dir = std::env::temp_dir().join(format!("datum-underlay-drawing-pdf-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-drawing-pdf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (models, drawings) = (dir.join("models"), dir.join("drawings"));
         std::fs::create_dir_all(&models).unwrap();

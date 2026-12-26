@@ -1,5 +1,5 @@
 {
-  "format": "datum/1",
+  "format": "mcadr/1",
   "features": [
     { "name": "plate", "op": "prism", "polygon": [[0, 0], [120, 0], [120, 60], [60, 80], [0, 60]], "z0": 0, "z1": 8 },
     { "name": "pin", "op": "prism", "polygon": [[-4, -4], [4, -4], [4, 4], [-4, 4]], "z0": -5, "z1": 13 },

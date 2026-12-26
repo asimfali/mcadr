@@ -28,7 +28,7 @@ fn project(name: &str) -> Session {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/plate.json")}));
     put(&mut s, "material", json!({"name": "Сталь", "density": 7850}));

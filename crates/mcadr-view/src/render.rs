@@ -197,7 +197,7 @@ impl Renderer {
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mcadr_view"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("datum_view_uniform"),
+            label: Some("mcadr_view_uniform"),
             size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -316,7 +316,7 @@ impl Renderer {
         if fresh {
             let ops = wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store };
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("datum_view_init"),
+                label: Some("mcadr_view_init"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.view, depth_slice: None, resolve_target: None, ops })],
                 ..Default::default()
             });
@@ -361,7 +361,7 @@ impl Renderer {
         // never changed in place (no interior mutability, no Arc::make_mut on it).
         let buffer = |bytes: &[u8], usage| {
             let b = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("datum_view_geometry"),
+                label: Some("mcadr_view_geometry"),
                 size: bytes.len() as u64,
                 usage: usage | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -485,7 +485,7 @@ impl Target {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let texture = |format, samples, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("datum_view_picture"),
+                label: Some("mcadr_view_picture"),
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: samples,

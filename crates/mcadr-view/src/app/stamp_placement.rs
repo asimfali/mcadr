@@ -180,7 +180,7 @@ impl Viewer {
         let (vp, _) = camera.matrices(stamp.anchor, aspect, stamp.radius);
         let world = target.snap.as_ref().map_or(target.position, |(_, _, p)| *p);
         let Some(pos) = on_screen(&vp, world - stamp.anchor, rect) else { return };
-        let id = egui::Id::new("datum_stamp_field");
+        let id = egui::Id::new("mcadr_stamp_field");
         egui::Area::new(id).fixed_pos(pos + egui::vec2(14.0, 14.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 let text = stamp

@@ -1,5 +1,5 @@
 {
-  "format": "datum/1",
+  "format": "mcadr/1",
   "parameters": {"height": 7},
   "features": [
     {"name": "datum_plane", "op": "plane", "base": "xy", "offset": "height"},

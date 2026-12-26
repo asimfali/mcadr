@@ -1,5 +1,5 @@
 //! Reference models in `tests/models`: every feature builds, validates, and matches its pinned
-//! hash in `tests/model-hashes.json`. `DATUM_BLESS=1 cargo test` rewrites the pins after an
+//! hash in `tests/model-hashes.json`. `MCADR_BLESS=1 cargo test` rewrites the pins after an
 //! intended change.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

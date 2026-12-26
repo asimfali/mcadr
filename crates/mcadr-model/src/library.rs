@@ -2234,7 +2234,7 @@ mod tests {
 
     /// An empty project of the test: its own folder, so the files do not mix.
     fn temp(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("datum-library-{name}"));
+        let root = std::env::temp_dir().join(format!("mcadr-library-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root

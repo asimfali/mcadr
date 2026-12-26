@@ -649,7 +649,7 @@ mod support_tests {
         let changed = session.drawing_pages().unwrap().0;
         assert_eq!(changed[0].views[0].support, Some(old));
         assert!(changed[0].lost_supports.contains_key(&DimensionView::Front));
-        let path = std::env::temp_dir().join("datum-invalid-view-support.pdf");
+        let path = std::env::temp_dir().join("mcadr-invalid-view-support.pdf");
         let error = mcadr_model::drawing::write_pdf(session.graph(), session.evaluation(), None, &path).unwrap_err();
         assert!(error.contains("lost its support"));
         let (_, params) = pick(&session, Some(DimensionView::Front), eye, ray);

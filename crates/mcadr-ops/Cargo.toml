@@ -1,6 +1,6 @@
 [package]
 name = "mcadr-ops"
-description = "Modelling operations of the Datum kernel"
+description = "Modelling operations of the MCADR kernel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

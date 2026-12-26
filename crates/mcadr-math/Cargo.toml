@@ -1,6 +1,6 @@
 [package]
 name = "mcadr-math"
-description = "Vectors, rigid transforms and exact geometric predicates for the Datum kernel"
+description = "Vectors, rigid transforms and exact geometric predicates for the MCADR kernel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

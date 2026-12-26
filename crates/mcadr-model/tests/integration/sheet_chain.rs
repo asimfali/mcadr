@@ -25,7 +25,7 @@ fn skeleton(name: &str) -> Session {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/skeleton.json")}));
     let put = |s: &mut Session, level: &str, element: Value| run(s, "put_library", json!({"level": level, "element": element}));

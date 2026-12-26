@@ -1,4 +1,4 @@
-//! Datum sketches (M3, D53–D55; arcs and circles M5, D63): points, line segments, arcs and
+//! MCADR sketches (M3, D53–D55; arcs and circles M5, D63): points, line segments, arcs and
 //! circles in a plane, constraints between them, and the solver that places them.
 //!
 //! A sketch is data: points with the coordinates they were drawn at, lines between named points,

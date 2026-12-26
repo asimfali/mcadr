@@ -1,4 +1,4 @@
-//! Datum operations: pure functions from parameters and input values (bodies, sketches) to a
+//! MCADR operations: pure functions from parameters and input values (bodies, sketches) to a
 //! new value.
 
 mod bend;

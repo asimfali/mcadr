@@ -132,7 +132,7 @@ fn one_name(name: &str) -> bool {
 }
 
 /// Font directories in cascade priority order (D378): the active project's `fonts/` (honouring
-/// `folders.fonts` in `datum-project.json`), then `fonts/` beside the executable, or the
+/// `folders.fonts` in `mcadr-project.json`), then `fonts/` beside the executable, or the
 /// repository's `fonts/` in a dev build when none sits beside the executable. OS system fonts are
 /// never searched.
 pub fn font_dirs(project: Option<&Path>) -> Result<Vec<PathBuf>, String> {
@@ -203,7 +203,7 @@ mod tests {
 
     /// A project named `tag` whose project file says `folders`.
     fn project(tag: &str, folders: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("datum-workspace-{tag}"));
+        let root = std::env::temp_dir().join(format!("mcadr-workspace-{tag}"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(PROJECT_FILE), folders).unwrap();
@@ -215,7 +215,7 @@ mod tests {
         let root = project("empty", "{}");
         assert_eq!(folder_in(&root, "dxf").unwrap(), root.join("dxf"));
         assert_eq!(folder_in(&root, "stl").unwrap(), root.join("stl"), "a kind nobody listed");
-        let bare = std::env::temp_dir().join("datum-workspace-no-project");
+        let bare = std::env::temp_dir().join("mcadr-workspace-no-project");
         assert_eq!(folder_in(&bare, "part").unwrap(), bare.join("part"), "no project file: the defaults");
     }
 
@@ -243,10 +243,10 @@ mod tests {
     fn font_dirs_cascade_project_before_program() {
         let proj = project("fonts-proj", r#"{"folders": {"fonts": "Шрифты"}}"#);
         std::fs::create_dir_all(proj.join("Шрифты")).unwrap();
-        let prog = std::env::temp_dir().join("datum-workspace-fonts-prog");
+        let prog = std::env::temp_dir().join("mcadr-workspace-fonts-prog");
         let _ = std::fs::remove_dir_all(&prog);
         std::fs::create_dir_all(prog.join("fonts")).unwrap();
-        let dev = std::env::temp_dir().join("datum-workspace-fonts-dev");
+        let dev = std::env::temp_dir().join("mcadr-workspace-fonts-dev");
         let _ = std::fs::remove_dir_all(&dev);
         std::fs::create_dir_all(&dev).unwrap();
 
@@ -256,10 +256,10 @@ mod tests {
 
     #[test]
     fn font_dirs_uses_dev_fallback_only_without_program_fonts() {
-        let prog = std::env::temp_dir().join("datum-workspace-fonts-empty-prog");
+        let prog = std::env::temp_dir().join("mcadr-workspace-fonts-empty-prog");
         let _ = std::fs::remove_dir_all(&prog);
         std::fs::create_dir_all(&prog).unwrap();
-        let dev = std::env::temp_dir().join("datum-workspace-fonts-dev-only");
+        let dev = std::env::temp_dir().join("mcadr-workspace-fonts-dev-only");
         let _ = std::fs::remove_dir_all(&dev);
         std::fs::create_dir_all(&dev).unwrap();
 
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn find_font_prefers_project_and_rejects_paths() {
         let proj = project("fonts-override-proj", "{}");
-        let prog = std::env::temp_dir().join("datum-workspace-fonts-override-prog");
+        let prog = std::env::temp_dir().join("mcadr-workspace-fonts-override-prog");
         let _ = std::fs::remove_dir_all(&prog);
         std::fs::create_dir_all(proj.join("fonts")).unwrap();
         std::fs::create_dir_all(prog.join("fonts")).unwrap();

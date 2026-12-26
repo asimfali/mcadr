@@ -1,6 +1,6 @@
 //! The engineer's settings (D132): one `settings.json`, as in VS Code; they never change a model.
 //! Beside the program if it is there (a portable copy takes its settings along), else in the
-//! user's folder: `%APPDATA%\Datum` on Windows, `$XDG_CONFIG_HOME/datum` or `~/.config/datum`
+//! user's folder: `%APPDATA%\MCADR` on Windows, `$XDG_CONFIG_HOME/mcadr` or `~/.config/mcadr`
 //! elsewhere. Section `keys` holds only what differs from the defaults, so a new version brings
 //! its new keys:
 //!
@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn personal_drawing_colors_round_trip_without_changing_other_settings() {
-        let path = std::env::temp_dir().join(format!("datum-screen-colors-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-screen-colors-{}.json", std::process::id()));
         std::fs::write(&path, r##"{"theme":"dark","drawing_screen_colors":{"dimension_line":"#01abFF","unknown":"#ffaabb","text":"red"}}"##).unwrap();
         let settings = load(Some(&path));
         assert_eq!(settings.problems.len(), 2);
@@ -1055,7 +1055,7 @@ mod tests {
 
     #[test]
     fn tab_colors_round_trip_and_keep_other_sections() {
-        let path = std::env::temp_dir().join(format!("datum-tab-colors-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-tab-colors-{}.json", std::process::id()));
         std::fs::write(&path, r##"{"theme":"dark","drawing_screen_colors":{"dimension_line":"#01abFF"},"ui":{"font_size":16}}"##).unwrap();
         let colors = BTreeMap::from([("part".into(), [10, 20, 30]), ("drawing".into(), [40, 50, 60])]);
         save_tab_colors(&path, &colors).unwrap();
@@ -1126,7 +1126,7 @@ mod tests {
 
     #[test]
     fn ui_section_round_trips_slant_and_text_color_keeping_other_ui_fields() {
-        let dir = std::env::temp_dir().join(format!("datum-ui-slant-color-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-slant-color-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -1233,7 +1233,7 @@ mod tests {
     /// file is said, nothing written; no file or folder, they are made.
     #[test]
     fn the_sections_are_saved_into_the_settings() {
-        let dir = std::env::temp_dir().join(format!("datum-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nested").join("settings.json");
         let presets = || {
@@ -1320,7 +1320,7 @@ mod tests {
         let not_object = parse(r#"{"part_grid":[]}"#);
         assert_eq!(not_object.part_grid, PartGrid::default());
         assert!(not_object.problems.join("\n").contains("`part_grid`: expected an object"), "{:?}", not_object.problems);
-        let dir = std::env::temp_dir().join(format!("datum-part-grid-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-part-grid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -1370,7 +1370,7 @@ mod tests {
         nesting.profiles.insert("Laser 1500x3000".into(), custom.clone());
         nesting.active = "Laser 1500x3000".into();
 
-        let dir = std::env::temp_dir().join(format!("datum-nesting-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-nesting-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");

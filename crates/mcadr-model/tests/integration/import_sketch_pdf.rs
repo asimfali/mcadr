@@ -23,7 +23,7 @@ fn sketch_of(s: &mut Session, name: &str) -> Value {
 }
 
 fn write_pdf(tag: &str, pages: &[(f64, f64, &str, Option<&str>)]) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("datum-import-pdf-{}-{}", tag, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-import-pdf-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("drawing.pdf");

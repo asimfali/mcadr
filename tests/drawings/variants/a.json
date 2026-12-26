@@ -1,5 +1,5 @@
 {
-  "format": "datum/1",
+  "format": "mcadr/1",
   "parameters": {"height": 10},
   "features": [
     {"name":"part1","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":5},

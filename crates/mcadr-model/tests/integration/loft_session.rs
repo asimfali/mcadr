@@ -32,7 +32,7 @@ fn concentric_arc_bridge_follows_the_projected_profile() {
 fn closed_loft_seam_gap_is_parametric_and_can_reset_to_its_default() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("loft_session_seam_gap");
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/loft.json")}));
     run(&mut s, "put_library", json!({"level": "material", "element": {"name": "Steel", "density": 7850}}));
@@ -122,7 +122,7 @@ fn an_existing_loft_can_replace_its_profiles() {
 fn check_loft(test_name: &str, model: &str, first: &str, second: &str, line: &str) {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(test_name);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/loft.json")}));
     run(&mut s, "put_library", json!({"level": "material", "element": {"name": "Steel", "density": 7850}}));

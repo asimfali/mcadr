@@ -22,7 +22,7 @@ description: Обязательная визуальная проверка оф
 3. **Свои листы.** Из корня запусти `bash scripts/eskd-render.sh <фильтр-теста>`.
    Для круга — `circular_holes_follow_station_geometry`, для сетки —
    `hole_grid_on_a_plate`. Тесты библиотеки mcadr-model пишут
-   `datum-eskd-<имя>.pdf` в `std::env::temp_dir()`. Скрипт выводит новую
+   `mcadr-eskd-<имя>.pdf` в `std::env::temp_dir()`. Скрипт выводит новую
    папку `render/eskd.*/` с PDF и PNG всех страниц. В HANDOFF и приёмке
    указывай путь успешного прогона. Для готового PDF используй
    `python3 scripts/pdf_png.py render/demo/review.pdf --out 'render/demo/list{}.png'`.

@@ -3550,8 +3550,8 @@ mod tests {
         let badge = e.badges(600.0).into_iter().find(|b| b.pick == Pick::Group("g1".into())).expect("a badge");
         assert_eq!(e.hit(badge.at.0, badge.at.1, 600.0, |_| (0.0, 0.0)), Some(Pick::Group("g1".into())));
         e.selected.clear();
-        // `DATUM_GROUP_SHOT=file.png` saves a picture with the cursor on the badge.
-        if let Some(path) = std::env::var_os("DATUM_GROUP_SHOT") {
+        // `MCADR_GROUP_SHOT=file.png` saves a picture with the cursor on the badge.
+        if let Some(path) = std::env::var_os("MCADR_GROUP_SHOT") {
             e.hover = Some(Pick::Group("g1".into()));
             let mut h = egui_kittest::Harness::builder().with_size([600.0, 600.0]).wgpu().build_ui(|ui| {
                 let rect = ui.max_rect();
@@ -3633,9 +3633,9 @@ mod tests {
         let laid = e.laid_out(600.0, |_| (40.0, 14.0));
         let width = |sign| laid.iter().find(|(l, ..)| l.sign == sign).map(|(.., (w, _))| *w);
         assert_eq!((width(Some(Sign::Arc)), width(None)), (Some(40.0 + SIGN), Some(40.0)));
-        // `DATUM_TIE_SHOT=file.png` saves a picture: the arc's length selected, the point's
+        // `MCADR_TIE_SHOT=file.png` saves a picture: the arc's length selected, the point's
         // distance under the cursor.
-        if let Some(path) = std::env::var_os("DATUM_TIE_SHOT") {
+        if let Some(path) = std::env::var_os("MCADR_TIE_SHOT") {
             e.selected = vec![Pick::Constraint(7)];
             e.hover = Some(Pick::Constraint(6));
             e.camera.center = [13.0, 2.5];
@@ -3662,13 +3662,13 @@ mod tests {
         assert!(e.delete().is_none());
     }
 
-    /// The sketch as it is drawn over the view; `DATUM_SKETCH_SHOT=file.png` saves a picture.
+    /// The sketch as it is drawn over the view; `MCADR_SKETCH_SHOT=file.png` saves a picture.
     #[test]
     fn draws_over_the_view() {
         let mut e = edit();
         e.selected = vec![Pick::Curve("top".into())];
         e.hover = Some(Pick::Constraint(5));
-        let shot = std::env::var_os("DATUM_SKETCH_SHOT");
+        let shot = std::env::var_os("MCADR_SKETCH_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([600.0, 400.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| {
@@ -3713,7 +3713,7 @@ mod tests {
     }
 
     /// The plate of `symmetric_plate.json`: no two labels cover each other, even the two between
-    /// the same points. `DATUM_PLATE_SHOT=file.png` saves a picture.
+    /// the same points. `MCADR_PLATE_SHOT=file.png` saves a picture.
     #[test]
     fn labels_do_not_cover_each_other() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/symmetric_plate.json");
@@ -3723,7 +3723,7 @@ mod tests {
         let mut e =
             SketchEdit::new("outline".into(), Context { id, inputs: Vec::new(), sources: Vec::new() }, model["features"][0].clone(), params, None);
         e.camera.half_height = 30.0;
-        let shot = std::env::var_os("DATUM_PLATE_SHOT");
+        let shot = std::env::var_os("MCADR_PLATE_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([1100.0, 630.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut laid = Vec::new();

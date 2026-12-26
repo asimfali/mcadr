@@ -1,5 +1,5 @@
 {
-  "format": "datum/1",
+  "format": "mcadr/1",
   "parameters": {"leg": 5, "slope": 30},
   "features": [
     {"name": "outline", "op": "sketch", "sketch": {

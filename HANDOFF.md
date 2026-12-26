@@ -2,15 +2,15 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**Фиксы UI: «Библиотека», тёмная тема «Развёртки», поиск чертежа детали и группа режимов (`fix/library-pane-and-flat-dark-theme`, D511).**
-- Убрано автооткрытие `Pane::Library` при входе в эскиз; кнопка «Библиотека» (`Icon::Library`) вынесена в общую группу режимов верхней панели во всех средах (D511: универсальный контейнер для эскиза/детали/сборки/чертежа).
-- Переведена отрисовка `FlatView::show` (`flat.rs`) на `Palette::current(ui.ctx())` — тёмная тема работает в «Развёртке».
-- В `search_drawing_links` добавлен поиск чертежей рядом с файлом модели (`LinkIndex::find_beside_model`) и проверка запомненного `preferred_links` (`LinkIndex::find_in_file`).
-- Иконка «Развёртка» перенесена в группу режимов к «Чертежу» до разделителя команд моделирования (D511).
+**Чистка наследия `datum` (`chore/cleanup-datum-legacy`).**
+- Форматы файлов переведены на `mcadr/1`, `mcadr-drawing/1`, `mcadr-lesson/1` с обратной совместимостью на чтение старых `datum/*` (добавлены unit-тесты обратной совместимости); 126 JSON-фикстур (`tests/models`, `examples`, `tests/drawings`, `lessons`) обновлены.
+- Ключи `eframe::Storage` в `mcadr-view` (`app.rs`, `app/native_windows.rs`) переведены на `mcadr_*` с мягкой миграцией при чтении со старых `datum_*` / `datum_rules_window`.
+- Переименованы иконки `assets/icon/mcadr.{png,ico}` (`build.rs`, `wix/mcadr.wxs`, `app.rs`), sidecar-заметки STEP/DXF (с очисткой старых заметок), заголовок STEP, PDF CMap, хеш листа, `egui::Id`, wgpu labels, описания `Cargo.toml`, скрипты/CI (`MCADR_OCP_PYTHON`/`MCADR_WIN`/`MCADR_NO_UPDATE_CHECK` с fallback на `DATUM_*`), скиллы, промпты `.opencode/agent/`, `LICENSE-MIT` и документация.
+- Не тронуты инженерный термин `datum_plane` (`work_axis`), legacy-fallback в `workspace.rs` и исторические записи (`decisions.md`, `status/`, `README*.md`).
 
 ## Следующий шаг
 
-- **Чистка наследия `datum` (отдельной веткой/PR):** вычистить старые упоминания `datum` (ключи хранения `datum_*` с мягкой миграцией, `egui::Id`, `assets/icon/datum.png`, форматы `datum/1` с обратной совместимостью на чтение, пути/переменные скриптов), не трогая инженерный термин GD&T `datum` (базы) и исторические записи `decisions.md`.
+- **Приёмка и PR `chore/cleanup-datum-legacy`:** коммит, при необходимости проверка `win-build` в Windows, PR в `main`.
 - **UI/UX и чертежи ([план](status/drawing-ui.md)):** завершить ручную проверку оставшихся видов/разрезов на `C:\Users\Simanov\datum-demo\part\views_demo.json` (местный вид, сложный разрез, местный разрез, разрыв) и закрыть чекбокс ручной приёмки.
 - **Умный вид ([план](status/smart-view.md)):** этап 1 (оптимальные точки форматов и настройки поведения, клавиша `A`).
 - **Слои в эскизе ([план](status/sketch-layers.md)):** 16/16 влито в `main` (#447). **Подложка этап 2 ([план](status/underlay-trace.md)):** влито в `main` (#450).
@@ -25,7 +25,7 @@
 
 ## Проверки
 
-- `fix/library-pane-and-flat-dark-theme`: `cargo fmt --check`, `cargo clippy -p mcadr-view --all-targets -- -D warnings`, `cargo test -p mcadr-view` (890 unit + 11 integration); `win-build` (`1cfc9f5d2`) принят автором в Windows.
+- `chore/cleanup-datum-legacy`: `bash scripts/check.sh` — все проверки зелёные (`ctx-cost`, install-скрипты, `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `determinism-check tests/models`).
 
 ## Не трогать
 

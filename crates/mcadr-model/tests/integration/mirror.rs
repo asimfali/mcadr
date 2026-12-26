@@ -374,7 +374,7 @@ fn sheet(name: &str) -> Session {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/sheet.json")}));
     run(&mut s, "put_library", json!({"level": "material", "element": {"name": "Сталь", "density": 7850}}));
@@ -896,7 +896,7 @@ fn circular_sheet_pattern_can_be_created_edited_and_reopened_with_each_axis_supp
     for record in ["rule/Лист 2 мм.json", "material/Сталь 08пс.json"] {
         std::fs::copy(repo.join("library").join(record), root.join("library").join(record)).unwrap();
     }
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     let model = repo.join("tests/models/sheet_circular_pattern.json");
     assert_eq!(run(&mut s, "open", json!({"path": model}))["failed"], json!([]));

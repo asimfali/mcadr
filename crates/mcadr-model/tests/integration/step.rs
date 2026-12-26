@@ -10,7 +10,7 @@ use mcadr_graph::Evaluator;
 #[test]
 fn reference_models_export_or_say_why_not() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models");
-    let out = std::env::temp_dir().join(format!("datum-step-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mcadr-step-{}", std::process::id()));
     std::fs::create_dir_all(&out).unwrap();
     let mut files: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
@@ -67,7 +67,7 @@ fn an_old_note_goes() {
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/rolled_holes.json");
     let src = std::fs::read_to_string(model).unwrap();
     let g = mcadr_model::parse(&src).unwrap();
-    let out = std::env::temp_dir().join(format!("datum-step-note-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mcadr-step-note-{}", std::process::id()));
     std::fs::create_dir_all(&out).unwrap();
     let (step, note) = (out.join("part.step"), out.join("part.step.txt"));
     let e = Evaluator::default().evaluate(&g);

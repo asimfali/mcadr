@@ -2,10 +2,10 @@
 
 [Обзор архитектуры](../ARCHITECTURE.md)
 
-## 4.4 Граф операций (datum-ops, datum-graph)
+## 4.4 Граф операций (mcadr-ops, mcadr-graph)
 
 ```rust
-// datum-ops: закрытый набор операций; новая операция — новый вариант (D31)
+// mcadr-ops: закрытый набор операций; новая операция — новый вариант (D31)
 pub enum Op {
     Prism { polygon: Vec<Vec2>, z0: f64, z1: f64 },          // 0 входов
     Transform { translate: Vec3, axis: Vec3, angle_deg: f64 }, // 1 вход
@@ -22,7 +22,7 @@ impl Op {
     fn eval(&self, feature: TopoId, inputs: &[&Body]) -> Result<Body, BrepError>;
 }
 
-// datum-graph
+// mcadr-graph
 pub struct Node {
     name: String,          // уникальное имя в модели
     id: TopoId,            // hash("feature", name): переживает правки и перестановки

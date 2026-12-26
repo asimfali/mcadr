@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Drawings of the Datum kernel (D378): fonts, deterministic text metrics in millimetres,
+//! Drawings of the MCADR kernel (D378): fonts, deterministic text metrics in millimetres,
 //! sheets, title blocks and vector PDF export.
 
 pub mod dimension;

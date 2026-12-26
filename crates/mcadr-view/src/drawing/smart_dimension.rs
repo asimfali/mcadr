@@ -456,7 +456,7 @@ mod tests {
             let next = (index + 1) % points.len();
             lines.insert(format!("{}{}", names[index], names[next]), serde_json::json!({"from": names[index], "to": names[next]}));
         }
-        serde_json::json!({"format": "datum/1", "features": [
+        serde_json::json!({"format": "mcadr/1", "features": [
             {"name": "outline", "op": "sketch", "sketch": {"points": points, "lines": lines}},
             {"name": "body", "op": "extrude", "inputs": ["outline"], "mode": "new", "z0": 0, "z1": 10},
             {"name": "drawing", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"}

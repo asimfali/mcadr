@@ -11,7 +11,8 @@ use serde_json::{Value as Json, json};
 
 use crate::actions::ACTIONS;
 
-const FORMAT: &str = "datum-lesson/1";
+const FORMAT: &str = "mcadr-lesson/1";
+const LEGACY_FORMAT: &str = "datum-lesson/1";
 
 /// What a lesson may point at besides an action: the menus and the window's own places.
 const PLACES: [&str; 15] = [
@@ -162,7 +163,7 @@ impl Done {
 }
 
 impl Lesson {
-    /// Creates a new lesson in the current `datum-lesson/1` format.
+    /// Creates a new lesson in the current `mcadr-lesson/1` format.
     pub fn new(title: impl Into<String>, about: impl Into<String>, steps: Vec<Step>) -> Self {
         Self { format: FORMAT.to_string(), title: title.into(), about: about.into(), model: None, steps }
     }
@@ -173,17 +174,19 @@ impl Lesson {
         Ok(lesson)
     }
 
-    /// Validates and serializes the lesson as pretty-printed `datum-lesson/1` JSON.
+    /// Validates and serializes the lesson as pretty-printed `mcadr-lesson/1` JSON.
     pub fn to_json(&self) -> Result<String, String> {
         self.check()?;
-        serde_json::to_string_pretty(self).map_err(|e| e.to_string())
+        let mut out = self.clone();
+        out.format = FORMAT.to_string();
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
     }
 
     /// What in the lesson the window would lead nowhere with, in its author's words: a lesson
     /// gone stale says so instead of leading into nothing.
     pub fn check(&self) -> Result<(), String> {
-        if self.format != FORMAT {
-            return Err(format!("format {:?}, this MCADR reads {FORMAT:?}", self.format));
+        if self.format != FORMAT && self.format != LEGACY_FORMAT {
+            return Err(format!("format {:?}, this MCADR reads {FORMAT:?} or {LEGACY_FORMAT:?}", self.format));
         }
         if self.steps.is_empty() {
             return Err("no steps".into());
@@ -884,6 +887,10 @@ mod tests {
         assert!(e.contains("surprise"), "{e}");
         let e = refused(&format!(r#"{{"format": "datum-lesson/0", "title": "t", "steps": [{OK_STEP}]}}"#));
         assert!(e.contains("format"), "{e}");
+        // Legacy format is still accepted on load and upgraded to mcadr-lesson/1 on save.
+        let legacy = Lesson::parse(&format!(r#"{{"format": "{LEGACY_FORMAT}", "title": "t", "steps": [{OK_STEP}]}}"#)).unwrap();
+        let saved: Json = serde_json::from_str(&legacy.to_json().unwrap()).unwrap();
+        assert_eq!(saved["format"], FORMAT);
         let e = refused(&format!(r#"{{"format": "{FORMAT}", "title": "t", "steps": []}}"#));
         assert!(e.contains("no steps"), "{e}");
     }
@@ -903,7 +910,7 @@ mod tests {
 
     #[test]
     fn read_sorts_by_name_and_reports_a_broken_file() {
-        let dir = std::env::temp_dir().join(format!("datum-lessons-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-lessons-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let good = lesson(&serde_json::from_str(OK_STEP).unwrap());
@@ -920,7 +927,7 @@ mod tests {
 
     #[test]
     fn read_nested_chapters_and_skips_hidden() {
-        let dir = std::env::temp_dir().join(format!("datum-lessons-nested-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-lessons-nested-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("01-basics/sub")).unwrap();
         std::fs::create_dir_all(dir.join(".draft")).unwrap();
@@ -1370,7 +1377,7 @@ mod tests {
 
     #[test]
     fn save_creates_nested_chapters_and_reads_back() {
-        let dir = std::env::temp_dir().join(format!("datum-lessons-save-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-lessons-save-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let top = Lesson::new("Top", "Intro", vec![Step { what: "Read".into(), ..Default::default() }]);
@@ -1604,7 +1611,7 @@ mod tests {
 
     #[test]
     fn read_dir_for_prefers_lang_then_en_then_root() {
-        let dir = std::env::temp_dir().join(format!("datum-lessons-lang-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-lessons-lang-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let top = Lesson::new("Root", "", vec![Step { what: "Read".into(), ..Default::default() }]);
         save(&dir, None, "01-root", &top).unwrap();

@@ -1,4 +1,4 @@
-//! Datum B-rep: immutable half-edge bodies with origin-derived topology IDs.
+//! MCADR B-rep: immutable half-edge bodies with origin-derived topology IDs.
 //!
 //! Every body is built by [`build`], which puts it in canonical order, so equal bodies have equal
 //! layout and equal [`Body::hash`] regardless of input order or thread count.

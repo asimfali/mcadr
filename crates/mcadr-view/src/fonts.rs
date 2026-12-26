@@ -31,8 +31,8 @@ pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
 /// galley caches drop galleys whose glyphs point into an atlas that no longer exists.
 static FONTS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-const FONTS_EPOCH_INSTALLED: &str = "datum_fonts_epoch_installed";
-const FONTS_EPOCH_PENDING: &str = "datum_fonts_epoch_pending";
+const FONTS_EPOCH_INSTALLED: &str = "mcadr_fonts_epoch_installed";
+const FONTS_EPOCH_PENDING: &str = "mcadr_fonts_epoch_pending";
 
 /// The current generation of the registered fonts.
 pub(crate) fn epoch() -> u64 {
@@ -52,7 +52,7 @@ fn fonts_changed(ctx: &egui::Context) {
     if !installed {
         ctx.data_mut(|data| data.insert_temp(egui::Id::new(FONTS_EPOCH_INSTALLED), true));
         ctx.on_end_pass(
-            "datum_fonts_epoch",
+            "mcadr_fonts_epoch",
             Arc::new(|ui| {
                 let pending = ui.ctx().data_mut(|data| data.remove_temp::<bool>(egui::Id::new(FONTS_EPOCH_PENDING)));
                 if pending.unwrap_or(false) {

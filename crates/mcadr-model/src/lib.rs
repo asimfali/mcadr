@@ -1,8 +1,8 @@
-//! Datum model files (ARCHITECTURE §6.2): the feature graph as canonical JSON.
+//! MCADR model files (ARCHITECTURE §6.2): the feature graph as canonical JSON.
 //!
 //! ```json
 //! {
-//!   "format": "datum/1",
+//!   "format": "mcadr/1",
 //!   "features": [
 //!     { "name": "plate", "op": "prism", "polygon": [[0.0, 0.0], [100.0, 0.0], [100.0, 50.0]], "z0": 0.0, "z1": 3.0 },
 //!     { "name": "moved", "op": "transform", "inputs": ["plate"], "angle_deg": 30.0 }
@@ -34,7 +34,12 @@ use mcadr_graph::{Graph, GraphError, NodeIx, Op};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const FORMAT: &str = "datum/1";
+pub const FORMAT: &str = "mcadr/1";
+pub const LEGACY_FORMAT: &str = "datum/1";
+
+pub fn is_supported_format(format: &str) -> bool {
+    matches!(format, FORMAT | LEGACY_FORMAT)
+}
 
 #[derive(Debug)]
 pub enum ModelError {
@@ -117,7 +122,7 @@ pub fn parse(json: &str) -> Result<Graph, ModelError> {
 /// A model file whole: the root's graph and the levels.
 pub fn parse_doc(json: &str) -> Result<levels::Doc, ModelError> {
     let file: File = serde_json::from_str(json).map_err(ModelError::Json)?;
-    if file.format != FORMAT {
+    if !is_supported_format(&file.format) {
         return Err(ModelError::Format(file.format));
     }
     let mut g = Graph::default();
@@ -296,7 +301,8 @@ pub fn inexact_features(g: &Graph, e: &mcadr_graph::Evaluation) -> Vec<String> {
 }
 
 /// The first line of the note beside a STEP file with approximated geometry.
-const NOTE: &str = "Datum STEP note";
+const NOTE: &str = "MCADR STEP note";
+const LEGACY_NOTE: &str = "Datum STEP note";
 
 /// Writes the final bodies of an evaluated model to `path` as a STEP part named after the file
 /// (D130). Geometry STEP has no exact type for is refused with the features that bring it in,
@@ -337,21 +343,22 @@ pub fn write_step(g: &Graph, e: &mcadr_graph::Evaluation, path: &std::path::Path
                  Faces approximated: {n}; largest deviation from the model {d:.1e} mm (bound {bound:e} mm).\n\
                  Volume, surface area and centre of mass in the file are those of the exact model: the receiving CAD checks the splines against them.\n\
                  \n\
-                 Заметка Datum к STEP: {file}\n\
+                 Заметка MCADR к STEP: {file}\n\
                  Геометрия, у которой в STEP нет точного типа, записана B-сплайнами 5-й степени.\n\
                  Операции: {list}.\n\
                  Приближённых граней: {n}; наибольшее отклонение от модели {d:.1e} мм (не больше {bound:e} мм).\n\
                  Объём, площадь и центр масс в файле — точной модели: принимающая CAD сверяет с ними сплайны.\n"
             ),
         )?;
-    } else if std::fs::read_to_string(&note).is_ok_and(|t| t.starts_with(NOTE)) {
+    } else if std::fs::read_to_string(&note).is_ok_and(|t| t.starts_with(NOTE) || t.starts_with(LEGACY_NOTE)) {
         std::fs::remove_file(&note).map_err(|err| format!("{}: {err}", note.display()))?;
     }
     Ok(step.approximated)
 }
 
-/// What begins a note Datum writes beside a DXF, and only such a note is removed.
-const DXF_NOTE: &str = "Datum DXF note";
+/// What begins a note MCADR writes beside a DXF, and only such a note is removed.
+const DXF_NOTE: &str = "MCADR DXF note";
+const LEGACY_DXF_NOTE: &str = "Datum DXF note";
 
 /// Writes the blank `flat` as DXF to `path` (D211). Curves the DXF has no exact entity for (a
 /// plane's cut through a rolled sheet) are written as polylines within
@@ -386,8 +393,8 @@ pub fn write_dxf(flat: &mcadr_ops::Flat, path: &std::path::Path, approximate: bo
             en.push_str(&format!("The blank lies on itself in {places} place(s): it can't be cut in one piece until those corners are cut.\n"));
             ru.push_str(&format!("Заготовка налегает сама на себя в местах: {places}. Вырезать её целиком нельзя, пока эти углы не разрезаны.\n"));
         }
-        write(&note, &format!("{DXF_NOTE}: {file}\n{en}\nЗаметка Datum к DXF: {file}\n{ru}"))?;
-    } else if std::fs::read_to_string(&note).is_ok_and(|t| t.starts_with(DXF_NOTE)) {
+        write(&note, &format!("{DXF_NOTE}: {file}\n{en}\nЗаметка MCADR к DXF: {file}\n{ru}"))?;
+    } else if std::fs::read_to_string(&note).is_ok_and(|t| t.starts_with(DXF_NOTE) || t.starts_with(LEGACY_DXF_NOTE)) {
         std::fs::remove_file(&note).map_err(|err| format!("{}: {err}", note.display()))?;
     }
     Ok(n)

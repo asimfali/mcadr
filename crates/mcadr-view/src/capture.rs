@@ -31,7 +31,7 @@ impl Offscreen {
         let adapter = pollster::block_on(instance.request_adapter(&options))
             .map_err(|e| crate::render::explain_adapter_error(format!("no GPU adapter, not even a software one: {e}")))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("datum_view_headless"),
+            label: Some("mcadr_view_headless"),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         }))
@@ -74,7 +74,7 @@ fn pixels(o: &mut Offscreen, frame: &Frame) -> Result<Vec<u8>, String> {
     let row = width * 4;
     let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let read = o.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("datum_view_read"),
+        label: Some("mcadr_view_read"),
         size: u64::from(padded) * u64::from(height),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
@@ -142,7 +142,7 @@ pub fn frame_times(scene: &Scene, full: Geometry, width: u32, height: u32, frame
 }
 
 /// A PNG of `values` (bodies and sketches) in standard view `view`, fitted to fill the picture:
-/// what `datum snapshot` writes and the MCP tool `render` returns.
+/// what `mcadr snapshot` writes and the MCP tool `render` returns.
 pub fn snapshot(values: &[&Value], view: &str, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut camera = Camera::view(view)?;
     if width == 0 || height == 0 {

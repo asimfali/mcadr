@@ -1,6 +1,6 @@
 //! Presets of sketch metadata (D277): named sets of properties the window offers to fill in,
 //! from one JSON section in three places. The shipped file first, then the engineer's
-//! `settings.json`, then the active project's `datum-project.json`; the same ID replaces the
+//! `settings.json`, then the active project's `mcadr-project.json`; the same ID replaces the
 //! whole entry, `null` hides it. A chosen preset writes its values into the model, never a
 //! reference: changing the presets later changes no marked sketch.
 
@@ -149,7 +149,7 @@ mod tests {
     use super::*;
 
     fn folder(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("datum-presets-{tag}"));
+        let p = std::env::temp_dir().join(format!("mcadr-presets-{tag}"));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p

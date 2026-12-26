@@ -142,7 +142,7 @@ fn levels_are_saved_and_opened() {
     run(&mut s, "add_level", json!({"name": "holed", "part": "plate"}));
     run(&mut s, "edit_sketch", hole());
     run(&mut s, "add", json!({"name": "moved", "op": "transform", "inputs": ["plate"], "translate": [0, 0, 10]}));
-    let dir = std::env::temp_dir().join(format!("datum-levels-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-levels-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wall.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));
@@ -252,7 +252,7 @@ fn the_product_is_each_part_in_its_chosen_variant() {
     assert_eq!(run(&mut s, "product", json!({}))["parts"][1]["visible"], false);
     assert!(s.execute("show", &json!({"part": "long", "visible": false})).is_err(), "a variant is no part");
     // Saved and opened: the choice, names and visibility kept.
-    let dir = std::env::temp_dir().join(format!("datum-product-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-product-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("product.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));
@@ -276,7 +276,7 @@ fn the_product_is_each_part_in_its_chosen_variant() {
 fn a_file_with_parts_as_levels_is_brought_over() {
     let mut s = Session::default();
     frame(&mut s);
-    let dir = std::env::temp_dir().join(format!("datum-bring-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-bring-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("old.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));
@@ -336,7 +336,7 @@ fn bodies_are_laid_flat_by_their_settings() {
     let wall = &r["flats"][0];
     assert_eq!((wall["feature"].as_str(), wall["width"].as_f64(), wall["height"].as_f64()), (Some("notched"), Some(2500.0), Some(300.0)), "{r}");
     assert_eq!(wall["pieces"], json!({"lines": 4, "arcs": 0, "circles": 5}));
-    let dir = std::env::temp_dir().join(format!("datum-flats-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-flats-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dxf = |s: &mut Session, name: &str| {
         let path = dir.join(name);
@@ -398,7 +398,7 @@ fn sets_switch_the_product() {
     assert_eq!(chosen(&mut s), [Value::Null, Value::Null]);
     assert!(s.execute("apply_set", &json!({"name": "nothing"})).is_err());
     // Saved and opened.
-    let dir = std::env::temp_dir().join(format!("datum-sets-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-sets-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sets.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));
@@ -494,7 +494,7 @@ fn a_level_changes_metadata_as_values() {
     );
     assert_eq!(marked(&mut s, Value::Null, &["bottom"])[0]["stamp.role"], "cut", "the root's key stands");
     // Saved: the level holds the one curve's changes, not its whole map and not the frame's lines.
-    let dir = std::env::temp_dir().join(format!("datum-level-marks-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-level-marks-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("long.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));
@@ -634,7 +634,7 @@ fn a_level_patch_keeps_properties_named_set_and_remove() {
     run(&mut s, "activate", json!({"level": null}));
     assert_eq!(marked(&mut s, Value::Null, &["bottom"]), json!([{"set": {"a": 1}, "remove": [2], "note": "parent"}]));
     // Saved and opened, the payload survives as it was written.
-    let dir = std::env::temp_dir().join(format!("datum-level-payload-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-level-payload-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("payload.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));
@@ -681,7 +681,7 @@ fn the_first_metadata_of_a_level_is_a_scoped_change() {
     run(&mut s, "edit_metadata", json!({"name": "outline", "elements": ["bottom"], "set": {"note": "child"}, "level": "long"}));
     assert_eq!(marked(&mut s, json!("long"), &["bottom"]), json!([{"note": "child"}]));
     // The stored patch is scoped, not a bare property map.
-    let dir = std::env::temp_dir().join(format!("datum-level-first-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-level-first-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("first.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));
@@ -713,7 +713,7 @@ fn the_last_property_removed_leaves_the_parent_live() {
     run(&mut s, "edit_metadata", json!({"name": "outline", "elements": ["bottom"], "remove": ["note"], "level": "long"}));
     assert_eq!(marked(&mut s, json!("long"), &["bottom"]), json!([{}]));
     // The stored patch removes the property, not the whole metadata of the sketch.
-    let dir = std::env::temp_dir().join(format!("datum-level-last-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-level-last-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("last.json");
     run(&mut s, "save", json!({"path": path.display().to_string()}));

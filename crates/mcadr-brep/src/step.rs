@@ -120,8 +120,8 @@ pub fn step(bodies: &[&Body], name: &str, approximate: bool) -> Result<Step, Bre
         )
     };
     let header = format!(
-        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Datum part'{approximated}),'2;1');\n\
-         FILE_NAME({name},'',(''),(''),'Datum {}','Datum','');\n\
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('MCADR part'{approximated}),'2;1');\n\
+         FILE_NAME({name},'',(''),(''),'MCADR {}','MCADR','');\n\
          FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {{ 1 0 10303 442 1 1 4 }}'));\nENDSEC;\nDATA;\n",
         env!("CARGO_PKG_VERSION")
     );

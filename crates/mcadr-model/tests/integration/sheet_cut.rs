@@ -19,7 +19,7 @@ fn project(name: &str, sketch: Value) -> Session {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/sheet.json")}));
     run(&mut s, "put_library", json!({"level": "material", "element": {"name": "Сталь", "density": 7850}}));
@@ -247,7 +247,7 @@ fn a_hole_across_a_bend_is_one_circle() {
     let lost = whole - v;
     assert!(lost > 0.8 * FULL_HOLE && lost < 1.2 * FULL_HOLE, "{lost} against {FULL_HOLE}");
     assert_eq!(pieces(&mut s, "hole_cut"), [4, 0, 1]);
-    let dxf = std::env::temp_dir().join("datum_bend_cut_circle.dxf");
+    let dxf = std::env::temp_dir().join("mcadr_bend_cut_circle.dxf");
     run(&mut s, "export_dxf", json!({"name": "hole_cut", "path": dxf}));
     let text = std::fs::read_to_string(&dxf).unwrap();
     let _ = std::fs::remove_file(&dxf);

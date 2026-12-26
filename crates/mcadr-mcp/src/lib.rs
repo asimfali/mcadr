@@ -1,4 +1,4 @@
-//! Datum MCP server (ARCHITECTURE §6.3): JSON-RPC 2.0 over stdio, newline-delimited, on top of
+//! MCADR MCP server (ARCHITECTURE §6.3): JSON-RPC 2.0 over stdio, newline-delimited, on top of
 //! the command registry of [`Session`]. Tools are thin: `execute` runs any command, and the
 //! query tools are named shortcuts whose schemas come from the registry.
 
@@ -15,7 +15,7 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Datum is a parametric solid-modelling kernel. A model is a history of features (JSON objects with \
+const INSTRUCTIONS: &str = "MCADR is a parametric solid-modelling kernel. A model is a history of features (JSON objects with \
 `name`, `inputs` and `op` plus parameters); bodies are rebuilt from it deterministically and incrementally. Start with \
 list_commands, build with execute (add, edit, remove, open, save), check with inspect_model, mass_properties and \
 query_topology; edges to project into a sketch come from execute `query_edges`, and a sketch changes piece by piece \
@@ -164,7 +164,7 @@ fn tool_definitions() -> Value {
     let commands = Session::commands();
     let schema_of = |cmd: &str| commands["commands"].as_array().and_then(|l| l.iter().find(|c| c["name"] == cmd)).map(|c| c["params"].clone());
     let mut tools = vec![
-        json!({"name": "execute", "description": "Run any Datum command with JSON parameters (see list_commands): add, edit, remove, new, open, save, and the queries.",
+        json!({"name": "execute", "description": "Run any MCADR command with JSON parameters (see list_commands): add, edit, remove, new, open, save, and the queries.",
             "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}, "params": {"type": "object"}}, "required": ["command"]}}),
         json!({"name": "list_commands", "description": "Every command with its description and parameter schema (the `add` schema lists all operations).",
             "inputSchema": {"type": "object", "properties": {}}}),
