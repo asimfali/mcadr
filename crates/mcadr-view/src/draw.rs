@@ -208,8 +208,10 @@ pub struct BezierPen {
     pub prev_point: Option<String>,
     /// Previous anchor coordinates (for preview and handle calculation).
     pub prev_at: Option<[f64; 2]>,
-    /// Outgoing handle of the previous anchor (`None` = corner node).
+    /// Outgoing handle of the previous anchor set explicitly by dragging (`None` if not dragged).
     pub prev_out: Option<[f64; 2]>,
+    /// Automatic unit outgoing tangent direction at the previous anchor (smooth by default).
+    pub prev_auto_dir: Option<[f64; 2]>,
     /// Name of the previous Bezier curve (for automatic `Tangent` constraint on smooth nodes).
     pub prev_curve: Option<String>,
     /// First anchor point name of the chain (to close the loop cleanly).
@@ -998,7 +1000,7 @@ impl Draft {
     pub fn bezier_commit_pull(&mut self, edit: &SketchEdit) -> Option<Map<String, Json>> {
         let pull = self.bezier.pulling.take()?;
         let out = (libm::hypot(pull.out_handle[0] - pull.spot.at[0], pull.out_handle[1] - pull.spot.at[1]) > 1e-6).then_some(pull.out_handle);
-        self.bezier_place(edit, pull.spot, out)
+        self.bezier_place(edit, pull.spot, out, false)
     }
 
     /// Ends the current Bezier chain without leaving `Tool::Bezier`.
@@ -1006,14 +1008,16 @@ impl Draft {
         self.bezier.clear();
     }
 
-    /// Places one Bezier anchor at `spot` (with optional pulled outgoing handle `out_handle` for a
-    /// smooth Corel/Illustrator node). Returns an `edit_sketch` patch when a curve segment is added.
-    pub fn bezier_place(&mut self, edit: &SketchEdit, spot: Spot, out_handle: Option<[f64; 2]>) -> Option<Map<String, Json>> {
+    /// Places one Bezier anchor at `spot`. By default each node continues smoothly (tangent to the
+    /// previous segment); pass `out_handle` from a drag to set explicit handles, or `corner = true`
+    /// (`Alt+click`) for a sharp cusp.
+    pub fn bezier_place(&mut self, edit: &SketchEdit, spot: Spot, out_handle: Option<[f64; 2]>, corner: bool) -> Option<Map<String, Json>> {
         // First anchor of the chain: store without committing an orphan point.
         if self.bezier.prev_at.is_none() {
             self.bezier.pending_start = Some(spot.clone());
             self.bezier.prev_at = Some(spot.at);
             self.bezier.prev_out = out_handle;
+            self.bezier.prev_auto_dir = None;
             if let Snap::Point(ref n) = spot.snap {
                 self.bezier.first_point = Some(n.clone());
             }
@@ -1037,7 +1041,14 @@ impl Draft {
             }
         };
         let to = patch.point(&spot);
-        let c1_pos = self.bezier.prev_out.unwrap_or([prev_at[0] + (spot.at[0] - prev_at[0]) / 3.0, prev_at[1] + (spot.at[1] - prev_at[1]) / 3.0]);
+        let c1_pos = if let Some(out) = self.bezier.prev_out {
+            out
+        } else if let Some(u) = self.bezier.prev_auto_dir {
+            let len = (d_end / 3.0).max(1e-3);
+            [prev_at[0] + u[0] * len, prev_at[1] + u[1] * len]
+        } else {
+            [prev_at[0] + (spot.at[0] - prev_at[0]) / 3.0, prev_at[1] + (spot.at[1] - prev_at[1]) / 3.0]
+        };
         let c2_pos = match out_handle {
             Some(out) => [2.0 * spot.at[0] - out[0], 2.0 * spot.at[1] - out[1]],
             None => [spot.at[0] + (prev_at[0] - spot.at[0]) / 3.0, spot.at[1] + (prev_at[1] - spot.at[1]) / 3.0],
@@ -1049,7 +1060,7 @@ impl Draft {
         let name = patch.fresh("b");
         patch.add("beziers", &name, json!({"from": from, "c1": c1, "c2": c2, "to": to}), self.construction);
         if let Some(prev_curve) = self.bezier.prev_curve.as_deref()
-            && self.bezier.prev_out.is_some()
+            && (self.bezier.prev_out.is_some() || self.bezier.prev_auto_dir.is_some())
         {
             patch.constrain(json!({"type": "tangent", "curves": [prev_curve, name]}));
         }
@@ -1060,6 +1071,14 @@ impl Draft {
             self.bezier.prev_point = Some(to);
             self.bezier.prev_at = Some(spot.at);
             self.bezier.prev_out = out_handle;
+            self.bezier.prev_auto_dir = if out_handle.is_none() && !corner {
+                let dx = spot.at[0] - c2_pos[0];
+                let dy = spot.at[1] - c2_pos[1];
+                let len = libm::hypot(dx, dy);
+                (len > 1e-9).then_some([dx / len, dy / len])
+            } else {
+                None
+            };
             self.bezier.prev_curve = Some(name);
         }
         patch.done()
@@ -1172,7 +1191,7 @@ impl Draft {
                 self.clicks.clear();
             }
             Tool::Bezier => {
-                return self.bezier_place(edit, spot, None);
+                return self.bezier_place(edit, spot, None, false);
             }
             Tool::Line => {
                 let Some(chain) = self.chain.clone() else {
@@ -1365,12 +1384,22 @@ impl Draft {
                     let d = vec![sh + egui::vec2(0.0, -r), sh + egui::vec2(r, 0.0), sh + egui::vec2(0.0, r), sh + egui::vec2(-r, 0.0)];
                     painter.add(egui::Shape::convex_polygon(d, palette.badge_background, egui::Stroke::new(1.3, draft)));
                 };
+                let preview_c1 = |prev: [f64; 2], to: [f64; 2]| -> [f64; 2] {
+                    if let Some(out) = self.bezier.prev_out {
+                        out
+                    } else if let Some(u) = self.bezier.prev_auto_dir {
+                        let len = (libm::hypot(to[0] - prev[0], to[1] - prev[1]) / 3.0).max(1e-3);
+                        [prev[0] + u[0] * len, prev[1] + u[1] * len]
+                    } else {
+                        [prev[0] + (to[0] - prev[0]) / 3.0, prev[1] + (to[1] - prev[1]) / 3.0]
+                    }
+                };
                 if let Some(pull) = &self.bezier.pulling {
                     let a = pull.spot.at;
                     let out_h = pull.out_handle;
                     let in_h = [2.0 * a[0] - out_h[0], 2.0 * a[1] - out_h[1]];
                     if let Some(prev) = self.bezier.prev_at {
-                        let c1 = self.bezier.prev_out.unwrap_or([prev[0] + (a[0] - prev[0]) / 3.0, prev[1] + (a[1] - prev[1]) / 3.0]);
+                        let c1 = preview_c1(prev, a);
                         polyline(sample_cubic(prev, c1, in_h, a));
                         if let Some(po) = self.bezier.prev_out {
                             draw_handle(prev, po);
@@ -1381,7 +1410,7 @@ impl Draft {
                     painter.circle_filled(screen(a), 3.5, draft);
                 } else if let Some(prev) = self.bezier.prev_at {
                     let to = spot.at;
-                    let c1 = self.bezier.prev_out.unwrap_or([prev[0] + (to[0] - prev[0]) / 3.0, prev[1] + (to[1] - prev[1]) / 3.0]);
+                    let c1 = preview_c1(prev, to);
                     let c2 = [to[0] + (prev[0] - to[0]) / 3.0, to[1] + (prev[1] - to[1]) / 3.0];
                     polyline(sample_cubic(prev, c1, c2, to));
                     if let Some(po) = self.bezier.prev_out {

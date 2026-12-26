@@ -15204,6 +15204,18 @@ impl Viewer {
                 {
                     sent.push(Request::Command("edit_sketch", sk.apply(patch)));
                 }
+                if r.clicked()
+                    && ui.input(|i| i.modifiers.alt)
+                    && let Some(spot) = draft.cursor.clone()
+                    && let Some(patch) = draft.bezier_place(sk, spot, None, true)
+                {
+                    sent.push(Request::Command("edit_sketch", sk.apply(patch)));
+                    sk.draft = draft;
+                    for r in sent {
+                        self.send(r);
+                    }
+                    return;
+                }
                 if !typing && !typing_field && draft.bezier.active() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     draft.bezier_end_chain();
                 }

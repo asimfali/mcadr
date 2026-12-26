@@ -4207,27 +4207,32 @@ mod tests {
         // 1. Place start anchor (no patch yet), then pull smooth handles at middle node (10, 12),
         // then click end anchor (20, 8): two Beziers with automatic Tangent at middle node.
         let mut draft = std::mem::take(&mut e.draft);
-        let p0 = draft.bezier_place(&e, free([0.0, 8.0]), None);
+        let p0 = draft.bezier_place(&e, free([0.0, 8.0]), None, false);
         assert!(p0.is_none());
         draft.bezier_begin_pull(free([10.0, 12.0]), [14.0, 14.0]);
         draft.bezier_update_pull([14.0, 15.0]);
         let patch1 = draft.bezier_commit_pull(&e).expect("first bezier segment");
         e.apply(patch1);
-        let patch2 = draft.bezier_place(&e, free([20.0, 8.0]), None).expect("second bezier segment");
+        let patch2 = draft.bezier_place(&e, free([20.0, 8.0]), None, false).expect("second bezier segment");
         e.apply(patch2);
+        // Third plain click (no drag) also continues smoothly with automatic Tangent by default.
+        let patch3 = draft.bezier_place(&e, free([26.0, 14.0]), None, false).expect("third smooth bezier segment");
+        e.apply(patch3);
         draft.bezier_end_chain();
         e.draft = draft;
 
         let p = e.placed.as_ref().unwrap();
-        assert_eq!(p.beziers.len(), 2);
+        assert_eq!(p.beziers.len(), 3);
         let b1 = p.beziers["b1"].clone();
         let b2 = p.beziers["b2"].clone();
         let mid = b1.to.clone();
         assert_eq!(mid, b2.from);
         assert!(e.is_bezier_anchor(&mid));
-        // Automatic Tangent constraint on the pulled smooth middle node.
-        let has_tangent = |ed: &SketchEdit| ed.json["sketch"]["constraints"].as_array().is_some_and(|arr| arr.iter().any(|c| c["type"] == "tangent"));
-        assert!(has_tangent(&e), "pulled smooth node must add Tangent constraint");
+        // Automatic Tangent constraints on both smooth joints (pulled and plain click).
+        let tangent_count =
+            |ed: &SketchEdit| ed.json["sketch"]["constraints"].as_array().map_or(0, |arr| arr.iter().filter(|c| c["type"] == "tangent").count());
+        assert_eq!(tangent_count(&e), 2, "both smooth joints must add Tangent constraints");
+        let has_tangent = |ed: &SketchEdit| tangent_count(ed) >= 2;
 
         // 2. Pure handle point `b1.c1` is hidden from `point_at` while unselected, pickable once selected.
         let (hx, hy) = e.camera.offset(solved(&e, &b1.c1), 400.0);
