@@ -936,7 +936,7 @@ pub struct DragSketch {
 
 impl DragSketch {
     /// Solves one drag frame incrementally from `prev`, solving only connected components that
-    /// touch the pinned or moved points and updating `through`-circle diameters.
+    /// touch the pinned or moved points, updating `through`-circle diameters and patterns.
     pub fn solve_drag(
         &self,
         moved_points: &BTreeMap<String, Vec2>,
@@ -949,7 +949,7 @@ impl DragSketch {
         let mut touched = BTreeSet::new();
         for (name, &pos) in moved_points {
             if let Some(slot) = sketch.points.get_mut(name) {
-                if *slot != pos || prev.solved.points.get(name) != Some(&pos) {
+                if prev.solved.points.get(name) != Some(&pos) {
                     touched.insert(name.clone());
                 }
                 *slot = pos;
@@ -960,22 +960,35 @@ impl DragSketch {
             sketch.constraints.push(Constraint::Fix { point: name.clone(), at: Some(Vec2::new(at[0], at[1])) });
         }
         let solved = solve_incremental(&sketch, &touched, &prev.solved).map_err(|e| BrepError::Sketch(e.to_string()))?;
-        let mut circles = sketch.circles.clone();
-        for (name, circle) in &mut circles {
-            if let Some(through) = &circle.through {
-                let (rim, center) = (solved.points[through], solved.points[&circle.center]);
-                let diameter = 2.0 * libm::hypot(rim.x - center.x, rim.y - center.y);
-                if !diameter.is_finite() || diameter == 0.0 {
-                    return Err(BrepError::Degenerate(format!("circle `{name}` needs different center and rim points")));
-                }
-                circle.diameter = diameter.into();
-            }
-        }
+        let circles = resolve_through_circles(&sketch.circles, &solved)?;
         let mut placed = prev.clone();
         placed.solved = solved;
         placed.circles = circles;
+        if !sketch.patterns.is_empty() {
+            placed.patterns = place_patterns(&sketch, &placed)?;
+        }
+        placed.hash = placed_hash(&placed, &sketch.circles);
         Ok(placed)
     }
+}
+
+fn resolve_through_circles(circles: &BTreeMap<String, Circle>, solved: &Solved) -> Result<BTreeMap<String, Circle>, BrepError> {
+    let mut out = circles.clone();
+    for (name, circle) in &mut out {
+        if let Some(through) = &circle.through {
+            let rim = solved.points.get(through).ok_or_else(|| BrepError::Sketch(format!("circle `{name}` references unknown point `{through}`")))?;
+            let center = solved
+                .points
+                .get(&circle.center)
+                .ok_or_else(|| BrepError::Sketch(format!("circle `{name}` references unknown point `{}`", circle.center)))?;
+            let diameter = 2.0 * libm::hypot(rim.x - center.x, rim.y - center.y);
+            if !diameter.is_finite() || diameter == 0.0 {
+                return Err(BrepError::Degenerate(format!("circle `{name}` needs different center and rim points")));
+            }
+            circle.diameter = diameter.into();
+        }
+    }
+    Ok(out)
 }
 
 struct PreparedPlace {
@@ -1103,17 +1116,7 @@ pub fn place<'a>(
         prepare_place(sketch, plane, body, face, k_factor, project, source, blank)?;
     let sketch = &sketch;
     let solved = solve(sketch).map_err(|e| BrepError::Sketch(e.to_string()))?;
-    let mut circles = sketch.circles.clone();
-    for (name, circle) in &mut circles {
-        if let Some(through) = &circle.through {
-            let (rim, center) = (solved.points[through], solved.points[&circle.center]);
-            let diameter = 2.0 * libm::hypot(rim.x - center.x, rim.y - center.y);
-            if !diameter.is_finite() || diameter == 0.0 {
-                return Err(BrepError::Degenerate(format!("circle `{name}` needs different center and rim points")));
-            }
-            circle.diameter = diameter.into();
-        }
-    }
+    let circles = resolve_through_circles(&sketch.circles, &solved)?;
     let mut placed = Placed {
         face: on,
         on_blank,
@@ -1140,26 +1143,31 @@ pub fn place<'a>(
         hash: [0; 32],
     };
     placed.patterns = place_patterns(sketch, &placed)?;
+    placed.hash = placed_hash(&placed, &sketch.circles);
+    Ok(placed)
+}
+
+fn placed_hash(placed: &Placed, raw_circles: &BTreeMap<String, Circle>) -> [u8; 32] {
     let (solved, developed) = (&placed.solved, &placed.developed);
     let mut h = blake3::Hasher::new();
     let mut bytes = |b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
     };
-    for c in frame.iter().flat_map(|v| v.to_array()) {
+    for c in placed.frame.iter().flat_map(|v| v.to_array()) {
         bytes(&c.to_bits().to_le_bytes());
     }
     for (name, p) in solved.points.iter().filter(|(n, _)| n.as_str() != ORIGIN) {
         bytes(name.as_bytes());
         bytes(&[p.x.to_bits().to_le_bytes(), p.y.to_bits().to_le_bytes()].concat());
     }
-    for (name, l) in &sketch.lines {
+    for (name, l) in &placed.lines {
         for s in [name, &l.from, &l.to] {
             bytes(s.as_bytes());
         }
         bytes(&[u8::from(l.construction)]);
     }
-    for (name, a) in &sketch.arcs {
+    for (name, a) in &placed.arcs {
         for s in [name, &a.center, &a.from, &a.to] {
             bytes(s.as_bytes());
         }
@@ -1170,7 +1178,7 @@ pub fn place<'a>(
         bytes(name.as_bytes());
         bytes(point.as_bytes());
     }
-    for (name, c) in &sketch.circles {
+    for (name, c) in raw_circles {
         for s in [name, &c.center] {
             bytes(s.as_bytes());
         }
@@ -1178,7 +1186,7 @@ pub fn place<'a>(
         bytes(&[u8::from(c.construction)]);
     }
     // The face matters to a cut: two coplanar faces give one frame.
-    if let Some(id) = on {
+    if let Some(id) = placed.face {
         bytes(&id.0.to_le_bytes());
     }
     for p in &placed.patterns {
@@ -1246,8 +1254,7 @@ pub fn place<'a>(
         }
         bytes(&[u8::from(d.mirrored)]);
     }
-    placed.hash = *h.finalize().as_bytes();
-    Ok(placed)
+    *h.finalize().as_bytes()
 }
 
 /// The closed profiles of `s` swept from `z0` to `z1` along its normal. Profile lines and arcs

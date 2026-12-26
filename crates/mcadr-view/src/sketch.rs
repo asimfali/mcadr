@@ -114,8 +114,11 @@ fn place_aabb(lo: [f64; 2], hi: [f64; 2], place: &mcadr_ops::Place) -> ([f64; 2]
 /// Cached derived data of a sketch, rebuilt after `json`, `params` or `placed` changes.
 #[derive(Default)]
 struct Derived {
-    /// Incremented whenever `json`, `params` or `placed` changes; part of every cache key.
+    /// Incremented whenever `json`, `params` or `placed` changes; part of `LaidKey`/`BadgeKey`.
     generation: u64,
+    /// Incremented only on full `set()` (not lightweight `set_drag()`), so topology-only caches
+    /// (`followed`, `groups`, `drawn`, `label_sizes`) stay warm across drag frames.
+    topology_gen: u64,
     followed: Option<Rc<BTreeMap<String, String>>>,
     labels: Option<Rc<Vec<Label>>>,
     groups: Option<Rc<BTreeMap<String, Vec<String>>>>,
@@ -164,6 +167,7 @@ pub struct TextOutline {
     pub anchor: String,
     pub origin: [f64; 2],
     pub loops: Vec<Vec<[f64; 2]>>,
+    pub bounds: Vec<([f64; 2], [f64; 2])>,
 }
 
 pub struct SketchEdit {
@@ -177,7 +181,6 @@ pub struct SketchEdit {
     /// The regions the profiles bound, as triangles in sketch coordinates: filled, holes left
     /// open, so a hole pushed out of its outline shows as the disc it becomes.
     pub fill: Vec<[[f64; 2]; 3]>,
-    /// Cached flattened text outline loops for fast 2D rendering in the sketch editor.
     /// Flattened text outlines grouped by text block, with anchor origin for live drag shift.
     pub text_loops: Vec<TextOutline>,
     /// Warnings produced while building text stencil bridges.
@@ -756,9 +759,10 @@ impl SketchEdit {
     }
 
     /// Lightweight update used during interactive dragging: skips 3D `fill` extrusion/meshing,
-    /// text outline flattening and projectable scanning until the drag ends.
+    /// text outline flattening, projectable scanning and topology-only caches until the drag ends.
     fn set_drag(&mut self, placed: Result<Placed, String>) {
-        self.invalidate_derived();
+        let json_mutated = self.drag.as_ref().is_none_or(|d| d.prepared.is_none());
+        self.invalidate_drag(json_mutated);
         self.fill.clear();
         self.placed = placed;
     }
@@ -782,6 +786,7 @@ impl SketchEdit {
                         Ok(out) => {
                             self.text_warnings.extend(out.warnings);
                             let mut loops = Vec::with_capacity(out.loops.len());
+                            let mut bounds = Vec::with_capacity(out.loops.len());
                             for lp in out.loops {
                                 let mut pts = Vec::with_capacity(lp.len() * 4);
                                 if let Some(first) = lp.first() {
@@ -797,11 +802,12 @@ impl SketchEdit {
                                     }
                                 }
                                 if pts.len() >= 2 {
+                                    bounds.push(points_aabb(&pts));
                                     loops.push(pts);
                                 }
                             }
                             if !loops.is_empty() {
-                                self.text_loops.push(TextOutline { anchor: text.at.clone(), origin: [anchor.x, anchor.y], loops });
+                                self.text_loops.push(TextOutline { anchor: text.at.clone(), origin: [anchor.x, anchor.y], loops, bounds });
                             }
                         }
                         Err(e) => self.text_warnings.push(format!("{name}: {e}")),
@@ -927,8 +933,13 @@ impl SketchEdit {
     }
 
     /// Solves one drag frame using the cached [`mcadr_ops::DragSketch`] when available.
-    fn drag_placed_with(&self, current: &BTreeMap<String, mcadr_math::Vec2>, pins: &[(String, [f64; 2])], quick: bool) -> Result<Placed, String> {
-        if let (Some(prepared), Ok(prev)) = (self.drag.as_ref().and_then(|d| d.prepared.as_ref()), &self.placed) {
+    fn drag_placed_with(
+        &self,
+        current: Option<&BTreeMap<String, mcadr_math::Vec2>>,
+        pins: &[(String, [f64; 2])],
+        quick: bool,
+    ) -> Result<Placed, String> {
+        if let (Some(prepared), Some(current), Ok(prev)) = (self.drag.as_ref().and_then(|d| d.prepared.as_ref()), current, &self.placed) {
             return prepared.solve_drag(current, pins, quick, prev).map_err(|e| e.to_string());
         }
         self.placed_with(pins, quick)
@@ -967,6 +978,7 @@ impl SketchEdit {
     fn invalidate_derived(&mut self) {
         let d = self.derived.get_mut();
         d.generation = d.generation.wrapping_add(1);
+        d.topology_gen = d.topology_gen.wrapping_add(1);
         d.followed = None;
         d.labels = None;
         d.groups = None;
@@ -975,6 +987,20 @@ impl SketchEdit {
         d.label_sizes.clear();
         d.laid = None;
         d.badges = None;
+    }
+
+    /// Drops only coordinate-dependent caches on a drag frame, keeping `followed`, `groups`,
+    /// `label_sizes` (and `drawn` when `json` was not mutated) warm.
+    fn invalidate_drag(&mut self, json_mutated: bool) {
+        let d = self.derived.get_mut();
+        d.generation = d.generation.wrapping_add(1);
+        d.labels = None;
+        d.curves = None;
+        d.laid = None;
+        d.badges = None;
+        if json_mutated {
+            d.drawn = None;
+        }
     }
 
     /// Tessellated polylines and 2D AABBs of every curve in the current placed sketch, cached
@@ -1275,10 +1301,29 @@ impl SketchEdit {
             _ => at,
         };
         let drawn = (*self.drawn_shared()).clone();
-        let current = drawn.iter().map(|(n, &[x, y])| (n.clone(), mcadr_math::Vec2::new(x, y))).collect();
+        // Start from solved coordinates so unaffected components match `prev.solved.points` and
+        // stay untouched during incremental drag solving.
+        let current = drawn
+            .iter()
+            .map(|(n, &[x, y])| {
+                let q = placed.solved.points.get(n).copied().unwrap_or(mcadr_math::Vec2::new(x, y));
+                (n.clone(), q)
+            })
+            .collect();
         let prepared = self.prepare_drag_sketch();
         self.drag = Some(Drag { points, grab, drawn, current, prepared, onto: None, last: None, held: 0 });
         true
+    }
+
+    /// Aborts an active drag (e.g. tool switch or Escape), restoring points and 3D fill.
+    pub fn cancel_drag(&mut self) {
+        let Some(drag) = self.drag.take() else { return };
+        if drag.prepared.is_none() {
+            for (n, q) in &drag.drawn {
+                self.json["sketch"]["points"][n] = json!(q);
+            }
+        }
+        self.solve();
     }
 
     /// Moves what is dragged by the cursor's way to sketch point `p`: its points keep their
@@ -1315,10 +1360,13 @@ impl SketchEdit {
         let Some(drag) = &self.drag else { return false };
         let (dx, dy) = (p[0] - drag.grab[0], p[1] - drag.grab[1]);
         let pins: Vec<(String, [f64; 2])> = drag.points.iter().map(|(n, q)| (n.clone(), [q[0] + dx, q[1] + dy])).collect();
-        let mut candidate = drag.current.clone();
-        for (n, q) in &pins {
-            candidate.insert(n.clone(), mcadr_math::Vec2::new(q[0], q[1]));
-        }
+        let candidate = drag.prepared.is_some().then(|| {
+            let mut c = drag.current.clone();
+            for (n, q) in &pins {
+                c.insert(n.clone(), mcadr_math::Vec2::new(q[0], q[1]));
+            }
+            c
+        });
         let fallback_before = if drag.prepared.is_none() {
             let before = self.json["sketch"]["points"].clone();
             for (n, q) in &pins {
@@ -1335,10 +1383,10 @@ impl SketchEdit {
         // pin (with one it would have none, and frames would alternate); of more, the first held
         // to one, as the last frame found it, if none is held fast. Last, the sketch solved from
         // where the cursor put them: nearest it.
-        let mut placed = if held.is_multiple_of(HELD_RETRY) { self.drag_placed_with(&candidate, &pins, true) } else { Err(String::new()) };
+        let mut placed = if held.is_multiple_of(HELD_RETRY) { self.drag_placed_with(candidate.as_ref(), &pins, true) } else { Err(String::new()) };
         let under = placed.is_ok();
         if placed.is_err() {
-            let single = (pins.len() == 1).then(|| self.drag_placed_with(&candidate, &[], false));
+            let single = (pins.len() == 1).then(|| self.drag_placed_with(candidate.as_ref(), &[], false));
             let free = match &single {
                 Some(Ok(pl)) => Some(pl),
                 Some(Err(_)) => None,
@@ -1356,13 +1404,13 @@ impl SketchEdit {
                     None => pins.iter().map(|(n, _)| now(n).map(|c| (n.clone(), [c.x + d.x * t, c.y + d.y * t]))).collect(),
                 };
                 if let Some(step) = step {
-                    placed = self.drag_placed_with(&candidate, &step, true);
+                    placed = self.drag_placed_with(candidate.as_ref(), &step, true);
                 }
             }
             if placed.is_err() {
                 placed = match single {
                     Some(plain) => plain,
-                    None => self.drag_placed_with(&candidate, &[], true),
+                    None => self.drag_placed_with(candidate.as_ref(), &[], true),
                 };
             }
         }
@@ -1874,8 +1922,10 @@ impl SketchEdit {
             }
         }
         let followed = self.followed_circles_shared();
+        let curves = self.curves_shared();
         for (n, c) in p.circles.iter().filter(|(n, _)| !followed.contains_key(*n)) {
-            if let Some(v) = Self::curve_points(p, n) {
+            if let Some(cv) = curves.get(n) {
+                let v = &cv.points;
                 let d = self.json["sketch"]["circles"][n]["diameter"].clone();
                 let text = if d.is_null() || c.through.is_some() { short(c.diameter.value().unwrap_or(0.0)) } else { shown(&d) };
                 // Ø: the window's font has no ⌀.
@@ -2463,8 +2513,7 @@ impl SketchEdit {
             let stroke = egui::Stroke::new(1.4, defined);
             for block in &self.text_loops {
                 let shift = p.solved.points.get(&block.anchor).map_or([0.0, 0.0], |cur| [cur.x - block.origin[0], cur.y - block.origin[1]]);
-                for lp in &block.loops {
-                    let (mut l_lo, mut l_hi) = points_aabb(lp);
+                for (lp, &(mut l_lo, mut l_hi)) in block.loops.iter().zip(&block.bounds) {
                     l_lo[0] += shift[0];
                     l_lo[1] += shift[1];
                     l_hi[0] += shift[0];
@@ -2537,6 +2586,7 @@ impl SketchEdit {
             indices: Vec::with_capacity(n_pts.saturating_mul(6)),
             ..Default::default()
         };
+        let mut point_names: Vec<(egui::Pos2, &str)> = Vec::new();
         for (n, v) in &p.solved.points {
             if !in_view([v.x, v.y]) {
                 continue;
@@ -2553,11 +2603,14 @@ impl SketchEdit {
             points_mesh.add_triangle(base, base + 1, base + 2);
             points_mesh.add_triangle(base, base + 2, base + 3);
             if self.modes.names && drawn.contains_key(n) {
-                painter.text(at + egui::vec2(5.0, 5.0), egui::Align2::LEFT_TOP, n, egui::FontId::proportional(11.0), name);
+                point_names.push((at, n.as_str()));
             }
         }
         if !points_mesh.is_empty() {
             painter.add(egui::Shape::mesh(points_mesh));
+        }
+        for (at, n) in point_names {
+            painter.text(at + egui::vec2(5.0, 5.0), egui::Align2::LEFT_TOP, n, egui::FontId::proportional(11.0), name);
         }
         let badges = self.badges_shared(height);
         for b in badges.iter() {
@@ -2605,12 +2658,12 @@ impl SketchEdit {
     }
 
     /// Measures a label's text in pixels, cached per text and `pixels_per_point`; cleared when the
-    /// sketch's labels change.
+    /// sketch's topology changes.
     pub fn label_size(&self, painter: &egui::Painter, text: &str) -> (f64, f64) {
         let ppp = painter.ctx().pixels_per_point().to_bits();
         {
             let d = self.derived.borrow();
-            if d.label_sizes_gen == d.generation
+            if d.label_sizes_gen == d.topology_gen
                 && d.label_sizes_ppp == ppp
                 && let Some(&size) = d.label_sizes.get(text)
             {
@@ -2619,9 +2672,9 @@ impl SketchEdit {
         }
         let measured = label_size(painter, text);
         let mut d = self.derived.borrow_mut();
-        if d.label_sizes_gen != d.generation || d.label_sizes_ppp != ppp {
+        if d.label_sizes_gen != d.topology_gen || d.label_sizes_ppp != ppp {
             d.label_sizes.clear();
-            d.label_sizes_gen = d.generation;
+            d.label_sizes_gen = d.topology_gen;
             d.label_sizes_ppp = ppp;
         }
         d.label_sizes.insert(text.to_string(), measured);
@@ -3545,20 +3598,38 @@ mod tests {
         h.run();
     }
 
-    /// Dragging prepares the sketch once, skips 3D `fill` extrusion during `drag_to`, and
-    /// restores the fill on `end_drag`.
+    /// Dragging prepares the sketch once, skips 3D `fill` extrusion during `drag_to`, keeps
+    /// topology-only caches warm across drag frames, and restores the fill on `end_drag` or
+    /// `cancel_drag`.
     #[test]
     fn drag_skips_3d_fill_and_uses_prepared_sketch() {
         let mut e = edit();
         assert!(!e.fill.is_empty(), "closed rectangle is filled before drag");
+        let followed_before = e.followed_circles_shared();
+        let groups_before = e.groups_shared();
+        let drawn_before = e.drawn_shared();
         e.hover = Some(Pick::Point("c".into()));
         assert!(e.start_drag([12.0, 4.0]));
         assert!(e.drag.as_ref().is_some_and(|d| d.prepared.is_some()));
         e.drag_to([12.0, 9.0], 0.0);
         assert!(e.fill.is_empty(), "3D fill is skipped during drag frames");
         assert!((solved(&e, "c")[1] - 9.0).abs() < 1e-6);
+        assert!(Rc::ptr_eq(&followed_before, &e.followed_circles_shared()), "followed cache stays warm during drag");
+        assert!(Rc::ptr_eq(&groups_before, &e.groups_shared()), "groups cache stays warm during drag");
+        assert!(Rc::ptr_eq(&drawn_before, &e.drawn_shared()), "drawn cache stays warm during drag");
         let patch = e.end_drag().expect("drag changed point coordinates");
         assert!(!e.fill.is_empty(), "3D fill is restored on end_drag");
         assert!((patch["points"]["c"][1].as_f64().unwrap() - 9.0).abs() < 1e-6);
+
+        // Cancelling a drag restores both coordinates and 3D fill.
+        e.hover = Some(Pick::Point("c".into()));
+        assert!(e.start_drag([12.0, 9.0]));
+        e.drag_to([12.0, 14.0], 0.0);
+        assert!(e.fill.is_empty());
+        assert!((solved(&e, "c")[1] - 14.0).abs() < 1e-6);
+        e.cancel_drag();
+        assert!(e.drag.is_none());
+        assert!(!e.fill.is_empty(), "3D fill is restored on cancel_drag");
+        assert!((solved(&e, "c")[1] - 9.0).abs() < 1e-6, "cancel_drag restores pre-drag coordinates");
     }
 }

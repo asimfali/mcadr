@@ -571,27 +571,40 @@ fn metadata_is_data_outside_geometry() {
 fn solve_incremental_updates_only_touched_components() {
     let mut s = sketch(
         r#"{
-            "points": {"a": [0, 0], "b": [10, 0], "c": [100, 0], "d": [110, 0]},
+            "points": {"a": [0, 0], "b": [10, 0], "c": [100, 0], "d": [110, 0], "u": [50, 50]},
             "lines": {"l1": {"from": "a", "to": "b"}, "l2": {"from": "c", "to": "d"}},
             "constraints": [
                 {"type": "fix", "point": "a"},
                 {"type": "horizontal", "line": "l1"},
                 {"type": "length", "line": "l1", "value": 10},
                 {"type": "fix", "point": "c"},
-                {"type": "horizontal", "line": "l2"},
-                {"type": "length", "line": "l2", "value": 10}
+                {"type": "horizontal", "line": "l2"}
             ]
         }"#,
     );
     let prev = solve(&s).unwrap();
-    // Move component 1 (`b`) and pin it; component 2 (`c`, `d`) is untouched.
+    // Move component 1 (`b`); component 2 (`c`, `d`) still has 1 DOF and is untouched.
     s.points.insert("b".into(), Vec2::new(15.0, 2.0));
     s.constraints.retain(|c| !matches!(c, Constraint::Length { line, .. } if line == "l1"));
     s.quick = true;
     let touched = BTreeSet::from(["b".to_string()]);
-    let inc = solve_incremental(&s, &touched, &prev).unwrap();
+    let inc_quick = solve_incremental(&s, &touched, &prev).unwrap();
+    let full_quick = solve(&s).unwrap();
+    assert_eq!(inc_quick.points["b"], full_quick.points["b"]);
+    assert_eq!(inc_quick.points["c"], prev.points["c"]);
+    assert_eq!(inc_quick.points["d"], prev.points["d"]);
+
+    // Non-quick incremental solve must preserve exact `dof` and `free` even when `prev` was quick.
+    s.quick = false;
+    let inc_full = solve_incremental(&s, &touched, &inc_quick).unwrap();
     let full = solve(&s).unwrap();
-    assert_eq!(inc.points["b"], full.points["b"]);
-    assert_eq!(inc.points["c"], prev.points["c"]);
-    assert_eq!(inc.points["d"], prev.points["d"]);
+    assert_eq!(inc_full.dof, full.dof);
+    assert_eq!(inc_full.free, full.free);
+    assert_eq!(inc_full.points["c"], prev.points["c"]);
+    assert_eq!(inc_full.points["d"], prev.points["d"]);
+
+    // Empty `touched` falls back to solving everything, including unconstrained points.
+    s.points.insert("u".into(), Vec2::new(60.0, 70.0));
+    let inc_empty = solve_incremental(&s, &BTreeSet::new(), &prev).unwrap();
+    assert_eq!(inc_empty.points["u"], Vec2::new(60.0, 70.0));
 }

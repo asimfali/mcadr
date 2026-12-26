@@ -563,6 +563,11 @@ impl Equations {
         [(q.x - self.centre[0]) / self.size, (q.y - self.centre[1]) / self.size]
     }
 
+    /// Normalised coordinates for a group's already-solved points.
+    pub fn scale_points(&self, pts: &[Vec2]) -> Vec<f64> {
+        pts.iter().flat_map(|q| [(q.x - self.centre[0]) / self.size, (q.y - self.centre[1]) / self.size]).collect()
+    }
+
     /// The solver's convergence in the sketch's units (D55).
     pub fn tolerance(&self) -> f64 {
         TOLERANCE * self.size

@@ -473,6 +473,11 @@ fn vertex<const N: usize>(floats: &[f32], colour: [u8; 4]) -> [u8; N] {
 }
 
 impl Geometry {
+    /// Whether the geometry has no triangles, lines or contours to draw.
+    pub fn is_empty(&self) -> bool {
+        self.triangles.indices.is_empty() && self.lines.indices.is_empty() && self.contours.indices.is_empty()
+    }
+
     /// Vertices of `scene` relative to `anchor`: subtracted in `f64`, then rounded (D24), in the
     /// light palette (the pictures without a window).
     pub fn new(scene: &Scene, anchor: Vec3) -> Self {

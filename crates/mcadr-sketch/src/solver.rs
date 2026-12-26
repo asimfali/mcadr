@@ -205,7 +205,9 @@ pub(crate) fn solve(f: &Residuals, x0: &[f64], free: &[usize], tol: f64, iterati
 /// theorem, `L[i, j] == 0` for all `j < first_nz[i]`.
 fn solve_spd_ldl(a: &mut [f64], d: &mut [f64], first_nz: &[usize], b: &[f64], y: &mut [f64], n: usize) -> bool {
     let scale = (0..n).map(|i| a[i * n + i].abs()).fold(0.0f64, f64::max).max(1e-300);
-    let pivot_min = scale * 1e-15;
+    // Keep strictly below LM's minimum damping floor (`mu >= 1e-15`) so rank-deficient systems do
+    // not waste an extra factorization step when `dj == mu * diag_max` and `scale == (1 + mu) * diag_max`.
+    let pivot_min = scale * 0.5e-15;
     for i in 0..n {
         let row_i = i * n;
         let fi = first_nz[i];
