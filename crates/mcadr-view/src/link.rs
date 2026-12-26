@@ -374,7 +374,32 @@ impl LinkIndex {
     pub fn find_in_project(&mut self, project: Option<&Path>, model: &ModelLink) -> Vec<DrawingLink> {
         let Some(project) = project else { return Vec::new() };
         let Ok(folder) = workspace::folder_in(project, "drawing") else { return Vec::new() };
+        self.find_in_folder(&folder, model)
+    }
+
+    /// Find drawing views linking `model` in the folder containing the model document itself.
+    pub fn find_beside_model(&mut self, model: &ModelLink) -> Vec<DrawingLink> {
+        let Some(folder) = model.document.parent() else { return Vec::new() };
+        self.find_in_folder(folder, model)
+    }
+
+    /// Find drawing views linking `model` in one specific drawing file on disk, using the stamp
+    /// cache. Missing or unreadable files return an empty list.
+    pub fn find_in_file(&mut self, path: &Path, model: &ModelLink) -> Vec<DrawingLink> {
+        let Ok(path) = normalize_path(path) else { return Vec::new() };
+        if !path.is_file() {
+            self.files.remove(&path);
+            return Vec::new();
+        }
+        let Ok(document) = normalize_path(&model.document) else { return Vec::new() };
+        self.scan_file(&path, &document, model)
+    }
+
+    /// Find drawing views linking `model` among flat drawing files in `folder`.
+    pub fn find_in_folder(&mut self, folder: &Path, model: &ModelLink) -> Vec<DrawingLink> {
+        let Ok(folder) = normalize_path(folder) else { return Vec::new() };
         if !folder.is_dir() {
+            self.files.retain(|path, _| path.parent() != Some(folder.as_path()));
             return Vec::new();
         }
         let Ok(entries) = std::fs::read_dir(&folder) else { return Vec::new() };
@@ -388,23 +413,25 @@ impl LinkIndex {
             let Ok(path) = normalize_path(&path) else { continue };
             files.insert(path);
         }
-        self.files.retain(|path, _| files.contains(path));
+        self.files.retain(|path, _| path.parent() != Some(folder.as_path()) || files.contains(path));
         let Ok(document) = normalize_path(&model.document) else { return Vec::new() };
         let mut links = Vec::new();
         for path in files {
-            let Ok(metadata) = std::fs::metadata(&path) else { continue };
-            let stamp = FileStamp { modified: metadata.modified().ok(), len: metadata.len() };
-            if self.files.get(&path).is_none_or(|cached| cached.stamp != stamp) {
-                let sources = DrawingDocument::open(&path).and_then(|doc| sources_in_document(&doc, &path));
-                self.files.insert(path.clone(), CachedDrawing { stamp, sources });
-            }
-            if let Some(cached) = self.files.get(&path)
-                && let Ok(sources) = &cached.sources
-            {
-                links.extend(sources.iter().filter(|source| source.matches(&document, model)).map(|source| source.link.clone()));
-            }
+            links.extend(self.scan_file(&path, &document, model));
         }
         links
+    }
+
+    fn scan_file(&mut self, path: &Path, document: &Path, model: &ModelLink) -> Vec<DrawingLink> {
+        let Ok(metadata) = std::fs::metadata(path) else { return Vec::new() };
+        let stamp = FileStamp { modified: metadata.modified().ok(), len: metadata.len() };
+        if self.files.get(path).is_none_or(|cached| cached.stamp != stamp) {
+            let sources = DrawingDocument::open(path).and_then(|doc| sources_in_document(&doc, path));
+            self.files.insert(path.to_path_buf(), CachedDrawing { stamp, sources });
+        }
+        let Some(cached) = self.files.get(path) else { return Vec::new() };
+        let Ok(sources) = &cached.sources else { return Vec::new() };
+        sources.iter().filter(|source| source.matches(document, model)).map(|source| source.link.clone()).collect()
     }
 
     /// Drop cached links for `path` (or all cached links with `None`). The next search re-reads
@@ -717,6 +744,24 @@ mod tests {
         std::fs::write(bare.join(workspace::PROJECT_FILE), "{}").unwrap();
         assert!(index.find_in_project(Some(&bare), &model_link(&model, Some("02"), "part3")).is_empty());
         assert!(!bare.join("drawing").exists(), "the drawing folder must not be created by a search");
+
+        let beside_dir = project.join("custom");
+        std::fs::create_dir_all(&beside_dir).unwrap();
+        let beside_model = copy_model(&beside_dir);
+        let beside_sheet = json!({
+            "format": "datum-drawing/1",
+            "sheets": [{
+                "name": "beside", "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
+                "metadata": { VIEWS_KEY: [
+                    {"direction": "front", "origin": [20, 210], "scale": 1, "source": source("part.json", None, "part1")}
+                ]}
+            }]
+        });
+        let beside_drawing = write_drawing(&beside_dir, "beside.mdw", &beside_sheet);
+        let beside_link = DrawingLink { drawing: normalize_path(&beside_drawing).unwrap(), sheet: "beside".into(), view: DimensionView::Front };
+        let beside_model_link = model_link(&beside_model, None, "part1");
+        assert_eq!(index.find_beside_model(&beside_model_link), vec![beside_link.clone()]);
+        assert_eq!(index.find_in_file(&beside_drawing, &beside_model_link), vec![beside_link]);
         std::fs::remove_dir_all(project).unwrap();
         std::fs::remove_dir_all(bare).unwrap();
     }

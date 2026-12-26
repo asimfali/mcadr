@@ -4506,8 +4506,13 @@ impl Viewer {
             }
         }
         let project = self.current_project();
-        let indexed = self.link_index.find_in_project(project.as_deref(), model);
-        let links = link::merge_links(&open, &indexed);
+        let mut disk = Vec::new();
+        if let Some(preferred) = self.preferred_links.get(model).cloned() {
+            disk.extend(self.link_index.find_in_file(&preferred.drawing, model));
+        }
+        disk.extend(self.link_index.find_in_project(project.as_deref(), model));
+        disk.extend(self.link_index.find_beside_model(model));
+        let links = link::merge_links(&open, &disk);
         if links.is_empty() {
             self.link_candidates.remove(model);
         } else {
@@ -7439,9 +7444,8 @@ impl Viewer {
                     sk.draft.chamfer_presets = self.chamfer_presets.clone();
                     d.sketch = Some(sk);
                     if active {
-                        // Its section under the part's, the library beside the 3D view (D163).
+                        // Its section under the part's (D163); the library pane opens only when asked for.
                         self.side_bar.visible = true;
-                        crate::dock::open(&mut self.dock, crate::dock::Pane::Library);
                     }
                     d.entering = None;
                 }
@@ -7509,8 +7513,20 @@ impl Viewer {
                 }
                 if self.drawing_environment_active() {
                     self.drawing_to_part_button(ui);
-                } else if self.docs.get(self.active).is_some_and(|doc| doc.model.is_some()) {
+                } else if has_model {
                     self.drawing_for_part_button(ui);
+                }
+                for (act, icon) in [(Act::FlatPane, Icon::Flat), (Act::LibraryPane, Icon::Library)] {
+                    if act == Act::FlatPane && !show_part {
+                        continue;
+                    }
+                    let hint = format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act));
+                    let (on, enabled) = (self.checked(act), self.available(act.action()));
+                    let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
+                    self.spots.insert(act.action().name, r.rect);
+                    if r.clicked() {
+                        self.run(ui, act);
+                    }
                 }
                 if show_part {
                     ui.separator();
@@ -7522,7 +7538,6 @@ impl Viewer {
                         (Act::Extrude, Icon::Extrude),
                         (Act::Revolve, Icon::Revolve),
                         (Act::Pattern, Icon::Pattern),
-                        (Act::FlatPane, Icon::Flat),
                         (Act::WorkPlane, Icon::WorkPlane),
                         (Act::WorkAxis, Icon::WorkAxis),
                         (Act::LookAt, Icon::LookAt),
@@ -20890,6 +20905,30 @@ mod tests {
     }
 
     #[test]
+    fn entering_a_sketch_does_not_force_open_the_library_pane() {
+        let (mut v, _) = viewer("stamp-dimple-sphere.json");
+        assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
+        let sketch_name = v.docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["op"] == "sketch")
+            .and_then(|f| f["name"].as_str())
+            .unwrap()
+            .to_owned();
+        let mut session = Session::default();
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/stamp-dimple-sphere.json");
+        session.execute("open", &json!({"path": model.display().to_string()})).unwrap();
+        let mut answer = v.docs[0].model.take().unwrap();
+        answer.editing = Some((sketch_name.clone(), Context { id: session.graph().nodes()[0].id, inputs: Vec::new(), sources: Vec::new() }));
+        v.docs[0].entering = Some(sketch_name);
+        v.took(0, answer);
+        assert!(v.docs[0].sketch.is_some());
+        assert!(v.side_bar.visible);
+        assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
+    }
+
+    #[test]
     fn stamp_drag_locks_a_sketch_point_before_touchpad_rotation_and_confirmation() {
         let (mut v, inbox) = viewer("stamp-dimple-sphere.json");
         let seed: Json = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
@@ -28131,11 +28170,21 @@ mod tests {
         v.docs[0].part = Some("plate".into());
         v.docs[0].material = Some((Some("plate".into()), "steel".into()));
         let label = |act| v.i18n.label(act).to_owned();
-        let global: Vec<String> =
-            [Act::NewSketch, Act::Extrude, Act::Revolve, Act::Pattern, Act::FlatPane, Act::WorkPlane, Act::WorkAxis, Act::LookAt, Act::Measure]
-                .into_iter()
-                .map(label)
-                .collect();
+        let global: Vec<String> = [
+            Act::FlatPane,
+            Act::LibraryPane,
+            Act::NewSketch,
+            Act::Extrude,
+            Act::Revolve,
+            Act::Pattern,
+            Act::WorkPlane,
+            Act::WorkAxis,
+            Act::LookAt,
+            Act::Measure,
+        ]
+        .into_iter()
+        .map(label)
+        .collect();
         let part: Vec<String> = [Act::Loft, Act::EdgeFinish, Act::Group, Act::MirrorPart].into_iter().map(label).collect();
         let nesting = v.i18n.t("nest-dialog-open", "DXF nesting…").to_owned();
 
