@@ -52,6 +52,10 @@ enum Eq {
     LineArcAt(usize, usize, usize),
     /// Two arcs meeting at a point: centres and the point, on one straight line.
     ArcArcAt(usize, usize, usize),
+    /// A ray `p → h` parallel to line `l` (Bezier handle tangent to a line at endpoint `p`).
+    RayLine(usize, usize, usize),
+    /// A ray `p → h` perpendicular to radius `c → p` (Bezier handle tangent to an arc at `p`).
+    RayPerp(usize, usize, usize),
     /// A point halfway along a line.
     Midpoint(usize, usize),
     /// A point halfway round an arc: the point, the arc's centre, start and end. On its circle,
@@ -76,11 +80,11 @@ enum Contact {
     Inside(f64),
 }
 
-/// A curve a tangency names: a line, or a circle by centre and radius, with the points that
-/// end it.
+/// A curve a tangency names: a line, a circle/arc by centre and radius, or a cubic Bezier.
 enum Curve {
     Line(usize),
     Circle(usize, Rad, Vec<usize>),
+    Bezier(usize, usize, usize, usize),
 }
 
 /// An independent system: points tied by constraints, and those constraints.
@@ -129,7 +133,11 @@ impl Equations {
         let point = |n: &str| names.binary_search_by(|x| x.as_str().cmp(n)).map_err(|_| SketchError::Invalid(format!("unknown point `{n}`")));
         for (g, members) in &sketch.groups {
             let element = |n: &str| {
-                sketch.points.contains_key(n) || sketch.lines.contains_key(n) || sketch.arcs.contains_key(n) || sketch.circles.contains_key(n)
+                sketch.points.contains_key(n)
+                    || sketch.lines.contains_key(n)
+                    || sketch.arcs.contains_key(n)
+                    || sketch.circles.contains_key(n)
+                    || sketch.beziers.contains_key(n)
             };
             if element(g) || sketch.measures.contains_key(g) {
                 return invalid(format!("group `{g}`: an element is named so too"));
@@ -142,7 +150,9 @@ impl Equations {
             }
         }
         for (n, p) in &sketch.patterns {
-            let curve = |c: &str| sketch.lines.contains_key(c) || sketch.arcs.contains_key(c) || sketch.circles.contains_key(c);
+            let curve = |c: &str| {
+                sketch.lines.contains_key(c) || sketch.arcs.contains_key(c) || sketch.circles.contains_key(c) || sketch.beziers.contains_key(c)
+            };
             if sketch.points.contains_key(n) || curve(n) || sketch.measures.contains_key(n) || sketch.groups.contains_key(n) {
                 return invalid(format!("pattern `{n}`: an element or a group is named so too"));
             }
@@ -233,8 +243,17 @@ impl Equations {
                 ),
             ));
         }
+        let mut beziers = Vec::with_capacity(sketch.beziers.len());
+        for (n, b) in &sketch.beziers {
+            let (f, c1, c2, t) = (point(&b.from)?, point(&b.c1)?, point(&b.c2)?, point(&b.to)?);
+            if start[f] == start[t] && start[f] == start[c1] && start[f] == start[c2] {
+                return invalid(format!("bezier `{n}` is degenerate (all control points coincide)"));
+            }
+            beziers.push((f, c1, c2, t));
+        }
         let arc_names: Vec<&String> = sketch.arcs.keys().collect();
         let circle_names: Vec<&String> = sketch.circles.keys().collect();
+        let bezier_names: Vec<&String> = sketch.beziers.keys().collect();
         let find = |names: &[&String], n: &str| names.binary_search_by(|x| x.as_str().cmp(n)).ok();
         let (lo, hi) = start
             .iter()
@@ -283,6 +302,10 @@ impl Equations {
                         Rad::Point(rim) => Curve::Circle(center, radius, vec![rim]),
                         Rad::Value(r) => Curve::Circle(center, Rad::Value(r / size), Vec::new()),
                     }
+                }),
+                find(&bezier_names, n).map(|b| {
+                    let (f, c1, c2, t) = beziers[b];
+                    Curve::Bezier(f, c1, c2, t)
                 }),
             ];
             let mut found = found.into_iter().flatten();
@@ -383,6 +406,7 @@ impl Equations {
                     (p, Curve::Line(l)) => Eq::PointLine(p, l, 0.0, 1.0),
                     (p, Curve::Circle(centre, Rad::Point(f), _)) => Eq::ArcEnds(centre, f, p),
                     (p, Curve::Circle(centre, Rad::Value(r), _)) => Eq::Radius(centre, p, r),
+                    (_, Curve::Bezier(..)) => return invalid(format!("{}: `on` is not supported for a bezier", c.describe(k))),
                 },
                 Constraint::Midpoint { point: p, line: l } => match (line(l), find(&arc_names, l)) {
                     (Ok(l), _) => Eq::Midpoint(point(p)?, l),
@@ -407,8 +431,47 @@ impl Equations {
                         Rad::Point(p) => (libm::hypot(start[p].x - start[centre].x, start[p].y - start[centre].y)) / size,
                         Rad::Value(v) => v,
                     };
+                    let bezier_handle = |b: (usize, usize, usize, usize), at_pt: usize| -> Result<usize, SketchError> {
+                        let h = if b.0 == at_pt {
+                            b.1
+                        } else if b.3 == at_pt {
+                            b.2
+                        } else {
+                            return Err(SketchError::Invalid(format!("{}: bezier tangency requires a shared endpoint", c.describe(k))));
+                        };
+                        if h == at_pt || start[h] == start[at_pt] {
+                            return Err(SketchError::Invalid(format!("{}: bezier handle coincides with endpoint", c.describe(k))));
+                        }
+                        Ok(h)
+                    };
                     match (curve(&curves[0])?, curve(&curves[1])?) {
                         (Curve::Line(_), Curve::Line(_)) => return invalid(format!("{}: two lines cannot touch", c.describe(k))),
+                        (Curve::Bezier(f1, c1, c2, t1), Curve::Bezier(f2, d1, d2, t2)) => {
+                            let shared = [f1, t1].into_iter().find(|p| [f2, t2].contains(p));
+                            let Some(at) = shared else {
+                                return invalid(format!("{}: two beziers must share an endpoint to be tangent", c.describe(k)));
+                            };
+                            let h1 = bezier_handle((f1, c1, c2, t1), at)?;
+                            let h2 = bezier_handle((f2, d1, d2, t2), at)?;
+                            Eq::ArcArcAt(h1, h2, at)
+                        }
+                        (Curve::Bezier(f, c1, c2, t), Curve::Line(l)) | (Curve::Line(l), Curve::Bezier(f, c1, c2, t)) => {
+                            let shared = [f, t].into_iter().find(|p| [lines[l].0, lines[l].1].contains(p));
+                            let Some(at) = shared else {
+                                return invalid(format!("{}: bezier and line must share an endpoint to be tangent", c.describe(k)));
+                            };
+                            let h = bezier_handle((f, c1, c2, t), at)?;
+                            Eq::RayLine(at, h, l)
+                        }
+                        (Curve::Bezier(f, c1, c2, t), Curve::Circle(centre, _, ends))
+                        | (Curve::Circle(centre, _, ends), Curve::Bezier(f, c1, c2, t)) => {
+                            let shared = [f, t].into_iter().find(|p| ends.contains(p));
+                            let Some(at) = shared else {
+                                return invalid(format!("{}: bezier and arc must share an endpoint to be tangent", c.describe(k)));
+                            };
+                            let h = bezier_handle((f, c1, c2, t), at)?;
+                            Eq::RayPerp(at, h, centre)
+                        }
                         (Curve::Line(l), Curve::Circle(centre, _, ends)) | (Curve::Circle(centre, _, ends), Curve::Line(l))
                             if ends.iter().any(|e| [lines[l].0, lines[l].1].contains(e)) =>
                         {
@@ -499,6 +562,8 @@ impl Equations {
             Eq::CircleCircle(c1, r1, c2, r2, _) => r(c1, r1).into_iter().chain(r(c2, r2)).collect(),
             Eq::LineArcAt(i, c, p) => l(i).into_iter().chain([c, p]).collect(),
             Eq::ArcArcAt(c1, c2, p) => vec![c1, c2, p],
+            Eq::RayLine(p, h, i) => [p, h].into_iter().chain(l(i)).collect(),
+            Eq::RayPerp(p, h, c) => vec![p, h, c],
             Eq::Midpoint(p, i) => [p].into_iter().chain(l(i)).collect(),
             Eq::ArcMidpoint(p, c, f, t) => vec![p, c, f, t],
             Eq::Symmetric(a, b, i) => [a, b].into_iter().chain(l(i)).collect(),
@@ -915,6 +980,21 @@ impl Equations {
                     let ((w1, l1), (w2, l2)) = (unit_from(at(c1), at(p)), unit_from(at(c2), at(p)));
                     let (g1, g2) = (across(w1, [w2[1], -w2[0]], l1), across(w2, [-w1[1], w1[0]], l2));
                     emit(cross(w1, w2), &[(p, [g1[0] + g2[0], g1[1] + g2[1]]), (c1, neg(g1)), (c2, neg(g2))]);
+                }
+                Eq::RayLine(p, h, l) => {
+                    let d = self.dir(l, &at);
+                    let (w, len) = unit_from(at(p), at(h));
+                    let mut g = self.through1(l, &d, [w[1], -w[0]]).to_vec();
+                    let gh = across(w, [-d.u[1], d.u[0]], len);
+                    g.push((h, gh));
+                    g.push((p, neg(gh)));
+                    emit(cross(d.u, w), &g);
+                }
+                Eq::RayPerp(p, h, c) => {
+                    let ((w1, l1), (w2, l2)) = (unit_from(at(p), at(h)), unit_from(at(c), at(p)));
+                    let gh = across(w1, w2, l1);
+                    let gp2 = across(w2, w1, l2);
+                    emit(dot(w1, w2), &[(p, [gp2[0] - gh[0], gp2[1] - gh[1]]), (h, gh), (c, neg(gp2))]);
                 }
                 Eq::Angle(i, j, target) => {
                     let (di, dj) = (self.dir(i, &at), self.dir(j, &at));

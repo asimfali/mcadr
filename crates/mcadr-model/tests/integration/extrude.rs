@@ -106,3 +106,39 @@ fn a_trial_leaves_no_trace() {
     run(&mut s, "extrude", params);
     assert!((volume(&mut s, "rib") - (50_000.0 + 3_000.0)).abs() < 1e-6);
 }
+
+#[test]
+fn bezier_edit_sketch_layers_and_extrude() {
+    let mut s = Session::default();
+    on_xy(&mut s, "sk", json!({"points": {}}));
+    run(
+        &mut s,
+        "edit_sketch",
+        json!({
+            "name": "sk",
+            "layers": {"contour": {"color": [20, 120, 220]}},
+            "points": {
+                "a": [0, 0], "b": [20, 0], "c": [20, 10], "d": [0, 10],
+                "h1": [15, 18], "h2": [5, 18]
+            },
+            "lines": {
+                "l1": {"from": "a", "to": "b"},
+                "l2": {"from": "b", "to": "c"},
+                "l3": {"from": "d", "to": "a"}
+            },
+            "beziers": {
+                "top": {"from": "c", "c1": "h1", "c2": "h2", "to": "d"}
+            },
+            "set_layer": {"layer": "contour", "elements": ["l1", "l2", "l3", "top"]}
+        }),
+    );
+    run(&mut s, "edit_sketch", json!({"name": "sk", "rename_layer": {"from": "contour", "to": "contour2"}}));
+    run(&mut s, "extrude", json!({"name": "part", "sketch": "sk", "layer": "contour2", "mode": "new", "z1": 4}));
+    let vol = volume(&mut s, "part");
+    assert!(vol > 1050.0 && vol < 1200.0, "unexpected bezier extrusion volume: {vol}");
+
+    // Removing a control point cascades to removing the Bezier curve.
+    let reply = run(&mut s, "edit_sketch", json!({"name": "sk", "points": {"h1": null}}));
+    let also: Vec<&str> = reply["also_removed"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(also.contains(&"beziers: top"), "expected cascading bezier removal, got {also:?}");
+}

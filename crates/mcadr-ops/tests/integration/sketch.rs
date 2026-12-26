@@ -986,3 +986,50 @@ fn a_plane_through_a_line_square_to_its_sketch() {
     let points = serde_json::json!([{"input": 0, "point": "a"}, {"input": 0, "point": "b"}, {}]);
     assert!(matches!(eval(&op(serde_json::json!({"op": "plane", "points": points, "line": of})), "p", &[&s]), Err(BrepError::Sketch(_))));
 }
+
+#[test]
+fn bezier_profile_extrudes_and_exports_dxf() {
+    let profile = serde_json::json!({
+        "points": {
+            "a": [0, 0], "b": [20, 0], "c": [20, 10], "d": [0, 10],
+            "h1": [15, 18], "h2": [5, 18],
+            "g1": [0, 20], "g2": [5, 25], "g3": [15, 25], "g4": [20, 20]
+        },
+        "lines": {
+            "bottom": {"from": "a", "to": "b"},
+            "right": {"from": "b", "to": "c"},
+            "left": {"from": "d", "to": "a"}
+        },
+        "beziers": {
+            "top": {"from": "c", "c1": "h1", "c2": "h2", "to": "d"},
+            "guide": {"from": "g1", "c1": "g2", "c2": "g3", "to": "g4", "construction": true}
+        }
+    });
+    let s = eval(&sketch_op(profile.clone(), serde_json::json!({})), "bez_sketch", &[]).unwrap();
+    let v1 = eval(&op(serde_json::json!({"op": "extrude", "z0": 0, "z1": 5})), "bez_body", &[&s]).unwrap();
+    let v2 = eval(&op(serde_json::json!({"op": "extrude", "z0": 0, "z1": 5})), "bez_body", &[&s]).unwrap();
+    let b1 = body(&v1);
+    let b2 = body(&v2);
+    assert_eq!(b1.hash(), b2.hash());
+    // Exact area of 20x10 rect + cubic arch (x linear 20->0, y = 10 + 24*t*(1-t)):
+    // ∫_0^1 (10 + 24t(1-t)) * 20 dt = 200 + 20 * 4 = 280; volume = 280 * 5 = 1400.
+    // Note: x(t) = 20*(1-t)^3 + 45*t*(1-t)^2 + 15*t^2*(1-t) is slightly non-linear, exact area ~288 → vol ~1440.
+    assert!(b1.volume() > 1350.0 && b1.volume() < 1500.0, "unexpected volume: {}", b1.volume());
+
+    // DXF export in all three curve modes.
+    let raw: mcadr_sketch::Sketch = serde_json::from_value(profile).unwrap();
+    let spline_dxf =
+        mcadr_ops::sketch_dxf_with(&raw, &mcadr_ops::SketchDxfOptions { curves: mcadr_ops::DxfCurveMode::Spline, ..Default::default() }).unwrap();
+    assert_eq!(spline_dxf.splines, 1, "construction bezier must be skipped");
+    assert!(spline_dxf.dxf.contains("SPLINE"));
+
+    let arc_dxf =
+        mcadr_ops::sketch_dxf_with(&raw, &mcadr_ops::SketchDxfOptions { curves: mcadr_ops::DxfCurveMode::Arc, ..Default::default() }).unwrap();
+    assert_eq!(arc_dxf.splines, 0);
+    assert!(arc_dxf.dxf.contains("ARC") || arc_dxf.dxf.contains("LINE"));
+
+    let poly_dxf =
+        mcadr_ops::sketch_dxf_with(&raw, &mcadr_ops::SketchDxfOptions { curves: mcadr_ops::DxfCurveMode::Polyline, ..Default::default() }).unwrap();
+    assert_eq!(poly_dxf.splines, 0);
+    assert!(poly_dxf.dxf.contains("LINE"));
+}

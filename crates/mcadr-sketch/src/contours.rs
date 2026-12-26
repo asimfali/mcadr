@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Arc, Line, SketchLayer, effective_layer, layer_is_construction};
+use crate::{Arc, Bezier, Line, SketchLayer, effective_layer, layer_is_construction};
 
 /// One curve of a chain, the way the chain runs: from point `from` to point `to`; `forward` if
 /// the curve itself runs that way (an arc: counterclockwise).
@@ -70,6 +70,20 @@ pub fn contours_by_layers<'a>(
     point: &dyn Fn(&'a str) -> &'a str,
     keep: &dyn Fn(&str, bool) -> bool,
 ) -> Contours<'a> {
+    static EMPTY: BTreeMap<String, Bezier> = BTreeMap::new();
+    contours_all(lines, arcs, &EMPTY, layers, layer, point, keep)
+}
+
+/// Like [`contours_by_layers`], also walking cubic Bezier curves (`beziers`).
+pub fn contours_all<'a>(
+    lines: &'a BTreeMap<String, Line>,
+    arcs: &'a BTreeMap<String, Arc>,
+    beziers: &'a BTreeMap<String, Bezier>,
+    layers: &BTreeMap<String, SketchLayer>,
+    layer: Option<&str>,
+    point: &dyn Fn(&'a str) -> &'a str,
+    keep: &dyn Fn(&str, bool) -> bool,
+) -> Contours<'a> {
     // Curves at each point: (curve, the other end, whether it starts here).
     let mut at: BTreeMap<&str, Vec<(&str, &str, bool)>> = BTreeMap::new();
     let want_layer = layer.map(|l| effective_layer(Some(l)));
@@ -77,7 +91,8 @@ pub fn contours_by_layers<'a>(
     let ends = lines
         .iter()
         .map(|(n, l)| (n, &l.from, &l.to, l.construction, l.layer.as_deref()))
-        .chain(arcs.iter().map(|(n, a)| (n, &a.from, &a.to, a.construction, a.layer.as_deref())));
+        .chain(arcs.iter().map(|(n, a)| (n, &a.from, &a.to, a.construction, a.layer.as_deref())))
+        .chain(beziers.iter().map(|(n, b)| (n, &b.from, &b.to, b.construction, b.layer.as_deref())));
     for (name, from, to, construction, curve_layer) in ends {
         if let Some(want) = want_layer
             && effective_layer(curve_layer) != want

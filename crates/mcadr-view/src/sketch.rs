@@ -51,6 +51,17 @@ pub enum Pick {
     Pattern(String),
 }
 
+/// Continuity mode of a Bezier anchor node (CorelDraw / Illustrator).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BezierNodeKind {
+    /// Independent handles (cusp / sharp corner).
+    Corner,
+    /// Collinear handles with independent lengths (G1 tangent).
+    Smooth,
+    /// Collinear handles with equal lengths (C1 symmetric).
+    Symmetric,
+}
+
 /// What a sketch shows and does while drawn, turned on and off by keys (D167); kept from one
 /// sketch to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1035,6 +1046,7 @@ impl SketchEdit {
             .and_then(|l| l.layer.as_deref())
             .or_else(|| p.arcs.get(name).and_then(|a| a.layer.as_deref()))
             .or_else(|| p.circles.get(name).and_then(|c| c.layer.as_deref()))
+            .or_else(|| p.beziers.get(name).and_then(|b| b.layer.as_deref()))
     }
 
     /// Whether curve `name` belongs to a visible layer (fast-path `true` when no layers exist).
@@ -1095,6 +1107,9 @@ impl SketchEdit {
                     Some(th) => record(&[&c.center, th], c.layer.as_deref()),
                     None => record(&[&c.center], c.layer.as_deref()),
                 }
+            }
+            for b in p.beziers.values() {
+                record(&[&b.from, &b.c1, &b.c2, &b.to], b.layer.as_deref());
             }
         }
         for block in &self.text_loops {
@@ -1214,7 +1229,7 @@ impl SketchEdit {
         }
         let mut map = BTreeMap::new();
         if let Ok(p) = &self.placed {
-            for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.ellipses.keys()) {
+            for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.beziers.keys()).chain(p.ellipses.keys()) {
                 if let Some(points) = Self::curve_points(p, n) {
                     let (lo, hi) = points_aabb(&points);
                     map.insert(n.clone(), CachedCurve { points, lo, hi });
@@ -1470,10 +1485,10 @@ impl SketchEdit {
                     out.insert(n.clone());
                     Vec::new()
                 }
-                Pick::Curve(n) => ["lines", "arcs", "circles"]
+                Pick::Curve(n) => ["lines", "arcs", "circles", "beziers"]
                     .iter()
                     .filter_map(|k| sketch[*k].get(n))
-                    .flat_map(|c| ["from", "to", "center", "through"].map(|e| &c[e]))
+                    .flat_map(|c| ["from", "to", "center", "through", "c1", "c2"].map(|e| &c[e]))
                     .collect(),
                 _ => Vec::new(),
             };
@@ -1501,6 +1516,18 @@ impl SketchEdit {
         } else {
             self.points_of(std::slice::from_ref(&hover))
         };
+        // Dragging a Bezier anchor carries its adjacent control handles with it (Corel/Illustrator).
+        if let Pick::Point(ref pt) = hover {
+            let drawn = self.drawn_shared();
+            for b in placed.beziers.values() {
+                if b.from == *pt && drawn.contains_key(&b.c1) {
+                    names.insert(b.c1.clone());
+                }
+                if b.to == *pt && drawn.contains_key(&b.c2) {
+                    names.insert(b.c2.clone());
+                }
+            }
+        }
         if self.has_layers() {
             let locked = self.locked_points_shared();
             names.retain(|n| !locked.contains(n));
@@ -1802,7 +1829,7 @@ impl SketchEdit {
                 Pick::Point(n) => remove("points", n),
                 Pick::Curve(n) if has_layers && self.is_locked_curve(n) => {}
                 Pick::Curve(n) => {
-                    let key = ["lines", "arcs", "circles"].into_iter().find(|k| sketch[k].get(n).is_some()).unwrap_or("lines");
+                    let key = ["lines", "arcs", "circles", "beziers"].into_iter().find(|k| sketch[k].get(n).is_some()).unwrap_or("lines");
                     remove(key, n);
                 }
                 Pick::Measure(n) => remove("measures", n),
@@ -1965,6 +1992,20 @@ impl SketchEdit {
         if let Some(l) = p.lines.get(name) {
             return Some(vec![at(&l.from)?, at(&l.to)?]);
         }
+        if let Some(b) = p.beziers.get(name) {
+            let (p0, c1, c2, p3) =
+                (*p.solved.points.get(&b.from)?, *p.solved.points.get(&b.c1)?, *p.solved.points.get(&b.c2)?, *p.solved.points.get(&b.to)?);
+            let seg = mcadr_sketch::CurveSeg::Cubic(p0, c1, c2, p3);
+            const STEPS: usize = 32;
+            return Some(
+                (0..=STEPS)
+                    .map(|k| {
+                        let q = seg.eval(k as f64 / STEPS as f64);
+                        [q.x, q.y]
+                    })
+                    .collect(),
+            );
+        }
         if let Some(e) = p.ellipses.get(name) {
             let c = p.solved.points.get(&e.center)?;
             let (start, sweep) = match &e.ends {
@@ -2024,6 +2065,9 @@ impl SketchEdit {
         }
         if let Some(a) = p.arcs.get(name) {
             return vec![a.center.clone(), a.from.clone(), a.to.clone()];
+        }
+        if let Some(b) = p.beziers.get(name) {
+            return vec![b.from.clone(), b.c1.clone(), b.c2.clone(), b.to.clone()];
         }
         if let Some(e) = p.ellipses.get(name) {
             return std::iter::once(e.center.clone()).chain(e.ends.iter().flatten().cloned()).collect();
@@ -2248,14 +2292,199 @@ impl SketchEdit {
             .or_else(|| self.copy_at(dx, dy, height))
     }
 
+    /// Pure Bezier handle points (`c1`/`c2` not used as endpoints of any curve) and the subset of
+    /// them belonging to currently active (selected, hovered or dragged) Bezier curves.
+    fn bezier_handle_sets<'a>(&self, p: &'a Placed) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+        if p.beziers.is_empty() {
+            return (BTreeSet::new(), BTreeSet::new());
+        }
+        let mut pure: BTreeSet<&'a str> = BTreeSet::new();
+        for b in p.beziers.values() {
+            pure.insert(b.c1.as_str());
+            pure.insert(b.c2.as_str());
+        }
+        for l in p.lines.values() {
+            pure.remove(l.from.as_str());
+            pure.remove(l.to.as_str());
+        }
+        for a in p.arcs.values() {
+            pure.remove(a.center.as_str());
+            pure.remove(a.from.as_str());
+            pure.remove(a.to.as_str());
+        }
+        for c in p.circles.values() {
+            pure.remove(c.center.as_str());
+            if let Some(th) = &c.through {
+                pure.remove(th.as_str());
+            }
+        }
+        for b in p.beziers.values() {
+            pure.remove(b.from.as_str());
+            pure.remove(b.to.as_str());
+        }
+        let mut active: BTreeSet<&'a str> = BTreeSet::new();
+        let is_picked = |pick: &Pick| self.selected.contains(pick) || self.hover.as_ref() == Some(pick);
+        for (name, b) in &p.beziers {
+            let show = is_picked(&Pick::Curve(name.clone()))
+                || [&b.from, &b.c1, &b.c2, &b.to].iter().any(|pt| is_picked(&Pick::Point((*pt).clone())))
+                || self.drag.as_ref().is_some_and(|d| d.points.iter().any(|(pt, _)| pt == &b.from || pt == &b.c1 || pt == &b.c2 || pt == &b.to));
+            if show {
+                if pure.contains(b.c1.as_str()) {
+                    active.insert(b.c1.as_str());
+                }
+                if pure.contains(b.c2.as_str()) {
+                    active.insert(b.c2.as_str());
+                }
+            }
+        }
+        (pure, active)
+    }
+
+    /// Whether point `pt` is an anchor (`from`/`to`) of at least one Bezier curve in the sketch.
+    pub fn is_bezier_anchor(&self, pt: &str) -> bool {
+        self.placed.as_ref().is_ok_and(|p| p.beziers.values().any(|b| b.from == pt || b.to == pt))
+    }
+
+    /// Switches a Bezier anchor point `pt` between corner (cusp), smooth (G1 tangent) and
+    /// symmetric (C1 equal-length tangent) node modes, like CorelDraw / Illustrator.
+    pub fn set_bezier_node_kind(&mut self, pt: &str, kind: BezierNodeKind) -> Option<Json> {
+        let p = self.placed.as_ref().ok()?.clone();
+        if self.is_locked_point(pt) {
+            return None;
+        }
+        let pos = |n: &str| p.solved.points.get(n).map(|v| [v.x, v.y]);
+        let anchor = pos(pt)?;
+        let bez_handles: Vec<(String, String)> = p
+            .beziers
+            .iter()
+            .filter_map(|(name, b)| {
+                if b.from == pt {
+                    Some((name.clone(), b.c1.clone()))
+                } else if b.to == pt {
+                    Some((name.clone(), b.c2.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let adj_lines: Vec<(String, String)> = p
+            .lines
+            .iter()
+            .filter_map(|(name, l)| {
+                if l.from == pt {
+                    Some((name.clone(), l.to.clone()))
+                } else if l.to == pt {
+                    Some((name.clone(), l.from.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let incident_curves: BTreeSet<&str> = bez_handles.iter().map(|(n, _)| n.as_str()).chain(adj_lines.iter().map(|(n, _)| n.as_str())).collect();
+        let existing_tangents: Vec<Json> = self.json["sketch"]["constraints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                c["type"] == "tangent"
+                    && c["curves"]
+                        .as_array()
+                        .is_some_and(|arr| arr.len() == 2 && arr.iter().all(|v| v.as_str().is_some_and(|s| incident_curves.contains(s))))
+            })
+            .cloned()
+            .collect();
+        let mut patch = serde_json::Map::new();
+        match kind {
+            BezierNodeKind::Corner => {
+                if existing_tangents.is_empty() {
+                    return None;
+                }
+                patch.insert("remove_constraints".into(), json!(existing_tangents));
+                Some(self.apply(patch))
+            }
+            BezierNodeKind::Smooth | BezierNodeKind::Symmetric => {
+                let mut pts_patch = serde_json::Map::new();
+                let mut add_c = Vec::new();
+                let has_tangent = |a: &str, b: &str| {
+                    existing_tangents.iter().any(|c| {
+                        c["curves"].as_array().is_some_and(|arr| {
+                            let pair = (arr.first().and_then(Json::as_str), arr.get(1).and_then(Json::as_str));
+                            pair == (Some(a), Some(b)) || pair == (Some(b), Some(a))
+                        })
+                    })
+                };
+                if bez_handles.len() >= 2 {
+                    let (n1, h1) = &bez_handles[0];
+                    let (n2, h2) = &bez_handles[1];
+                    let p1 = pos(h1)?;
+                    let p2 = pos(h2)?;
+                    let v1 = [p1[0] - anchor[0], p1[1] - anchor[1]];
+                    let v2 = [p2[0] - anchor[0], p2[1] - anchor[1]];
+                    let d = [v1[0] - v2[0], v1[1] - v2[1]];
+                    let dlen = libm::hypot(d[0], d[1]);
+                    let dir = if dlen > 1e-9 {
+                        [d[0] / dlen, d[1] / dlen]
+                    } else {
+                        let l1 = libm::hypot(v1[0], v1[1]);
+                        if l1 > 1e-9 { [v1[0] / l1, v1[1] / l1] } else { [1.0, 0.0] }
+                    };
+                    let l1 = libm::hypot(v1[0], v1[1]).max(1.0);
+                    let l2 = libm::hypot(v2[0], v2[1]).max(1.0);
+                    let (r1, r2) = if kind == BezierNodeKind::Symmetric {
+                        let m = 0.5 * (l1 + l2);
+                        (m, m)
+                    } else {
+                        (l1, l2)
+                    };
+                    pts_patch.insert(h1.clone(), json!([anchor[0] + dir[0] * r1, anchor[1] + dir[1] * r1]));
+                    pts_patch.insert(h2.clone(), json!([anchor[0] - dir[0] * r2, anchor[1] - dir[1] * r2]));
+                    if !has_tangent(n1, n2) {
+                        add_c.push(json!({"type": "tangent", "curves": [n1, n2]}));
+                    }
+                } else if let (Some((nb, hb)), Some((nl, other))) = (bez_handles.first(), adj_lines.first()) {
+                    let pb = pos(hb)?;
+                    let po = pos(other)?;
+                    let ld = [anchor[0] - po[0], anchor[1] - po[1]];
+                    let llen = libm::hypot(ld[0], ld[1]);
+                    if llen <= 1e-9 {
+                        return None;
+                    }
+                    let u = [ld[0] / llen, ld[1] / llen];
+                    let v = [pb[0] - anchor[0], pb[1] - anchor[1]];
+                    let r = libm::hypot(v[0], v[1]).max(1.0);
+                    let sign = if v[0] * u[0] + v[1] * u[1] < 0.0 { -1.0 } else { 1.0 };
+                    pts_patch.insert(hb.clone(), json!([anchor[0] + sign * u[0] * r, anchor[1] + sign * u[1] * r]));
+                    if !has_tangent(nb, nl) {
+                        add_c.push(json!({"type": "tangent", "curves": [nb, nl]}));
+                    }
+                } else {
+                    return None;
+                }
+                if !pts_patch.is_empty() {
+                    patch.insert("points".into(), Json::Object(pts_patch));
+                }
+                if !add_c.is_empty() {
+                    patch.insert("add_constraints".into(), json!(add_c));
+                }
+                if patch.is_empty() {
+                    return None;
+                }
+                Some(self.apply(patch))
+            }
+        }
+    }
+
     /// The point under pixel offset `(dx, dy)`, by its own name (a projection's too).
     pub fn point_at(&self, dx: f64, dy: f64, height: f64) -> Option<String> {
         let p = self.placed.as_ref().ok()?;
         let hidden = if self.has_layers() { Some(self.hidden_points_shared()) } else { None };
+        let (pure_handles, visible_handles) = self.bezier_handle_sets(p);
         p.solved
             .points
             .iter()
-            .filter(|(n, _)| hidden.as_ref().is_none_or(|h| !h.contains(*n)))
+            .filter(|(n, _)| {
+                hidden.as_ref().is_none_or(|h| !h.contains(*n)) && (!pure_handles.contains(n.as_str()) || visible_handles.contains(n.as_str()))
+            })
             .map(|(n, v)| {
                 let (x, y) = self.camera.offset([v.x, v.y], height);
                 (libm::hypot(x - dx, y - dy), n)
@@ -2294,6 +2523,7 @@ impl SketchEdit {
             .keys()
             .chain(p.arcs.keys())
             .chain(p.circles.keys())
+            .chain(p.beziers.keys())
             .chain(p.ellipses.keys())
             .filter_map(|n| Some((distance(n)?, n)))
             .filter(|(d, _)| *d <= NEAR_CURVE)
@@ -2319,7 +2549,7 @@ impl SketchEdit {
                 out.push(Pick::Point(n.clone()));
             }
         }
-        for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()) {
+        for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.beziers.keys()) {
             if self.projection_of(n).is_some() || (has_layers && !self.is_visible_curve(n)) {
                 continue;
             }
@@ -2696,11 +2926,12 @@ impl SketchEdit {
                 .map(|l| p.is_construction(l.construction, l.layer.as_deref()))
                 .or_else(|| p.arcs.get(n).map(|a| p.is_construction(a.construction, a.layer.as_deref())))
                 .or_else(|| p.circles.get(n).map(|c| p.is_construction(c.construction, c.layer.as_deref())))
+                .or_else(|| p.beziers.get(n).map(|b| p.is_construction(b.construction, b.layer.as_deref())))
                 .or_else(|| p.ellipses.get(n).map(|e| e.construction))
                 .unwrap_or(false)
         };
         let curves = self.curves_shared();
-        for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.ellipses.keys()) {
+        for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.beziers.keys()).chain(p.ellipses.keys()) {
             let curve_layer = if has_layers { Self::curve_layer_in(p, n) } else { None };
             if has_layers && !mcadr_sketch::layer_is_visible(&layers, curve_layer) {
                 continue;
@@ -2831,6 +3062,36 @@ impl SketchEdit {
             }
         }
         let drawn = self.drawn_shared();
+        let (pure_handles, visible_handles) = self.bezier_handle_sets(p);
+        // Dashed tangent guide lines and diamond markers for active Bezier curves (Corel/Illustrator).
+        if !p.beziers.is_empty() {
+            let guide_stroke = egui::Stroke::new(1.0, selected.gamma_multiply(0.75));
+            for (name, b) in &p.beziers {
+                if has_layers && !mcadr_sketch::layer_is_visible(&layers, b.layer.as_deref()) {
+                    continue;
+                }
+                let active = marked(&Pick::Curve(name.clone()))
+                    || [&b.from, &b.c1, &b.c2, &b.to].iter().any(|pt| marked(&Pick::Point((*pt).clone())))
+                    || self.drag.as_ref().is_some_and(|d| d.points.iter().any(|(pt, _)| pt == &b.from || pt == &b.c1 || pt == &b.c2 || pt == &b.to));
+                if !active {
+                    continue;
+                }
+                if let (Some(f), Some(c1)) = (p.solved.points.get(&b.from), p.solved.points.get(&b.c1)) {
+                    let (sf, sc1) = (screen([f.x, f.y]), screen([c1.x, c1.y]));
+                    crate::draw::dashed(painter, &[sf, sc1], guide_stroke, 4.0, 3.0);
+                    let r = if marked(&Pick::Point(b.c1.clone())) { 5.5_f32 } else { 4.0_f32 };
+                    let diamond = vec![sc1 + egui::vec2(0.0, -r), sc1 + egui::vec2(r, 0.0), sc1 + egui::vec2(0.0, r), sc1 + egui::vec2(-r, 0.0)];
+                    painter.add(egui::Shape::convex_polygon(diamond, palette.badge_background, egui::Stroke::new(1.5, selected)));
+                }
+                if let (Some(t), Some(c2)) = (p.solved.points.get(&b.to), p.solved.points.get(&b.c2)) {
+                    let (st, sc2) = (screen([t.x, t.y]), screen([c2.x, c2.y]));
+                    crate::draw::dashed(painter, &[st, sc2], guide_stroke, 4.0, 3.0);
+                    let r = if marked(&Pick::Point(b.c2.clone())) { 5.5_f32 } else { 4.0_f32 };
+                    let diamond = vec![sc2 + egui::vec2(0.0, -r), sc2 + egui::vec2(r, 0.0), sc2 + egui::vec2(0.0, r), sc2 + egui::vec2(-r, 0.0)];
+                    painter.add(egui::Shape::convex_polygon(diamond, palette.badge_background, egui::Stroke::new(1.5, selected)));
+                }
+            }
+        }
         let n_pts = p.solved.points.len();
         let mut points_mesh = egui::Mesh {
             vertices: Vec::with_capacity(n_pts.saturating_mul(4)),
@@ -2839,9 +3100,10 @@ impl SketchEdit {
         };
         let mut point_names: Vec<(egui::Pos2, &str)> = Vec::new();
         for (n, v) in &p.solved.points {
-            if !in_view([v.x, v.y]) || hidden_pts.as_ref().is_some_and(|h| h.contains(n)) {
+            if !in_view([v.x, v.y]) || hidden_pts.as_ref().is_some_and(|h| h.contains(n)) || pure_handles.contains(n.as_str()) {
                 continue;
             }
+            let _ = &visible_handles;
             let pick = self.projection_of(n).map_or(Pick::Point(n.clone()), Pick::Projection);
             let c = colour(&pick, std::slice::from_ref(n));
             let r = if marked(&pick) { 4.5_f32 } else { 3.0_f32 };
@@ -3932,5 +4194,94 @@ mod tests {
         // Removing "Плата" moves its curves back to default layer "0".
         assert!(e.remove_layer("Плата").is_some());
         assert!(e.json["sketch"]["lines"]["top"].get("layer").is_none());
+    }
+
+    /// Stage 2 Bezier editor: Pen tool (corner & smooth pulled nodes), handle visibility/picking,
+    /// anchor drag carrying handles, Corner/Smooth/Symmetric switching, layer move, trim and paint.
+    #[test]
+    fn bezier_pen_handles_node_modes_trim_layers_and_paint() {
+        let mut e = edit();
+        e.draft.take_up(crate::draw::Tool::Bezier);
+        let free = |at: [f64; 2]| crate::draw::Spot { at, snap: crate::draw::Snap::Free };
+
+        // 1. Place start anchor (no patch yet), then pull smooth handles at middle node (10, 12),
+        // then click end anchor (20, 8): two Beziers with automatic Tangent at middle node.
+        let mut draft = std::mem::take(&mut e.draft);
+        let p0 = draft.bezier_place(&e, free([0.0, 8.0]), None, false);
+        assert!(p0.is_none());
+        draft.bezier_begin_pull(free([10.0, 12.0]), [14.0, 14.0]);
+        draft.bezier_update_pull([14.0, 15.0]);
+        let patch1 = draft.bezier_commit_pull(&e).expect("first bezier segment");
+        e.apply(patch1);
+        let patch2 = draft.bezier_place(&e, free([20.0, 8.0]), None, false).expect("second bezier segment");
+        e.apply(patch2);
+        // Third plain click (no drag) also continues smoothly with automatic Tangent by default.
+        let patch3 = draft.bezier_place(&e, free([26.0, 14.0]), None, false).expect("third smooth bezier segment");
+        e.apply(patch3);
+        draft.bezier_end_chain();
+        e.draft = draft;
+
+        let p = e.placed.as_ref().unwrap();
+        assert_eq!(p.beziers.len(), 3);
+        let b1 = p.beziers["b1"].clone();
+        let b2 = p.beziers["b2"].clone();
+        let mid = b1.to.clone();
+        assert_eq!(mid, b2.from);
+        assert!(e.is_bezier_anchor(&mid));
+        // Automatic Tangent constraints on both smooth joints (pulled and plain click).
+        let tangent_count =
+            |ed: &SketchEdit| ed.json["sketch"]["constraints"].as_array().map_or(0, |arr| arr.iter().filter(|c| c["type"] == "tangent").count());
+        assert_eq!(tangent_count(&e), 2, "both smooth joints must add Tangent constraints");
+        let has_tangent = |ed: &SketchEdit| tangent_count(ed) >= 2;
+
+        // 2. Pure handle point `b1.c1` is hidden from `point_at` while unselected, pickable once selected.
+        let (hx, hy) = e.camera.offset(solved(&e, &b1.c1), 400.0);
+        assert_ne!(e.point_at(hx, hy, 400.0).as_deref(), Some(b1.c1.as_str()));
+        e.selected = vec![Pick::Curve("b1".into())];
+        assert_eq!(e.point_at(hx, hy, 400.0).as_deref(), Some(b1.c1.as_str()));
+
+        // 3. Paint selected Bezier (with dashed guides & diamond handles) in egui_kittest.
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).build_ui(|ui| {
+            let rect = ui.max_rect();
+            e.paint(&ui.painter().with_clip_rect(rect), rect);
+        });
+        h.run();
+        drop(h);
+
+        // 4. Dragging the middle anchor moves its adjacent handles (`b1.c2`, `b2.c1`) with it.
+        let mid_before = solved(&e, &mid);
+        let h_before = solved(&e, &b2.c1);
+        e.selected.clear();
+        e.hover = Some(Pick::Point(mid.clone()));
+        assert!(e.start_drag(mid_before));
+        e.drag_to([mid_before[0], mid_before[1] + 2.0], 0.0);
+        let drag_patch = e.end_drag().expect("anchor drag produces patch");
+        assert!(drag_patch["points"].get(&b2.c1).is_some(), "handle moves with dragged anchor");
+        let h_after = solved(&e, &b2.c1);
+        assert!((h_after[1] - (h_before[1] + 2.0)).abs() < 1e-4);
+
+        // 5. Switch node mode: Corner removes Tangent; Symmetric restores Tangent with equal handles.
+        assert!(e.set_bezier_node_kind(&mid, BezierNodeKind::Corner).is_some());
+        assert!(!has_tangent(&e), "Corner removes Tangent constraint");
+        assert!(e.set_bezier_node_kind(&mid, BezierNodeKind::Symmetric).is_some());
+        assert!(has_tangent(&e), "Symmetric restores Tangent constraint");
+        let pm = solved(&e, &mid);
+        let p_in = solved(&e, &b1.c2);
+        let p_out = solved(&e, &b2.c1);
+        let l_in = libm::hypot(p_in[0] - pm[0], p_in[1] - pm[1]);
+        let l_out = libm::hypot(p_out[0] - pm[0], p_out[1] - pm[1]);
+        assert!((l_in - l_out).abs() < 1e-5, "Symmetric handles must have equal lengths: {l_in} vs {l_out}");
+
+        // 6. Move Bezier to a new layer, then trim (no crossings -> deletes the Bezier).
+        assert!(e.add_layer("Контур", Some([30, 140, 220])).is_some());
+        e.selected = vec![Pick::Curve("b2".into())];
+        assert!(e.move_selection_to_layer(Some("Контур")).is_some());
+        assert_eq!(e.json["sketch"]["beziers"]["b2"]["layer"].as_str(), Some("Контур"));
+
+        let b2_mid = SketchEdit::middle(e.placed.as_ref().unwrap(), "b2").unwrap();
+        let (bx, by) = e.camera.offset(b2_mid, 400.0);
+        let plan = crate::trim::plan(&e, bx, by, 400.0, false).expect("trim plan on bezier");
+        e.apply(plan.patch);
+        assert!(!e.placed.as_ref().unwrap().beziers.contains_key("b2"));
     }
 }

@@ -14,7 +14,7 @@ impl SketchPatch {
     /// A patch to sketch feature `feature` (its JSON: `sketch` and `project`).
     pub fn new(feature: &Value) -> Self {
         let sketch = &feature["sketch"];
-        let mut taken: Vec<String> = ["points", "lines", "arcs", "circles", "texts", "measures", "groups", "patterns"]
+        let mut taken: Vec<String> = ["points", "lines", "arcs", "circles", "beziers", "texts", "measures", "groups", "patterns"]
             .iter()
             .filter_map(|k| sketch[k].as_object())
             .flat_map(|m| m.keys().cloned())
@@ -67,7 +67,7 @@ impl SketchPatch {
             value["construction"] = json!(true);
         }
         if let Some(layer) = &self.active_layer
-            && matches!(key, "lines" | "arcs" | "circles" | "texts")
+            && matches!(key, "lines" | "arcs" | "circles" | "beziers" | "texts")
             && value.get("layer").is_none()
         {
             value["layer"] = json!(layer);

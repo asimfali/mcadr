@@ -2236,6 +2236,18 @@ pub fn sketch_dxf_with(sketch: &mcadr_sketch::Sketch, opts: &SketchDxfOptions) -
         }
     }
 
+    for bezier in sketch.beziers.values() {
+        if bezier.construction || mcadr_sketch::layer_is_construction(&sketch.layers, bezier.layer.as_deref()) {
+            continue;
+        }
+        let (Some(&p0), Some(&c1), Some(&c2), Some(&p3)) =
+            (solved.points.get(&bezier.from), solved.points.get(&bezier.c1), solved.points.get(&bezier.c2), solved.points.get(&bezier.to))
+        else {
+            continue;
+        };
+        push_curve_seg(mcadr_sketch::CurveSeg::Cubic(p0, c1, c2, p3), opts.curves, tol, &mut pieces, &mut splines);
+    }
+
     for (name, text) in &sketch.texts {
         let Some(&anchor) = solved.points.get(&text.at) else {
             return Err(format!("text `{name}` references unknown point `{}`", text.at));

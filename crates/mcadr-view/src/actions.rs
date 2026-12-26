@@ -25,6 +25,7 @@ pub enum Act {
     Select,
     Line,
     Arc,
+    Bezier,
     Circle,
     Point,
     Project,
@@ -145,7 +146,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, Sketch};
 
-pub const ACTIONS: [Action; 92] = [
+pub const ACTIONS: [Action; 93] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -206,6 +207,14 @@ pub const ACTIONS: [Action; 92] = [
     action(Act::Select, "sketch.select", "Select", "Select and drag (Esc)", None, Sketch),
     action(Act::Line, "sketch.line", "Line", "Lines in a chain; T or a drag from its end: a tangent arc; Esc ends", plain(Key::L), Sketch),
     action(Act::Arc, "sketch.arc", "Arc", "Start, end, a point on the arc; a typed radius fixes it", None, Sketch),
+    action(
+        Act::Bezier,
+        "sketch.bezier",
+        "Bezier",
+        "Cubic Bezier curve: smooth tangent by default, drag to pull handles, Alt+click for a corner; Enter or Esc ends",
+        plain(Key::B),
+        Sketch,
+    ),
     action(Act::Circle, "sketch.circle", "Circle", "Centre, then a point on it", plain(Key::C), Sketch),
     action(Act::Point, "sketch.point", "Point", "A point", plain(Key::Period), Sketch),
     action(

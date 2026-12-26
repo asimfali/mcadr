@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use contours::{Contours, Step, contours, contours_by, contours_by_layers, reversed};
+pub use contours::{Contours, Step, contours, contours_all, contours_by, contours_by_layers, reversed};
 use equations::{Equations, Group};
 pub use text::{CurveSeg, Text, TextAlign, TextLoop, TextOutlines, TextVAlign, text_outlines};
 
@@ -106,6 +106,9 @@ pub struct Sketch {
     /// another (`equal_radius`) takes that one's diameter instead of its own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub circles: BTreeMap<String, Circle>,
+    /// Cubic Bezier curves between named endpoints with named control points (`c1`, `c2`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub beziers: BTreeMap<String, Bezier>,
     /// Text blocks anchored at named points: outlines from TrueType/OpenType fonts, with
     /// optional stencil bridges for falling islands.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -147,17 +150,13 @@ pub struct Sketch {
 impl fmt::Debug for Sketch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Destructured whole, so a field added later is not left out of the key without a word.
-        let Sketch { points, lines, arcs, circles, texts, constraints, measures, groups, patterns, layers, metadata: _, quick } = self;
+        let Sketch { points, lines, arcs, circles, beziers, texts, constraints, measures, groups, patterns, layers, metadata: _, quick } = self;
         let mut dbg = f.debug_struct("Sketch");
-        dbg.field("points", points)
-            .field("lines", lines)
-            .field("arcs", arcs)
-            .field("circles", circles)
-            .field("texts", texts)
-            .field("constraints", constraints)
-            .field("measures", measures)
-            .field("groups", groups)
-            .field("patterns", patterns);
+        dbg.field("points", points).field("lines", lines).field("arcs", arcs).field("circles", circles);
+        if !beziers.is_empty() {
+            dbg.field("beziers", beziers);
+        }
+        dbg.field("texts", texts).field("constraints", constraints).field("measures", measures).field("groups", groups).field("patterns", patterns);
         if !layers.is_empty() {
             dbg.field("layers", layers);
         }
@@ -340,6 +339,21 @@ pub struct Circle {
     pub layer: Option<String>,
 }
 
+/// A cubic Bezier curve from `from` to `to` with control handles `c1` (at `from`) and `c2` (at `to`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Bezier {
+    pub from: String,
+    pub c1: String,
+    pub c2: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub construction: bool,
+    /// Optional sketch layer name; `None` means the default layer (`"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+}
+
 fn zero_diameter() -> Num {
     Num::Value(0.0)
 }
@@ -486,13 +500,14 @@ pub enum Measure {
 
 impl Sketch {
     /// JSON fields holding the sketch's own named primitives.
-    pub const PRIMITIVE_FIELDS: [&'static str; 5] = ["points", "lines", "arcs", "circles", "texts"];
+    pub const PRIMITIVE_FIELDS: [&'static str; 6] = ["points", "lines", "arcs", "circles", "beziers", "texts"];
 
     pub fn has_metadata_element(&self, n: &str) -> bool {
         self.points.contains_key(n)
             || self.lines.contains_key(n)
             || self.arcs.contains_key(n)
             || self.circles.contains_key(n)
+            || self.beziers.contains_key(n)
             || self.texts.contains_key(n)
     }
 
@@ -503,6 +518,7 @@ impl Sketch {
             .and_then(|l| l.layer.as_deref())
             .or_else(|| self.arcs.get(name).and_then(|a| a.layer.as_deref()))
             .or_else(|| self.circles.get(name).and_then(|c| c.layer.as_deref()))
+            .or_else(|| self.beziers.get(name).and_then(|b| b.layer.as_deref()))
             .or_else(|| self.texts.get(name).and_then(|t| t.layer.as_deref()))
     }
 
@@ -522,6 +538,9 @@ impl Sketch {
         if let Some(c) = self.circles.get(name) {
             return c.construction || layer_is_construction(&self.layers, c.layer.as_deref());
         }
+        if let Some(b) = self.beziers.get(name) {
+            return b.construction || layer_is_construction(&self.layers, b.layer.as_deref());
+        }
         false
     }
 
@@ -536,7 +555,13 @@ impl Sketch {
     }
 
     pub fn metadata_elements(&self) -> impl Iterator<Item = &String> {
-        self.points.keys().chain(self.lines.keys()).chain(self.arcs.keys()).chain(self.circles.keys()).chain(self.texts.keys())
+        self.points
+            .keys()
+            .chain(self.lines.keys())
+            .chain(self.arcs.keys())
+            .chain(self.circles.keys())
+            .chain(self.beziers.keys())
+            .chain(self.texts.keys())
     }
 
     /// Drops properties when their primitive is removed or their property map is empty.

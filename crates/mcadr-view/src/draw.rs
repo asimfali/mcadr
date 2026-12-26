@@ -20,6 +20,7 @@ pub enum Tool {
     Select,
     Line,
     Arc,
+    Bezier,
     Circle,
     Point,
     /// Pick a line, an arc, a circle, two points, a point and a line or two lines: dimensioned
@@ -197,6 +198,76 @@ impl Flat {
     }
 }
 
+/// Live state of the Corel/Illustrator-style Bezier Pen tool (`Tool::Bezier`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BezierPen {
+    /// First anchor spot (stored before the first segment is committed so a cancelled single click
+    /// leaves no orphan point).
+    pub pending_start: Option<Spot>,
+    /// Previous committed anchor point name in the sketch (`P[k-1]`).
+    pub prev_point: Option<String>,
+    /// Previous anchor coordinates (`P[k-1]`).
+    pub prev_at: Option<[f64; 2]>,
+    /// Anchor before the previous one (`P[k-2]`), used to compute Catmull-Rom / bisector tangents
+    /// at `P[k-1]` without overshoot.
+    pub prev_prev_at: Option<[f64; 2]>,
+    /// Outgoing handle of `P[k-1]` set explicitly by dragging (`None` if not dragged).
+    pub prev_out: Option<[f64; 2]>,
+    /// Whether `P[k-1]` was explicitly marked as a sharp corner (`Alt+click`).
+    pub prev_corner: bool,
+    /// Name of the previous Bezier curve and its control points (`c1`, `c2`) so smooth Catmull-Rom
+    /// placement can update `c2` (and `c1` on the first segment) when `P[k]` arrives.
+    pub prev_curve: Option<String>,
+    pub prev_c1_point: Option<String>,
+    pub prev_c2_point: Option<String>,
+    pub prev_is_first: bool,
+    /// First anchor point name of the chain (to close the loop cleanly).
+    pub first_point: Option<String>,
+    /// Active drag pulling symmetric handles at a newly placed anchor.
+    pub pulling: Option<BezierPull>,
+}
+
+/// Active primary-button drag pulling handles out of a new Bezier anchor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BezierPull {
+    pub spot: Spot,
+    pub out_handle: [f64; 2],
+}
+
+impl BezierPen {
+    pub fn active(&self) -> bool {
+        self.pending_start.is_some() || self.prev_point.is_some() || self.pulling.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Unit tangent direction at `prev` from its two neighbors `prev_prev` and `next` (bisector of the
+/// two unit chords, so unequal chord lengths never skew or overshoot the spline), plus `d_prev`.
+fn spline_tangent(prev_prev: [f64; 2], prev: [f64; 2], next: [f64; 2]) -> ([f64; 2], f64) {
+    let v1 = [prev[0] - prev_prev[0], prev[1] - prev_prev[1]];
+    let v2 = [next[0] - prev[0], next[1] - prev[1]];
+    let d1 = libm::hypot(v1[0], v1[1]);
+    let d2 = libm::hypot(v2[0], v2[1]);
+    if d1 <= 1e-12 && d2 <= 1e-12 {
+        return ([1.0, 0.0], 0.0);
+    }
+    let u1 = if d1 > 1e-12 { [v1[0] / d1, v1[1] / d1] } else { [0.0, 0.0] };
+    let u2 = if d2 > 1e-12 { [v2[0] / d2, v2[1] / d2] } else { [0.0, 0.0] };
+    let sum = [u1[0] + u2[0], u1[1] + u2[1]];
+    let slen = libm::hypot(sum[0], sum[1]);
+    let dir = if slen > 1e-9 {
+        [sum[0] / slen, sum[1] / slen]
+    } else if d2 > 1e-12 {
+        u2
+    } else {
+        u1
+    };
+    (dir, d1)
+}
+
 #[derive(Clone, Debug)]
 pub struct Draft {
     pub tool: Tool,
@@ -206,6 +277,8 @@ pub struct Draft {
     pub mirror: bool,
     /// Line tool: the chain's end.
     pub chain: Option<Chain>,
+    /// Bezier Pen tool state (CorelDraw / Illustrator style).
+    pub bezier: BezierPen,
     /// Arc tool: the start, then the end, then a point on the arc; circle tool: the centre.
     pub clicks: Vec<Spot>,
     /// A value typed while drawing (the field by the cursor), and what it comes to: the length
@@ -280,6 +353,7 @@ impl Default for Draft {
             construction: false,
             mirror: false,
             chain: None,
+            bezier: BezierPen::default(),
             clicks: Vec::new(),
             typed: None,
             picks: Vec::new(),
@@ -503,7 +577,7 @@ pub fn projectable(sources: &[(String, mcadr_graph::ValueRef)], placed: &Placed,
 /// A free spot on the grid's visible level when the grid is on and snaps, else `[at]` free;
 /// Shift disables it too.
 fn grid_or_free(edit: &SketchEdit, at: [f64; 2], height: f64, tool: Tool, free: bool) -> Spot {
-    let drawing = matches!(tool, Tool::Line | Tool::Arc | Tool::Circle | Tool::Point | Tool::Template);
+    let drawing = matches!(tool, Tool::Line | Tool::Arc | Tool::Bezier | Tool::Circle | Tool::Point | Tool::Template);
     if !free && drawing && edit.grid.enabled && edit.grid.snap {
         let step = crate::sketch::grid_level(edit.grid.step_mm, edit.camera.per_pixel(height));
         let snap = |v: f64| (v / step).round() * step;
@@ -523,11 +597,17 @@ impl Draft {
 
     /// Cancels what is half drawn; true if there was something.
     pub fn cancel(&mut self) -> bool {
-        let busy = self.chain.is_some() || !self.clicks.is_empty() || !self.picks.is_empty() || !self.sockets.is_empty() || !self.measured.is_empty();
+        let busy = self.chain.is_some()
+            || self.bezier.active()
+            || !self.clicks.is_empty()
+            || !self.picks.is_empty()
+            || !self.sockets.is_empty()
+            || !self.measured.is_empty();
         self.sockets.clear();
         self.anchored = false;
         self.measured.clear();
         self.chain = None;
+        self.bezier.clear();
         self.clicks.clear();
         self.picks.clear();
         self.axis = None;
@@ -744,7 +824,7 @@ impl Draft {
         let curves = edit.curves_shared();
         let snap_world = SNAP_CURVE * edit.camera.per_pixel(height);
         let mut on = Vec::new();
-        for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()) {
+        for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.beziers.keys()) {
             if has_layers && !edit.is_visible_curve(n) {
                 continue;
             }
@@ -906,7 +986,7 @@ impl Draft {
             self.lean = Some(lean);
         }
         // In line with a point of the sketch, along what the lean leaves free.
-        let starts = matches!((self.tool, &self.clicks[..]), (Tool::Line | Tool::Point, _) | (Tool::Circle | Tool::Arc, []));
+        let starts = matches!((self.tool, &self.clicks[..]), (Tool::Line | Tool::Bezier | Tool::Point, _) | (Tool::Circle | Tool::Arc, []));
         if leaning && starts && !self.tangent {
             // A lean fixes the line's direction: the spot slides along it (a horizontal line meets
             // only an X, a vertical one only a Y, a tangent or parallel one either).
@@ -933,6 +1013,120 @@ impl Draft {
             }
         }
         self.cursor = Some(spot);
+    }
+
+    /// Starts pulling symmetric handles at `spot` when primary drag begins in `Tool::Bezier`.
+    pub fn bezier_begin_pull(&mut self, spot: Spot, out_handle: [f64; 2]) {
+        self.bezier.pulling = Some(BezierPull { spot, out_handle });
+    }
+
+    /// Updates the dragged outgoing handle in `Tool::Bezier`.
+    pub fn bezier_update_pull(&mut self, out_handle: [f64; 2]) {
+        if let Some(p) = &mut self.bezier.pulling {
+            p.out_handle = out_handle;
+        }
+    }
+
+    /// Commits a primary-button drag in `Tool::Bezier` as a smooth node with pulled handles.
+    pub fn bezier_commit_pull(&mut self, edit: &SketchEdit) -> Option<Map<String, Json>> {
+        let pull = self.bezier.pulling.take()?;
+        let out = (libm::hypot(pull.out_handle[0] - pull.spot.at[0], pull.out_handle[1] - pull.spot.at[1]) > 1e-6).then_some(pull.out_handle);
+        self.bezier_place(edit, pull.spot, out, false)
+    }
+
+    /// Ends the current Bezier chain without leaving `Tool::Bezier`.
+    pub fn bezier_end_chain(&mut self) {
+        self.bezier.clear();
+    }
+
+    /// Places one Bezier anchor at `spot`. By default each auto-node uses a chord-bisector spline
+    /// tangent from `(P[k-2], P[k-1], P[k])` (updating `P[k-1]`'s incoming handle `c2` to prevent
+    /// overshoot/cusps on nomograms); dragging sets explicit handles, `Alt+click` sets a corner.
+    pub fn bezier_place(&mut self, edit: &SketchEdit, spot: Spot, out_handle: Option<[f64; 2]>, corner: bool) -> Option<Map<String, Json>> {
+        // First anchor of the chain: store without committing an orphan point.
+        if self.bezier.prev_at.is_none() {
+            self.bezier.pending_start = Some(spot.clone());
+            self.bezier.prev_at = Some(spot.at);
+            self.bezier.prev_prev_at = None;
+            self.bezier.prev_out = out_handle;
+            self.bezier.prev_corner = corner;
+            if let Snap::Point(ref n) = spot.snap {
+                self.bezier.first_point = Some(n.clone());
+            }
+            return None;
+        }
+        let prev_at = self.bezier.prev_at?;
+        let d_end = libm::hypot(spot.at[0] - prev_at[0], spot.at[1] - prev_at[1]);
+        if d_end <= 1e-9 && out_handle.is_none() && self.bezier.prev_out.is_none() {
+            return None;
+        }
+        let mut patch = Patch::new(edit);
+        let is_first_seg = self.bezier.prev_curve.is_none();
+        let from = match self.bezier.prev_point.clone() {
+            Some(p) => p,
+            None => {
+                let start_spot = self.bezier.pending_start.take().unwrap_or(Spot { at: prev_at, snap: Snap::Free });
+                let p = patch.point(&start_spot);
+                if self.bezier.first_point.is_none() {
+                    self.bezier.first_point = Some(p.clone());
+                }
+                p
+            }
+        };
+        let to = patch.point(&spot);
+        let mut add_tangent = false;
+        let c1_pos = if let Some(out) = self.bezier.prev_out {
+            add_tangent = self.bezier.prev_curve.is_some();
+            out
+        } else if !self.bezier.prev_corner
+            && let (Some(pp), Some(prev_c2)) = (self.bezier.prev_prev_at, self.bezier.prev_c2_point.as_deref())
+        {
+            // Smooth spline tangent at `prev_at` from its two neighbors `pp` and `spot.at`.
+            let (u, d_prev) = spline_tangent(pp, prev_at, spot.at);
+            let h_prev = (d_prev / 3.0).max(1e-3);
+            let h_next = (d_end / 3.0).max(1e-3);
+            let new_prev_c2 = [prev_at[0] - u[0] * h_prev, prev_at[1] - u[1] * h_prev];
+            patch.set("points", prev_c2, json!(new_prev_c2));
+            // Natural end condition on the very first segment so it starts curving smoothly too.
+            if self.bezier.prev_is_first
+                && let Some(prev_c1) = self.bezier.prev_c1_point.as_deref()
+            {
+                let nat_c1 = [pp[0] + 0.5 * (new_prev_c2[0] - pp[0]), pp[1] + 0.5 * (new_prev_c2[1] - pp[1])];
+                patch.set("points", prev_c1, json!(nat_c1));
+            }
+            add_tangent = true;
+            [prev_at[0] + u[0] * h_next, prev_at[1] + u[1] * h_next]
+        } else {
+            [prev_at[0] + (spot.at[0] - prev_at[0]) / 3.0, prev_at[1] + (spot.at[1] - prev_at[1]) / 3.0]
+        };
+        let c2_pos = match out_handle {
+            Some(out) => [2.0 * spot.at[0] - out[0], 2.0 * spot.at[1] - out[1]],
+            None => [spot.at[0] + 0.5 * (c1_pos[0] - spot.at[0]), spot.at[1] + 0.5 * (c1_pos[1] - spot.at[1])],
+        };
+        let c1 = patch.fresh("p");
+        patch.set("points", &c1, json!(c1_pos));
+        let c2 = patch.fresh("p");
+        patch.set("points", &c2, json!(c2_pos));
+        let name = patch.fresh("b");
+        patch.add("beziers", &name, json!({"from": from, "c1": c1, "c2": c2, "to": to}), self.construction);
+        if add_tangent && let Some(prev_curve) = self.bezier.prev_curve.as_deref() {
+            patch.constrain(json!({"type": "tangent", "curves": [prev_curve, name]}));
+        }
+        let closed = self.bezier.first_point.as_deref() == Some(to.as_str());
+        if closed {
+            self.bezier.clear();
+        } else {
+            self.bezier.prev_prev_at = Some(prev_at);
+            self.bezier.prev_point = Some(to);
+            self.bezier.prev_at = Some(spot.at);
+            self.bezier.prev_out = out_handle;
+            self.bezier.prev_corner = corner;
+            self.bezier.prev_curve = Some(name);
+            self.bezier.prev_c1_point = Some(c1);
+            self.bezier.prev_c2_point = Some(c2);
+            self.bezier.prev_is_first = is_first_seg;
+        }
+        patch.done()
     }
 
     /// A click where the cursor is: the `edit_sketch` patch it makes, if it completes something.
@@ -1040,6 +1234,9 @@ impl Draft {
                     patch.constrain(json!({"type": "radius", "arc": name, "value": value}));
                 }
                 self.clicks.clear();
+            }
+            Tool::Bezier => {
+                return self.bezier_place(edit, spot, None, false);
             }
             Tool::Line => {
                 let Some(chain) = self.chain.clone() else {
@@ -1208,6 +1405,65 @@ impl Draft {
             (Tool::Arc, _, [s, e]) => {
                 if let Some((c, r, sweep)) = arc_through(s.at, e.at, spot.at, self.typed.as_ref().map(|t| t.1)) {
                     polyline(arc(c, r, libm::atan2(s.at[1] - c[1], s.at[0] - c[0]), sweep));
+                }
+            }
+            (Tool::Bezier, _, _) => {
+                let sample_cubic = |p0: [f64; 2], c1: [f64; 2], c2: [f64; 2], p3: [f64; 2]| -> Vec<[f64; 2]> {
+                    let seg = mcadr_sketch::CurveSeg::Cubic(
+                        mcadr_math::Vec2::new(p0[0], p0[1]),
+                        mcadr_math::Vec2::new(c1[0], c1[1]),
+                        mcadr_math::Vec2::new(c2[0], c2[1]),
+                        mcadr_math::Vec2::new(p3[0], p3[1]),
+                    );
+                    (0..=32)
+                        .map(|k| {
+                            let q = seg.eval(k as f64 / 32.0);
+                            [q.x, q.y]
+                        })
+                        .collect()
+                };
+                let draw_handle = |a: [f64; 2], h: [f64; 2]| {
+                    let (sa, sh) = (screen(a), screen(h));
+                    dashed(painter, &[sa, sh], egui::Stroke::new(1.0, draft), 4.0, 3.0);
+                    let r = 4.0_f32;
+                    let d = vec![sh + egui::vec2(0.0, -r), sh + egui::vec2(r, 0.0), sh + egui::vec2(0.0, r), sh + egui::vec2(-r, 0.0)];
+                    painter.add(egui::Shape::convex_polygon(d, palette.badge_background, egui::Stroke::new(1.3, draft)));
+                };
+                let preview_c1 = |prev: [f64; 2], to: [f64; 2]| -> [f64; 2] {
+                    if let Some(out) = self.bezier.prev_out {
+                        out
+                    } else if !self.bezier.prev_corner
+                        && let Some(pp) = self.bezier.prev_prev_at
+                    {
+                        let (u, _) = spline_tangent(pp, prev, to);
+                        let len = (libm::hypot(to[0] - prev[0], to[1] - prev[1]) / 3.0).max(1e-3);
+                        [prev[0] + u[0] * len, prev[1] + u[1] * len]
+                    } else {
+                        [prev[0] + (to[0] - prev[0]) / 3.0, prev[1] + (to[1] - prev[1]) / 3.0]
+                    }
+                };
+                if let Some(pull) = &self.bezier.pulling {
+                    let a = pull.spot.at;
+                    let out_h = pull.out_handle;
+                    let in_h = [2.0 * a[0] - out_h[0], 2.0 * a[1] - out_h[1]];
+                    if let Some(prev) = self.bezier.prev_at {
+                        let c1 = preview_c1(prev, a);
+                        polyline(sample_cubic(prev, c1, in_h, a));
+                        if let Some(po) = self.bezier.prev_out {
+                            draw_handle(prev, po);
+                        }
+                    }
+                    draw_handle(a, out_h);
+                    draw_handle(a, in_h);
+                    painter.circle_filled(screen(a), 3.5, draft);
+                } else if let Some(prev) = self.bezier.prev_at {
+                    let to = spot.at;
+                    let c1 = preview_c1(prev, to);
+                    let c2 = [to[0] + 0.5 * (c1[0] - to[0]), to[1] + 0.5 * (c1[1] - to[1])];
+                    polyline(sample_cubic(prev, c1, c2, to));
+                    if let Some(po) = self.bezier.prev_out {
+                        draw_handle(prev, po);
+                    }
                 }
             }
             _ => {}
