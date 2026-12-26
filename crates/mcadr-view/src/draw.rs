@@ -204,16 +204,23 @@ pub struct BezierPen {
     /// First anchor spot (stored before the first segment is committed so a cancelled single click
     /// leaves no orphan point).
     pub pending_start: Option<Spot>,
-    /// Previous committed anchor point name in the sketch.
+    /// Previous committed anchor point name in the sketch (`P[k-1]`).
     pub prev_point: Option<String>,
-    /// Previous anchor coordinates (for preview and handle calculation).
+    /// Previous anchor coordinates (`P[k-1]`).
     pub prev_at: Option<[f64; 2]>,
-    /// Outgoing handle of the previous anchor set explicitly by dragging (`None` if not dragged).
+    /// Anchor before the previous one (`P[k-2]`), used to compute Catmull-Rom / bisector tangents
+    /// at `P[k-1]` without overshoot.
+    pub prev_prev_at: Option<[f64; 2]>,
+    /// Outgoing handle of `P[k-1]` set explicitly by dragging (`None` if not dragged).
     pub prev_out: Option<[f64; 2]>,
-    /// Automatic unit outgoing tangent direction at the previous anchor (smooth by default).
-    pub prev_auto_dir: Option<[f64; 2]>,
-    /// Name of the previous Bezier curve (for automatic `Tangent` constraint on smooth nodes).
+    /// Whether `P[k-1]` was explicitly marked as a sharp corner (`Alt+click`).
+    pub prev_corner: bool,
+    /// Name of the previous Bezier curve and its control points (`c1`, `c2`) so smooth Catmull-Rom
+    /// placement can update `c2` (and `c1` on the first segment) when `P[k]` arrives.
     pub prev_curve: Option<String>,
+    pub prev_c1_point: Option<String>,
+    pub prev_c2_point: Option<String>,
+    pub prev_is_first: bool,
     /// First anchor point name of the chain (to close the loop cleanly).
     pub first_point: Option<String>,
     /// Active drag pulling symmetric handles at a newly placed anchor.
@@ -235,6 +242,30 @@ impl BezierPen {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Unit tangent direction at `prev` from its two neighbors `prev_prev` and `next` (bisector of the
+/// two unit chords, so unequal chord lengths never skew or overshoot the spline), plus `d_prev`.
+fn spline_tangent(prev_prev: [f64; 2], prev: [f64; 2], next: [f64; 2]) -> ([f64; 2], f64) {
+    let v1 = [prev[0] - prev_prev[0], prev[1] - prev_prev[1]];
+    let v2 = [next[0] - prev[0], next[1] - prev[1]];
+    let d1 = libm::hypot(v1[0], v1[1]);
+    let d2 = libm::hypot(v2[0], v2[1]);
+    if d1 <= 1e-12 && d2 <= 1e-12 {
+        return ([1.0, 0.0], 0.0);
+    }
+    let u1 = if d1 > 1e-12 { [v1[0] / d1, v1[1] / d1] } else { [0.0, 0.0] };
+    let u2 = if d2 > 1e-12 { [v2[0] / d2, v2[1] / d2] } else { [0.0, 0.0] };
+    let sum = [u1[0] + u2[0], u1[1] + u2[1]];
+    let slen = libm::hypot(sum[0], sum[1]);
+    let dir = if slen > 1e-9 {
+        [sum[0] / slen, sum[1] / slen]
+    } else if d2 > 1e-12 {
+        u2
+    } else {
+        u1
+    };
+    (dir, d1)
 }
 
 #[derive(Clone, Debug)]
@@ -1008,16 +1039,17 @@ impl Draft {
         self.bezier.clear();
     }
 
-    /// Places one Bezier anchor at `spot`. By default each node continues smoothly (tangent to the
-    /// previous segment); pass `out_handle` from a drag to set explicit handles, or `corner = true`
-    /// (`Alt+click`) for a sharp cusp.
+    /// Places one Bezier anchor at `spot`. By default each auto-node uses a chord-bisector spline
+    /// tangent from `(P[k-2], P[k-1], P[k])` (updating `P[k-1]`'s incoming handle `c2` to prevent
+    /// overshoot/cusps on nomograms); dragging sets explicit handles, `Alt+click` sets a corner.
     pub fn bezier_place(&mut self, edit: &SketchEdit, spot: Spot, out_handle: Option<[f64; 2]>, corner: bool) -> Option<Map<String, Json>> {
         // First anchor of the chain: store without committing an orphan point.
         if self.bezier.prev_at.is_none() {
             self.bezier.pending_start = Some(spot.clone());
             self.bezier.prev_at = Some(spot.at);
+            self.bezier.prev_prev_at = None;
             self.bezier.prev_out = out_handle;
-            self.bezier.prev_auto_dir = None;
+            self.bezier.prev_corner = corner;
             if let Snap::Point(ref n) = spot.snap {
                 self.bezier.first_point = Some(n.clone());
             }
@@ -1029,6 +1061,7 @@ impl Draft {
             return None;
         }
         let mut patch = Patch::new(edit);
+        let is_first_seg = self.bezier.prev_curve.is_none();
         let from = match self.bezier.prev_point.clone() {
             Some(p) => p,
             None => {
@@ -1041,17 +1074,34 @@ impl Draft {
             }
         };
         let to = patch.point(&spot);
+        let mut add_tangent = false;
         let c1_pos = if let Some(out) = self.bezier.prev_out {
+            add_tangent = self.bezier.prev_curve.is_some();
             out
-        } else if let Some(u) = self.bezier.prev_auto_dir {
-            let len = (d_end / 3.0).max(1e-3);
-            [prev_at[0] + u[0] * len, prev_at[1] + u[1] * len]
+        } else if !self.bezier.prev_corner
+            && let (Some(pp), Some(prev_c2)) = (self.bezier.prev_prev_at, self.bezier.prev_c2_point.as_deref())
+        {
+            // Smooth spline tangent at `prev_at` from its two neighbors `pp` and `spot.at`.
+            let (u, d_prev) = spline_tangent(pp, prev_at, spot.at);
+            let h_prev = (d_prev / 3.0).max(1e-3);
+            let h_next = (d_end / 3.0).max(1e-3);
+            let new_prev_c2 = [prev_at[0] - u[0] * h_prev, prev_at[1] - u[1] * h_prev];
+            patch.set("points", prev_c2, json!(new_prev_c2));
+            // Natural end condition on the very first segment so it starts curving smoothly too.
+            if self.bezier.prev_is_first
+                && let Some(prev_c1) = self.bezier.prev_c1_point.as_deref()
+            {
+                let nat_c1 = [pp[0] + 0.5 * (new_prev_c2[0] - pp[0]), pp[1] + 0.5 * (new_prev_c2[1] - pp[1])];
+                patch.set("points", prev_c1, json!(nat_c1));
+            }
+            add_tangent = true;
+            [prev_at[0] + u[0] * h_next, prev_at[1] + u[1] * h_next]
         } else {
             [prev_at[0] + (spot.at[0] - prev_at[0]) / 3.0, prev_at[1] + (spot.at[1] - prev_at[1]) / 3.0]
         };
         let c2_pos = match out_handle {
             Some(out) => [2.0 * spot.at[0] - out[0], 2.0 * spot.at[1] - out[1]],
-            None => [spot.at[0] + (prev_at[0] - spot.at[0]) / 3.0, spot.at[1] + (prev_at[1] - spot.at[1]) / 3.0],
+            None => [spot.at[0] + 0.5 * (c1_pos[0] - spot.at[0]), spot.at[1] + 0.5 * (c1_pos[1] - spot.at[1])],
         };
         let c1 = patch.fresh("p");
         patch.set("points", &c1, json!(c1_pos));
@@ -1059,27 +1109,22 @@ impl Draft {
         patch.set("points", &c2, json!(c2_pos));
         let name = patch.fresh("b");
         patch.add("beziers", &name, json!({"from": from, "c1": c1, "c2": c2, "to": to}), self.construction);
-        if let Some(prev_curve) = self.bezier.prev_curve.as_deref()
-            && (self.bezier.prev_out.is_some() || self.bezier.prev_auto_dir.is_some())
-        {
+        if add_tangent && let Some(prev_curve) = self.bezier.prev_curve.as_deref() {
             patch.constrain(json!({"type": "tangent", "curves": [prev_curve, name]}));
         }
         let closed = self.bezier.first_point.as_deref() == Some(to.as_str());
         if closed {
             self.bezier.clear();
         } else {
+            self.bezier.prev_prev_at = Some(prev_at);
             self.bezier.prev_point = Some(to);
             self.bezier.prev_at = Some(spot.at);
             self.bezier.prev_out = out_handle;
-            self.bezier.prev_auto_dir = if out_handle.is_none() && !corner {
-                let dx = spot.at[0] - c2_pos[0];
-                let dy = spot.at[1] - c2_pos[1];
-                let len = libm::hypot(dx, dy);
-                (len > 1e-9).then_some([dx / len, dy / len])
-            } else {
-                None
-            };
+            self.bezier.prev_corner = corner;
             self.bezier.prev_curve = Some(name);
+            self.bezier.prev_c1_point = Some(c1);
+            self.bezier.prev_c2_point = Some(c2);
+            self.bezier.prev_is_first = is_first_seg;
         }
         patch.done()
     }
@@ -1387,7 +1432,10 @@ impl Draft {
                 let preview_c1 = |prev: [f64; 2], to: [f64; 2]| -> [f64; 2] {
                     if let Some(out) = self.bezier.prev_out {
                         out
-                    } else if let Some(u) = self.bezier.prev_auto_dir {
+                    } else if !self.bezier.prev_corner
+                        && let Some(pp) = self.bezier.prev_prev_at
+                    {
+                        let (u, _) = spline_tangent(pp, prev, to);
                         let len = (libm::hypot(to[0] - prev[0], to[1] - prev[1]) / 3.0).max(1e-3);
                         [prev[0] + u[0] * len, prev[1] + u[1] * len]
                     } else {
@@ -1411,7 +1459,7 @@ impl Draft {
                 } else if let Some(prev) = self.bezier.prev_at {
                     let to = spot.at;
                     let c1 = preview_c1(prev, to);
-                    let c2 = [to[0] + (prev[0] - to[0]) / 3.0, to[1] + (prev[1] - to[1]) / 3.0];
+                    let c2 = [to[0] + 0.5 * (c1[0] - to[0]), to[1] + 0.5 * (c1[1] - to[1])];
                     polyline(sample_cubic(prev, c1, c2, to));
                     if let Some(po) = self.bezier.prev_out {
                         draw_handle(prev, po);
