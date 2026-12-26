@@ -27,6 +27,7 @@ mcadr-sketch = { path = "crates/mcadr-sketch" }
 mcadr-table = { path = "crates/mcadr-table" }
 mcadr-drawing = { path = "crates/mcadr-drawing" }
 mcadr-nest = { path = "crates/mcadr-nest" }
+mcadr-trace = { path = "crates/mcadr-trace" }
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
 proptest = "1.12"
 rayon = "1.12"
@@ -110,4 +111,7 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.mcadr-sketch]
+opt-level = 2
+
+[profile.dev.package.mcadr-trace]
 opt-level = 2

@@ -2110,7 +2110,7 @@ struct TraceUnderlayParams<'a> {
     luma_threshold: Option<u8>,
     fit_tol_mm: Option<f64>,
     round_step_mm: Option<f64>,
-    region: mcadr_ops::TraceRegion,
+    region: mcadr_trace::TraceRegion,
 }
 
 struct UnderlayMeta {
@@ -2185,18 +2185,18 @@ fn parse_optional_rgb_override(p: &Map<String, Value>, key: &str) -> Result<Opti
     }
 }
 
-fn parse_trace_region(p: &Map<String, Value>) -> Result<mcadr_ops::TraceRegion, String> {
+fn parse_trace_region(p: &Map<String, Value>) -> Result<mcadr_trace::TraceRegion, String> {
     match p.get("region") {
-        None | Some(Value::Null) => Ok(mcadr_ops::TraceRegion::Full),
-        Some(Value::String(s)) if s == "full" => Ok(mcadr_ops::TraceRegion::Full),
+        None | Some(Value::Null) => Ok(mcadr_trace::TraceRegion::Full),
+        Some(Value::String(s)) if s == "full" => Ok(mcadr_trace::TraceRegion::Full),
         Some(Value::Object(map)) if map.len() == 1 => {
             if let Some(v) = map.get("roi") {
-                Ok(mcadr_ops::TraceRegion::Roi(parse_crop_array(v, "region.roi")?))
+                Ok(mcadr_trace::TraceRegion::Roi(parse_crop_array(v, "region.roi")?))
             } else if let Some(v) = map.get("point") {
                 let arr = v.as_array().filter(|a| a.len() == 2).ok_or("expected 2-element array `region.point`")?;
                 let x = arr[0].as_f64().filter(|n| n.is_finite()).ok_or("expected finite number at `region.point[0]`")?;
                 let y = arr[1].as_f64().filter(|n| n.is_finite()).ok_or("expected finite number at `region.point[1]`")?;
-                Ok(mcadr_ops::TraceRegion::SingleContour([x, y]))
+                Ok(mcadr_trace::TraceRegion::SingleContour([x, y]))
             } else {
                 Err("expected `region` to be \"full\", {\"roi\": [x, y, w, h]}, or {\"point\": [x, y]}".into())
             }
@@ -2258,10 +2258,13 @@ fn parse_underlay_metadata(metadata: &BTreeMap<String, Value>, crop_override: Op
     Ok(UnderlayMeta { file, width_px, height_px, scale, center: [cx, cy], rotation_deg, crop: crop_override.or(underlay_crop), page, dpi })
 }
 
-fn parse_pdf_underlay(metadata: &BTreeMap<String, Value>, crop_override: Option<[u32; 4]>) -> Result<(mcadr_ops::PdfPlacement, Option<u32>), String> {
+fn parse_pdf_underlay(
+    metadata: &BTreeMap<String, Value>,
+    crop_override: Option<[u32; 4]>,
+) -> Result<(mcadr_trace::PdfPlacement, Option<u32>), String> {
     let u = parse_underlay_metadata(metadata, crop_override)?;
     Ok((
-        mcadr_ops::PdfPlacement {
+        mcadr_trace::PdfPlacement {
             width_px: u.width_px,
             height_px: u.height_px,
             scale: u.scale,
@@ -2357,7 +2360,7 @@ fn emit_imported_curves(
 
 fn sketch_patch_from_pdf(
     feature: &Value,
-    vectors: &mcadr_ops::PdfVectors,
+    vectors: &mcadr_trace::PdfVectors,
     target_layer: Option<&str>,
     group_by_style: bool,
     round_step_mm: f64,
@@ -2379,7 +2382,7 @@ fn sketch_patch_from_pdf(
             None
         };
         match item.curve {
-            mcadr_ops::PdfCurve::Line { from, to } => {
+            mcadr_trace::PdfCurve::Line { from, to } => {
                 let a = weld_point(&mut positions, from);
                 let b = weld_point(&mut positions, to);
                 if a == b {
@@ -2388,7 +2391,7 @@ fn sketch_patch_from_pdf(
                     curves.push(ImportedVectorCurve::Line(a, b, layer));
                 }
             }
-            mcadr_ops::PdfCurve::Arc { center, from, to } => {
+            mcadr_trace::PdfCurve::Arc { center, from, to } => {
                 let c = weld_point(&mut positions, center);
                 let f = weld_point(&mut positions, from);
                 let t = weld_point(&mut positions, to);
@@ -2398,7 +2401,7 @@ fn sketch_patch_from_pdf(
                     curves.push(ImportedVectorCurve::Arc { center: c, from: f, to: t, layer });
                 }
             }
-            mcadr_ops::PdfCurve::Circle { center, radius } => {
+            mcadr_trace::PdfCurve::Circle { center, radius } => {
                 if radius <= mcadr_nest::CONNECT_TOL {
                     skipped += 1;
                 } else {
@@ -2406,7 +2409,7 @@ fn sketch_patch_from_pdf(
                     curves.push(ImportedVectorCurve::Circle { center: c, diameter: 2.0 * radius, layer });
                 }
             }
-            mcadr_ops::PdfCurve::Bezier { from, c1, c2, to } => {
+            mcadr_trace::PdfCurve::Bezier { from, c1, c2, to } => {
                 let f = weld_point(&mut positions, from);
                 let p1 = weld_point(&mut positions, c1);
                 let p2 = weld_point(&mut positions, c2);
@@ -2447,7 +2450,7 @@ fn sketch_patch_from_pdf(
     SketchPdfPatch { params, points, lines, arcs, circles, beziers, skipped, layers: created_layers }
 }
 
-fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, target_layer: &str, round_step_mm: f64) -> SketchTracePatch {
+fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_trace::TraceResult, target_layer: &str, round_step_mm: f64) -> SketchTracePatch {
     let fixed_layer = (target_layer != mcadr_sketch::DEFAULT_LAYER).then(|| target_layer.to_string());
     let mut positions: Vec<Vec2> = Vec::new();
     let mut curves: Vec<ImportedVectorCurve> = Vec::new();
@@ -2455,7 +2458,7 @@ fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, tar
 
     for item in &traced.curves {
         match *item {
-            mcadr_ops::TracedCurve::Line { from, to } => {
+            mcadr_trace::TracedCurve::Line { from, to } => {
                 let a = weld_point(&mut positions, from);
                 let b = weld_point(&mut positions, to);
                 if a == b {
@@ -2464,7 +2467,7 @@ fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, tar
                     curves.push(ImportedVectorCurve::Line(a, b, fixed_layer.clone()));
                 }
             }
-            mcadr_ops::TracedCurve::Arc { center, from, to } => {
+            mcadr_trace::TracedCurve::Arc { center, from, to } => {
                 let c = weld_point(&mut positions, center);
                 let f = weld_point(&mut positions, from);
                 let t = weld_point(&mut positions, to);
@@ -2474,7 +2477,7 @@ fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, tar
                     curves.push(ImportedVectorCurve::Arc { center: c, from: f, to: t, layer: fixed_layer.clone() });
                 }
             }
-            mcadr_ops::TracedCurve::Circle { center, radius } => {
+            mcadr_trace::TracedCurve::Circle { center, radius } => {
                 if radius <= mcadr_nest::CONNECT_TOL {
                     skipped += 1;
                 } else {
@@ -2482,7 +2485,7 @@ fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, tar
                     curves.push(ImportedVectorCurve::Circle { center: c, diameter: 2.0 * radius, layer: fixed_layer.clone() });
                 }
             }
-            mcadr_ops::TracedCurve::Bezier { from, c1, c2, to } => {
+            mcadr_trace::TracedCurve::Bezier { from, c1, c2, to } => {
                 let f = weld_point(&mut positions, from);
                 let p1 = weld_point(&mut positions, c1);
                 let p2 = weld_point(&mut positions, c2);
@@ -2755,8 +2758,8 @@ impl Session {
         };
         let page = p.page.or(underlay_page).unwrap_or(1);
         let bytes = std::fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        let options = mcadr_ops::PdfImportOptions { page, placement, min_stroke_mm: p.min_stroke_mm, max_stroke_mm: p.max_stroke_mm };
-        let vectors = mcadr_ops::extract_pdf_vectors(&bytes, &options).map_err(|e| format!("{}: {e}", path.display()))?;
+        let options = mcadr_trace::PdfImportOptions { page, placement, min_stroke_mm: p.min_stroke_mm, max_stroke_mm: p.max_stroke_mm };
+        let vectors = mcadr_trace::extract_pdf_vectors(&bytes, &options).map_err(|e| format!("{}: {e}", path.display()))?;
         if vectors.items.is_empty() {
             if vectors.raster_images > 0 {
                 return Err(format!(
@@ -2816,8 +2819,8 @@ impl Session {
         }
         let underlay = parse_underlay_metadata(&node.metadata, None)?;
         let layer = p.layer.filter(|l| !l.is_empty()).unwrap_or(mcadr_sketch::DEFAULT_LAYER);
-        let meta_key = mcadr_ops::layer_trace_metadata_key(layer);
-        let mut settings: mcadr_ops::TraceSettings =
+        let meta_key = mcadr_trace::layer_trace_metadata_key(layer);
+        let mut settings: mcadr_trace::TraceSettings =
             node.metadata.get(&meta_key).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         if let Some(w) = p.width_px {
             settings.width_px = w;
@@ -2839,7 +2842,7 @@ impl Session {
         }
         let path = self.resolve_underlay_path(p.path, underlay.file.as_deref())?;
         let bytes = std::fs::read(&path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        let raster = mcadr_ops::RasterRgba::decode_bytes(&bytes, underlay.page, underlay.dpi).map_err(|e| format!("{}: {e}", path.display()))?;
+        let raster = mcadr_trace::RasterRgba::decode_bytes(&bytes, underlay.page, underlay.dpi).map_err(|e| format!("{}: {e}", path.display()))?;
         if raster.width != underlay.width_px || raster.height != underlay.height_px {
             return Err(format!(
                 "`{}`: image dimensions {}x{} do not match `metadata.underlay` {}x{}",
@@ -2850,7 +2853,7 @@ impl Session {
                 underlay.height_px
             ));
         }
-        let placement = mcadr_ops::TracePlacement {
+        let placement = mcadr_trace::TracePlacement {
             width_px: underlay.width_px,
             height_px: underlay.height_px,
             scale: underlay.scale,
@@ -2858,7 +2861,7 @@ impl Session {
             rotation_deg: underlay.rotation_deg,
             crop: underlay.crop,
         };
-        let traced = mcadr_ops::trace_raster(&raster, &settings, &placement, p.region)?;
+        let traced = mcadr_trace::trace_raster(&raster, &settings, &placement, p.region)?;
         if traced.curves.is_empty() {
             return Err("no matching strokes found to trace".into());
         }

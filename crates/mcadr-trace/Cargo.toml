@@ -1,0 +1,22 @@
+[package]
+name = "mcadr-trace"
+description = "PDF vector import and centerline raster underlay tracing for Datum sketches"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mcadr-math = { workspace = true }
+libm = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+schemars = { workspace = true }
+hayro = { workspace = true }
+hayro-interpret = { workspace = true }
+png = { workspace = true }
+zune-jpeg = { workspace = true }

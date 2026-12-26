@@ -1840,6 +1840,7 @@ dependencies = [
  "mcadr-nest",
  "mcadr-ops",
  "mcadr-sketch",
+ "mcadr-trace",
  "rayon",
  "schemars",
  "serde",
@@ -1868,20 +1869,16 @@ version = "0.6.4"
 dependencies = [
  "blake3",
  "criterion",
- "hayro",
- "hayro-interpret",
  "libm",
  "mcadr-brep",
  "mcadr-math",
  "mcadr-sketch",
- "png",
  "proptest",
  "rayon",
  "schemars",
  "serde",
  "serde_json",
  "smallvec",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -1904,6 +1901,21 @@ name = "mcadr-table"
 version = "0.6.4"
 
 [[package]]
+name = "mcadr-trace"
+version = "0.6.4"
+dependencies = [
+ "hayro",
+ "hayro-interpret",
+ "libm",
+ "mcadr-math",
+ "png",
+ "rayon",
+ "schemars",
+ "serde",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "mcadr-view"
 version = "0.6.4"
 dependencies = [
@@ -1924,6 +1936,7 @@ dependencies = [
  "mcadr-ops",
  "mcadr-sketch",
  "mcadr-table",
+ "mcadr-trace",
  "png",
  "pollster 0.4.0",
  "rayon",

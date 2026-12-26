@@ -31176,7 +31176,7 @@ mod tests {
             let crate::underlay::ModeAction::EditMetadata(meta) = sk.underlay_mode_click(mid.0, mid.1, h).unwrap().unwrap() else {
                 panic!("expected EditMetadata from eyedropper");
             };
-            let key = mcadr_ops::layer_trace_metadata_key("contour");
+            let key = mcadr_trace::layer_trace_metadata_key("contour");
             assert!(meta["set"][&key]["width_px"].as_f64().unwrap() >= 4.0);
             assert!(sk.underlay.show_trace_mask, "eyedropper enables live mask preview");
         }

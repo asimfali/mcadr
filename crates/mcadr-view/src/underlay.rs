@@ -323,9 +323,9 @@ pub fn edit_metadata_params(feature: &str, cfg: Option<&Underlay>) -> Json {
 }
 
 /// The commit parameters of `edit_metadata` for per-layer trace settings (non-hashed metadata).
-pub fn edit_layer_trace_params(feature: &str, layer: &str, settings: &mcadr_ops::TraceSettings) -> Json {
+pub fn edit_layer_trace_params(feature: &str, layer: &str, settings: &mcadr_trace::TraceSettings) -> Json {
     let mut set = serde_json::Map::new();
-    let key = mcadr_ops::layer_trace_metadata_key(layer);
+    let key = mcadr_trace::layer_trace_metadata_key(layer);
     set.insert(key, serde_json::to_value(settings).unwrap_or(Json::Null));
     json!({"target": "feature", "name": feature, "set": Json::Object(set)})
 }
@@ -961,7 +961,7 @@ pub struct UnderlayState {
     /// Live highlight mask of strokes matching the active layer's trace settings.
     pub show_trace_mask: bool,
     pub mask_color: [u8; 3],
-    pub mask_settings: mcadr_ops::TraceSettings,
+    pub mask_settings: mcadr_trace::TraceSettings,
     pub last_sampled_color: Option<[u8; 3]>,
     /// When `Shift` is held during crop mode, disables dark-pixel edge snapping (free integer px).
     pub crop_free: bool,
@@ -975,7 +975,7 @@ pub struct UnderlayState {
     drag: Option<Drag>,
     decoded: Option<Decoded>,
     texture: RefCell<Option<TextureCache>>,
-    trace_field: RefCell<Option<(TraceFieldKey, mcadr_ops::StrokeField)>>,
+    trace_field: RefCell<Option<(TraceFieldKey, mcadr_trace::StrokeField)>>,
     mask_texture: RefCell<Option<MaskTextureCache>>,
 }
 
@@ -993,7 +993,7 @@ impl Default for UnderlayState {
             snap_marker: None,
             show_trace_mask: false,
             mask_color: [35, 165, 80],
-            mask_settings: mcadr_ops::TraceSettings::default(),
+            mask_settings: mcadr_trace::TraceSettings::default(),
             last_sampled_color: None,
             crop_free: false,
             round_step_mm: crate::settings::DEFAULT_UNDERLAY_ROUND_STEP_MM,
@@ -1262,14 +1262,14 @@ impl UnderlayState {
         let mut cache = self.trace_field.borrow_mut();
         if cache.as_ref().is_none_or(|(k, _)| *k != key) {
             let rgba = decoded.image.as_raw();
-            let field = mcadr_ops::StrokeField::compute(rgba, cfg.width_px, cfg.height_px, cfg.crop, luma_threshold, color_filter);
+            let field = mcadr_trace::StrokeField::compute(rgba, cfg.width_px, cfg.height_px, cfg.crop, luma_threshold, color_filter);
             *cache = Some((key.clone(), field));
         }
         Some(key)
     }
 
     /// Samples the stroke width (px) and RGB color at full-image pixel `px_full`.
-    pub fn sample_stroke_at(&self, px_full: [f64; 2], luma_threshold: u8) -> Option<mcadr_ops::StrokeSample> {
+    pub fn sample_stroke_at(&self, px_full: [f64; 2], luma_threshold: u8) -> Option<mcadr_trace::StrokeSample> {
         let cfg = self.config.as_ref()?;
         let decoded = self.decoded.as_ref()?;
         // Sample using full ink (no color filter) so the user can pick any colored stroke.
@@ -1639,12 +1639,12 @@ impl SketchEdit {
     }
 
     /// Reads saved `TraceSettings` for `layer` from non-hashed `feature.metadata`.
-    pub fn underlay_layer_trace_settings(&self, layer: &str) -> mcadr_ops::TraceSettings {
-        let key = mcadr_ops::layer_trace_metadata_key(layer);
+    pub fn underlay_layer_trace_settings(&self, layer: &str) -> mcadr_trace::TraceSettings {
+        let key = mcadr_trace::layer_trace_metadata_key(layer);
         self.json
             .get("metadata")
             .and_then(|m| m.get(&key))
-            .and_then(|v| serde_json::from_value::<mcadr_ops::TraceSettings>(v.clone()).ok())
+            .and_then(|v| serde_json::from_value::<mcadr_trace::TraceSettings>(v.clone()).ok())
             .unwrap_or_default()
     }
 
@@ -1661,9 +1661,9 @@ impl SketchEdit {
     }
 
     /// Saves updated `TraceSettings` for the active layer into `feature.metadata` (no hash change).
-    pub fn underlay_set_layer_trace_settings(&mut self, settings: mcadr_ops::TraceSettings) -> Json {
+    pub fn underlay_set_layer_trace_settings(&mut self, settings: mcadr_trace::TraceSettings) -> Json {
         let layer = self.active_layer.clone();
-        let key = mcadr_ops::layer_trace_metadata_key(&layer);
+        let key = mcadr_trace::layer_trace_metadata_key(&layer);
         if let Some(c) = settings.color {
             self.underlay.last_sampled_color = Some(c);
         }
