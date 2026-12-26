@@ -11,7 +11,7 @@
 
 - **UI/UX и чертежи ([план](status/drawing-ui.md)):** завершить ручную проверку оставшихся видов/разрезов на `C:\Users\Simanov\datum-demo\part\views_demo.json` (местный вид, сложный разрез, местный разрез, разрыв) и закрыть чекбокс ручной приёмки.
 - **Умный вид ([план](status/smart-view.md)):** этап 1 (оптимальные точки форматов и настройки поведения, клавиша `A`).
-- **Подложка этап 2 ([план](status/underlay-trace.md)):** Этапы 1–2 готовы в ветке `feat/sketch-bezier` (`Bezier` в `mcadr-sketch`, решатель `Tangent`, `contours_all`, 3D-выдавливание и DXF в `mcadr-ops`, `edit_sketch` в `mcadr-model`, редактор Безье в `mcadr-view`: Перо с протяжкой ручек, направляющие и ромбические ручки, узлы Угловой/Гладкий/Симметричный, обрезка `trim`, тесты `egui_kittest`); следующий шаг — проверка в Windows, PR и Этап 3 (PDF + кадрирование).
+- **Подложка этап 2 ([план](status/underlay-trace.md)):** Этапы 1–2 готовы в ветке `feat/sketch-bezier` (`Bezier` в `mcadr-sketch`, решатель `Tangent`, `contours_all`, 3D-выдавливание и DXF в `mcadr-ops`, `edit_sketch` в `mcadr-model`, редактор Безье в `mcadr-view`: клавиша `B`, сплайновые касательные по обоим соседям без перекосов, протяжка ручек, узлы Угловой/Гладкий/Симметричный, обрезка `trim`, тесты `egui_kittest`; принято автором в Windows); следующий шаг — Этап 3 (PDF + кадрирование).
 - **Слои в эскизе ([план](status/sketch-layers.md)):** 16/16 влито в `main` (#447).
 - **Производительность эскиза ([план](status/sketch-perf.md)):** Этапы 0–4 и аудит влиты (#444, #445, #446); остался тест на Windows 7 у коллег.
 - **CI ([план](status/ci.md)):** `--locked`/индекс в `lint`, кэш OCP, обёртка `windows-test-rustc` для Linux, A/B-медианы.
@@ -27,7 +27,7 @@
 
 ## Проверки
 
-- `feat/sketch-bezier`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16).
+- `feat/sketch-bezier`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16); `win-build` (`c394494b0`) принят автором в Windows.
 - `feat/sketch-layers`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16); `win-build` (`995e44e61`) принят автором в Windows.
 
 ## Не трогать
