@@ -8971,6 +8971,7 @@ impl Viewer {
                     let icon = match act {
                         Act::Line => crate::icons::Icon::Line,
                         Act::Arc => crate::icons::Icon::Arc,
+                        Act::Bezier => crate::icons::Icon::Bezier,
                         Act::Circle => crate::icons::Icon::Circle,
                         Act::Point => crate::icons::Icon::Point,
                         Act::Project => crate::icons::Icon::Project,
@@ -9309,6 +9310,31 @@ impl Viewer {
                     }
                 }
             });
+            // Bezier node continuity controls (CorelDraw / Illustrator) when a Bezier anchor is selected.
+            if let [Pick::Point(pt)] = sk.selected.as_slice()
+                && sk.is_bezier_anchor(pt)
+                && !sk.is_locked_point(pt)
+            {
+                let pt = pt.clone();
+                ui.horizontal(|ui| {
+                    ui.label(self.i18n.t("sketch-bezier-node", "Bezier node:"));
+                    if ui.small_button(self.i18n.t("sketch-bezier-corner", "Corner")).clicked()
+                        && let Some(p) = sk.set_bezier_node_kind(&pt, crate::sketch::BezierNodeKind::Corner)
+                    {
+                        sent.push(Request::Command("edit_sketch", p));
+                    }
+                    if ui.small_button(self.i18n.t("sketch-bezier-smooth", "Smooth")).clicked()
+                        && let Some(p) = sk.set_bezier_node_kind(&pt, crate::sketch::BezierNodeKind::Smooth)
+                    {
+                        sent.push(Request::Command("edit_sketch", p));
+                    }
+                    if ui.small_button(self.i18n.t("sketch-bezier-symmetric", "Symmetric")).clicked()
+                        && let Some(p) = sk.set_bezier_node_kind(&pt, crate::sketch::BezierNodeKind::Symmetric)
+                    {
+                        sent.push(Request::Command("edit_sketch", p));
+                    }
+                });
+            }
             // Text blocks in the sketch (with optional stencil bridges for DXF cutting).
             let mut export_sketch_dxf = None;
             let mut import_sketch_dxf: Option<String> = None;
@@ -15157,6 +15183,31 @@ impl Viewer {
                 let at = rect.center() + egui::vec2(x as f32, y as f32);
                 draft.tangent |= o.distance(at) <= 10.0;
             }
+            // As in CorelDraw/Illustrator: in Bezier mode, dragging pulls smooth handles out of the
+            // anchor point where the button went down.
+            if draft.tool == Tool::Bezier {
+                if r.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(o) = ui.input(|i| i.pointer.press_origin())
+                {
+                    let (ox, oy) = (f64::from(o.x - rect.center().x), f64::from(o.y - rect.center().y));
+                    let origin_spot = draft.spot(sk, ox, oy, h, free);
+                    let cur = offset.map_or(origin_spot.at, |(x, y)| sk.camera.at(x, y, h));
+                    draft.bezier_begin_pull(origin_spot, cur);
+                } else if draft.bezier.pulling.is_some()
+                    && let Some((x, y)) = offset
+                {
+                    draft.bezier_update_pull(sk.camera.at(x, y, h));
+                }
+                if draft.bezier.pulling.is_some()
+                    && r.drag_stopped_by(egui::PointerButton::Primary)
+                    && let Some(patch) = draft.bezier_commit_pull(sk)
+                {
+                    sent.push(Request::Command("edit_sketch", sk.apply(patch)));
+                }
+                if !typing && !typing_field && draft.bezier.active() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    draft.bezier_end_chain();
+                }
+            }
             if let Some((x, y)) = offset {
                 draft.track(sk, x, y, h, free);
             }
@@ -15664,10 +15715,11 @@ pub(crate) fn definition(v: &Json) -> String {
 }
 
 /// The sketch tools, as the side panel lists them.
-const TOOLS: [Act; 11] = [
+const TOOLS: [Act; 12] = [
     Act::Select,
     Act::Line,
     Act::Arc,
+    Act::Bezier,
     Act::Circle,
     Act::Point,
     Act::Project,
@@ -15719,6 +15771,7 @@ fn tool(act: Act) -> Tool {
     match act {
         Act::Line => Tool::Line,
         Act::Arc => Tool::Arc,
+        Act::Bezier => Tool::Bezier,
         Act::Circle => Tool::Circle,
         Act::Point => Tool::Point,
         Act::Project => Tool::Project,
@@ -16428,6 +16481,7 @@ impl Viewer {
             Act::Select
             | Act::Line
             | Act::Arc
+            | Act::Bezier
             | Act::Circle
             | Act::Point
             | Act::Project

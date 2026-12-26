@@ -38,8 +38,11 @@ pub fn plan(edit: &SketchEdit, dx: f64, dy: f64, height: f64, extend: bool) -> O
         return None;
     }
     let sketch = &edit.json["sketch"];
-    let key = ["lines", "arcs", "circles"].into_iter().find(|k| sketch[k].get(&name).is_some())?;
     let p = edit.placed.as_ref().ok()?;
+    if sketch["beziers"].get(&name).is_some() {
+        return plan_bezier(edit, p, &name, edit.camera.at(dx, dy, height));
+    }
+    let key = ["lines", "arcs", "circles"].into_iter().find(|k| sketch[k].get(&name).is_some())?;
     let s = Shape::of(p, &name)?;
     let sk = Sketch::new(edit, p)?;
     let tc = s.nearest(edit.camera.at(dx, dy, height));
@@ -53,6 +56,120 @@ pub fn plan(edit: &SketchEdit, dx: f64, dy: f64, height: f64, extend: bool) -> O
         return longer.or_else(|| sk.delete(&name, key, &s));
     }
     sk.trim(&name, key, &s, &cuts, tc)
+}
+
+/// Trims a cubic Bezier curve at intersections with other visible curves (using exact de Casteljau
+/// subdivision), or deletes the whole Bezier when it crosses nothing.
+fn plan_bezier(edit: &SketchEdit, p: &Placed, name: &str, cursor: [f64; 2]) -> Option<Plan> {
+    const N: usize = 64;
+    let b = p.beziers.get(name)?;
+    let (p0, c1, c2, p3) = (*p.solved.points.get(&b.from)?, *p.solved.points.get(&b.c1)?, *p.solved.points.get(&b.c2)?, *p.solved.points.get(&b.to)?);
+    let seg = mcadr_sketch::CurveSeg::Cubic(p0, c1, c2, p3);
+    let sample = |s: mcadr_sketch::CurveSeg, steps: usize| -> Vec<[f64; 2]> {
+        (0..=steps)
+            .map(|k| {
+                let q = s.eval(k as f64 / steps as f64);
+                [q.x, q.y]
+            })
+            .collect()
+    };
+    let pts = sample(seg, N);
+    // Nearest parameter `tc` to cursor on the sampled polyline.
+    let mut best_d = f64::INFINITY;
+    let mut tc = 0.5;
+    for (k, w) in pts.windows(2).enumerate() {
+        let ab = sub(w[1], w[0]);
+        let l2 = dot(ab, ab);
+        let u = if l2 > 0.0 { (dot(sub(cursor, w[0]), ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let q = [w[0][0] + ab[0] * u, w[0][1] + ab[1] * u];
+        let d = dist(cursor, q);
+        if d < best_d {
+            best_d = d;
+            tc = (k as f64 + u) / N as f64;
+        }
+    }
+    // Segment-segment intersections with all other visible curves.
+    let seg_hit = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]| -> Option<f64> {
+        let r = sub(a1, a0);
+        let s = sub(b1, b0);
+        let denom = r[0] * s[1] - r[1] * s[0];
+        if denom.abs() <= 1e-12 {
+            return None;
+        }
+        let qp = sub(b0, a0);
+        let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+        let u = (qp[0] * r[1] - qp[1] * r[0]) / denom;
+        ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+    };
+    let curves = edit.curves_shared();
+    let has_layers = edit.has_layers();
+    let mut cuts = Vec::new();
+    for (other, cv) in curves.iter() {
+        if other == name || (has_layers && !edit.is_visible_curve(other)) {
+            continue;
+        }
+        for (k, wa) in pts.windows(2).enumerate() {
+            for wb in cv.points.windows(2) {
+                if let Some(alpha) = seg_hit(wa[0], wa[1], wb[0], wb[1]) {
+                    let t = (k as f64 + alpha) / N as f64;
+                    if t > 1e-3 && t < 1.0 - 1e-3 {
+                        cuts.push(t);
+                    }
+                }
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    let mut uniq: Vec<f64> = Vec::new();
+    for t in cuts {
+        if uniq.last().is_none_or(|&prev| (t - prev).abs() > 1e-3) {
+            uniq.push(t);
+        }
+    }
+    let mut patch = Patch::new(edit);
+    patch.set("beziers", name, Json::Null);
+    if uniq.is_empty() {
+        return Some(Plan { patch: patch.done()?, gone: vec![pts], added: Vec::new() });
+    }
+    let t_lo = uniq.iter().copied().rfind(|&t| t <= tc).unwrap_or(0.0);
+    let t_hi = uniq.iter().copied().find(|&t| t >= tc).unwrap_or(1.0);
+    let mut added = Vec::new();
+    let mut emit_sub = |a: f64, z: f64| {
+        if z - a <= 1e-3 {
+            return;
+        }
+        let sub_seg = seg.subsegment(a, z);
+        let mcadr_sketch::CurveSeg::Cubic(sp0, sc1, sc2, sp3) = sub_seg else { return };
+        let from_name = if a == 0.0 {
+            b.from.clone()
+        } else {
+            let n = patch.fresh("p");
+            patch.set("points", &n, json!([sp0.x, sp0.y]));
+            n
+        };
+        let to_name = if z == 1.0 {
+            b.to.clone()
+        } else {
+            let n = patch.fresh("p");
+            patch.set("points", &n, json!([sp3.x, sp3.y]));
+            n
+        };
+        let c1_name = patch.fresh("p");
+        patch.set("points", &c1_name, json!([sc1.x, sc1.y]));
+        let c2_name = patch.fresh("p");
+        patch.set("points", &c2_name, json!([sc2.x, sc2.y]));
+        let b_name = patch.fresh("b");
+        let mut val = json!({"from": from_name, "c1": c1_name, "c2": c2_name, "to": to_name});
+        if let Some(layer) = &b.layer {
+            val["layer"] = json!(layer);
+        }
+        patch.add("beziers", &b_name, val, b.construction);
+        added.push(sample(sub_seg, 24));
+    };
+    emit_sub(0.0, t_lo);
+    emit_sub(t_hi, 1.0);
+    let gone = vec![sample(seg.subsegment(t_lo, t_hi), 24)];
+    Some(Plan { patch: patch.done()?, gone, added })
 }
 
 /// A line from `.0` to `.1`, or an arc of a circle about `c` from angle `start` counterclockwise

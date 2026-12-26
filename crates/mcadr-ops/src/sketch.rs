@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use mcadr_brep::{Body, BrepError, Curve, Cylinder, Development, Ix, ProfileArc, ProfileLoop, Region, Surface, TopoId, extrude};
 use mcadr_math::{Rigid, Sign, Vec2, Vec3, orient2d, orient3d_coords};
 use mcadr_sketch::{
-    Arc, Circle, Constraint, Contours, Line, Sketch, SketchLayer, Solved, Step, contours_by_layers, effective_layer, layer_is_construction, solve,
-    solve_incremental,
+    Arc, Bezier, Circle, Constraint, Contours, CurveSeg, Line, Sketch, SketchLayer, Solved, Step, contours_all, effective_layer,
+    layer_is_construction, solve, solve_incremental,
 };
 use rayon::prelude::*;
 
@@ -212,6 +212,7 @@ pub struct Placed {
     pub solved: Solved,
     pub lines: BTreeMap<String, Line>,
     pub arcs: BTreeMap<String, Arc>,
+    pub beziers: BTreeMap<String, Bezier>,
     /// Alternate names of explicitly coincident curve endpoints.
     point_aliases: BTreeMap<String, String>,
     /// Circles, each diameter a number.
@@ -256,7 +257,7 @@ impl Placed {
 
     /// Like [`Placed::contours`], optionally restricted to a single layer (`Some(name)`).
     pub fn contours_on_layer(&self, layer: Option<&str>, keep: &dyn Fn(&str, bool) -> bool) -> Contours<'_> {
-        contours_by_layers(&self.lines, &self.arcs, &self.layers, layer, &|name| self.canonical_point(name), keep)
+        contours_all(&self.lines, &self.arcs, &self.beziers, &self.layers, layer, &|name| self.canonical_point(name), keep)
     }
 }
 
@@ -274,8 +275,14 @@ fn point_aliases(sketch: &Sketch) -> BTreeMap<String, String> {
     if links.is_empty() {
         return BTreeMap::new();
     }
-    let endpoints: BTreeSet<&str> =
-        sketch.lines.values().map(|l| [&*l.from, &*l.to]).chain(sketch.arcs.values().map(|a| [&*a.from, &*a.to])).flatten().collect();
+    let endpoints: BTreeSet<&str> = sketch
+        .lines
+        .values()
+        .map(|l| [&*l.from, &*l.to])
+        .chain(sketch.arcs.values().map(|a| [&*a.from, &*a.to]))
+        .chain(sketch.beziers.values().map(|b| [&*b.from, &*b.to]))
+        .flatten()
+        .collect();
     let mut aliases = BTreeMap::new();
     while let Some((start, mut pending)) = links.pop_first() {
         let mut class = vec![start];
@@ -1142,6 +1149,7 @@ pub fn place<'a>(
         solved,
         lines: sketch.lines.clone(),
         arcs: sketch.arcs.clone(),
+        beziers: sketch.beziers.clone(),
         point_aliases: point_aliases(sketch),
         circles,
         ellipses,
@@ -1188,6 +1196,13 @@ fn placed_hash(placed: &Placed, raw_circles: &BTreeMap<String, Circle>) -> [u8; 
             bytes(s.as_bytes());
         }
         bytes(&[u8::from(a.construction)]);
+    }
+    for (name, b) in &placed.beziers {
+        bytes(b"bezier");
+        for s in [name, &b.from, &b.c1, &b.c2, &b.to] {
+            bytes(s.as_bytes());
+        }
+        bytes(&[u8::from(b.construction)]);
     }
     for (name, point) in &placed.point_aliases {
         bytes(b"coincident endpoint");
@@ -1486,7 +1501,8 @@ pub fn chosen_on_layer<'s>(feature: TopoId, s: &'s Placed, names: &[String], lay
         .lines
         .iter()
         .map(|(n, l)| (n, s.is_construction(l.construction, l.layer.as_deref())))
-        .chain(s.arcs.iter().map(|(n, a)| (n, s.is_construction(a.construction, a.layer.as_deref()))));
+        .chain(s.arcs.iter().map(|(n, a)| (n, s.is_construction(a.construction, a.layer.as_deref()))))
+        .chain(s.beziers.iter().map(|(n, b)| (n, s.is_construction(b.construction, b.layer.as_deref()))));
     if all
         .chain(s.circles.iter().map(|(n, c)| (n, s.is_construction(c.construction, c.layer.as_deref()))))
         .all(|(n, c)| c || kept.contains(n.as_str()))
@@ -1496,6 +1512,7 @@ pub fn chosen_on_layer<'s>(feature: TopoId, s: &'s Placed, names: &[String], lay
     let mut out = s.clone();
     out.lines.retain(|n, l| s.is_construction(l.construction, l.layer.as_deref()) || kept.contains(n.as_str()));
     out.arcs.retain(|n, a| s.is_construction(a.construction, a.layer.as_deref()) || kept.contains(n.as_str()));
+    out.beziers.retain(|n, b| s.is_construction(b.construction, b.layer.as_deref()) || kept.contains(n.as_str()));
     out.circles.retain(|n, c| s.is_construction(c.construction, c.layer.as_deref()) || kept.contains(n.as_str()));
     out.patterns.retain(|p| p.cell.iter().all(|c| kept.contains(c.as_str())));
     Ok(Cow::Owned(out))
@@ -1628,6 +1645,34 @@ pub(crate) fn closed_loops(feature: TopoId, s: &Placed, keep: &dyn Fn(&str) -> b
     rings(feature, s, &s.contours(&keep).loops, &keep)
 }
 
+/// Adaptively flattens a cubic Bezier into polyline points `[p0, ..., p3]` (at least 2 points)
+/// using exact de Casteljau subdivision; scale-invariant tolerance and deterministic order.
+fn flatten_cubic(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2) -> Vec<Vec2> {
+    fn pt_line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = libm::hypot(dx, dy);
+        if len == 0.0 { libm::hypot(p.x - a.x, p.y - a.y) } else { ((p.x - a.x) * dy - (p.y - a.y) * dx).abs() / len }
+    }
+    fn subdiv(seg: CurveSeg, tol: f64, depth: u8, out: &mut Vec<Vec2>) {
+        let CurveSeg::Cubic(a, c1, c2, b) = seg else { return };
+        let flat = pt_line_dist(c1, a, b).max(pt_line_dist(c2, a, b));
+        let force_closed = depth < 2 && a == b;
+        if !force_closed && (flat <= tol || depth >= 6) {
+            out.push(b);
+            return;
+        }
+        let (left, right) = seg.split_at(0.5);
+        subdiv(left, tol, depth + 1, out);
+        subdiv(right, tol, depth + 1, out);
+    }
+    let span = libm::hypot(p3.x - p0.x, p3.y - p0.y).max(libm::hypot(c1.x - p0.x, c1.y - p0.y)).max(libm::hypot(c2.x - p0.x, c2.y - p0.y));
+    let tol = (span * 5e-4).max(1e-9);
+    let mut out = vec![p0];
+    subdiv(CurveSeg::Cubic(p0, c1, c2, p3), tol, 0, &mut out);
+    out
+}
+
 /// Chains `chains` of `s` as profile loops, then the circles `keep` keeps.
 fn rings(feature: TopoId, s: &Placed, chains: &[Vec<Step>], keep: &dyn Fn(&str, bool) -> bool) -> Vec<Found> {
     let point = |p: &str| s.solved.points[p];
@@ -1636,12 +1681,37 @@ fn rings(feature: TopoId, s: &Placed, chains: &[Vec<Step>], keep: &dyn Fn(&str, 
     let mut loops: Vec<Found> = chains
         .iter()
         .map(|chain| {
-            let ring = ProfileLoop {
-                points: chain.iter().map(|st| point(st.from)).collect(),
-                vertices: chain.iter().map(|st| vertex(st.from)).collect(),
-                sides: chain.iter().map(|st| side(st.curve)).collect(),
-                arcs: chain.iter().map(|st| s.arcs.get(st.curve).map(|a| ProfileArc { center: point(&a.center), ccw: st.forward })).collect(),
-            };
+            let mut points = Vec::with_capacity(chain.len());
+            let mut vertices = Vec::with_capacity(chain.len());
+            let mut sides = Vec::with_capacity(chain.len());
+            let mut arcs = Vec::with_capacity(chain.len());
+            for st in chain {
+                if let Some(b) = s.beziers.get(st.curve) {
+                    let (p0, c1, c2, p3) = if st.forward {
+                        (point(&b.from), point(&b.c1), point(&b.c2), point(&b.to))
+                    } else {
+                        (point(&b.to), point(&b.c2), point(&b.c1), point(&b.from))
+                    };
+                    let pts = flatten_cubic(p0, c1, c2, p3);
+                    let segs = pts.len().saturating_sub(1);
+                    for (k, &pt) in pts.iter().take(segs).enumerate() {
+                        points.push(pt);
+                        vertices.push(if k == 0 {
+                            vertex(st.from)
+                        } else {
+                            [0, 1].map(|layer| TopoId::derive("extrude.bezier.v").id(feature).index(layer).tag(st.curve).index(k as u64).finish())
+                        });
+                        sides.push(TopoId::derive("extrude.bezier.side").id(feature).tag(st.curve).index(k as u64).finish());
+                        arcs.push(None);
+                    }
+                } else {
+                    points.push(point(st.from));
+                    vertices.push(vertex(st.from));
+                    sides.push(side(st.curve));
+                    arcs.push(s.arcs.get(st.curve).map(|a| ProfileArc { center: point(&a.center), ccw: st.forward }));
+                }
+            }
+            let ring = ProfileLoop { points, vertices, sides, arcs };
             Found { ring, name: chain[0].from.to_string(), copy: None }
         })
         .collect();

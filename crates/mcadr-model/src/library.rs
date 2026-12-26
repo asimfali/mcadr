@@ -427,7 +427,8 @@ pub fn check(level: &str, e: &Value) -> Result<(), String> {
         Some(Some("align")) if anchors.len() == 2 => {}
         _ => return Err("`fit`: `stretch`, or `align` with two anchors".into()),
     }
-    let own: Vec<&String> = sketch.points.keys().chain(sketch.lines.keys()).chain(sketch.arcs.keys()).chain(sketch.circles.keys()).collect();
+    let own: Vec<&String> =
+        sketch.points.keys().chain(sketch.lines.keys()).chain(sketch.arcs.keys()).chain(sketch.circles.keys()).chain(sketch.beziers.keys()).collect();
     for l in e.get("links").and_then(Value::as_array).into_iter().flatten() {
         let c = &l["constraint"];
         let label = label_of(c);
@@ -441,8 +442,13 @@ pub fn check(level: &str, e: &Value) -> Result<(), String> {
             return Err(format!("link `{label}`: `kind` is one of {KINDS:?}"));
         }
     }
-    let own =
-        |n: &str| sketch.points.contains_key(n) || sketch.lines.contains_key(n) || sketch.arcs.contains_key(n) || sketch.circles.contains_key(n);
+    let own = |n: &str| {
+        sketch.points.contains_key(n)
+            || sketch.lines.contains_key(n)
+            || sketch.arcs.contains_key(n)
+            || sketch.circles.contains_key(n)
+            || sketch.beziers.contains_key(n)
+    };
     for (g, members) in &sketch.groups {
         if let Some(m) = members.iter().find(|m| !own(m)) {
             return Err(format!("group `{g}`: no own point or curve `{m}`"));

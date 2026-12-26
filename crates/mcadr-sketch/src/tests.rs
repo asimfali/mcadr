@@ -664,3 +664,134 @@ fn sketch_layers_compat_helpers_and_contours() {
     assert_eq!(sub.loops.len(), 1);
     assert!(sub.loops[0].iter().all(|st| st.curve.starts_with('s')));
 }
+
+#[test]
+fn bezier_compat_layers_and_contours() {
+    let legacy = sketch(r#"{"points": {"a": [0, 0], "b": [10, 0]}, "lines": {"l": {"from": "a", "to": "b"}}}"#);
+    assert!(legacy.beziers.is_empty());
+    let serialized = serde_json::to_string(&legacy).unwrap();
+    assert!(!serialized.contains("beziers"), "{serialized}");
+    let dbg = format!("{legacy:?}");
+    assert!(!dbg.contains("beziers"), "{dbg}");
+
+    // Closed profile: 3 lines + 1 cubic Bezier on layer "contour", plus a single-Bezier closed
+    // loop on layer "drop", plus a construction Bezier on layer "guides".
+    let s = sketch(
+        r#"{
+            "layers": {
+                "contour": {"color": [10, 20, 30]},
+                "drop": {"color": [40, 50, 60]},
+                "guides": {"construction": true}
+            },
+            "points": {
+                "a": [0, 0], "b": [20, 0], "c": [20, 10], "d": [0, 10],
+                "h1": [15, 16], "h2": [5, 16],
+                "o": [40, 0], "oc1": [50, 10], "oc2": [30, 10],
+                "g1": [0, 20], "g2": [5, 25], "g3": [15, 25], "g4": [20, 20]
+            },
+            "lines": {
+                "l1": {"from": "a", "to": "b", "layer": "contour"},
+                "l2": {"from": "b", "to": "c", "layer": "contour"},
+                "l3": {"from": "d", "to": "a", "layer": "contour"}
+            },
+            "beziers": {
+                "top": {"from": "c", "c1": "h1", "c2": "h2", "to": "d", "layer": "contour"},
+                "teardrop": {"from": "o", "c1": "oc1", "c2": "oc2", "to": "o", "layer": "drop"},
+                "guide": {"from": "g1", "c1": "g2", "c2": "g3", "to": "g4", "layer": "guides"}
+            }
+        }"#,
+    );
+    assert!(s.has_metadata_element("top"));
+    assert_eq!(s.effective_layer("top"), "contour");
+    assert!(s.is_construction_curve("guide"));
+    assert!(!s.is_construction_curve("top"));
+
+    let all = contours_all(&s.lines, &s.arcs, &s.beziers, &s.layers, None, &|p| p, &|_, c| !c);
+    assert_eq!(all.loops.len(), 2);
+    assert!(all.ends.is_empty() && all.branches.is_empty());
+
+    let contour = contours_all(&s.lines, &s.arcs, &s.beziers, &s.layers, Some("contour"), &|p| p, &|_, c| !c);
+    assert_eq!(contour.loops.len(), 1);
+    assert_eq!(contour.loops[0].len(), 4);
+    assert!(contour.loops[0].iter().any(|st| st.curve == "top"));
+
+    let drop = contours_all(&s.lines, &s.arcs, &s.beziers, &s.layers, Some("drop"), &|p| p, &|_, c| !c);
+    assert_eq!(drop.loops.len(), 1);
+    assert_eq!(drop.loops[0].len(), 1);
+    assert_eq!(drop.loops[0][0].curve, "teardrop");
+}
+
+#[test]
+fn bezier_tangent_constraints_and_errors() {
+    // 1. Bezier-Line tangency at shared point `b` (horizontal line `ab` → handle `h1` aligns with Y=0).
+    let s1 = sketch(
+        r#"{
+            "points": {"a": [0, 0], "b": [10, 0], "h1": [14, 3], "h2": [18, 8], "c": [20, 10]},
+            "lines": {"ab": {"from": "a", "to": "b"}},
+            "beziers": {"bc": {"from": "b", "c1": "h1", "c2": "h2", "to": "c"}},
+            "constraints": [
+                {"type": "fix", "point": "a"},
+                {"type": "fix", "point": "b"},
+                {"type": "tangent", "curves": ["ab", "bc"]}
+            ]
+        }"#,
+    );
+    let r1 = solve(&s1).unwrap();
+    assert!(r1.points["h1"].y.abs() < 1e-9, "handle should align with horizontal line: {:?}", r1.points["h1"]);
+
+    // 2. Bezier-Bezier tangency at shared point `m` (handles `h2` and `h3` collinear with `m`).
+    let s2 = sketch(
+        r#"{
+            "points": {
+                "a": [0, 0], "h1": [3, 5], "h2": [7, 6], "m": [10, 5],
+                "h3": [13, 2], "h4": [17, 5], "b": [20, 0]
+            },
+            "beziers": {
+                "b1": {"from": "a", "c1": "h1", "c2": "h2", "to": "m"},
+                "b2": {"from": "m", "c1": "h3", "c2": "h4", "to": "b"}
+            },
+            "constraints": [
+                {"type": "fix", "point": "m"},
+                {"type": "fix", "point": "h2"},
+                {"type": "tangent", "curves": ["b1", "b2"]}
+            ]
+        }"#,
+    );
+    let r2 = solve(&s2).unwrap();
+    let (m, h2, h3) = (r2.points["m"], r2.points["h2"], r2.points["h3"]);
+    let cross = (h2.x - m.x) * (h3.y - m.y) - (h2.y - m.y) * (h3.x - m.x);
+    assert!(cross.abs() < 1e-9, "handles must be collinear at m: cross={cross}");
+
+    // 3. Bezier-Arc tangency at shared point `p` (handle perpendicular to radius `o -> p`).
+    let s3 = sketch(
+        r#"{
+            "points": {"o": [0, 0], "s": [10, 0], "p": [0, 10], "h1": [-4, 13], "h2": [-8, 12], "e": [-10, 10]},
+            "arcs": {"a1": {"center": "o", "from": "s", "to": "p"}},
+            "beziers": {"b1": {"from": "p", "c1": "h1", "c2": "h2", "to": "e"}},
+            "constraints": [
+                {"type": "fix", "point": "o"},
+                {"type": "fix", "point": "s"},
+                {"type": "fix", "point": "p"},
+                {"type": "tangent", "curves": ["a1", "b1"]}
+            ]
+        }"#,
+    );
+    let r3 = solve(&s3).unwrap();
+    let (o, p, h1) = (r3.points["o"], r3.points["p"], r3.points["h1"]);
+    let dot = (p.x - o.x) * (h1.x - p.x) + (p.y - o.y) * (h1.y - p.y);
+    assert!(dot.abs() < 1e-9, "bezier handle must be perpendicular to arc radius: dot={dot}");
+
+    // 4. Invalid cases: degenerate bezier and non-shared endpoint tangency.
+    let deg = sketch(r#"{"points": {"a": [1, 1]}, "beziers": {"b": {"from": "a", "c1": "a", "c2": "a", "to": "a"}}}"#);
+    assert!(matches!(solve(&deg), Err(SketchError::Invalid(_))));
+
+    let disjoint = sketch(
+        r#"{
+            "points": {"a": [0, 0], "b": [10, 0], "p": [0, 5], "h1": [3, 6], "h2": [7, 6], "q": [10, 5]},
+            "lines": {"l": {"from": "a", "to": "b"}},
+            "beziers": {"bez": {"from": "p", "c1": "h1", "c2": "h2", "to": "q"}},
+            "constraints": [{"type": "tangent", "curves": ["l", "bez"]}]
+        }"#,
+    );
+    assert!(matches!(solve(&disjoint), Err(SketchError::Invalid(_))));
+}

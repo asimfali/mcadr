@@ -33,6 +33,7 @@ pub enum Icon {
     Select,
     Line,
     Arc,
+    Bezier,
     Circle,
     Point,
     /// An edge above, an arrow down to its line on the plane: project.
@@ -241,6 +242,30 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 .collect();
             painter.add(egui::Shape::line(pts, stroke));
             painter.circle_filled(at(0.0, 3.0), 1.3 * s, colour);
+        }
+        Icon::Bezier => {
+            let (p0, c1, c2, p3) = (at(-6.0, 5.0), at(-6.0, -5.0), at(6.0, 5.0), at(6.0, -5.0));
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|k| {
+                    let t = k as f32 / 16.0;
+                    let u = 1.0 - t;
+                    let u2 = u * u;
+                    let t2 = t * t;
+                    Pos2::new(
+                        u2 * u * p0.x + 3.0 * u2 * t * c1.x + 3.0 * u * t2 * c2.x + t2 * t * p3.x,
+                        u2 * u * p0.y + 3.0 * u2 * t * c1.y + 3.0 * u * t2 * c2.y + t2 * t * p3.y,
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, stroke));
+            let thin = Stroke::new(1.0 * s, colour.gamma_multiply(0.7));
+            painter.line_segment([p0, c1], thin);
+            painter.line_segment([p3, c2], thin);
+            painter.circle_filled(c1, 1.3 * s, colour);
+            painter.circle_filled(c2, 1.3 * s, colour);
+            for p in [p0, p3] {
+                painter.rect_filled(egui::Rect::from_center_size(p, vec2(2.6 * s, 2.6 * s)), 0.0, colour);
+            }
         }
         Icon::Circle => {
             painter.circle_stroke(c, 6.0 * s, stroke);

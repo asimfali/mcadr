@@ -115,6 +115,7 @@ pub fn step(kind: Kind, picks: &[Pick2], placed: &Placed) -> Step {
     use Pick2::{Curve as C, Point as P};
     let line = |n: &str| placed.lines.contains_key(n);
     let round = |n: &str| placed.arcs.contains_key(n) || placed.circles.contains_key(n);
+    let bezier = |n: &str| placed.beziers.contains_key(n);
     match (kind, picks) {
         (_, []) => Step::More,
         (Kind::Fix, [P(p)]) => Step::Done(json!({"type": "fix", "point": p})),
@@ -123,7 +124,7 @@ pub fn step(kind: Kind, picks: &[Pick2], placed: &Placed) -> Step {
         (Kind::Horizontal | Kind::Vertical, [P(a), P(b)]) if a != b => Step::Done(json!({"type": axis(kind), "points": [a, b]})),
         (Kind::Coincident, [P(_)]) => Step::More,
         (Kind::Coincident, [P(a), P(b)]) if a != b => Step::Done(json!({"type": "coincident", "points": [a, b]})),
-        (Kind::Coincident, [P(p), C(c)]) => Step::Done(json!({"type": "on", "point": p, "curve": c})),
+        (Kind::Coincident, [P(p), C(c)]) if !bezier(c) => Step::Done(json!({"type": "on", "point": p, "curve": c})),
         (Kind::Parallel | Kind::Perpendicular | Kind::Collinear, [C(a)]) if line(a) => Step::More,
         (Kind::Parallel | Kind::Perpendicular | Kind::Collinear, [C(a), C(b)]) if line(a) && line(b) && a != b => {
             let t = match kind {
@@ -136,7 +137,9 @@ pub fn step(kind: Kind, picks: &[Pick2], placed: &Placed) -> Step {
         (Kind::Equal | Kind::Tangent | Kind::Concentric, [C(_)]) => Step::More,
         (Kind::Equal, [C(a), C(b)]) if line(a) && line(b) && a != b => Step::Done(json!({"type": "equal", "lines": [a, b]})),
         (Kind::Equal, [C(a), C(b)]) if round(a) && round(b) && a != b => Step::Done(json!({"type": "equal_radius", "curves": [a, b]})),
-        (Kind::Tangent, [C(a), C(b)]) if (round(a) || round(b)) && a != b => Step::Done(json!({"type": "tangent", "curves": [a, b]})),
+        (Kind::Tangent, [C(a), C(b)]) if (round(a) || round(b) || bezier(a) || bezier(b)) && a != b => {
+            Step::Done(json!({"type": "tangent", "curves": [a, b]}))
+        }
         (Kind::Concentric, [C(a), C(b)]) if round(a) && round(b) && a != b => Step::Done(json!({"type": "concentric", "curves": [a, b]})),
         (Kind::Midpoint, [_]) => Step::More,
         (Kind::Midpoint, [P(p), C(l)] | [C(l), P(p)]) if line(l) || placed.arcs.contains_key(l.as_str()) => {

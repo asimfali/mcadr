@@ -728,7 +728,7 @@ const COMMANDS: &[Command] = &[
             let list = json!({"type": "array", "items": {"type": "object"}});
             json!({"type": "object", "properties": {
                 "name": {"type": "string"}, "component": {"type": "string"},
-                "points": map, "lines": map, "arcs": map, "circles": map, "texts": map, "measures": map, "groups": map, "patterns": map, "layers": map, "project": map, "metadata": map,
+                "points": map, "lines": map, "arcs": map, "circles": map, "beziers": map, "texts": map, "measures": map, "groups": map, "patterns": map, "layers": map, "project": map, "metadata": map,
                 "rename_layer": {"type": "object", "properties": {"from": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "to"], "additionalProperties": false},
                 "set_layer": {"type": "object", "properties": {"layer": {"type": ["string", "null"]}, "elements": {"type": "array", "items": {"type": "string"}}}, "required": ["layer", "elements"], "additionalProperties": false},
                 "add_constraints": list, "remove_constraints": list
@@ -1089,7 +1089,7 @@ const COMMANDS: &[Command] = &[
             let select: Vec<String> =
                 p.get("select").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
             let sketch = &feature["sketch"];
-            let curve = |n: &String| ["lines", "arcs", "circles"].iter().any(|k| sketch[*k].get(n.as_str()).is_some());
+            let curve = |n: &String| ["lines", "arcs", "circles", "beziers"].iter().any(|k| sketch[*k].get(n.as_str()).is_some());
             let of = |n: &String, section: &str| sketch[section].get(n.as_str()).is_some();
             if let Some(n) = select.iter().find(|n| !curve(n) && !of(n, "points") && !of(n, "groups") && !of(n, "patterns")) {
                 return Err(format!("`select`: `{name}` has no point, curve, group or pattern `{n}` of its own"));
@@ -2977,7 +2977,7 @@ impl Session {
         let Ok(Value::Object(mut op)) = serde_json::to_value(&self.graph.nodes()[ix as usize].op) else { return Err("unreadable feature".into()) };
         let sketch = op.get_mut("sketch").and_then(Value::as_object_mut).ok_or_else(|| format!("`{feature}` is not a sketch"))?;
         // The names a sketch defines: its elements', its projections' and their points'.
-        let mut defined: Vec<String> = ["points", "lines", "arcs", "circles", "measures", "groups", "patterns"]
+        let mut defined: Vec<String> = ["points", "lines", "arcs", "circles", "beziers", "measures", "groups", "patterns"]
             .iter()
             .filter_map(|k| sketch.get(*k).and_then(Value::as_object))
             .flat_map(|m| m.keys().cloned())
@@ -3816,7 +3816,7 @@ fn rename_names(op: &mut Map<String, Value>, renamed: &impl Fn(&str) -> Option<S
     }
     if let Some(sketch) = op.get_mut("sketch") {
         if let Some(sk) = sketch.as_object_mut() {
-            for key in ["points", "lines", "arcs", "circles", "measures", "groups", "patterns", "metadata"] {
+            for key in ["points", "lines", "arcs", "circles", "beziers", "measures", "groups", "patterns", "metadata"] {
                 if let Some(m) = sk.get_mut(key) {
                     rekey(m);
                 }
@@ -3840,8 +3840,23 @@ pub fn visit_names(v: &mut Value, f: &mut impl FnMut(&mut String)) {
             for (k, v) in m.iter_mut() {
                 // Numbers (or parameters' names), and a pattern's: not elements. Metadata's
                 // values are properties, not names: its keys follow a rename on their own (D276).
-                if !["type", "value", "degrees", "diameter", "id", "step", "count", "grow", "angle", "clearance", "skip", "shift", "metadata"]
-                    .contains(&k.as_str())
+                if ![
+                    "type",
+                    "value",
+                    "degrees",
+                    "diameter",
+                    "id",
+                    "step",
+                    "count",
+                    "grow",
+                    "angle",
+                    "clearance",
+                    "skip",
+                    "shift",
+                    "metadata",
+                    "layer",
+                ]
+                .contains(&k.as_str())
                 {
                     visit_names(v, f);
                 }
@@ -4160,7 +4175,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
         p.get(key).and_then(Value::as_object).map(|m| m.iter().filter(|(_, v)| v.is_null()).map(|(n, _)| n.clone()).collect()).unwrap_or_default()
     };
     let mut gone: Vec<String> =
-        ["points", "lines", "arcs", "circles", "texts", "measures", "groups", "patterns"].iter().flat_map(|k| removed_in(k)).collect();
+        ["points", "lines", "arcs", "circles", "beziers", "texts", "measures", "groups", "patterns"].iter().flat_map(|k| removed_in(k)).collect();
     // A projection's points and curves are `<name>` and `<name>.…` (a face's: `<name>.<id>.start`).
     let projections = removed_in("project");
     let projected = |n: &str| projections.iter().any(|p| n.strip_prefix(p.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('.')));
@@ -4176,7 +4191,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
         let k = constraints.iter().position(|c| parse(c).is_ok_and(|c| c == gone)).ok_or_else(|| format!("no constraint {gone:?}"))?;
         constraints.remove(k);
     }
-    for key in ["points", "lines", "arcs", "circles", "texts", "measures", "groups", "patterns"] {
+    for key in ["points", "lines", "arcs", "circles", "beziers", "texts", "measures", "groups", "patterns"] {
         merge(sketch, key, p.get(key))?;
     }
     // Sketch layers: merge entries, forbid deleting default layer `"0"`, and move primitives from
@@ -4197,7 +4212,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
         }
         merge(sketch, "layers", Some(&Value::Object(layers_patch.clone())))?;
         if !removed_layers.is_empty() {
-            for key in ["lines", "arcs", "circles", "texts"] {
+            for key in ["lines", "arcs", "circles", "beziers", "texts"] {
                 if let Some(entries) = sketch.get_mut(key).and_then(Value::as_object_mut) {
                     for entry in entries.values_mut() {
                         if let Some(obj) = entry.as_object_mut()
@@ -4227,7 +4242,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
             }
             let def = layers.remove(from).ok_or_else(|| format!("`layers` has no `{from}`"))?;
             layers.insert(to.to_string(), def);
-            for key in ["lines", "arcs", "circles", "texts"] {
+            for key in ["lines", "arcs", "circles", "beziers", "texts"] {
                 if let Some(entries) = sketch.get_mut(key).and_then(Value::as_object_mut) {
                     for entry in entries.values_mut() {
                         if let Some(obj) = entry.as_object_mut()
@@ -4254,7 +4269,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
             let layers = sketch.entry("layers").or_insert_with(|| json!({})).as_object_mut().ok_or("`layers` is not an object")?;
             layers.entry(l.to_string()).or_insert_with(|| json!({}));
         }
-        for key in ["lines", "arcs", "circles", "texts"] {
+        for key in ["lines", "arcs", "circles", "beziers", "texts"] {
             if let Some(entries) = sketch.get_mut(key).and_then(Value::as_object_mut) {
                 for name in &elements {
                     if let Some(obj) = entries.get_mut(*name).and_then(Value::as_object_mut) {
@@ -4306,7 +4321,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
         found
     };
     // Curves on removed points, then dimensions on anything removed.
-    for key in ["lines", "arcs", "circles", "texts", "measures"] {
+    for key in ["lines", "arcs", "circles", "beziers", "texts", "measures"] {
         if let Some(m) = sketch.get_mut(key).and_then(Value::as_object_mut) {
             let doomed: Vec<String> = m.iter().filter(|(_, v)| refers(v, &gone)).map(|(n, _)| n.clone()).collect();
             for n in doomed {
