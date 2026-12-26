@@ -7439,9 +7439,8 @@ impl Viewer {
                     sk.draft.chamfer_presets = self.chamfer_presets.clone();
                     d.sketch = Some(sk);
                     if active {
-                        // Its section under the part's, the library beside the 3D view (D163).
+                        // Its section under the part's (D163); the library pane opens only when asked for.
                         self.side_bar.visible = true;
-                        crate::dock::open(&mut self.dock, crate::dock::Pane::Library);
                     }
                     d.entering = None;
                 }
@@ -20886,6 +20885,30 @@ mod tests {
         answer.scene = Scene::default();
         answer.opened = true;
         v.took(0, answer);
+        assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
+    }
+
+    #[test]
+    fn entering_a_sketch_does_not_force_open_the_library_pane() {
+        let (mut v, _) = viewer("stamp-dimple-sphere.json");
+        assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
+        let sketch_name = v.docs[0].model.as_ref().unwrap().inspect["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["op"] == "sketch")
+            .and_then(|f| f["name"].as_str())
+            .unwrap()
+            .to_owned();
+        let mut session = Session::default();
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/stamp-dimple-sphere.json");
+        session.execute("open", &json!({"path": model.display().to_string()})).unwrap();
+        let mut answer = v.docs[0].model.take().unwrap();
+        answer.editing = Some((sketch_name.clone(), Context { id: session.graph().nodes()[0].id, inputs: Vec::new(), sources: Vec::new() }));
+        v.docs[0].entering = Some(sketch_name);
+        v.took(0, answer);
+        assert!(v.docs[0].sketch.is_some());
+        assert!(v.side_bar.visible);
         assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
     }
 

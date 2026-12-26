@@ -16,10 +16,8 @@ pub struct FlatView {
     pub chosen: Option<String>,
 }
 
-const LINE: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);
-/// The bend lines, guides: faint, dashed.
-const BEND: egui::Color32 = egui::Color32::from_rgb(120, 130, 150);
-const OVERLAP: egui::Color32 = egui::Color32::from_rgba_premultiplied(200, 40, 40, 110);
+const OVERLAP_LIGHT: egui::Color32 = egui::Color32::from_rgba_premultiplied(200, 40, 40, 110);
+const OVERLAP_DARK: egui::Color32 = egui::Color32::from_rgba_premultiplied(240, 75, 65, 110);
 pub(crate) const PAPER: egui::Color32 = egui::Color32::from_rgb(250, 250, 248);
 
 impl FlatView {
@@ -32,22 +30,24 @@ impl FlatView {
             self.fitted = Some(flat.hash);
         }
         self.canvas.navigate(ui, &r, f64::MIN_POSITIVE..=f64::MAX);
+        let palette = crate::palette::Palette::current(ui.ctx());
+        let overlap = if palette.dark { OVERLAP_DARK } else { OVERLAP_LIGHT };
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, PAPER);
+        painter.rect_filled(rect, 0.0, palette.flat_paper);
         let screen = |q| self.canvas.screen(rect, q);
         // Where the blank lies on itself: under the lines, so they stay read.
         for [a, b] in &flat.overlaps {
             let rect = egui::Rect::from_two_pos(screen([a.x, a.y]), screen([b.x, b.y])).expand(3.0);
-            painter.rect_filled(rect, 0.0, OVERLAP);
+            painter.rect_filled(rect, 0.0, overlap);
         }
         let pointer = r.clicked().then(|| r.interact_pointer_pos()).flatten();
-        let pick = paint(&painter, flat, screen, (LINE, BEND), pointer, selected);
+        let pick = paint(&painter, flat, screen, (palette.flat_ink, palette.flat_bend, palette.selected), pointer, selected);
         painter.text(
             rect.left_bottom() + egui::vec2(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
             format!("{:.1} × {:.1}", flat.size.x, flat.size.y),
             egui::FontId::proportional(13.0),
-            LINE,
+            palette.flat_ink,
         );
         pick
     }
@@ -58,7 +58,7 @@ fn paint(
     painter: &egui::Painter,
     flat: &Flat,
     screen: impl Fn([f64; 2]) -> egui::Pos2,
-    (ink, bend): (egui::Color32, egui::Color32),
+    (ink, bend, selected_color): (egui::Color32, egui::Color32, egui::Color32),
     pointer: Option<egui::Pos2>,
     selected: impl Fn(TopoId) -> bool,
 ) -> Option<TopoId> {
@@ -86,7 +86,7 @@ fn paint(
             }
         }
         let colour = if source.is_some_and(&selected) {
-            crate::drawing::SELECTED
+            selected_color
         } else if guide {
             bend
         } else {
@@ -120,5 +120,54 @@ pub fn paint_under(painter: &egui::Painter, rect: egui::Rect, flat: &Flat, camer
         let (x, y) = camera.offset(q, h);
         rect.center() + egui::vec2(x as f32, y as f32)
     };
-    paint(painter, flat, screen, (palette.flat_ink.gamma_multiply(0.35), palette.flat_bend.gamma_multiply(0.6)), None, |_| false);
+    paint(painter, flat, screen, (palette.flat_ink.gamma_multiply(0.35), palette.flat_bend.gamma_multiply(0.6), palette.selected), None, |_| false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_flat() -> std::sync::Arc<Flat> {
+        let mut session = mcadr_model::Session::default();
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_line_cut.json");
+        session.execute("open", &serde_json::json!({"path": model.display().to_string()})).unwrap();
+        session
+            .flats()
+            .into_iter()
+            .find_map(|(_, flat)| flat.ok().filter(|f| !f.bends.is_empty() || !f.bend_curves.is_empty()))
+            .expect("bent sheet flat")
+    }
+
+    #[test]
+    fn flat_view_follows_light_and_dark_theme_palette() {
+        let flat = sample_flat();
+        assert!(!flat.pieces.is_empty() && (!flat.bends.is_empty() || !flat.bend_curves.is_empty()));
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let expected = crate::palette::Palette::for_dark(theme == egui::Theme::Dark);
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            let mut view = FlatView::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    view.show(ui, &flat, |_| false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut saw_paper = false;
+            let mut saw_ink = false;
+            let mut saw_bend = false;
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == expected.flat_paper => saw_paper = true,
+                    egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(expected.flat_ink) => saw_ink = true,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == expected.flat_bend => saw_bend = true,
+                    egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(expected.flat_bend) => saw_bend = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_paper, "{theme:?}: expected flat paper background");
+            assert!(saw_ink, "{theme:?}: expected flat outline ink");
+            assert!(saw_bend, "{theme:?}: expected flat bend guide colour");
+        }
+    }
 }
