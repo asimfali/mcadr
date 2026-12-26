@@ -4506,8 +4506,13 @@ impl Viewer {
             }
         }
         let project = self.current_project();
-        let indexed = self.link_index.find_in_project(project.as_deref(), model);
-        let links = link::merge_links(&open, &indexed);
+        let mut disk = Vec::new();
+        if let Some(preferred) = self.preferred_links.get(model).cloned() {
+            disk.extend(self.link_index.find_in_file(&preferred.drawing, model));
+        }
+        disk.extend(self.link_index.find_in_project(project.as_deref(), model));
+        disk.extend(self.link_index.find_beside_model(model));
+        let links = link::merge_links(&open, &disk);
         if links.is_empty() {
             self.link_candidates.remove(model);
         } else {
