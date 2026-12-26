@@ -124,6 +124,9 @@ struct Derived {
     groups: Option<Rc<BTreeMap<String, Vec<String>>>>,
     drawn: Option<Rc<BTreeMap<String, [f64; 2]>>>,
     curves: Option<Rc<BTreeMap<String, CachedCurve>>>,
+    layers: Option<Rc<BTreeMap<String, mcadr_sketch::SketchLayer>>>,
+    locked_points: Option<Rc<BTreeSet<String>>>,
+    hidden_points: Option<Rc<BTreeSet<String>>>,
     label_sizes: BTreeMap<String, (f64, f64)>,
     label_sizes_gen: u64,
     label_sizes_ppp: u32,
@@ -168,6 +171,7 @@ pub struct TextOutline {
     pub origin: [f64; 2],
     pub loops: Vec<Vec<[f64; 2]>>,
     pub bounds: Vec<([f64; 2], [f64; 2])>,
+    pub layer: Option<String>,
 }
 
 pub struct SketchEdit {
@@ -187,6 +191,10 @@ pub struct SketchEdit {
     pub text_warnings: Vec<String>,
     /// Export options for sketch DXF (bridges, engraving hatch, curve mode).
     pub dxf_opts: mcadr_ops::SketchDxfOptions,
+    /// Active layer name for newly drawn primitives (`"0"` is the default layer).
+    pub active_layer: String,
+    /// Input buffer for adding a new layer in the sidebar.
+    pub new_layer_name: String,
     pub camera: SketchCamera,
     /// The view turned away from the plane while projecting (D248), none: the sketch's own.
     pub turned: Option<crate::turned::Turned>,
@@ -636,6 +644,8 @@ impl SketchEdit {
             text_loops: Vec::new(),
             text_warnings: Vec::new(),
             dxf_opts: mcadr_ops::SketchDxfOptions { curves: mcadr_ops::DxfCurveMode::Arc, ..mcadr_ops::SketchDxfOptions::default() },
+            active_layer: mcadr_sketch::DEFAULT_LAYER.to_string(),
+            new_layer_name: String::new(),
             camera,
             turned: None,
             hover: None,
@@ -807,7 +817,13 @@ impl SketchEdit {
                                 }
                             }
                             if !loops.is_empty() {
-                                self.text_loops.push(TextOutline { anchor: text.at.clone(), origin: [anchor.x, anchor.y], loops, bounds });
+                                self.text_loops.push(TextOutline {
+                                    anchor: text.at.clone(),
+                                    origin: [anchor.x, anchor.y],
+                                    loops,
+                                    bounds,
+                                    layer: text.layer.clone(),
+                                });
                             }
                         }
                         Err(e) => self.text_warnings.push(format!("{name}: {e}")),
@@ -878,6 +894,7 @@ impl SketchEdit {
             line_spacing: 1.35.into(),
             bridge_width: Some(1.0.into()),
             bridge_count: 1,
+            layer: (self.active_layer != mcadr_sketch::DEFAULT_LAYER).then(|| self.active_layer.clone()),
         };
         patch.insert("texts".into(), json!({ name: text }));
         self.apply(patch)
@@ -984,9 +1001,195 @@ impl SketchEdit {
         d.groups = None;
         d.drawn = None;
         d.curves = None;
+        d.layers = None;
+        d.locked_points = None;
+        d.hidden_points = None;
         d.label_sizes.clear();
         d.laid = None;
         d.badges = None;
+    }
+
+    /// Cached map of sketch layers (`layers` in `json["sketch"]`), rebuilt only on `set()`.
+    pub fn layers_shared(&self) -> Rc<BTreeMap<String, mcadr_sketch::SketchLayer>> {
+        if let Some(l) = self.derived.borrow().layers.as_ref() {
+            return Rc::clone(l);
+        }
+        let layers = Rc::new(
+            self.json["sketch"]
+                .get("layers")
+                .and_then(|v| serde_json::from_value::<BTreeMap<String, mcadr_sketch::SketchLayer>>(v.clone()).ok())
+                .unwrap_or_default(),
+        );
+        self.derived.borrow_mut().layers = Some(Rc::clone(&layers));
+        layers
+    }
+
+    /// Fast check whether the sketch defines any layers at all.
+    pub fn has_layers(&self) -> bool {
+        !self.layers_shared().is_empty()
+    }
+
+    fn curve_layer_in<'a>(p: &'a Placed, name: &str) -> Option<&'a str> {
+        p.lines
+            .get(name)
+            .and_then(|l| l.layer.as_deref())
+            .or_else(|| p.arcs.get(name).and_then(|a| a.layer.as_deref()))
+            .or_else(|| p.circles.get(name).and_then(|c| c.layer.as_deref()))
+    }
+
+    /// Whether curve `name` belongs to a visible layer (fast-path `true` when no layers exist).
+    pub fn is_visible_curve(&self, name: &str) -> bool {
+        let layers = self.layers_shared();
+        if layers.is_empty() {
+            return true;
+        }
+        let Ok(p) = &self.placed else { return true };
+        mcadr_sketch::layer_is_visible(&layers, Self::curve_layer_in(p, name))
+    }
+
+    /// Whether curve `name` belongs to a locked layer (fast-path `false` when no layers exist).
+    pub fn is_locked_curve(&self, name: &str) -> bool {
+        let layers = self.layers_shared();
+        if layers.is_empty() {
+            return false;
+        }
+        let Ok(p) = &self.placed else { return false };
+        mcadr_sketch::layer_is_locked(&layers, Self::curve_layer_in(p, name))
+    }
+
+    fn compute_point_layer_sets(&self) -> (Rc<BTreeSet<String>>, Rc<BTreeSet<String>>) {
+        let layers = self.layers_shared();
+        if layers.is_empty() {
+            let empty = Rc::new(BTreeSet::new());
+            let mut d = self.derived.borrow_mut();
+            d.locked_points = Some(Rc::clone(&empty));
+            d.hidden_points = Some(Rc::clone(&empty));
+            return (Rc::clone(&empty), empty);
+        }
+        let mut locked = BTreeSet::new();
+        let mut on_hidden = BTreeSet::new();
+        let mut on_visible = BTreeSet::new();
+        if let Ok(p) = &self.placed {
+            let mut record = |pts: &[&str], layer: Option<&str>| {
+                let is_locked = mcadr_sketch::layer_is_locked(&layers, layer);
+                let is_visible = mcadr_sketch::layer_is_visible(&layers, layer);
+                for &pt in pts {
+                    if is_locked {
+                        locked.insert(pt.to_string());
+                    }
+                    if is_visible {
+                        on_visible.insert(pt.to_string());
+                    } else {
+                        on_hidden.insert(pt.to_string());
+                    }
+                }
+            };
+            for l in p.lines.values() {
+                record(&[&l.from, &l.to], l.layer.as_deref());
+            }
+            for a in p.arcs.values() {
+                record(&[&a.center, &a.from, &a.to], a.layer.as_deref());
+            }
+            for c in p.circles.values() {
+                match &c.through {
+                    Some(th) => record(&[&c.center, th], c.layer.as_deref()),
+                    None => record(&[&c.center], c.layer.as_deref()),
+                }
+            }
+        }
+        for block in &self.text_loops {
+            let is_locked = mcadr_sketch::layer_is_locked(&layers, block.layer.as_deref());
+            let is_visible = mcadr_sketch::layer_is_visible(&layers, block.layer.as_deref());
+            if is_locked {
+                locked.insert(block.anchor.clone());
+            }
+            if is_visible {
+                on_visible.insert(block.anchor.clone());
+            } else {
+                on_hidden.insert(block.anchor.clone());
+            }
+        }
+        on_hidden.retain(|pt| pt != mcadr_ops::ORIGIN && !on_visible.contains(pt));
+        let locked = Rc::new(locked);
+        let hidden = Rc::new(on_hidden);
+        let mut d = self.derived.borrow_mut();
+        d.locked_points = Some(Rc::clone(&locked));
+        d.hidden_points = Some(Rc::clone(&hidden));
+        (locked, hidden)
+    }
+
+    pub fn locked_points_shared(&self) -> Rc<BTreeSet<String>> {
+        if let Some(s) = self.derived.borrow().locked_points.as_ref() {
+            return Rc::clone(s);
+        }
+        self.compute_point_layer_sets().0
+    }
+
+    pub fn hidden_points_shared(&self) -> Rc<BTreeSet<String>> {
+        if let Some(s) = self.derived.borrow().hidden_points.as_ref() {
+            return Rc::clone(s);
+        }
+        self.compute_point_layer_sets().1
+    }
+
+    /// Whether point `name` is visible (not exclusively on hidden layers).
+    pub fn is_visible_point(&self, name: &str) -> bool {
+        !self.has_layers() || !self.hidden_points_shared().contains(name)
+    }
+
+    /// Whether point `name` is locked by any incident curve/text on a locked layer.
+    pub fn is_locked_point(&self, name: &str) -> bool {
+        self.has_layers() && self.locked_points_shared().contains(name)
+    }
+
+    /// Creates a new layer (switching `active_layer` to it) and returns `edit_sketch` params.
+    pub fn add_layer(&mut self, name: &str, color: Option<[u8; 3]>) -> Option<Json> {
+        let name = name.trim();
+        if name.is_empty() || name == mcadr_sketch::DEFAULT_LAYER || self.layers_shared().contains_key(name) {
+            return None;
+        }
+        let layer = mcadr_sketch::SketchLayer { color, ..mcadr_sketch::SketchLayer::default() };
+        self.active_layer = name.to_string();
+        Some(self.set_layer(name, layer))
+    }
+
+    /// Updates properties of layer `name` and returns `edit_sketch` params.
+    pub fn set_layer(&mut self, name: &str, layer: mcadr_sketch::SketchLayer) -> Json {
+        let mut patch = serde_json::Map::new();
+        patch.insert("layers".into(), json!({ name: layer }));
+        self.apply(patch)
+    }
+
+    /// Removes layer `name` (moving its primitives back to `"0"`). Cannot remove `"0"`.
+    pub fn remove_layer(&mut self, name: &str) -> Option<Json> {
+        if name == mcadr_sketch::DEFAULT_LAYER || !self.layers_shared().contains_key(name) {
+            return None;
+        }
+        if self.active_layer == name {
+            self.active_layer = mcadr_sketch::DEFAULT_LAYER.to_string();
+        }
+        let mut patch = serde_json::Map::new();
+        patch.insert("layers".into(), json!({ name: Json::Null }));
+        Some(self.apply(patch))
+    }
+
+    /// Moves all currently selected curves to `layer` (`None` or `"0"` = default layer).
+    pub fn move_selection_to_layer(&mut self, layer: Option<&str>) -> Option<Json> {
+        let elements: Vec<String> = self
+            .selected
+            .iter()
+            .filter_map(|p| match p {
+                Pick::Curve(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        if elements.is_empty() {
+            return None;
+        }
+        let target = layer.filter(|l| !l.is_empty() && *l != mcadr_sketch::DEFAULT_LAYER);
+        let mut patch = serde_json::Map::new();
+        patch.insert("set_layer".into(), json!({ "layer": target, "elements": elements }));
+        Some(self.apply(patch))
     }
 
     /// Drops only coordinate-dependent caches on a drag frame, keeping `followed`, `groups`,
@@ -1285,12 +1488,23 @@ impl SketchEdit {
     /// cursor. Not if nothing of it can move.
     pub fn start_drag(&mut self, at: [f64; 2]) -> bool {
         let Some(hover) = self.hover.clone() else { return false };
+        if self.has_layers() {
+            match &hover {
+                Pick::Curve(n) if self.is_locked_curve(n) => return false,
+                Pick::Point(n) if self.is_locked_point(n) => return false,
+                _ => {}
+            }
+        }
         let Ok(placed) = &self.placed else { return false };
-        let names = if self.selected.len() > 1 && self.selected.contains(&hover) {
+        let mut names = if self.selected.len() > 1 && self.selected.contains(&hover) {
             self.points_of(&self.selected)
         } else {
             self.points_of(std::slice::from_ref(&hover))
         };
+        if self.has_layers() {
+            let locked = self.locked_points_shared();
+            names.retain(|n| !locked.contains(n));
+        }
         if !names.iter().any(|n| placed.solved.free.contains_key(n)) {
             return false;
         }
@@ -1578,11 +1792,15 @@ impl SketchEdit {
         };
         let mut constraints = Vec::new();
         let sketch = &self.json["sketch"];
+        let has_layers = self.has_layers();
+        let locked_pts = if has_layers { Some(self.locked_points_shared()) } else { None };
         for p in &self.selected {
             match p {
                 // The model's origin is no point of the sketch's to remove.
                 Pick::Point(n) if n == mcadr_ops::ORIGIN => {}
+                Pick::Point(n) if locked_pts.as_ref().is_some_and(|s| s.contains(n)) => {}
                 Pick::Point(n) => remove("points", n),
+                Pick::Curve(n) if has_layers && self.is_locked_curve(n) => {}
                 Pick::Curve(n) => {
                     let key = ["lines", "arcs", "circles"].into_iter().find(|k| sketch[k].get(n).is_some()).unwrap_or("lines");
                     remove(key, n);
@@ -2033,9 +2251,11 @@ impl SketchEdit {
     /// The point under pixel offset `(dx, dy)`, by its own name (a projection's too).
     pub fn point_at(&self, dx: f64, dy: f64, height: f64) -> Option<String> {
         let p = self.placed.as_ref().ok()?;
+        let hidden = if self.has_layers() { Some(self.hidden_points_shared()) } else { None };
         p.solved
             .points
             .iter()
+            .filter(|(n, _)| hidden.as_ref().is_none_or(|h| !h.contains(*n)))
             .map(|(n, v)| {
                 let (x, y) = self.camera.offset([v.x, v.y], height);
                 (libm::hypot(x - dx, y - dy), n)
@@ -2053,10 +2273,14 @@ impl SketchEdit {
     /// The line, arc or circle under pixel offset `(dx, dy)`, by its own name.
     pub fn curve_at(&self, dx: f64, dy: f64, height: f64) -> Option<String> {
         let p = self.placed.as_ref().ok()?;
+        let has_layers = self.has_layers();
         let curves = self.curves_shared();
         let at = self.camera.at(dx, dy, height);
         let near_world = NEAR_CURVE * self.camera.per_pixel(height);
         let distance = |n: &String| {
+            if has_layers && !self.is_visible_curve(n) {
+                return None;
+            }
             let cv = curves.get(n)?;
             if at[0] < cv.lo[0] - near_world || at[0] > cv.hi[0] + near_world || at[1] < cv.lo[1] - near_world || at[1] > cv.hi[1] + near_world {
                 return None;
@@ -2082,6 +2306,8 @@ impl SketchEdit {
     /// dimensions of this sketch; projections stay out.
     pub fn framed(&self, fr: SelectFrame, height: f64, label_size: impl Fn(&str) -> (f64, f64)) -> Vec<Pick> {
         let Ok(p) = &self.placed else { return Vec::new() };
+        let has_layers = self.has_layers();
+        let hidden_pts = if has_layers { Some(self.hidden_points_shared()) } else { None };
         let curves = self.curves_shared();
         let (f, crossing) = (fr.ends, fr.crossing());
         let (lo, hi) = ((f[0].0.min(f[1].0), f[0].1.min(f[1].1)), (f[0].0.max(f[1].0), f[0].1.max(f[1].1)));
@@ -2089,12 +2315,12 @@ impl SketchEdit {
         let mut out = Vec::new();
         let drawn = self.drawn_shared();
         for (n, v) in &p.solved.points {
-            if drawn.contains_key(n) && inside(self.camera.offset([v.x, v.y], height)) {
+            if drawn.contains_key(n) && hidden_pts.as_ref().is_none_or(|h| !h.contains(n)) && inside(self.camera.offset([v.x, v.y], height)) {
                 out.push(Pick::Point(n.clone()));
             }
         }
         for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()) {
-            if self.projection_of(n).is_some() {
+            if self.projection_of(n).is_some() || (has_layers && !self.is_visible_curve(n)) {
                 continue;
             }
             let Some(cv) = curves.get(n) else { continue };
@@ -2452,24 +2678,46 @@ impl SketchEdit {
             egui::Rect::from_center_size(rect.center() + egui::vec2(x as f32, y as f32), egui::vec2(w as f32, h as f32))
         };
         let taken: Vec<egui::Rect> = laid.iter().map(|(_, at, size)| to_rect(*at, *size)).collect();
+        let layers = self.layers_shared();
+        let has_layers = !layers.is_empty();
+        let hidden_pts = if has_layers { Some(self.hidden_points_shared()) } else { None };
+        let dim_locked = |c: egui::Color32| c.gamma_multiply(0.65);
+        let layer_tint = |base: egui::Color32, layer_name: Option<&str>| -> egui::Color32 {
+            if !has_layers {
+                return base;
+            }
+            let Some(def) = layers.get(mcadr_sketch::effective_layer(layer_name)) else { return base };
+            let col = def.color.map_or(base, |[r, g, b]| egui::Color32::from_rgb(r, g, b));
+            if def.locked { dim_locked(col) } else { col }
+        };
         let construction = |n: &str| {
             p.lines
                 .get(n)
-                .map(|l| l.construction)
-                .or_else(|| p.arcs.get(n).map(|a| a.construction))
-                .or_else(|| p.circles.get(n).map(|c| c.construction))
+                .map(|l| p.is_construction(l.construction, l.layer.as_deref()))
+                .or_else(|| p.arcs.get(n).map(|a| p.is_construction(a.construction, a.layer.as_deref())))
+                .or_else(|| p.circles.get(n).map(|c| p.is_construction(c.construction, c.layer.as_deref())))
                 .or_else(|| p.ellipses.get(n).map(|e| e.construction))
                 .unwrap_or(false)
         };
         let curves = self.curves_shared();
         for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()).chain(p.ellipses.keys()) {
+            let curve_layer = if has_layers { Self::curve_layer_in(p, n) } else { None };
+            if has_layers && !mcadr_sketch::layer_is_visible(&layers, curve_layer) {
+                continue;
+            }
             let Some(cv) = curves.get(n) else { continue };
             if !aabb_intersects(cv.lo, cv.hi, view_lo, view_hi) {
                 continue;
             }
             let pick = self.projection_of(n).map_or(Pick::Curve(n.clone()), Pick::Projection);
             let width = if marked(&pick) { 3.0 } else { 1.6 };
-            let stroke = egui::Stroke::new(width, colour(&pick, &Self::curve_ends(p, n)));
+            let base_col = colour(&pick, &Self::curve_ends(p, n));
+            let col = if self.selected.contains(&pick) || tied.contains(&pick) || matches!(pick, Pick::Projection(_)) {
+                base_col
+            } else {
+                layer_tint(base_col, curve_layer)
+            };
+            let stroke = egui::Stroke::new(width, col);
             let pts: Vec<egui::Pos2> = cv.points.iter().copied().map(screen).collect();
             if construction(n) {
                 crate::draw::dashed(painter, &pts, stroke, 6.0, 4.0);
@@ -2510,8 +2758,11 @@ impl SketchEdit {
         }
         // Text outlines (with stencil bridges applied when configured).
         if !self.text_loops.is_empty() {
-            let stroke = egui::Stroke::new(1.4, defined);
             for block in &self.text_loops {
+                if has_layers && !mcadr_sketch::layer_is_visible(&layers, block.layer.as_deref()) {
+                    continue;
+                }
+                let stroke = egui::Stroke::new(1.4, layer_tint(defined, block.layer.as_deref()));
                 let shift = p.solved.points.get(&block.anchor).map_or([0.0, 0.0], |cur| [cur.x - block.origin[0], cur.y - block.origin[1]]);
                 for (lp, &(mut l_lo, mut l_hi)) in block.loops.iter().zip(&block.bounds) {
                     l_lo[0] += shift[0];
@@ -2588,7 +2839,7 @@ impl SketchEdit {
         };
         let mut point_names: Vec<(egui::Pos2, &str)> = Vec::new();
         for (n, v) in &p.solved.points {
-            if !in_view([v.x, v.y]) {
+            if !in_view([v.x, v.y]) || hidden_pts.as_ref().is_some_and(|h| h.contains(n)) {
                 continue;
             }
             let pick = self.projection_of(n).map_or(Pick::Point(n.clone()), Pick::Projection);
@@ -3631,5 +3882,55 @@ mod tests {
         assert!(e.drag.is_none());
         assert!(!e.fill.is_empty(), "3D fill is restored on cancel_drag");
         assert!((solved(&e, "c")[1] - 9.0).abs() < 1e-6, "cancel_drag restores pre-drag coordinates");
+    }
+
+    /// Sketch layers: create board & substrate layers, lock board, verify snap still works while
+    /// drag/delete are blocked, toggle visibility, move curves between layers and paint cleanly.
+    #[test]
+    fn sketch_layers_lock_visibility_snap_move_and_paint() {
+        let mut e = edit();
+        // Create layers and move the existing rectangle onto "Плата".
+        assert!(e.add_layer("Плата", Some([35, 165, 80])).is_some());
+        assert_eq!(e.active_layer, "Плата");
+        e.selected = vec![Pick::Curve("bottom".into()), Pick::Curve("right".into()), Pick::Curve("top".into()), Pick::Curve("left".into())];
+        assert!(e.move_selection_to_layer(Some("Плата")).is_some());
+        assert!(e.add_layer("Подложка", Some([45, 120, 225])).is_some());
+        assert_eq!(e.active_layer, "Подложка");
+
+        // Lock "Плата": dragging and deleting its curves/points are blocked.
+        let locked_board = mcadr_sketch::SketchLayer { color: Some([35, 165, 80]), visible: true, locked: true, construction: false };
+        e.set_layer("Плата", locked_board.clone());
+        assert!(e.is_locked_curve("top"));
+        assert!(e.is_locked_point("c"));
+        e.hover = Some(Pick::Point("c".into()));
+        assert!(!e.start_drag([12.0, 4.0]), "locked point cannot be dragged");
+        e.selected = vec![Pick::Curve("top".into()), Pick::Point("c".into())];
+        assert!(e.delete().is_none(), "locked curve/point cannot be deleted");
+
+        // Snapping to a visible locked layer still works (e.g. drawing "Подложка" from "Плата").
+        let (sx, sy) = e.camera.offset(solved(&e, "c"), 400.0);
+        let spot = e.draft.spot(&e, sx, sy, 400.0, false);
+        assert_eq!(spot.snap, crate::draw::Snap::Point("c".into()));
+
+        // Hiding "Плата" hides its curves and points from hit-testing and snapping.
+        let hidden_board = mcadr_sketch::SketchLayer { visible: false, ..locked_board };
+        e.set_layer("Плата", hidden_board);
+        assert!(!e.is_visible_curve("top"));
+        assert!(!e.is_visible_point("c"));
+        assert_eq!(e.point_at(sx, sy, 400.0), None);
+        let spot_hidden = e.draft.spot(&e, sx, sy, 400.0, false);
+        assert_ne!(spot_hidden.snap, crate::draw::Snap::Point("c".into()));
+
+        // Painting with layers (both visible and hidden) succeeds without panics.
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).build_ui(|ui| {
+            let rect = ui.max_rect();
+            e.paint(&ui.painter().with_clip_rect(rect), rect);
+        });
+        h.run();
+        drop(h);
+
+        // Removing "Плата" moves its curves back to default layer "0".
+        assert!(e.remove_layer("Плата").is_some());
+        assert!(e.json["sketch"]["lines"]["top"].get("layer").is_none());
     }
 }

@@ -280,6 +280,9 @@ pub enum Op {
         wall: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         profiles: Vec<String>,
+        /// Optional sketch layer filter: when set, only closed profiles on this layer are taken.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
         /// A cut of sheet metal on its blank only (D226): the body stays as it is, its blank and
         /// DXF take the cut (see [`blank_cut`]). With `wall`, `mode: cut`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1331,7 +1334,7 @@ impl Op {
                 flat: *flat,
                 project: project.clone(),
             },
-            Self::Extrude { z0, z1, symmetric, mode, through, wall, profiles, blank_only, kerf } => Self::Extrude {
+            Self::Extrude { z0, z1, symmetric, mode, through, wall, profiles, layer, blank_only, kerf } => Self::Extrude {
                 z0: r(z0, "z0")?,
                 z1: z1.as_ref().map(|z| r(z, "z1")).transpose()?,
                 symmetric: *symmetric,
@@ -1339,6 +1342,7 @@ impl Op {
                 through: *through,
                 wall: *wall,
                 profiles: profiles.clone(),
+                layer: layer.clone(),
                 blank_only: *blank_only,
                 kerf: kerf.as_ref().map(|n| r(n, "kerf")).transpose()?,
             },
@@ -1857,13 +1861,26 @@ impl Op {
                     return Ok(Value::Flat(Box::new(flat)));
                 }
                 Self::Plane { .. } | Self::Sketch { .. } | Self::Flange { .. } | Self::MirrorFlange { .. } => {}
-                Self::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, z0, z1: None, symmetric: false, profiles, kerf }
-                    if values.len() == 2 && num(z0)? == 0.0 =>
-                {
+                Self::Extrude {
+                    mode: Mode::Cut,
+                    through: true,
+                    wall: true,
+                    blank_only: false,
+                    z0,
+                    z1: None,
+                    symmetric: false,
+                    profiles,
+                    layer,
+                    kerf,
+                } if values.len() == 2 && num(z0)? == 0.0 => {
                     if let Value::Formed(sheet) = values[0]
                         && sheet.imprints.is_empty()
                     {
                         let s = values[1].sketch().ok_or_else(|| BrepError::Sketch("a stamped sheet cut takes a sketch".into()))?;
+                        if layer.is_some() {
+                            let s = &*sketch::chosen_on_layer(feature, s, profiles, layer.as_deref())?;
+                            return component::cut_stamped_sheet(feature, sheet, s, &[], kerf.as_ref().map(num).transpose()?);
+                        }
                         return component::cut_stamped_sheet(feature, sheet, s, profiles, kerf.as_ref().map(num).transpose()?);
                     }
                     return Err(BrepError::Unsupported("a stamped sheet cut takes the stamped sheet as its first input".into()));
@@ -2515,7 +2532,7 @@ fn mirror_plane(body: &Body, base: Option<OriginPlane>, face: Option<&str>, hold
 }
 
 fn extrude(feature: TopoId, values: &[&Value], op: &Op) -> Result<Body, BrepError> {
-    let Op::Extrude { z0, z1, symmetric, mode, through, wall, profiles, blank_only, kerf } = op else {
+    let Op::Extrude { z0, z1, symmetric, mode, through, wall, profiles, layer, blank_only, kerf } = op else {
         return Err(BrepError::Invalid("not an extrusion".into()));
     };
     let (z0, z1, symmetric, mode, through) = (num(z0)?, z1.as_ref().map(num).transpose()?, *symmetric, *mode, *through);
@@ -2550,7 +2567,7 @@ fn extrude(feature: TopoId, values: &[&Value], op: &Op) -> Result<Body, BrepErro
             return Ok(made);
         }
     }
-    let s = &*chosen(feature, s, profiles)?;
+    let s = &*sketch::chosen_on_layer(feature, s, profiles, layer.as_deref())?;
     let plane = values.get(k + 1).map(|v| v.plane());
     if through {
         let fits = mode == Mode::Cut || (mode == Mode::Join && *wall);

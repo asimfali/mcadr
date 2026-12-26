@@ -2374,7 +2374,7 @@ mod tests {
         s.points.insert("t2".into(), Vec2::new(27.5, 19.0));
         s.points.insert("t3".into(), Vec2::new(27.5, 10.0));
         for (n, f, t) in [("b", "p0", "p1"), ("r", "p1", "p2"), ("t", "p2", "p3"), ("l", "p3", "p0")] {
-            s.lines.insert(n.into(), mcadr_sketch::Line { from: f.into(), to: t.into(), construction: false });
+            s.lines.insert(n.into(), mcadr_sketch::Line { from: f.into(), to: t.into(), construction: false, layer: None });
         }
         for (n, at, txt, h, bw) in
             [("title", "t1", "КОМАНДА ГОДА", 4.5, 1.0), ("year", "t2", "2026", 4.5, 1.0), ("sub", "t3", "Комплекс отелей VALO", 2.8, 0.6)]
@@ -2392,6 +2392,7 @@ mod tests {
                     line_spacing: 1.35.into(),
                     bridge_width: Some(bw.into()),
                     bridge_count: 1,
+                    layer: None,
                 },
             );
         }

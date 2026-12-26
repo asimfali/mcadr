@@ -101,21 +101,96 @@ pub fn parse_dxf_blank(
     Ok(part)
 }
 
+/// Layer metadata parsed from a DXF `TABLES`/`LAYER` section.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DxfLayerInfo {
+    /// RGB color converted from AutoCAD Color Index (ACI, group code `62`), if specified.
+    pub color: Option<[u8; 3]>,
+}
+
+/// Loose DXF geometry together with each piece's layer name and layer table metadata.
+#[derive(Clone, Debug, Default)]
+pub struct DxfGeometry {
+    pub pieces: Vec<(String, FlatPiece)>,
+    pub layers: std::collections::BTreeMap<String, DxfLayerInfo>,
+}
+
+/// Converts a basic AutoCAD Color Index (ACI 1..=9 and common colors) into RGB.
+fn aci_to_rgb(aci: i32) -> Option<[u8; 3]> {
+    match aci.abs() {
+        1 => Some([220, 40, 40]),   // red
+        2 => Some([210, 180, 20]),  // yellow
+        3 => Some([35, 170, 75]),   // green
+        4 => Some([20, 175, 190]),  // cyan
+        5 => Some([45, 110, 225]),  // blue
+        6 => Some([185, 55, 195]),  // magenta
+        7 => None,                  // default white/black -> follow theme
+        8 => Some([110, 110, 115]), // dark gray
+        9 => Some([165, 165, 170]), // light gray
+        30 => Some([225, 125, 25]), // orange
+        _ => None,
+    }
+}
+
+/// Extracts `LAYER` table entries (name + ACI color) from a DXF `TABLES` section.
+fn extract_layer_table(pairs: &[Pair<'_>]) -> std::collections::BTreeMap<String, DxfLayerInfo> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut i = 0;
+    while i < pairs.len() {
+        if pairs[i].0 == 0 && pairs[i].1.eq_ignore_ascii_case("LAYER") {
+            let mut name: Option<&str> = None;
+            let mut color: Option<[u8; 3]> = None;
+            i += 1;
+            while i < pairs.len() && pairs[i].0 != 0 {
+                match pairs[i].0 {
+                    2 => name = Some(pairs[i].1),
+                    62 => {
+                        if let Ok(aci) = pairs[i].1.parse::<i32>() {
+                            color = aci_to_rgb(aci);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if let Some(n) = name.filter(|s| !s.is_empty()) {
+                out.insert(n.to_string(), DxfLayerInfo { color });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parses supported geometry of an ASCII DXF as loose pieces with layer names and layer colors.
+pub fn parse_dxf_geometry_with_layers(text: &str) -> Result<DxfGeometry, String> {
+    let pairs = parse_pairs(text)?;
+    let layer_table = extract_layer_table(&pairs);
+    let entity_pairs = select_entities_section(&pairs);
+    let mut pieces = Vec::new();
+    let mut layers = std::collections::BTreeMap::new();
+    for (layer, layer_pieces) in extract_pieces(entity_pairs) {
+        if matches!(classify_layer(layer, ""), LayerKind::Ignore) {
+            continue;
+        }
+        let layer_name = if layer.trim().is_empty() { "0" } else { layer.trim() };
+        if !layer_pieces.is_empty() {
+            layers.entry(layer_name.to_string()).or_insert_with(|| layer_table.get(layer_name).cloned().unwrap_or_default());
+        }
+        for piece in layer_pieces {
+            pieces.push((layer_name.to_string(), piece));
+        }
+    }
+    Ok(DxfGeometry { pieces, layers })
+}
+
 /// Parses supported geometry of an ASCII DXF as loose pieces in file order: `LINE`, `ARC`,
 /// `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (bulges become [`FlatPiece::Arc`]). Layers in
 /// `IGNORED_LAYERS` are skipped; bend layers count as ordinary geometry here. Text, points,
 /// inserts, hatches and unknown entities are ignored. The DXF need not contain closed contours.
 pub fn parse_dxf_geometry(text: &str) -> Result<Vec<FlatPiece>, String> {
-    let pairs = parse_pairs(text)?;
-    let entity_pairs = select_entities_section(&pairs);
-    let mut pieces = Vec::new();
-    for (layer, layer_pieces) in extract_pieces(entity_pairs) {
-        if matches!(classify_layer(layer, ""), LayerKind::Ignore) {
-            continue;
-        }
-        pieces.extend(layer_pieces);
-    }
-    Ok(pieces)
+    Ok(parse_dxf_geometry_with_layers(text)?.pieces.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Reads and parses a single `.dxf` file into a [`PartBlank`] (using file stem as `id`).

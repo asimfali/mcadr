@@ -37,7 +37,7 @@ fn connected_chain(segments: usize) -> Sketch {
         // Perturb initial guess so the solver runs multiple Gauss-Newton iterations.
         let jitter = if i % 3 == 0 { 0.4 } else { -0.3 };
         points.insert(cur.clone(), Vec2::new(x + jitter, y - jitter * 0.7));
-        lines.insert(lname.clone(), Line { from: prev, to: cur, construction: false });
+        lines.insert(lname.clone(), Line { from: prev, to: cur, construction: false, layer: None });
         if i % 2 == 0 {
             constraints.push(Constraint::Horizontal { line: Some(lname.clone()), points: None });
         } else {
@@ -61,10 +61,10 @@ fn wide_rectangles(count: usize) -> Sketch {
         points.insert(c.clone(), Vec2::new(ox + 19.6, 10.5));
         points.insert(d.clone(), Vec2::new(ox - 0.3, 9.7));
         let (l0, l1, l2, l3) = (format!("l0_{k}"), format!("l1_{k}"), format!("l2_{k}"), format!("l3_{k}"));
-        lines.insert(l0.clone(), Line { from: a.clone(), to: b.clone(), construction: false });
-        lines.insert(l1.clone(), Line { from: b.clone(), to: c.clone(), construction: false });
-        lines.insert(l2.clone(), Line { from: c.clone(), to: d.clone(), construction: false });
-        lines.insert(l3.clone(), Line { from: d.clone(), to: a.clone(), construction: false });
+        lines.insert(l0.clone(), Line { from: a.clone(), to: b.clone(), construction: false, layer: None });
+        lines.insert(l1.clone(), Line { from: b.clone(), to: c.clone(), construction: false, layer: None });
+        lines.insert(l2.clone(), Line { from: c.clone(), to: d.clone(), construction: false, layer: None });
+        lines.insert(l3.clone(), Line { from: d.clone(), to: a.clone(), construction: false, layer: None });
         constraints.push(Constraint::Fix { point: a, at: None });
         constraints.push(Constraint::Horizontal { line: Some(l0.clone()), points: None });
         constraints.push(Constraint::Vertical { line: Some(l1.clone()), points: None });

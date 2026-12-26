@@ -230,8 +230,17 @@ const COMMANDS: &[Command] = &[
                       (0.001 mm) are joined to one point. Replies with counts (`points`, `lines`, `arcs`, `circles`, `skipped`) \
                       as one undo step. Refuses a feature that is not a sketch and a file with no usable geometry. The engineer's \
                       DXF is imported as real sketch geometry, not an underlay.",
-        params: || json!({"type": "object", "properties": {"name": {"type": "string"}, "path": {"type": "string"}}, "required": ["name", "path"]}),
-        run: |s, p| s.import_sketch_dxf(text(p, "name")?, &PathBuf::from(text(p, "path")?)),
+        params: || {
+            json!({"type": "object", "properties": {
+                "name": {"type": "string"},
+                "path": {"type": "string"},
+                "layer": {"type": ["string", "null"]}
+            }, "required": ["name", "path"]})
+        },
+        run: |s, p| {
+            let layer = p.get("layer").and_then(Value::as_str);
+            s.import_sketch_dxf(text(p, "name")?, &PathBuf::from(text(p, "path")?), layer)
+        },
     },
     Command {
         name: "export_pdf",
@@ -455,7 +464,8 @@ const COMMANDS: &[Command] = &[
                 "through": {"type": "boolean"},
                 "plane": {"type": "string"},
                 "rule": {"type": ["string", "null"]},
-                "profiles": {"type": "array", "items": {"type": "string"}}
+                "profiles": {"type": "array", "items": {"type": "string"}},
+                "layer": {"type": "string"}
             }, "required": ["name", "sketch", "mode"], "additionalProperties": false})
         },
         run: |s, p| s.extrude(p),
@@ -718,7 +728,9 @@ const COMMANDS: &[Command] = &[
             let list = json!({"type": "array", "items": {"type": "object"}});
             json!({"type": "object", "properties": {
                 "name": {"type": "string"}, "component": {"type": "string"},
-                "points": map, "lines": map, "arcs": map, "circles": map, "measures": map, "groups": map, "patterns": map, "project": map, "metadata": map,
+                "points": map, "lines": map, "arcs": map, "circles": map, "texts": map, "measures": map, "groups": map, "patterns": map, "layers": map, "project": map, "metadata": map,
+                "rename_layer": {"type": "object", "properties": {"from": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "to"], "additionalProperties": false},
+                "set_layer": {"type": "object", "properties": {"layer": {"type": ["string", "null"]}, "elements": {"type": "array", "items": {"type": "string"}}}, "required": ["layer", "elements"], "additionalProperties": false},
                 "add_constraints": list, "remove_constraints": list
             }, "required": ["name"], "additionalProperties": false})
         },
@@ -1808,9 +1820,9 @@ struct SketchDxfPatch {
 }
 
 enum ImportedCurve {
-    Line(usize, usize),
-    Arc { center: usize, from: usize, to: usize },
-    Circle { center: usize, diameter: f64 },
+    Line(usize, usize, Option<String>),
+    Arc { center: usize, from: usize, to: usize, layer: Option<String> },
+    Circle { center: usize, diameter: f64, layer: Option<String> },
 }
 
 /// Point index of a welded position: the first existing point within `CONNECT_TOL`, or a new one.
@@ -1825,12 +1837,23 @@ fn weld_point(positions: &mut Vec<Vec2>, p: Vec2) -> usize {
 }
 
 /// Builds an `edit_sketch` patch from loose DXF geometry: welded points and `dxf_p*`, `dxf_l*`,
-/// `dxf_a*`, `dxf_c*` names clear of the sketch's existing names.
-fn sketch_patch_from_dxf(feature: &Value, pieces: &[FlatPiece]) -> SketchDxfPatch {
+/// `dxf_a*`, `dxf_c*` names clear of the sketch's existing names. When `target_layer` is `Some`,
+/// every imported curve is placed on that layer; otherwise DXF layer names and ACI colors are
+/// preserved into `sketch.layers`.
+fn sketch_patch_from_dxf(feature: &Value, dxf: &mcadr_nest::DxfGeometry, target_layer: Option<&str>) -> SketchDxfPatch {
+    let fixed_layer = target_layer.filter(|l| !l.is_empty() && *l != mcadr_sketch::DEFAULT_LAYER).map(String::from);
+    let curve_layer = |dxf_layer: &str| -> Option<String> {
+        if target_layer.is_some() {
+            return fixed_layer.clone();
+        }
+        let name = dxf_layer.trim();
+        (!name.is_empty() && name != mcadr_sketch::DEFAULT_LAYER).then(|| name.to_string())
+    };
     let mut positions: Vec<Vec2> = Vec::new();
     let mut curves: Vec<ImportedCurve> = Vec::new();
     let mut skipped = 0usize;
-    for piece in pieces {
+    for (dxf_layer, piece) in &dxf.pieces {
+        let layer = curve_layer(dxf_layer);
         match *piece {
             FlatPiece::Line(a, b) => {
                 let a = weld_point(&mut positions, a);
@@ -1838,7 +1861,7 @@ fn sketch_patch_from_dxf(feature: &Value, pieces: &[FlatPiece]) -> SketchDxfPatc
                 if a == b {
                     skipped += 1;
                 } else {
-                    curves.push(ImportedCurve::Line(a, b));
+                    curves.push(ImportedCurve::Line(a, b, layer));
                 }
             }
             FlatPiece::Arc { center, radius, start, end } => {
@@ -1856,40 +1879,72 @@ fn sketch_patch_from_dxf(feature: &Value, pieces: &[FlatPiece]) -> SketchDxfPatc
                 if c == f || c == t || f == t {
                     skipped += 1;
                 } else {
-                    curves.push(ImportedCurve::Arc { center: c, from: f, to: t });
+                    curves.push(ImportedCurve::Arc { center: c, from: f, to: t, layer });
                 }
             }
             FlatPiece::Circle { center, radius } => {
                 let c = weld_point(&mut positions, center);
-                curves.push(ImportedCurve::Circle { center: c, diameter: 2.0 * radius });
+                curves.push(ImportedCurve::Circle { center: c, diameter: 2.0 * radius, layer });
             }
             FlatPiece::Polyline(_) | FlatPiece::Spline { .. } => skipped += 1,
         }
     }
     let mut patch = SketchPatch::new(feature);
+    let existing_layers = feature["sketch"]["layers"].as_object();
+    if target_layer.is_none() {
+        for (layer_name, info) in &dxf.layers {
+            if layer_name == mcadr_sketch::DEFAULT_LAYER && info.color.is_none() {
+                continue;
+            }
+            if existing_layers.is_some_and(|m| m.contains_key(layer_name)) {
+                continue;
+            }
+            let mut def = Map::new();
+            if let Some(rgb) = info.color {
+                def.insert("color".into(), json!(rgb));
+            }
+            patch.set("layers", layer_name, Value::Object(def));
+        }
+    } else if let Some(l) = &fixed_layer
+        && existing_layers.is_none_or(|m| !m.contains_key(l))
+    {
+        patch.set("layers", l, json!({}));
+    }
     let mut point_names: Vec<Option<String>> = vec![None; positions.len()];
     let (mut lines, mut arcs, mut circles) = (0usize, 0usize, 0usize);
     for curve in curves {
         match curve {
-            ImportedCurve::Line(a, b) => {
+            ImportedCurve::Line(a, b, layer) => {
                 let from = imported_point(&mut patch, &mut point_names, &positions, a);
                 let to = imported_point(&mut patch, &mut point_names, &positions, b);
                 let name = patch.fresh("dxf_l");
-                patch.set("lines", &name, json!({"from": from, "to": to}));
+                let mut v = json!({"from": from, "to": to});
+                if let Some(l) = layer {
+                    v["layer"] = json!(l);
+                }
+                patch.set("lines", &name, v);
                 lines += 1;
             }
-            ImportedCurve::Arc { center, from, to } => {
+            ImportedCurve::Arc { center, from, to, layer } => {
                 let center = imported_point(&mut patch, &mut point_names, &positions, center);
                 let from = imported_point(&mut patch, &mut point_names, &positions, from);
                 let to = imported_point(&mut patch, &mut point_names, &positions, to);
                 let name = patch.fresh("dxf_a");
-                patch.set("arcs", &name, json!({"center": center, "from": from, "to": to}));
+                let mut v = json!({"center": center, "from": from, "to": to});
+                if let Some(l) = layer {
+                    v["layer"] = json!(l);
+                }
+                patch.set("arcs", &name, v);
                 arcs += 1;
             }
-            ImportedCurve::Circle { center, diameter } => {
+            ImportedCurve::Circle { center, diameter, layer } => {
                 let center = imported_point(&mut patch, &mut point_names, &positions, center);
                 let name = patch.fresh("dxf_c");
-                patch.set("circles", &name, json!({"center": center, "diameter": diameter}));
+                let mut v = json!({"center": center, "diameter": diameter});
+                if let Some(l) = layer {
+                    v["layer"] = json!(l);
+                }
+                patch.set("circles", &name, v);
                 circles += 1;
             }
         }
@@ -2113,18 +2168,18 @@ impl Session {
     }
 
     /// Imports DXF geometry of `path` into sketch feature `name` as one undoable edit.
-    fn import_sketch_dxf(&mut self, name: &str, path: &Path) -> Result<Value, String> {
+    fn import_sketch_dxf(&mut self, name: &str, path: &Path, layer: Option<&str>) -> Result<Value, String> {
         let ix = self.find(name)?;
         if !matches!(self.graph.nodes()[ix as usize].op, Op::Sketch { .. }) {
             return Err(format!("`{name}` is not a sketch"));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        let pieces = mcadr_nest::parse_dxf_geometry(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        if pieces.is_empty() {
+        let dxf = mcadr_nest::parse_dxf_geometry_with_layers(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if dxf.pieces.is_empty() {
             return Err(format!("`{}`: no supported DXF geometry (LINE, ARC, CIRCLE, LWPOLYLINE, POLYLINE)", path.display()));
         }
         let feature = serde_json::to_value(&self.graph.nodes()[ix as usize].op).map_err(|e| e.to_string())?;
-        let SketchDxfPatch { mut params, points, lines, arcs, circles, skipped } = sketch_patch_from_dxf(&feature, &pieces);
+        let SketchDxfPatch { mut params, points, lines, arcs, circles, skipped } = sketch_patch_from_dxf(&feature, &dxf, layer);
         if lines + arcs + circles == 0 {
             return Err(format!("`{}`: no usable DXF geometry (degenerate curves only)", path.display()));
         }
@@ -2135,6 +2190,7 @@ impl Session {
         reply["arcs"] = json!(arcs);
         reply["circles"] = json!(circles);
         reply["skipped"] = json!(skipped);
+        reply["layers"] = json!(dxf.layers.keys().collect::<Vec<_>>());
         Ok(reply)
     }
 
@@ -4122,6 +4178,98 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
     }
     for key in ["points", "lines", "arcs", "circles", "texts", "measures", "groups", "patterns"] {
         merge(sketch, key, p.get(key))?;
+    }
+    // Sketch layers: merge entries, forbid deleting default layer `"0"`, and move primitives from
+    // any deleted layer back to `"0"`.
+    if let Some(layers_patch) = p.get("layers") {
+        let layers_patch = layers_patch.as_object().ok_or("`layers` must be an object")?;
+        let mut removed_layers: Vec<String> = Vec::new();
+        for (n, v) in layers_patch {
+            if n.trim().is_empty() {
+                return Err("layer name cannot be empty".into());
+            }
+            if v.is_null() {
+                if n == mcadr_sketch::DEFAULT_LAYER {
+                    return Err(format!("default layer `{}` cannot be removed", mcadr_sketch::DEFAULT_LAYER));
+                }
+                removed_layers.push(n.clone());
+            }
+        }
+        merge(sketch, "layers", Some(&Value::Object(layers_patch.clone())))?;
+        if !removed_layers.is_empty() {
+            for key in ["lines", "arcs", "circles", "texts"] {
+                if let Some(entries) = sketch.get_mut(key).and_then(Value::as_object_mut) {
+                    for entry in entries.values_mut() {
+                        if let Some(obj) = entry.as_object_mut()
+                            && obj.get("layer").and_then(Value::as_str).is_some_and(|l| removed_layers.iter().any(|r| r == l))
+                        {
+                            obj.remove("layer");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rename) = p.get("rename_layer") {
+        let rename = rename.as_object().ok_or("`rename_layer` must be an object")?;
+        let from = rename.get("from").and_then(Value::as_str).ok_or("`rename_layer.from` must be a string")?;
+        let to = rename.get("to").and_then(Value::as_str).map(str::trim).ok_or("`rename_layer.to` must be a string")?;
+        if from == mcadr_sketch::DEFAULT_LAYER {
+            return Err(format!("default layer `{}` cannot be renamed", mcadr_sketch::DEFAULT_LAYER));
+        }
+        if to.is_empty() || to == mcadr_sketch::DEFAULT_LAYER {
+            return Err(format!("invalid target layer name `{to}`"));
+        }
+        if from != to {
+            let layers = sketch.entry("layers").or_insert_with(|| json!({})).as_object_mut().ok_or("`layers` is not an object")?;
+            if layers.contains_key(to) {
+                return Err(format!("layer `{to}` already exists"));
+            }
+            let def = layers.remove(from).ok_or_else(|| format!("`layers` has no `{from}`"))?;
+            layers.insert(to.to_string(), def);
+            for key in ["lines", "arcs", "circles", "texts"] {
+                if let Some(entries) = sketch.get_mut(key).and_then(Value::as_object_mut) {
+                    for entry in entries.values_mut() {
+                        if let Some(obj) = entry.as_object_mut()
+                            && obj.get("layer").and_then(Value::as_str) == Some(from)
+                        {
+                            obj.insert("layer".into(), json!(to));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(set_layer) = p.get("set_layer") {
+        let set_layer = set_layer.as_object().ok_or("`set_layer` must be an object")?;
+        let target = set_layer.get("layer").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != mcadr_sketch::DEFAULT_LAYER);
+        let elements: Vec<&str> = set_layer
+            .get("elements")
+            .and_then(Value::as_array)
+            .ok_or("`set_layer.elements` must be a list")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if let Some(l) = target {
+            let layers = sketch.entry("layers").or_insert_with(|| json!({})).as_object_mut().ok_or("`layers` is not an object")?;
+            layers.entry(l.to_string()).or_insert_with(|| json!({}));
+        }
+        for key in ["lines", "arcs", "circles", "texts"] {
+            if let Some(entries) = sketch.get_mut(key).and_then(Value::as_object_mut) {
+                for name in &elements {
+                    if let Some(obj) = entries.get_mut(*name).and_then(Value::as_object_mut) {
+                        match target {
+                            Some(l) => {
+                                obj.insert("layer".into(), json!(l));
+                            }
+                            None => {
+                                obj.remove("layer");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     // A curve's properties (D276): a whole map replaces the curve's, null takes the curve's away;
     // property values are not merged, so a JSON null in one is a value, not a removal.

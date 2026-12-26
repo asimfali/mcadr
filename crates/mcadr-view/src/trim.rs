@@ -34,6 +34,9 @@ pub struct Plan {
 /// it can change.
 pub fn plan(edit: &SketchEdit, dx: f64, dy: f64, height: f64, extend: bool) -> Option<Plan> {
     let name = edit.curve_at(dx, dy, height)?;
+    if edit.is_locked_curve(&name) {
+        return None;
+    }
     let sketch = &edit.json["sketch"];
     let key = ["lines", "arcs", "circles"].into_iter().find(|k| sketch[k].get(&name).is_some())?;
     let p = edit.placed.as_ref().ok()?;
