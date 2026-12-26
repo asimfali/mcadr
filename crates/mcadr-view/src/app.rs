@@ -7516,17 +7516,19 @@ impl Viewer {
                 } else if has_model {
                     self.drawing_for_part_button(ui);
                 }
-                if show_part {
-                    for (act, icon) in [(Act::FlatPane, Icon::Flat), (Act::LibraryPane, Icon::Library)] {
-                        let hint = format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act));
-                        let (on, enabled) = (self.checked(act), self.available(act.action()));
-                        let r =
-                            crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
-                        self.spots.insert(act.action().name, r.rect);
-                        if r.clicked() {
-                            self.run(ui, act);
-                        }
+                for (act, icon) in [(Act::FlatPane, Icon::Flat), (Act::LibraryPane, Icon::Library)] {
+                    if act == Act::FlatPane && !show_part {
+                        continue;
                     }
+                    let hint = format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act));
+                    let (on, enabled) = (self.checked(act), self.available(act.action()));
+                    let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
+                    self.spots.insert(act.action().name, r.rect);
+                    if r.clicked() {
+                        self.run(ui, act);
+                    }
+                }
+                if show_part {
                     ui.separator();
                     // Global commands of the part environment, as undo and redo: the name and what
                     // it does on hover. The part's own four (loft, edge finish, group, mirror) stay
