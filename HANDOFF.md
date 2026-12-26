@@ -11,21 +11,21 @@
 
 - **UI/UX и чертежи ([план](status/drawing-ui.md)):** завершить ручную проверку оставшихся видов/разрезов на `C:\Users\Simanov\datum-demo\part\views_demo.json` (местный вид, сложный разрез, местный разрез, разрыв) и закрыть чекбокс ручной приёмки.
 - **Умный вид ([план](status/smart-view.md)):** этап 1 (оптимальные точки форматов и настройки поведения, клавиша `A`).
-- **Слои в эскизе ([план](status/sketch-layers.md)):** этап 1 (`mcadr-sketch`).
-- **Производительность эскиза ([план](status/sketch-perf.md)):** Этапы 0–4 влиты (#444, #445); в ветке `fix/sketch-perf-audit` закрыты замечания аудита (`solve_incremental` `dof`/пустой `touched`, `pivot_min`, `DragSketch::solve_drag` `touched`/`patterns`/`hash`, `cancel_drag`, разделение `topology_gen`/`generation`, пропуск 3D `paint_frame` при пустой геометрии, z-порядок `points_mesh`, кэш AABB `TextOutline`). Проверено в Windows, далее — тест на Windows 7 у коллег.
+- **Слои в эскизе ([план](status/sketch-layers.md)):** 16/16 закрыто в ветке `feat/sketch-layers` (`SketchLayer`, `contours_by_layers`, `Op::Extrude.layer`, `edit_sketch` операции слоёв, импорт DXF со слоями и ACI-цветами, кэш в `Derived` + fast-path, панель «Слои», блокировка/видимость/цвета, фильтр в `Extrude`, тесты и ручная приёмка в Windows).
+- **Производительность эскиза ([план](status/sketch-perf.md)):** Этапы 0–4 и аудит влиты (#444, #445, #446); остался тест на Windows 7 у коллег.
 - **CI ([план](status/ci.md)):** `--locked`/индекс в `lint`, кэш OCP, обёртка `windows-test-rustc` для Linux, A/B-медианы.
 - **Раскладка DXF ([план](status/dxf-nesting.md)):** 32/32; приёмка в Windows. **Эскиз ([план](status/sketch-usability.md)):** приёмка этапов 1–3 в Windows. **Гибка деталей ([план](status/part-bending.md)):** сверить и начать этап 1.
 
 ## Влито в `main`
 
-- **Производительность эскиза:** #444 (`status/sketch-perf.md`), #445 (рендеринг, `DragSketch`, разреженный `J Jᵀ` + skyline `L D Lᵀ`).
+- **Производительность эскиза:** #444 (`status/sketch-perf.md`), #445 (рендеринг, `DragSketch`, разреженный `J Jᵀ` + skyline `L D Lᵀ`), #446 (фиксы по аудиту: `solve_incremental`, `DragSketch`, `cancel_drag`, `topology_gen`, пропуск 3D `paint_frame`).
 - **UI/UX и виды:** #443 (дерево чертежа, inline-надписи, наклонные круги), #442 (авторазвёртка без `unfold`, `Ctrl+D`, тёмная тема чертежей, `Delete`, `S`/`ы`, интерактивный доп. вид по ребру, авторазмещение и перетаскивание выносок/стрелок/надписей), #440 (7 команд видов, D510), #422, #423, #417, #420.
 - **Планы:** #441 (`status/sketch-layers.md`), #439 (`status/smart-view.md`).
 - **Релиз 0.6.4 и CI:** #431–#438. **Раскладка DXF:** #425, #427, #429, #430. **Эскиз:** #426, #428. **Умный размер (D503):** #413, #416. **ЕСКД (#397–#411)**, **Отрисовка (#405)**, ядро оформления D502.
 
 ## Проверки
 
-- `fix/sketch-perf-audit`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16); `win-build` собран и проверен автором в Windows.
+- `feat/sketch-layers`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16); `win-build` (`995e44e61`) принят автором в Windows.
 
 ## Не трогать
 
