@@ -1,6 +1,6 @@
 //! Vector path extraction from PDF pages via `hayro-interpret`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 use hayro_interpret::font::GlyphRun;
@@ -42,6 +42,11 @@ const POLY_ARC_MAX_CHORD_RATIO: f64 = 3.0;
 const COLLINEAR_TOL_RAD: f64 = 1e-4;
 const CHAIN_WELD_TOL_MM: f64 = 1e-3;
 const CHAIN_MAX_COORD_MM: f64 = 1e12;
+const ARC_CLUSTER_REL_TOL: f64 = 0.015;
+const ARC_CLUSTER_ABS_TOL_MM: f64 = 0.02;
+const ARC_MERGE_ANGLE_TOL_RAD: f64 = 0.02;
+const FULL_CIRCLE_GAP_TOL_RAD: f64 = 0.05;
+const CIRCLE_DEDUP_TOL_MM: f64 = 0.02;
 
 /// Underlay placement parameters matching `mcadr-view`'s `Underlay::pixel_to_world`.
 #[derive(Clone, Debug, PartialEq)]
@@ -539,9 +544,11 @@ pub fn extract_pdf_vectors(bytes: &[u8], options: &PdfImportOptions) -> Result<P
 
     interpret_page(page, &mut context, &mut device);
 
-    let items = chain_and_recognize_lines(device.items);
+    let (chained, dedup_lines_skipped) = chain_and_recognize_lines(device.items);
+    let (items, merged_skipped) = merge_concentric_arcs_and_dedup_circles(chained);
+    let skipped = device.skipped + dedup_lines_skipped + merged_skipped;
 
-    Ok(PdfVectors { page: options.page, page_count, page_size_pt: [pw, ph], items, raster_images: device.raster_images, skipped: device.skipped })
+    Ok(PdfVectors { page: options.page, page_count, page_size_pt: [pw, ph], items, raster_images: device.raster_images, skipped })
 }
 
 type StyleKey = (i64, Option<[u8; 3]>);
@@ -619,9 +626,10 @@ fn commit_chained_polyline(
     replacements.entry(anchor).or_default().extend(emitted);
 }
 
-/// Post-pass that chains separate 2-point `PdfCurve::Line` items sharing style and endpoints
-/// (e.g. round-capped strokes exported by `mcadr-drawing`) and runs circle/arc recognition on them.
-fn chain_and_recognize_lines(items: Vec<PdfVectorItem>) -> Vec<PdfVectorItem> {
+/// Post-pass that deduplicates overlapping undirected chords and chains separate 2-point
+/// `PdfCurve::Line` items sharing style and endpoints (e.g. round-capped strokes exported by
+/// `mcadr-drawing`), then runs circle/arc recognition on each chain.
+fn chain_and_recognize_lines(items: Vec<PdfVectorItem>) -> (Vec<PdfVectorItem>, usize) {
     let mut groups: BTreeMap<StyleKey, Vec<usize>> = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
         if matches!(item.curve, PdfCurve::Line { .. }) {
@@ -629,11 +637,12 @@ fn chain_and_recognize_lines(items: Vec<PdfVectorItem>) -> Vec<PdfVectorItem> {
         }
     }
     if !groups.values().any(|g| g.len() >= 2) {
-        return items;
+        return (items, 0);
     }
 
     let mut consumed = vec![false; items.len()];
     let mut replacements: BTreeMap<usize, Vec<PdfVectorItem>> = BTreeMap::new();
+    let mut skipped = 0usize;
 
     for group_indices in groups.values() {
         if group_indices.len() < 2 {
@@ -642,6 +651,7 @@ fn chain_and_recognize_lines(items: Vec<PdfVectorItem>) -> Vec<PdfVectorItem> {
 
         let mut verts: Vec<Vec2> = Vec::new();
         let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+        let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
         let mut edges: Vec<ChainEdge> = Vec::new();
         let mut adj: Vec<Vec<usize>> = Vec::new();
 
@@ -654,6 +664,14 @@ fn chain_and_recognize_lines(items: Vec<PdfVectorItem>) -> Vec<PdfVectorItem> {
             let u = weld_chain_vertex(from, &mut verts, &mut grid);
             let v = weld_chain_vertex(to, &mut verts, &mut grid);
             if u == v {
+                continue;
+            }
+            let key = (u.min(v), u.max(v));
+            if !seen_edges.insert(key) {
+                if let Some(flag) = consumed.get_mut(orig_idx) {
+                    *flag = true;
+                }
+                skipped += 1;
                 continue;
             }
             if adj.len() < verts.len() {
@@ -761,7 +779,180 @@ fn chain_and_recognize_lines(items: Vec<PdfVectorItem>) -> Vec<PdfVectorItem> {
             out.push(item);
         }
     }
-    out
+    (out, skipped)
+}
+
+fn normalize_angle_2pi(a: f64) -> f64 {
+    let two_pi = 2.0 * PI;
+    let mut r = libm::fmod(a, two_pi);
+    if r < 0.0 {
+        r += two_pi;
+    }
+    r
+}
+
+struct ArcEntry {
+    orig_idx: usize,
+    center: Vec2,
+    radius: f64,
+    from: Vec2,
+    to: Vec2,
+}
+
+/// Post-pass that merges concentric adjacent/overlapping CCW `PdfCurve::Arc` items of the same
+/// style (promoting full coverage to `PdfCurve::Circle`) and deduplicates identical `Circle` items.
+fn merge_concentric_arcs_and_dedup_circles(items: Vec<PdfVectorItem>) -> (Vec<PdfVectorItem>, usize) {
+    let mut arc_groups: BTreeMap<StyleKey, Vec<ArcEntry>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let PdfCurve::Arc { center, from, to } = item.curve {
+            let r_from = dist(from, center);
+            let r_to = dist(to, center);
+            let radius = 0.5 * (r_from + r_to);
+            if center.x.is_finite() && center.y.is_finite() && radius.is_finite() && radius > DEGENERATE_TOL_MM {
+                arc_groups.entry(line_style_key(item)).or_default().push(ArcEntry { orig_idx: idx, center, radius, from, to });
+            }
+        }
+    }
+
+    let mut consumed = vec![false; items.len()];
+    let mut replacements: BTreeMap<usize, Vec<PdfVectorItem>> = BTreeMap::new();
+    let mut skipped = 0usize;
+
+    for entries in arc_groups.values() {
+        if entries.len() < 2 {
+            continue;
+        }
+        let mut clusters: Vec<Vec<&ArcEntry>> = Vec::new();
+        for entry in entries {
+            let target = clusters.iter().position(|cluster| {
+                cluster.first().is_some_and(|rep| {
+                    let tol = (rep.radius * ARC_CLUSTER_REL_TOL).max(ARC_CLUSTER_ABS_TOL_MM);
+                    dist(rep.center, entry.center) <= tol && libm::fabs(rep.radius - entry.radius) <= tol
+                })
+            });
+            if let Some(ci) = target {
+                if let Some(cluster) = clusters.get_mut(ci) {
+                    cluster.push(entry);
+                }
+            } else {
+                clusters.push(vec![entry]);
+            }
+        }
+
+        for cluster in clusters {
+            if cluster.len() < 2 {
+                continue;
+            }
+            let Some(first) = cluster.first() else { continue };
+            let anchor = first.orig_idx;
+            let Some(style_item) = items.get(anchor) else { continue };
+
+            let inv_n = 1.0 / (cluster.len() as f64);
+            let mut cx = 0.0;
+            let mut cy = 0.0;
+            let mut r_sum = 0.0;
+            for entry in &cluster {
+                cx += entry.center.x;
+                cy += entry.center.y;
+                r_sum += entry.radius;
+                if let Some(flag) = consumed.get_mut(entry.orig_idx) {
+                    *flag = true;
+                }
+            }
+            let center = Vec2::new(cx * inv_n, cy * inv_n);
+            let radius = r_sum * inv_n;
+
+            let two_pi = 2.0 * PI;
+            let mut intervals: Vec<(f64, f64, Vec2, Vec2)> = cluster
+                .iter()
+                .map(|entry| {
+                    let a0 = normalize_angle_2pi(angle_from(center, entry.from));
+                    let a1 = normalize_angle_2pi(angle_from(center, entry.to));
+                    let mut sweep = a1 - a0;
+                    if sweep <= 0.0 {
+                        sweep += two_pi;
+                    }
+                    (a0, a0 + sweep, entry.from, entry.to)
+                })
+                .collect();
+            intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+            let mut merged: Vec<(f64, f64, Vec2, Vec2)> = Vec::with_capacity(intervals.len());
+            for iv in intervals {
+                if let Some(last) = merged.last_mut()
+                    && iv.0 <= last.1 + ARC_MERGE_ANGLE_TOL_RAD
+                {
+                    if iv.1 > last.1 {
+                        last.1 = iv.1;
+                        last.3 = iv.3;
+                    }
+                } else {
+                    merged.push(iv);
+                }
+            }
+
+            while merged.len() >= 2 {
+                let Some(first_iv) = merged.first().copied() else { break };
+                let Some(last_iv) = merged.last().copied() else { break };
+                if last_iv.1 >= first_iv.0 + two_pi - ARC_MERGE_ANGLE_TOL_RAD {
+                    merged.remove(0);
+                    if let Some(last_mut) = merged.last_mut()
+                        && first_iv.1 + two_pi > last_mut.1
+                    {
+                        last_mut.1 = first_iv.1 + two_pi;
+                        last_mut.3 = first_iv.3;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let emitted: Vec<PdfVectorItem> = if merged.iter().any(|iv| iv.1 - iv.0 >= two_pi - FULL_CIRCLE_GAP_TOL_RAD) {
+                vec![PdfVectorItem {
+                    curve: PdfCurve::Circle { center, radius },
+                    stroke_width_mm: style_item.stroke_width_mm,
+                    stroke_rgb: style_item.stroke_rgb,
+                }]
+            } else {
+                merged
+                    .into_iter()
+                    .map(|(_, _, from, to)| PdfVectorItem {
+                        curve: PdfCurve::Arc { center, from, to },
+                        stroke_width_mm: style_item.stroke_width_mm,
+                        stroke_rgb: style_item.stroke_rgb,
+                    })
+                    .collect()
+            };
+            skipped += cluster.len().saturating_sub(emitted.len());
+            replacements.entry(anchor).or_default().extend(emitted);
+        }
+    }
+
+    let mut stage1 = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        if let Some(emitted) = replacements.remove(&idx) {
+            stage1.extend(emitted);
+        } else if !consumed.get(idx).copied().unwrap_or(false) {
+            stage1.push(item);
+        }
+    }
+
+    let mut seen_circles: BTreeMap<StyleKey, Vec<(Vec2, f64)>> = BTreeMap::new();
+    let mut out = Vec::with_capacity(stage1.len());
+    for item in stage1 {
+        if let PdfCurve::Circle { center, radius } = item.curve {
+            let list = seen_circles.entry(line_style_key(&item)).or_default();
+            let dup = list.iter().any(|&(c, r)| dist(c, center) <= CIRCLE_DEDUP_TOL_MM && libm::fabs(r - radius) <= CIRCLE_DEDUP_TOL_MM);
+            if dup {
+                skipped += 1;
+                continue;
+            }
+            list.push((center, radius));
+        }
+        out.push(item);
+    }
+
+    (out, skipped)
 }
 
 fn stroke_width_in_mm(line_width: f32, transform: Affine) -> f64 {
@@ -1828,5 +2019,104 @@ mod tests {
 
         assert!(matches!(v.items[2].curve, PdfCurve::Bezier { .. }));
         assert_eq!(v.items[2].stroke_rgb, Some([255, 0, 0]));
+    }
+
+    #[test]
+    fn dedups_overlapping_circle_chords_and_merges_concentric_arcs() {
+        // 32-segment circle emitted twice as separate `m l S` strokes (top + bottom projected rims),
+        // with the duplicate pass reversed.
+        let (cx, cy, r) = (35.0, 45.0, 10.0);
+        let n_circle = 32usize;
+        let mut rim_segs: Vec<(f64, f64, f64, f64)> = (0..n_circle)
+            .map(|i| {
+                let a0 = 2.0 * PI * (i as f64) / (n_circle as f64);
+                let a1 = 2.0 * PI * ((i + 1) as f64) / (n_circle as f64);
+                (cx + r * libm::cos(a0), cy + r * libm::sin(a0), cx + r * libm::cos(a1), cy + r * libm::sin(a1))
+            })
+            .collect();
+        let dup_rim: Vec<(f64, f64, f64, f64)> = rim_segs.iter().map(|&(x0, y0, x1, y1)| (x1, y1, x0, y0)).collect();
+        rim_segs.extend(dup_rim);
+
+        let pdf_rims = build_pdf(283.4646, 283.4646, &format!("0.5 w 0 0 0 RG\n{}", separate_strokes_pdf_cmd(&rim_segs)), None);
+        let v_rims = extract_pdf_vectors(&pdf_rims, &PdfImportOptions::default()).unwrap();
+        assert_eq!(v_rims.items.len(), 1, "{:?}", v_rims.items);
+        assert_eq!(v_rims.skipped, n_circle, "expected duplicate chords counted in skipped");
+        let PdfCurve::Circle { center, radius } = v_rims.items[0].curve else { panic!("expected circle: {:?}", v_rims.items[0].curve) };
+        assert!((center.x - cx).abs() < 0.02 && (center.y - cy).abs() < 0.02, "{center:?}");
+        assert!((radius - r).abs() < 0.02, "{radius}");
+
+        // Three adjacent 120-degree CCW arcs centered at (70, 50), R=12 mm -> 1 Circle.
+        // Start shifted by 20 deg so one arc wraps across 0/360 deg.
+        let (acx, acy, ar) = (70.0, 50.0, 12.0);
+        let center = Vec2::new(acx, acy);
+        let span = 2.0 * PI / 3.0;
+        let three_arcs: Vec<PdfVectorItem> = (0..3)
+            .map(|i| {
+                let a0 = 20.0 * PI / 180.0 + (i as f64) * span;
+                let a1 = a0 + span;
+                PdfVectorItem {
+                    curve: PdfCurve::Arc {
+                        center,
+                        from: Vec2::new(acx + ar * libm::cos(a0), acy + ar * libm::sin(a0)),
+                        to: Vec2::new(acx + ar * libm::cos(a1), acy + ar * libm::sin(a1)),
+                    },
+                    stroke_width_mm: 0.5,
+                    stroke_rgb: Some([0, 0, 0]),
+                }
+            })
+            .collect();
+        let (merged_arcs, arc_skip) = merge_concentric_arcs_and_dedup_circles(three_arcs);
+        assert_eq!(merged_arcs.len(), 1, "{merged_arcs:?}");
+        assert_eq!(arc_skip, 2);
+        let PdfCurve::Circle { center, radius } = merged_arcs[0].curve else { panic!("expected circle: {:?}", merged_arcs[0].curve) };
+        assert!((center.x - acx).abs() < 0.02 && (center.y - acy).abs() < 0.02, "{center:?}");
+        assert!((radius - ar).abs() < 0.02, "{radius}");
+
+        // End-to-end PDF test: 4 separate 90-degree cubic Bezier arcs (shifted by 20 deg) -> 1 Circle.
+        let qspan = PI * 0.5;
+        let k = (4.0 / 3.0) * libm::tan(qspan * 0.25) * ar;
+        let mut arc_content = String::from("0.5 w 0 0 0 RG\n");
+        for i in 0..4 {
+            let a0 = 20.0 * PI / 180.0 + (i as f64) * qspan;
+            let a1 = a0 + qspan;
+            let p0 = (acx + ar * libm::cos(a0), acy + ar * libm::sin(a0));
+            let p3 = (acx + ar * libm::cos(a1), acy + ar * libm::sin(a1));
+            let c1 = (p0.0 - k * libm::sin(a0), p0.1 + k * libm::cos(a0));
+            let c2 = (p3.0 + k * libm::sin(a1), p3.1 - k * libm::cos(a1));
+            arc_content.push_str(&format!(
+                "{:.4} {:.4} m {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c S\n",
+                p0.0 / PT_TO_MM,
+                p0.1 / PT_TO_MM,
+                c1.0 / PT_TO_MM,
+                c1.1 / PT_TO_MM,
+                c2.0 / PT_TO_MM,
+                c2.1 / PT_TO_MM,
+                p3.0 / PT_TO_MM,
+                p3.1 / PT_TO_MM,
+            ));
+        }
+        let pdf_arcs = build_pdf(283.4646, 283.4646, &arc_content, None);
+        let v_arcs = extract_pdf_vectors(&pdf_arcs, &PdfImportOptions::default()).unwrap();
+        assert_eq!(v_arcs.items.len(), 1, "{:?}", v_arcs.items);
+        let PdfCurve::Circle { center, radius } = v_arcs.items[0].curve else { panic!("expected circle: {:?}", v_arcs.items[0].curve) };
+        assert!((center.x - acx).abs() < 0.02 && (center.y - acy).abs() < 0.02, "{center:?}");
+        assert!((radius - ar).abs() < 0.02, "{radius}");
+
+        // Identical duplicate circles collapse into 1 Circle.
+        let mut two_circles = vec![
+            PdfVectorItem {
+                curve: PdfCurve::Circle { center: Vec2::new(10.0, 20.0), radius: 5.0 },
+                stroke_width_mm: 0.5,
+                stroke_rgb: Some([0, 0, 0]),
+            },
+            PdfVectorItem {
+                curve: PdfCurve::Circle { center: Vec2::new(10.01, 20.0), radius: 5.005 },
+                stroke_width_mm: 0.5,
+                stroke_rgb: Some([0, 0, 0]),
+            },
+        ];
+        let (deduped, skip_cnt) = merge_concentric_arcs_and_dedup_circles(std::mem::take(&mut two_circles));
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(skip_cnt, 1);
     }
 }
