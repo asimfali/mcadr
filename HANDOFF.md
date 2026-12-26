@@ -11,7 +11,7 @@
 
 - **UI/UX и чертежи ([план](status/drawing-ui.md)):** завершить ручную проверку оставшихся видов/разрезов на `C:\Users\Simanov\datum-demo\part\views_demo.json` (местный вид, сложный разрез, местный разрез, разрыв) и закрыть чекбокс ручной приёмки.
 - **Умный вид ([план](status/smart-view.md)):** этап 1 (оптимальные точки форматов и настройки поведения, клавиша `A`).
-- **Подложка этап 2 ([план](status/underlay-trace.md)):** Этапы 1–2 влиты (#449); Этапы 3–4 готовы на ветке `feat/underlay-pdf-crop` (PDF-подложка на `hayro`/`hayro-interpret`, выбор страницы/DPI, кадрирование `Mode::Crop`, прямой импорт векторов `import_sketch_pdf`, кэшируемая осевая трассировка `mcadr-ops::trace` + `trace_underlay` с пипеткой, живой маской, ROI и режимом одного контура, тесты + `egui_kittest`, `scripts/check.sh` зелёный); следующий шаг — `win-build`, ручная приёмка на реальном скане (PDF/PNG) и PR.
+- **Подложка этап 2 ([план](status/underlay-trace.md)):** 23/23 готово (Этапы 1–2 влиты #449; Этапы 3–5 на `feat/underlay-pdf-crop`: PDF-подложка `hayro`/`hayro-interpret`, кадрирование `Mode::Crop` с привязкой к краям пикселей и ручками, прямой импорт векторов `import_sketch_pdf` со склейкой хорд/дуг, осевая трассировка `trace_underlay` с пипеткой/живой маской/ROI/одним контуром, профили округления в Настройки → Деталь → Округление; `win-build` `11a468431` принят в Windows, открыт PR).
 - **Слои в эскизе ([план](status/sketch-layers.md)):** 16/16 влито в `main` (#447).
 - **Производительность эскиза ([план](status/sketch-perf.md)):** Этапы 0–4 и аудит влиты (#444, #445, #446); остался тест на Windows 7 у коллег.
 - **CI ([план](status/ci.md)):** `--locked`/индекс в `lint`, кэш OCP, обёртка `windows-test-rustc` для Linux, A/B-медианы.
@@ -27,7 +27,7 @@
 
 ## Проверки
 
-- `feat/underlay-pdf-crop`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16).
+- `feat/underlay-pdf-crop`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16); `win-build` (`11a468431`) принят автором в Windows.
 - `feat/sketch-bezier`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16); `win-build` (`c394494b0`) принят автором в Windows.
 - `feat/sketch-layers`: `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты workspace, `model-hashes.json`, `determinism-check` 1/4/16); `win-build` (`995e44e61`) принят автором в Windows.
 
