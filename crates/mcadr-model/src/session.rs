@@ -2274,6 +2274,13 @@ fn pdf_style_layer_name(stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>) -> St
     }
 }
 
+/// Rounds an imported circle diameter to 0.01 mm when within 0.002 mm (eliminating PDF f32 and
+/// pixel-grid quantization artifacts such as `6.000241` -> `6.0`), else to 0.001 mm.
+fn round_imported_diameter(d: f64) -> f64 {
+    let hundredth = libm::round(d * 100.0) / 100.0;
+    if libm::fabs(d - hundredth) <= 0.002 && hundredth > 0.0 { hundredth } else { (libm::round(d * 1000.0) / 1000.0).max(0.001) }
+}
+
 fn emit_imported_curves(
     patch: &mut SketchPatch,
     positions: &[Vec2],
@@ -2310,7 +2317,7 @@ fn emit_imported_curves(
             ImportedVectorCurve::Circle { center, diameter, layer } => {
                 let center = imported_point(patch, &mut point_names, positions, center, prefixes.point);
                 let name = patch.fresh(prefixes.circle);
-                let mut v = json!({"center": center, "diameter": diameter});
+                let mut v = json!({"center": center, "diameter": round_imported_diameter(diameter)});
                 if let Some(l) = layer {
                     v["layer"] = json!(l);
                 }

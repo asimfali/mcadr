@@ -31,7 +31,7 @@ const POLY_CIRCLE_MAX_CHORD_RADIUS_RATIO: f64 = 0.9;
 const POLY_ARC_MIN_SEGS: usize = 4;
 const POLY_ARC_MAX_TURN_RAD: f64 = 40.0 * PI / 180.0;
 const POLY_ARC_MIN_SWEEP_RAD: f64 = 10.0 * PI / 180.0;
-const POLY_ARC_MIN_CUM_TURN_RAD: f64 = 9.0 * PI / 180.0;
+const POLY_ARC_MIN_CUM_TURN_RAD: f64 = 11.0 * PI / 180.0;
 const POLY_ARC_MAX_SWEEP_RAD: f64 = 350.0 * PI / 180.0;
 const POLY_ARC_REL_TOL: f64 = 0.015;
 const POLY_ARC_ABS_TOL_MM: f64 = 0.015;
@@ -40,13 +40,17 @@ const POLY_ARC_MAX_RADIUS_CHORD_RATIO: f64 = 50.0;
 const POLY_ARC_MAX_CHORD_RATIO: f64 = 3.0;
 
 const COLLINEAR_TOL_RAD: f64 = 1e-4;
-const CHAIN_WELD_TOL_MM: f64 = 1e-3;
+const CHAIN_WELD_TOL_MM: f64 = 5e-3;
 const CHAIN_MAX_COORD_MM: f64 = 1e12;
 const ARC_CLUSTER_REL_TOL: f64 = 0.015;
 const ARC_CLUSTER_ABS_TOL_MM: f64 = 0.02;
 const ARC_MERGE_ANGLE_TOL_RAD: f64 = 0.02;
 const FULL_CIRCLE_GAP_TOL_RAD: f64 = 0.05;
 const CIRCLE_DEDUP_TOL_MM: f64 = 0.02;
+const CHORD_ABSORB_MAX_RADIUS_RATIO: f64 = 0.6;
+const CHORD_ABSORB_REL_TOL: f64 = 0.02;
+const CHORD_ABSORB_ABS_TOL_MM: f64 = 0.03;
+const CHORD_ABSORB_ANGLE_TOL_RAD: f64 = 0.05;
 
 /// Underlay placement parameters matching `mcadr-view`'s `Underlay::pixel_to_world`.
 #[derive(Clone, Debug, PartialEq)]
@@ -545,8 +549,9 @@ pub fn extract_pdf_vectors(bytes: &[u8], options: &PdfImportOptions) -> Result<P
     interpret_page(page, &mut context, &mut device);
 
     let (chained, dedup_lines_skipped) = chain_and_recognize_lines(device.items);
-    let (items, merged_skipped) = merge_concentric_arcs_and_dedup_circles(chained);
-    let skipped = device.skipped + dedup_lines_skipped + merged_skipped;
+    let (merged, merged_skipped) = merge_concentric_arcs_and_dedup_circles(chained);
+    let (items, absorbed_skipped) = absorb_chords_into_arcs_and_circles(merged);
+    let skipped = device.skipped + dedup_lines_skipped + merged_skipped + absorbed_skipped;
 
     Ok(PdfVectors { page: options.page, page_count, page_size_pt: [pw, ph], items, raster_images: device.raster_images, skipped })
 }
@@ -863,49 +868,8 @@ fn merge_concentric_arcs_and_dedup_circles(items: Vec<PdfVectorItem>) -> (Vec<Pd
             let radius = r_sum * inv_n;
 
             let two_pi = 2.0 * PI;
-            let mut intervals: Vec<(f64, f64, Vec2, Vec2)> = cluster
-                .iter()
-                .map(|entry| {
-                    let a0 = normalize_angle_2pi(angle_from(center, entry.from));
-                    let a1 = normalize_angle_2pi(angle_from(center, entry.to));
-                    let mut sweep = a1 - a0;
-                    if sweep <= 0.0 {
-                        sweep += two_pi;
-                    }
-                    (a0, a0 + sweep, entry.from, entry.to)
-                })
-                .collect();
-            intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-
-            let mut merged: Vec<(f64, f64, Vec2, Vec2)> = Vec::with_capacity(intervals.len());
-            for iv in intervals {
-                if let Some(last) = merged.last_mut()
-                    && iv.0 <= last.1 + ARC_MERGE_ANGLE_TOL_RAD
-                {
-                    if iv.1 > last.1 {
-                        last.1 = iv.1;
-                        last.3 = iv.3;
-                    }
-                } else {
-                    merged.push(iv);
-                }
-            }
-
-            while merged.len() >= 2 {
-                let Some(first_iv) = merged.first().copied() else { break };
-                let Some(last_iv) = merged.last().copied() else { break };
-                if last_iv.1 >= first_iv.0 + two_pi - ARC_MERGE_ANGLE_TOL_RAD {
-                    merged.remove(0);
-                    if let Some(last_mut) = merged.last_mut()
-                        && first_iv.1 + two_pi > last_mut.1
-                    {
-                        last_mut.1 = first_iv.1 + two_pi;
-                        last_mut.3 = first_iv.3;
-                    }
-                } else {
-                    break;
-                }
-            }
+            let intervals: Vec<AngleInterval> = cluster.iter().map(|entry| ccw_interval(center, entry.from, entry.to)).collect();
+            let merged = merge_ccw_intervals(intervals, ARC_MERGE_ANGLE_TOL_RAD);
 
             let emitted: Vec<PdfVectorItem> = if merged.iter().any(|iv| iv.1 - iv.0 >= two_pi - FULL_CIRCLE_GAP_TOL_RAD) {
                 vec![PdfVectorItem {
@@ -953,6 +917,163 @@ fn merge_concentric_arcs_and_dedup_circles(items: Vec<PdfVectorItem>) -> (Vec<Pd
     }
 
     (out, skipped)
+}
+
+type AngleInterval = (f64, f64, Vec2, Vec2);
+
+fn ccw_interval(center: Vec2, from: Vec2, to: Vec2) -> AngleInterval {
+    let two_pi = 2.0 * PI;
+    let a0 = normalize_angle_2pi(angle_from(center, from));
+    let a1 = normalize_angle_2pi(angle_from(center, to));
+    let mut sweep = a1 - a0;
+    if sweep <= 0.0 {
+        sweep += two_pi;
+    }
+    (a0, a0 + sweep, from, to)
+}
+
+fn merge_ccw_intervals(mut intervals: Vec<AngleInterval>, angle_tol: f64) -> Vec<AngleInterval> {
+    let two_pi = 2.0 * PI;
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut merged: Vec<AngleInterval> = Vec::with_capacity(intervals.len());
+    for iv in intervals {
+        if let Some(last) = merged.last_mut()
+            && iv.0 <= last.1 + angle_tol
+        {
+            if iv.1 > last.1 {
+                last.1 = iv.1;
+                last.3 = iv.3;
+            }
+        } else {
+            merged.push(iv);
+        }
+    }
+
+    while merged.len() >= 2 {
+        let Some(first_iv) = merged.first().copied() else { break };
+        let Some(last_iv) = merged.last().copied() else { break };
+        if last_iv.1 >= first_iv.0 + two_pi - angle_tol {
+            merged.remove(0);
+            if let Some(last_mut) = merged.last_mut()
+                && first_iv.1 + two_pi > last_mut.1
+            {
+                last_mut.1 = first_iv.1 + two_pi;
+                last_mut.3 = first_iv.3;
+            }
+        } else {
+            break;
+        }
+    }
+
+    merged
+}
+
+fn chord_lies_on_circle(from: Vec2, to: Vec2, center: Vec2, radius: f64) -> bool {
+    let chord_len = dist(from, to);
+    if chord_len <= 0.0 || chord_len > radius * CHORD_ABSORB_MAX_RADIUS_RATIO {
+        return false;
+    }
+    let tol = (radius * CHORD_ABSORB_REL_TOL).max(CHORD_ABSORB_ABS_TOL_MM);
+    let mid = Vec2::new(0.5 * (from.x + to.x), 0.5 * (from.y + to.y));
+    libm::fabs(dist(from, center) - radius) <= tol && libm::fabs(dist(to, center) - radius) <= tol && libm::fabs(dist(mid, center) - radius) <= tol
+}
+
+/// Absorbs short residual `PdfCurve::Line` chords that lie on an existing same-style `Circle` or
+/// extend/close an adjacent `Arc`, promoting arcs with `>= 2π - 0.05` rad coverage to `Circle`.
+fn absorb_chords_into_arcs_and_circles(mut items: Vec<PdfVectorItem>) -> (Vec<PdfVectorItem>, usize) {
+    let mut consumed = vec![false; items.len()];
+    let mut skipped = 0usize;
+    let mut any_arc_changed = false;
+    let two_pi = 2.0 * PI;
+
+    loop {
+        let mut changed = false;
+
+        for line_idx in 0..items.len() {
+            if consumed.get(line_idx).copied().unwrap_or(true) {
+                continue;
+            }
+            let (line_style, lf, lt) = match items.get(line_idx) {
+                Some(it) => match it.curve {
+                    PdfCurve::Line { from, to } => (line_style_key(it), from, to),
+                    _ => continue,
+                },
+                None => continue,
+            };
+
+            let mut absorbed = false;
+            for target_idx in 0..items.len() {
+                if target_idx == line_idx || consumed.get(target_idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                let Some(target) = items.get(target_idx) else { continue };
+                if line_style_key(target) != line_style {
+                    continue;
+                }
+                match target.curve {
+                    PdfCurve::Circle { center, radius } => {
+                        if chord_lies_on_circle(lf, lt, center, radius) {
+                            absorbed = true;
+                            break;
+                        }
+                    }
+                    PdfCurve::Arc { center, from, to } => {
+                        let radius = 0.5 * (dist(from, center) + dist(to, center));
+                        if radius <= DEGENERATE_TOL_MM || !chord_lies_on_circle(lf, lt, center, radius) {
+                            continue;
+                        }
+                        let arc_iv = ccw_interval(center, from, to);
+                        let la = normalize_angle_2pi(angle_from(center, lf));
+                        let lb = normalize_angle_2pi(angle_from(center, lt));
+                        let d_ab = normalize_angle_2pi(lb - la);
+                        let chord_iv = if d_ab <= PI { (la, la + d_ab, lf, lt) } else { (lb, lb + (two_pi - d_ab), lt, lf) };
+                        if chord_iv.1 - chord_iv.0 <= 1e-6 {
+                            continue;
+                        }
+                        let merged = merge_ccw_intervals(vec![arc_iv, chord_iv], CHORD_ABSORB_ANGLE_TOL_RAD);
+                        if merged.len() == 1
+                            && let Some(&(ms, me, mfp, mtp)) = merged.first()
+                        {
+                            if let Some(slot) = items.get_mut(target_idx) {
+                                slot.curve = if me - ms >= two_pi - FULL_CIRCLE_GAP_TOL_RAD {
+                                    PdfCurve::Circle { center, radius }
+                                } else {
+                                    PdfCurve::Arc { center, from: mfp, to: mtp }
+                                };
+                            }
+                            any_arc_changed = true;
+                            absorbed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if absorbed {
+                if let Some(flag) = consumed.get_mut(line_idx) {
+                    *flag = true;
+                }
+                skipped += 1;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let out: Vec<PdfVectorItem> =
+        items.into_iter().enumerate().filter_map(|(idx, item)| if consumed.get(idx).copied().unwrap_or(false) { None } else { Some(item) }).collect();
+
+    if any_arc_changed {
+        let (remerged, extra_skip) = merge_concentric_arcs_and_dedup_circles(out);
+        (remerged, skipped + extra_skip)
+    } else {
+        (out, skipped)
+    }
 }
 
 fn stroke_width_in_mm(line_width: f32, transform: Affine) -> f64 {
@@ -1542,9 +1663,17 @@ fn find_best_polyline_arc(verts: &[Vec2], turns: &[f64], start: usize) -> Option
     let max_end = last_interior + 1;
     let min_end = min_end?;
 
-    let mut best_fit = try_fit_polyline_arc(verts.get(start..=min_end)?)?;
-    let mut best_end = min_end;
-    let mut last_refit_end = min_end;
+    let (mut best_end, mut best_fit) = match verts.get(start..=min_end).and_then(try_fit_polyline_arc) {
+        Some(fit) => (min_end, fit),
+        None => {
+            let fit = verts.get(start..=max_end).and_then(try_fit_polyline_arc)?;
+            let p_start = *verts.get(start)?;
+            let p_end = *verts.get(max_end)?;
+            let (from, to) = if fit.signed_sweep > 0.0 { (p_start, p_end) } else { (p_end, p_start) };
+            return Some((max_end, PdfCurve::Arc { center: fit.center, from, to }));
+        }
+    };
+    let mut last_refit_end = best_end;
     let mut running_sweep = best_fit.signed_sweep;
     let mut running_max_chord = best_fit.max_chord;
     let mut running_sum_chord = best_fit.sum_chord;
@@ -2118,5 +2247,52 @@ mod tests {
         let (deduped, skip_cnt) = merge_concentric_arcs_and_dedup_circles(std::mem::take(&mut two_circles));
         assert_eq!(deduped.len(), 1);
         assert_eq!(skip_cnt, 1);
+    }
+
+    #[test]
+    fn recognizes_fine_large_fillet_and_absorbs_gap_chords_into_circle() {
+        // Large-radius finely tessellated 90 deg fillet arc (R=15 mm, 45 segments -> 2 deg per step)
+        let (fcx, fcy, fr) = (30.0, 30.0, 15.0);
+        let n_seg = 45usize;
+        let fillet_pts: Vec<(f64, f64)> = (0..=n_seg)
+            .map(|i| {
+                let ang = (PI * 0.5) * (i as f64) / (n_seg as f64);
+                (fcx + fr * libm::cos(ang), fcy + fr * libm::sin(ang))
+            })
+            .collect();
+        let content = format!("0.5 w 0 0 0 RG\n{}", polyline_pdf_cmd(&fillet_pts, false));
+        let pdf = build_pdf(283.4646, 283.4646, &content, None);
+        let v = extract_pdf_vectors(&pdf, &PdfImportOptions::default()).unwrap();
+        assert_eq!(v.items.len(), 1, "{:?}", v.items);
+        let PdfCurve::Arc { center, from, to } = v.items[0].curve else { panic!("expected arc: {:?}", v.items[0].curve) };
+        assert!((center.x - fcx).abs() < 0.02 && (center.y - fcy).abs() < 0.02, "{center:?}");
+        assert!((dist(from, center) - fr).abs() < 0.02 && (dist(to, center) - fr).abs() < 0.02);
+
+        // 310 deg CCW arc + 3 short chords closing the remaining 50 deg gap -> promoted to 1 Circle.
+        let (cx, cy, r) = (50.0, 50.0, 10.0);
+        let c = Vec2::new(cx, cy);
+        let pt = |deg: f64| {
+            let a = deg * PI / 180.0;
+            Vec2::new(cx + r * libm::cos(a), cy + r * libm::sin(a))
+        };
+        let mut items = vec![
+            PdfVectorItem { curve: PdfCurve::Arc { center: c, from: pt(0.0), to: pt(310.0) }, stroke_width_mm: 0.5, stroke_rgb: Some([0, 0, 0]) },
+            PdfVectorItem { curve: PdfCurve::Line { from: pt(310.0), to: pt(327.0) }, stroke_width_mm: 0.5, stroke_rgb: Some([0, 0, 0]) },
+            PdfVectorItem { curve: PdfCurve::Line { from: pt(327.0), to: pt(344.0) }, stroke_width_mm: 0.5, stroke_rgb: Some([0, 0, 0]) },
+            PdfVectorItem { curve: PdfCurve::Line { from: pt(344.0), to: pt(360.0) }, stroke_width_mm: 0.5, stroke_rgb: Some([0, 0, 0]) },
+            // Long tangent line must NOT be absorbed.
+            PdfVectorItem {
+                curve: PdfCurve::Line { from: pt(0.0), to: Vec2::new(cx + r, cy + 20.0) },
+                stroke_width_mm: 0.5,
+                stroke_rgb: Some([0, 0, 0]),
+            },
+        ];
+        let (absorbed, skip_cnt) = absorb_chords_into_arcs_and_circles(std::mem::take(&mut items));
+        assert_eq!(absorbed.len(), 2, "{absorbed:?}");
+        assert_eq!(skip_cnt, 3);
+        let PdfCurve::Circle { center, radius } = absorbed[0].curve else { panic!("expected circle: {:?}", absorbed[0].curve) };
+        assert!((center.x - cx).abs() < 0.02 && (center.y - cy).abs() < 0.02, "{center:?}");
+        assert!((radius - r).abs() < 0.02, "{radius}");
+        assert!(matches!(absorbed[1].curve, PdfCurve::Line { .. }));
     }
 }
