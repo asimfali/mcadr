@@ -6,18 +6,20 @@ use mcadr_nest::{FillMode, MultiSheet, NestProfile, RotationMode};
 
 use crate::i18n::I18n;
 use crate::presets::ChamferPreset;
-use crate::settings::{self, NestSettings, PartGrid};
+use crate::settings::{self, NestSettings, PartGrid, RoundingSettings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PartSettingsResult {
     pub grid_changed: bool,
     pub presets_changed: bool,
     pub nesting_changed: bool,
+    pub rounding_changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PartSettingsSection {
     Grid,
+    Rounding,
     FilletsChamfers,
     NestSheet,
     NestBridges,
@@ -30,6 +32,7 @@ impl PartSettingsSection {
     fn label(self, i18n: &I18n) -> &str {
         match self {
             Self::Grid => i18n.t("part-settings-sec-grid", "Sketch grid"),
+            Self::Rounding => i18n.t("part-settings-sec-rounding", "Rounding"),
             Self::FilletsChamfers => i18n.t("part-settings-sec-presets", "Fillets & chamfers"),
             Self::NestSheet => i18n.t("part-settings-sec-nest-sheet", "Sheet & clearances"),
             Self::NestBridges => i18n.t("part-settings-sec-nest-bridges", "Bridges"),
@@ -59,18 +62,22 @@ pub(super) struct PartSettings {
     grid_step: String,
     fillet_text: String,
     chamfer_text: String,
+    rounding_name: String,
+    rounding_step: String,
     profile_name: String,
     draft: NestProfile,
     status: Option<Result<(), String>>,
 }
 
 impl PartSettings {
-    fn new(grid: &PartGrid, fillet_presets: &[f64], chamfer_presets: &[ChamferPreset], nesting: &NestSettings) -> Self {
+    fn new(grid: &PartGrid, fillet_presets: &[f64], chamfer_presets: &[ChamferPreset], nesting: &NestSettings, rounding: &RoundingSettings) -> Self {
         Self {
             section: PartSettingsSection::Grid,
             grid_step: settings::point(grid.step_mm),
             fillet_text: settings::format_fillet_presets(fillet_presets),
             chamfer_text: settings::format_chamfer_presets(chamfer_presets),
+            rounding_name: rounding.active.clone(),
+            rounding_step: settings::point(rounding.active_step_mm()),
             profile_name: nesting.active.clone(),
             draft: nesting.active_profile(),
             status: None,
@@ -86,14 +93,15 @@ impl PartSettings {
         fillet_presets: &mut Vec<f64>,
         chamfer_presets: &mut Vec<ChamferPreset>,
         nesting: &mut NestSettings,
+        rounding: &mut RoundingSettings,
         settings_path: Option<&Path>,
     ) -> PartSettingsResult {
-        let state = slot.get_or_insert_with(|| Self::new(grid, fillet_presets, chamfer_presets, nesting));
+        let state = slot.get_or_insert_with(|| Self::new(grid, fillet_presets, chamfer_presets, nesting, rounding));
         let mut result = PartSettingsResult::default();
 
         egui::Panel::left("part-settings-tree").resizable(true).default_size(195.0).min_size(150.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("part-settings-tree-scroll").show(ui, |ui| {
-                for sec in [PartSettingsSection::Grid, PartSettingsSection::FilletsChamfers] {
+                for sec in [PartSettingsSection::Grid, PartSettingsSection::Rounding, PartSettingsSection::FilletsChamfers] {
                     if ui.selectable_value(&mut state.section, sec, sec.label(i18n)).clicked() {
                         state.status = None;
                     }
@@ -123,6 +131,11 @@ impl PartSettings {
                     PartSettingsSection::Grid => {
                         if state.show_grid(ui, i18n, grid, settings_path) {
                             result.grid_changed = true;
+                        }
+                    }
+                    PartSettingsSection::Rounding => {
+                        if state.show_rounding(ui, i18n, rounding, settings_path) {
+                            result.rounding_changed = true;
                         }
                     }
                     PartSettingsSection::FilletsChamfers => {
@@ -166,6 +179,83 @@ impl PartSettings {
             return Err(i18n.t("presets-no-file", "The settings file is not found").to_owned());
         };
         settings::save_nesting(path, nesting)
+    }
+
+    fn persist_rounding(rounding: &RoundingSettings, settings_path: Option<&Path>, i18n: &I18n) -> Result<(), String> {
+        let Some(path) = settings_path else {
+            return Err(i18n.t("presets-no-file", "The settings file is not found").to_owned());
+        };
+        settings::save_rounding(path, rounding)
+    }
+
+    fn show_rounding(&mut self, ui: &mut egui::Ui, i18n: &I18n, rounding: &mut RoundingSettings, settings_path: Option<&Path>) -> bool {
+        let mut changed = false;
+        ui.heading(PartSettingsSection::Rounding.label(i18n));
+        ui.weak(i18n.t("part-settings-rounding-hint", "Named rounding profiles for imported and traced dimensions (0 disables rounding)"));
+        ui.add_space(6.0);
+
+        let names = rounding.profile_names();
+        ui.horizontal(|ui| {
+            ui.label(i18n.t("part-settings-rounding-profile", "Profile"));
+            let mut selected = rounding.active.clone();
+            egui::ComboBox::from_id_salt("part-settings-rounding-combo").selected_text(&selected).show_ui(ui, |ui| {
+                for n in &names {
+                    let step = rounding.profiles.get(n).copied().unwrap_or(0.0);
+                    ui.selectable_value(&mut selected, n.clone(), format!("{n} ({step} mm)"));
+                }
+            });
+            if selected != rounding.active {
+                rounding.active = selected.clone();
+                self.rounding_name = selected;
+                self.rounding_step = settings::point(rounding.active_step_mm());
+                self.status = Some(Self::persist_rounding(rounding, settings_path, i18n));
+                changed = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        egui::Grid::new("part-settings-rounding-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label(i18n.t("part-settings-rounding-name", "Profile name"));
+            ui.add(egui::TextEdit::singleline(&mut self.rounding_name).desired_width(180.0));
+            ui.end_row();
+            ui.label(i18n.t("part-settings-rounding-step", "Rounding step, mm"));
+            ui.add(egui::TextEdit::singleline(&mut self.rounding_step).desired_width(120.0));
+            ui.end_row();
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(i18n.t("part-settings-save", "Save")).clicked() {
+                let name = self.rounding_name.trim().to_string();
+                let step = crate::number::parse(self.rounding_step.trim()).filter(|v| v.is_finite() && (0.0..=1000.0).contains(v));
+                match (name.is_empty(), step) {
+                    (true, _) => {
+                        self.status = Some(Err(i18n.t("part-settings-rounding-bad-name", "Enter a profile name").to_owned()));
+                    }
+                    (false, None) => {
+                        self.status = Some(Err(i18n.t("part-settings-rounding-bad-step", "Enter a step from 0 to 1000 mm").to_owned()));
+                    }
+                    (false, Some(v)) => {
+                        rounding.profiles.insert(name.clone(), v);
+                        rounding.active = name;
+                        self.rounding_step = settings::point(v);
+                        self.status = Some(Self::persist_rounding(rounding, settings_path, i18n));
+                        changed = true;
+                    }
+                }
+            }
+            if ui.add_enabled(rounding.profiles.len() > 1, egui::Button::new(i18n.t("part-settings-rounding-delete", "Delete"))).clicked() {
+                rounding.profiles.remove(&rounding.active);
+                if let Some(first) = rounding.profiles.keys().next().cloned() {
+                    rounding.active = first.clone();
+                    self.rounding_name = first;
+                    self.rounding_step = settings::point(rounding.active_step_mm());
+                }
+                self.status = Some(Self::persist_rounding(rounding, settings_path, i18n));
+                changed = true;
+            }
+        });
+        changed
     }
 
     fn show_grid(&mut self, ui: &mut egui::Ui, i18n: &I18n, grid: &mut PartGrid, settings_path: Option<&Path>) -> bool {

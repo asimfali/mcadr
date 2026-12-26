@@ -21,6 +21,18 @@ use crate::sketch::SketchEdit;
 pub const KEY: &str = "underlay";
 /// The default opacity of a freshly inserted underlay.
 pub const DEFAULT_OPACITY: f64 = 0.55;
+/// The default 1-based page number for a PDF underlay.
+pub const DEFAULT_PDF_PAGE: u32 = 1;
+/// The default rasterization DPI for a PDF underlay.
+pub const DEFAULT_PDF_DPI: u16 = 200;
+/// Minimum allowed PDF rasterization DPI.
+pub const MIN_PDF_DPI: u16 = 36;
+/// Maximum allowed PDF rasterization DPI.
+pub const MAX_PDF_DPI: u16 = 1200;
+/// Maximum width or height in pixels for a rasterized PDF page.
+const MAX_PDF_DIM_PX: f32 = 16_384.0;
+/// Millimetres per PDF point (1 pt = 1/72 inch).
+const PDF_PT_TO_MM: f64 = 25.4 / 72.0;
 
 /// How far outside the picture's edge, in screen pixels, a drag may still grab the underlay.
 const DRAG_EDGE_MARGIN_PX: f64 = 10.0;
@@ -32,7 +44,8 @@ const ANCHOR_PICK_PX: f64 = 26.0;
 /// The underlay as stored in `metadata.underlay` of the sketch feature. Width and height in
 /// pixels are those of the decoded picture; `scale` is millimetres per pixel (positive); `center`
 /// is the picture's centre in sketch millimetres; `rotation_deg` turns it counterclockwise
-/// around its centre.
+/// around its centre. For PDF files, `page` (1-based) and `dpi` select the rasterized page.
+/// `crop` is an optional non-destructive rectangle `[x, y, w, h]` in pixels of the original image.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Underlay {
@@ -46,6 +59,12 @@ pub struct Underlay {
     pub opacity: f64,
     pub visible: bool,
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[u32; 4]>,
 }
 
 impl Default for Underlay {
@@ -60,6 +79,9 @@ impl Default for Underlay {
             opacity: DEFAULT_OPACITY,
             visible: true,
             locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
         }
     }
 }
@@ -91,6 +113,21 @@ impl Underlay {
         if !self.opacity.is_finite() || !(0.0..=1.0).contains(&self.opacity) {
             return Err("underlay: `opacity` must be between 0 and 1".into());
         }
+        if let Some(page) = self.page
+            && page == 0
+        {
+            return Err("underlay: `page` must be at least 1".into());
+        }
+        if let Some(dpi) = self.dpi
+            && !(MIN_PDF_DPI..=MAX_PDF_DPI).contains(&dpi)
+        {
+            return Err(format!("underlay: `dpi` must be between {MIN_PDF_DPI} and {MAX_PDF_DPI}"));
+        }
+        if let Some([x, y, w, h]) = self.crop
+            && (w == 0 || h == 0 || x.saturating_add(w) > self.width_px || y.saturating_add(h) > self.height_px)
+        {
+            return Err(format!("underlay: `crop` [{x}, {y}, {w}, {h}] is empty or outside {} × {}", self.width_px, self.height_px));
+        }
         Ok(self)
     }
 
@@ -99,9 +136,28 @@ impl Underlay {
         serde_json::to_value(self).unwrap_or(Json::Null)
     }
 
-    /// The picture's width in sketch millimetres.
+    /// Whether this underlay comes from a PDF file.
+    pub fn is_pdf(&self) -> bool {
+        self.page.is_some() || self.dpi.is_some() || self.file.to_ascii_lowercase().ends_with(".pdf")
+    }
+
+    /// The active rectangle `[x0, y0, x1, y1]` in full-image pixel coordinates (the crop
+    /// rectangle when set, else the whole image).
+    pub fn active_rect_pixels(&self) -> [f64; 4] {
+        match self.crop {
+            Some([x, y, w, h]) => [f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)],
+            None => [0.0, 0.0, f64::from(self.width_px), f64::from(self.height_px)],
+        }
+    }
+
+    /// Width in pixels of the active (cropped) region.
+    pub fn active_width_px(&self) -> u32 {
+        self.crop.map_or(self.width_px, |c| c[2])
+    }
+
+    /// The active (cropped) picture's width in sketch millimetres.
     pub fn width_mm(&self) -> f64 {
-        f64::from(self.width_px) * self.scale
+        f64::from(self.active_width_px()) * self.scale
     }
 
     fn sincos(&self) -> (f64, f64) {
@@ -109,7 +165,7 @@ impl Underlay {
         libm::sincos(a)
     }
 
-    /// A picture pixel (origin at its top-left, Y down) in sketch millimetres.
+    /// A picture pixel (origin at full image's top-left, Y down) in sketch millimetres.
     pub fn pixel_to_world(&self, px: [f64; 2]) -> [f64; 2] {
         let (s, c) = self.sincos();
         let x = (px[0] - 0.5 * f64::from(self.width_px)) * self.scale;
@@ -117,7 +173,7 @@ impl Underlay {
         [self.center[0] + c * x - s * y, self.center[1] + s * x + c * y]
     }
 
-    /// Sketch millimetres back to a picture pixel.
+    /// Sketch millimetres back to a full-image picture pixel.
     pub fn world_to_pixel(&self, q: [f64; 2]) -> [f64; 2] {
         let (s, c) = self.sincos();
         let dx = q[0] - self.center[0];
@@ -127,19 +183,20 @@ impl Underlay {
         [x / self.scale + 0.5 * f64::from(self.width_px), 0.5 * f64::from(self.height_px) - y / self.scale]
     }
 
-    /// Whether a picture pixel lies inside the image.
+    /// Whether a picture pixel lies inside the active (cropped) image.
     pub fn contains_pixel(&self, px: [f64; 2]) -> bool {
-        px[0] >= 0.0 && px[0] <= f64::from(self.width_px) && px[1] >= 0.0 && px[1] <= f64::from(self.height_px)
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        px[0] >= x0 && px[0] <= x1 && px[1] >= y0 && px[1] <= y1
     }
 
-    /// Whether a sketch point lies inside the image.
+    /// Whether a sketch point lies inside the active (cropped) image.
     pub fn contains_world(&self, q: [f64; 2]) -> bool {
         self.contains_pixel(self.world_to_pixel(q))
     }
 
-    /// Whether a sketch point `q` grabs the picture on screen: it lies inside the image, within
-    /// the edge margin, or near one of the nine anchors, with `per_pixel` millimetres per screen
-    /// pixel. Rotation is respected through [`Self::world_to_pixel`].
+    /// Whether a sketch point `q` grabs the picture on screen: it lies inside the active image,
+    /// within the edge margin, or near one of the nine anchors, with `per_pixel` millimetres per
+    /// screen pixel. Rotation is respected through [`Self::world_to_pixel`].
     pub fn captures_world(&self, q: [f64; 2], per_pixel: f64) -> bool {
         if self.contains_world(q) {
             return true;
@@ -149,25 +206,33 @@ impl Underlay {
         }
         let px = self.world_to_pixel(q);
         let edge = DRAG_EDGE_MARGIN_PX * per_pixel / self.scale;
-        let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
-        if px[0] >= -edge && px[0] <= w + edge && px[1] >= -edge && px[1] <= h + edge {
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        if px[0] >= x0 - edge && px[0] <= x1 + edge && px[1] >= y0 - edge && px[1] <= y1 + edge {
             return true;
         }
         let radius = DRAG_ANCHOR_RADIUS_PX * per_pixel;
         self.anchor_points_world().iter().any(|a| libm::hypot(a[0] - q[0], a[1] - q[1]) <= radius)
     }
 
-    /// The four corners in picture pixels: top-left, top-right, bottom-right, bottom-left.
-    pub fn corner_pixels(&self) -> [[f64; 2]; 4] {
+    /// The four corners of the full uncropped image in picture pixels.
+    pub fn full_corner_pixels(&self) -> [[f64; 2]; 4] {
         let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
         [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
     }
 
-    /// The nine anchor points in picture pixels: four corners, then four side midpoints, then
-    /// the centre.
+    /// The four corners of the active (cropped) region in picture pixels: top-left, top-right,
+    /// bottom-right, bottom-left.
+    pub fn corner_pixels(&self) -> [[f64; 2]; 4] {
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    /// The nine anchor points of the active (cropped) region in picture pixels: four corners,
+    /// then four side midpoints, then the centre.
     pub fn anchor_points_pixels(&self) -> [[f64; 2]; 9] {
-        let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
-        [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h], [0.5 * w, 0.0], [w, 0.5 * h], [0.5 * w, h], [0.0, 0.5 * h], [0.5 * w, 0.5 * h]]
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        let (xm, ym) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [xm, y0], [x1, ym], [xm, y1], [x0, ym], [xm, ym]]
     }
 
     /// The nine anchor points in sketch millimetres.
@@ -175,13 +240,25 @@ impl Underlay {
         self.anchor_points_pixels().map(|p| self.pixel_to_world(p))
     }
 
-    /// The same underlay with a new width in millimetres; proportions stay.
+    /// The same underlay with a new active width in millimetres; proportions and the active
+    /// centre stay fixed.
     pub fn with_width_mm(&self, width_mm: f64) -> Result<Self, String> {
         if !width_mm.is_finite() || width_mm <= 0.0 {
             return Err("underlay: width must be a positive number".into());
         }
+        let old_centre = self.anchor_points_world()[8];
         let mut out = self.clone();
-        out.scale = width_mm / f64::from(self.width_px);
+        out.scale = width_mm / f64::from(self.active_width_px());
+        let new_centre = out.anchor_points_world()[8];
+        out.center = [out.center[0] + old_centre[0] - new_centre[0], out.center[1] + old_centre[1] - new_centre[1]];
+        out.validate()
+    }
+
+    /// The same underlay with a new non-destructive crop rectangle (or `None` to clear crop).
+    /// All remaining pixels stay at the exact same world coordinates.
+    pub fn with_crop(&self, crop: Option<[u32; 4]>) -> Result<Self, String> {
+        let mut out = self.clone();
+        out.crop = crop;
         out.validate()
     }
 
@@ -245,6 +322,21 @@ pub fn edit_metadata_params(feature: &str, cfg: Option<&Underlay>) -> Json {
     }
 }
 
+/// The commit parameters of `edit_metadata` for per-layer trace settings (non-hashed metadata).
+pub fn edit_layer_trace_params(feature: &str, layer: &str, settings: &mcadr_trace::TraceSettings) -> Json {
+    let mut set = serde_json::Map::new();
+    let key = mcadr_trace::layer_trace_metadata_key(layer);
+    set.insert(key, serde_json::to_value(settings).unwrap_or(Json::Null));
+    json!({"target": "feature", "name": feature, "set": Json::Object(set)})
+}
+
+/// Action returned by an underlay canvas click or drag completion.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModeAction {
+    EditMetadata(Json),
+    TraceUnderlay(Json),
+}
+
 /// Why an underlay is not shown, or why an interaction was refused. The window formats it in
 /// its language.
 #[derive(Clone, Debug, PartialEq)]
@@ -256,6 +348,8 @@ pub enum UnderlayError {
     NoTarget,
     ClickImage,
     BadDistance,
+    EmptyCrop,
+    NoStroke,
 }
 
 impl UnderlayError {
@@ -269,6 +363,8 @@ impl UnderlayError {
             Self::NoTarget => i18n.t("underlay-no-target", "No sketch snap under the cursor").into(),
             Self::ClickImage => i18n.t("underlay-click-image", "Click the underlay to mark a point").into(),
             Self::BadDistance => i18n.t("underlay-bad-distance", "Enter a positive distance between two different points").into(),
+            Self::EmptyCrop => i18n.t("underlay-empty-crop", "Select a non-empty crop rectangle inside the underlay").into(),
+            Self::NoStroke => i18n.t("underlay-no-stroke", "No dark stroke found under the cursor").into(),
         }
     }
 }
@@ -581,28 +677,99 @@ pub fn normalize_path_text(path: &Path) -> String {
 
 // --- images ---------------------------------------------------------------------------------
 
+/// Metadata for a rasterized PDF page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfInfo {
+    pub page: u32,
+    pub page_count: u32,
+    pub dpi: u16,
+    pub page_size_pt: [f64; 2],
+}
+
 /// A decoded picture ready for the GPU.
 pub struct ImageData {
     pub size: [u32; 2],
     pub image: Arc<egui::ColorImage>,
+    pub pdf: Option<PdfInfo>,
 }
 
-/// Reads and decodes a PNG or JPEG file.
+impl ImageData {
+    /// Physical millimetres per pixel for a rasterized PDF page (derived from page size in pt).
+    pub fn pdf_initial_scale_mm(&self) -> Option<f64> {
+        let info = self.pdf?;
+        let w = f64::from(self.size[0].max(1));
+        let scale = (info.page_size_pt[0] * PDF_PT_TO_MM) / w;
+        (scale.is_finite() && scale > 0.0).then_some(scale)
+    }
+}
+
+/// Returns `true` when `bytes` contain a PDF header signature (`%PDF-`) within the first 1024 bytes.
+pub fn is_pdf_bytes(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(1024)];
+    prefix.windows(5).any(|w| w == b"%PDF-")
+}
+
+/// Reads and decodes a PNG, JPEG or PDF file using default PDF page/DPI.
 pub fn decode_file(path: &Path) -> Result<ImageData, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    decode_bytes(&bytes)
+    decode_file_with_options(path, None, None)
 }
 
-/// Decodes PNG or JPEG bytes; unsupported formats and broken files give a clear message.
-pub fn decode_bytes(bytes: &[u8]) -> Result<ImageData, String> {
+/// Reads and decodes a PNG, JPEG or PDF file with optional PDF `page` (1-based) and `dpi`.
+pub fn decode_file_with_options(path: &Path, page: Option<u32>, dpi: Option<u16>) -> Result<ImageData, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    decode_bytes_with_options(&bytes, page, dpi)
+}
+
+/// Decodes PNG, JPEG or PDF bytes; unsupported formats and broken files give a clear message.
+pub fn decode_bytes_with_options(bytes: &[u8], page: Option<u32>, dpi: Option<u16>) -> Result<ImageData, String> {
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     if bytes.starts_with(&PNG) {
         decode_png(bytes)
     } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         decode_jpeg(bytes)
+    } else if is_pdf_bytes(bytes) {
+        decode_pdf(bytes, page.unwrap_or(DEFAULT_PDF_PAGE), dpi.unwrap_or(DEFAULT_PDF_DPI))
     } else {
-        Err("unsupported image format (PNG or JPEG expected)".into())
+        Err("unsupported image format (PNG, JPEG or PDF expected)".into())
     }
+}
+
+fn decode_pdf(bytes: &[u8], page: u32, dpi: u16) -> Result<ImageData, String> {
+    if !(MIN_PDF_DPI..=MAX_PDF_DPI).contains(&dpi) {
+        return Err(format!("PDF: DPI {dpi} out of range ({MIN_PDF_DPI}..={MAX_PDF_DPI})"));
+    }
+    let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes.to_vec())).map_err(|e| format!("PDF: {e:?}"))?;
+    let pages = pdf.pages();
+    let page_count = pages.len() as u32;
+    if page_count == 0 {
+        return Err("PDF: document has no pages".into());
+    }
+    if page == 0 || page > page_count {
+        return Err(format!("PDF: page {page} is out of range (1..={page_count})"));
+    }
+    let pdf_page = &pages[(page - 1) as usize];
+    let (pw, ph) = pdf_page.render_dimensions();
+    if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+        return Err("PDF: page has non-positive dimensions".into());
+    }
+    let scale = f32::from(dpi) / 72.0;
+    if pw * scale > MAX_PDF_DIM_PX || ph * scale > MAX_PDF_DIM_PX {
+        return Err(format!("PDF: page at {dpi} DPI exceeds maximum bitmap size ({} px); lower DPI", MAX_PDF_DIM_PX as u32));
+    }
+    let cache = hayro::RenderCache::new();
+    let pixmap = hayro::render(
+        pdf_page,
+        &cache,
+        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings { x_scale: scale, y_scale: scale, bg_color: hayro::vello_cpu::color::palette::css::WHITE },
+    );
+    let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
+    if w == 0 || h == 0 {
+        return Err("PDF: page rendered to an empty image".into());
+    }
+    let image = egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pixmap.data_as_u8_slice());
+    Ok(ImageData { size: [w, h], image: Arc::new(image), pdf: Some(PdfInfo { page, page_count, dpi, page_size_pt: [f64::from(pw), f64::from(ph)] }) })
 }
 
 fn decode_png(bytes: &[u8]) -> Result<ImageData, String> {
@@ -638,7 +805,7 @@ fn decode_png(bytes: &[u8]) -> Result<ImageData, String> {
     }
     let size = [info.width, info.height];
     let image = egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &rgba);
-    Ok(ImageData { size, image: Arc::new(image) })
+    Ok(ImageData { size, image: Arc::new(image), pdf: None })
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<ImageData, String> {
@@ -663,7 +830,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<ImageData, String> {
     }
     let size = [w as u32, h as u32];
     let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-    Ok(ImageData { size, image: Arc::new(image) })
+    Ok(ImageData { size, image: Arc::new(image), pdf: None })
 }
 
 // --- state and interaction ------------------------------------------------------------------
@@ -675,11 +842,13 @@ struct ImageKey {
     len: u64,
     width: u32,
     height: u32,
+    page: Option<u32>,
+    dpi: Option<u16>,
 }
 
-fn image_key(path: &Path, width: u32, height: u32) -> ImageKey {
+fn image_key(path: &Path, width: u32, height: u32, page: Option<u32>, dpi: Option<u16>) -> ImageKey {
     let (modified, len) = std::fs::metadata(path).map_or((None, 0), |m| (m.modified().ok(), m.len()));
-    ImageKey { path: path.to_path_buf(), modified, len, width, height }
+    ImageKey { path: path.to_path_buf(), modified, len, width, height, page, dpi }
 }
 
 #[derive(Clone)]
@@ -690,11 +859,47 @@ struct Decoded {
 
 struct TextureCache {
     key: ImageKey,
+    nearest: bool,
+    handle: egui::TextureHandle,
+}
+
+/// Which corner or side handle of an existing crop rectangle is being dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CropHandle {
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TraceFieldKey {
+    image: ImageKey,
+    crop: Option<[u32; 4]>,
+    luma_threshold: u8,
+    color_filter: Option<([u8; 3], u8)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MaskCacheKey {
+    field: TraceFieldKey,
+    width_px_bits: u64,
+    width_tol_bits: u64,
+    rgb: [u8; 3],
+}
+
+struct MaskTextureCache {
+    key: MaskCacheKey,
+    rgba_buf: Vec<u8>,
     handle: egui::TextureHandle,
 }
 
 /// What the window is doing with the underlay right now: placing a two-point scale, attaching
-/// an anchor point, or dragging it.
+/// an anchor point, cropping with a rectangle, picking a stroke, or tracing a region/contour.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Mode {
     #[default]
@@ -710,6 +915,25 @@ pub enum Mode {
         anchor: Option<usize>,
         error: Option<UnderlayError>,
     },
+    Crop {
+        first: Option<[u32; 2]>,
+        hover: Option<[u32; 2]>,
+        snapped_edge: bool,
+        resize: Option<(CropHandle, [u32; 4])>,
+        draft_rect: Option<[u32; 4]>,
+        error: Option<UnderlayError>,
+    },
+    PickStroke {
+        error: Option<UnderlayError>,
+    },
+    TraceRoi {
+        first: Option<[u32; 2]>,
+        hover: Option<[u32; 2]>,
+        error: Option<UnderlayError>,
+    },
+    TraceContour {
+        error: Option<UnderlayError>,
+    },
 }
 
 struct Drag {
@@ -718,7 +942,8 @@ struct Drag {
 }
 
 /// The underlay of the sketch being edited: its validated metadata, loaded picture and texture,
-/// a live preview during a drag, and the active interaction mode.
+/// a live preview during a drag, cached distance-transform stroke field + live mask texture, and
+/// the active interaction mode.
 pub struct UnderlayState {
     /// Whether the feature metadata names an underlay at all (even one that is invalid).
     pub present: bool,
@@ -728,16 +953,30 @@ pub struct UnderlayState {
     pub diagnostic: Option<UnderlayError>,
     /// A message from the last action (insert error, no snap, ...).
     pub message: Option<UnderlayError>,
+    /// Number of pages when the underlay is a PDF file.
+    pub pdf_page_count: Option<u32>,
     pub mode: Mode,
     pub preview: Option<Underlay>,
     pub snap_marker: Option<[f64; 2]>,
+    /// Live highlight mask of strokes matching the active layer's trace settings.
+    pub show_trace_mask: bool,
+    pub mask_color: [u8; 3],
+    pub mask_settings: mcadr_trace::TraceSettings,
+    pub last_sampled_color: Option<[u8; 3]>,
+    /// When `Shift` is held during crop mode, disables dark-pixel edge snapping (free integer px).
+    pub crop_free: bool,
+    /// Rounding step in mm passed to `import_sketch_pdf` and `trace_underlay` (`0` = no rounding).
+    pub round_step_mm: f64,
     /// Draft values while a numeric field is dragged or typed; committed on release/blur.
     pub draft_width: Option<f64>,
     pub draft_rotation: Option<f64>,
     pub draft_opacity: Option<f64>,
+    pub draft_dpi: Option<u16>,
     drag: Option<Drag>,
     decoded: Option<Decoded>,
     texture: RefCell<Option<TextureCache>>,
+    trace_field: RefCell<Option<(TraceFieldKey, mcadr_trace::StrokeField)>>,
+    mask_texture: RefCell<Option<MaskTextureCache>>,
 }
 
 impl Default for UnderlayState {
@@ -748,15 +987,25 @@ impl Default for UnderlayState {
             resolved: None,
             diagnostic: None,
             message: None,
+            pdf_page_count: None,
             mode: Mode::None,
             preview: None,
             snap_marker: None,
+            show_trace_mask: false,
+            mask_color: [35, 165, 80],
+            mask_settings: mcadr_trace::TraceSettings::default(),
+            last_sampled_color: None,
+            crop_free: false,
+            round_step_mm: crate::settings::DEFAULT_UNDERLAY_ROUND_STEP_MM,
             draft_width: None,
             draft_rotation: None,
             draft_opacity: None,
+            draft_dpi: None,
             drag: None,
             decoded: None,
             texture: RefCell::new(None),
+            trace_field: RefCell::new(None),
+            mask_texture: RefCell::new(None),
         }
     }
 }
@@ -778,15 +1027,21 @@ impl UnderlayState {
         self.resolved = None;
         self.diagnostic = None;
         self.message = None;
+        self.pdf_page_count = None;
         self.mode = Mode::None;
         self.preview = None;
         self.snap_marker = None;
+        self.show_trace_mask = false;
+        self.last_sampled_color = None;
         self.draft_width = None;
         self.draft_rotation = None;
         self.draft_opacity = None;
+        self.draft_dpi = None;
         self.drag = None;
         self.decoded = None;
         self.texture.replace(None);
+        self.trace_field.replace(None);
+        self.mask_texture.replace(None);
     }
 
     /// Applies the metadata value of the sketch feature (`None` when there is no underlay) and
@@ -838,13 +1093,20 @@ impl UnderlayState {
                 return;
             }
         };
-        let key =
-            ImageKey { path: resolved.clone(), modified: meta.modified().ok(), len: meta.len(), width: parsed.width_px, height: parsed.height_px };
+        let key = ImageKey {
+            path: resolved.clone(),
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            width: parsed.width_px,
+            height: parsed.height_px,
+            page: parsed.page,
+            dpi: parsed.dpi,
+        };
         if self.decoded.as_ref().is_some_and(|d| d.key == key) {
             self.diagnostic = None;
             return;
         }
-        match decode_file(&resolved) {
+        match decode_file_with_options(&resolved, parsed.page, parsed.dpi) {
             Ok(image) => {
                 if image.size != [parsed.width_px, parsed.height_px] {
                     self.diagnostic = Some(UnderlayError::Broken(format!(
@@ -852,9 +1114,11 @@ impl UnderlayState {
                         image.size[0], image.size[1], parsed.width_px, parsed.height_px
                     )));
                     self.decoded = None;
+                    self.pdf_page_count = image.pdf.map(|p| p.page_count);
                     self.texture.replace(None);
                 } else {
                     self.decoded = Some(Decoded { key: key.clone(), image: image.image });
+                    self.pdf_page_count = image.pdf.map(|p| p.page_count);
                     self.diagnostic = None;
                     if self.texture.borrow().as_ref().is_some_and(|t| t.key != key) {
                         self.texture.replace(None);
@@ -864,19 +1128,22 @@ impl UnderlayState {
             Err(e) => {
                 self.diagnostic = Some(UnderlayError::Broken(e));
                 self.decoded = None;
+                self.pdf_page_count = None;
                 self.texture.replace(None);
             }
         }
     }
 
-    /// Installs a freshly decoded picture (insertion): no re-decode until the file changes.
+    /// Installs a freshly decoded picture (insertion or PDF page/DPI change): no re-decode until
+    /// the file or PDF parameters change.
     pub fn set_loaded(&mut self, cfg: Underlay, resolved: PathBuf, image: ImageData) {
-        let key = image_key(&resolved, cfg.width_px, cfg.height_px);
+        let key = image_key(&resolved, cfg.width_px, cfg.height_px, cfg.page, cfg.dpi);
         self.present = true;
         self.config = Some(cfg);
         self.resolved = Some(resolved);
         self.diagnostic = None;
         self.message = None;
+        self.pdf_page_count = image.pdf.map(|p| p.page_count);
         self.preview = None;
         self.mode = Mode::None;
         self.snap_marker = None;
@@ -891,17 +1158,156 @@ impl UnderlayState {
         self.message = None;
     }
 
-    fn texture_id(&self, ctx: &egui::Context) -> Option<egui::TextureId> {
+    fn texture_id(&self, ctx: &egui::Context, nearest: bool) -> Option<egui::TextureId> {
         let decoded = self.decoded.as_ref()?;
         let mut cache = self.texture.borrow_mut();
-        if cache.as_ref().is_none_or(|t| t.key != decoded.key) {
-            let handle = ctx.load_texture("datum_underlay", (*decoded.image).clone(), egui::TextureOptions::LINEAR);
-            *cache = Some(TextureCache { key: decoded.key.clone(), handle });
+        if cache.as_ref().is_none_or(|t| t.key != decoded.key || t.nearest != nearest) {
+            let opts = if nearest { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+            let handle = ctx.load_texture("datum_underlay", (*decoded.image).clone(), opts);
+            *cache = Some(TextureCache { key: decoded.key.clone(), nearest, handle });
         }
         cache.as_ref().map(|t| t.handle.id())
     }
 
+    /// Snaps a pixel coordinate `[x, y]` to the nearest dark-pixel edge (light↔dark boundary)
+    /// along X and Y within `radius_px` image pixels, or to the image border. Zero allocations.
+    fn snap_pixel_to_edge(&self, cfg: &Underlay, raw: [u32; 2], radius_px: i32) -> ([u32; 2], bool) {
+        let Some(decoded) = self.decoded.as_ref() else {
+            return (raw, false);
+        };
+        let (w, h) = (cfg.width_px as i32, cfg.height_px as i32);
+        if w <= 1 || h <= 1 {
+            return (raw, false);
+        }
+        let pixels = &decoded.image.pixels;
+        if pixels.len() < (w as usize) * (h as usize) {
+            return (raw, false);
+        }
+        let thr = self.mask_settings.luma_threshold;
+        let is_ink = |x: i32, y: i32| -> bool {
+            let c = pixels[(y as usize) * (w as usize) + (x as usize)];
+            if c.a() < 128 {
+                return false;
+            }
+            let luma = ((u32::from(c.r()) * 77 + u32::from(c.g()) * 150 + u32::from(c.b()) * 29) >> 8) as u8;
+            luma < thr
+        };
+
+        let rx = raw[0] as i32;
+        let ry = raw[1] as i32;
+        let y_sample = ry.clamp(0, h - 1);
+
+        let mut best_x: Option<(i32, u32)> = None;
+        for border in [0, w] {
+            let d = (border - rx).abs();
+            if d <= radius_px && best_x.is_none_or(|(bd, _)| d < bd) {
+                best_x = Some((d, border as u32));
+            }
+        }
+        let x0 = (rx - radius_px).max(1);
+        let x1 = (rx + radius_px).min(w - 1);
+        for x in x0..=x1 {
+            let mut edge = false;
+            for dy in [-1, 0, 1] {
+                let yy = (y_sample + dy).clamp(0, h - 1);
+                if is_ink(x - 1, yy) != is_ink(x, yy) {
+                    edge = true;
+                    break;
+                }
+            }
+            if edge {
+                let d = (x - rx).abs();
+                if best_x.is_none_or(|(bd, _)| d < bd) {
+                    best_x = Some((d, x as u32));
+                }
+            }
+        }
+
+        // Sample Y along the snapped X (if any) so approaching a dark corner from outside catches
+        // both the vertical and horizontal edges of the corner.
+        let x_sample = best_x.map_or(rx, |(_, x)| x as i32).clamp(0, w - 1);
+        let mut best_y: Option<(i32, u32)> = None;
+        for border in [0, h] {
+            let d = (border - ry).abs();
+            if d <= radius_px && best_y.is_none_or(|(bd, _)| d < bd) {
+                best_y = Some((d, border as u32));
+            }
+        }
+        let y0 = (ry - radius_px).max(1);
+        let y1 = (ry + radius_px).min(h - 1);
+        for y in y0..=y1 {
+            let mut edge = false;
+            for dx in [-1, 0, 1] {
+                let xx = (x_sample + dx).clamp(0, w - 1);
+                if is_ink(xx, y - 1) != is_ink(xx, y) {
+                    edge = true;
+                    break;
+                }
+            }
+            if edge {
+                let d = (y - ry).abs();
+                if best_y.is_none_or(|(bd, _)| d < bd) {
+                    best_y = Some((d, y as u32));
+                }
+            }
+        }
+
+        let snapped = best_x.is_some() || best_y.is_some();
+        ([best_x.map_or(raw[0], |(_, x)| x), best_y.map_or(raw[1], |(_, y)| y)], snapped)
+    }
+
+    fn ensure_stroke_field(&self, cfg: &Underlay, luma_threshold: u8, color_filter: Option<([u8; 3], u8)>) -> Option<TraceFieldKey> {
+        let decoded = self.decoded.as_ref()?;
+        let key = TraceFieldKey { image: decoded.key.clone(), crop: cfg.crop, luma_threshold, color_filter };
+        let mut cache = self.trace_field.borrow_mut();
+        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let rgba = decoded.image.as_raw();
+            let field = mcadr_trace::StrokeField::compute(rgba, cfg.width_px, cfg.height_px, cfg.crop, luma_threshold, color_filter);
+            *cache = Some((key.clone(), field));
+        }
+        Some(key)
+    }
+
+    /// Samples the stroke width (px) and RGB color at full-image pixel `px_full`.
+    pub fn sample_stroke_at(&self, px_full: [f64; 2], luma_threshold: u8) -> Option<mcadr_trace::StrokeSample> {
+        let cfg = self.config.as_ref()?;
+        let decoded = self.decoded.as_ref()?;
+        // Sample using full ink (no color filter) so the user can pick any colored stroke.
+        self.ensure_stroke_field(cfg, luma_threshold, None)?;
+        let cache = self.trace_field.borrow();
+        let (_, field) = cache.as_ref()?;
+        field.sample_stroke(decoded.image.as_raw(), cfg.width_px, px_full)
+    }
+
+    fn mask_texture_id(&self, ctx: &egui::Context, cfg: &Underlay) -> Option<egui::TextureId> {
+        let settings = &self.mask_settings;
+        let color_filter = settings.color.map(|c| (c, settings.color_tol));
+        let field_key = self.ensure_stroke_field(cfg, settings.luma_threshold, color_filter)?;
+        let mask_key = MaskCacheKey {
+            field: field_key,
+            width_px_bits: settings.width_px.to_bits(),
+            width_tol_bits: settings.width_tol_pct.to_bits(),
+            rgb: self.mask_color,
+        };
+        let mut mask_cache = self.mask_texture.borrow_mut();
+        if mask_cache.as_ref().is_none_or(|c| c.key != mask_key) {
+            let field_borrow = self.trace_field.borrow();
+            let (_, field) = field_borrow.as_ref()?;
+            if field.width == 0 || field.height == 0 {
+                return None;
+            }
+            let mut rgba_buf = mask_cache.take().map(|c| c.rgba_buf).unwrap_or_default();
+            field.build_overlay_rgba(settings.width_px, settings.width_tol_pct, self.mask_color, 170, &mut rgba_buf);
+            let img = egui::ColorImage::from_rgba_unmultiplied([field.width as usize, field.height as usize], &rgba_buf);
+            let handle = ctx.load_texture("datum_underlay_mask", img, egui::TextureOptions::NEAREST);
+            *mask_cache = Some(MaskTextureCache { key: mask_key, rgba_buf, handle });
+        }
+        mask_cache.as_ref().map(|c| c.handle.id())
+    }
+
     /// Draws the picture in the sketch plane under the grid and the geometry, clipped to `rect`.
+    /// When `crop` is active (outside `Mode::Crop`), only the cropped sub-rectangle is drawn.
+    /// When live trace mask highlight is active, draws the cached mask texture over the active region.
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, camera: &SketchCamera, _palette: &Palette) {
         if !self.drawable() {
             return;
@@ -910,10 +1316,19 @@ impl UnderlayState {
         if !cfg.visible || cfg.opacity <= 0.0 {
             return;
         }
-        let Some(texture) = self.texture_id(painter.ctx()) else { return };
         let height = f64::from(rect.height());
-        let corners = cfg.corner_pixels();
-        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let cropping = matches!(self.mode, Mode::Crop { .. });
+        let screen_px_per_img_px = cfg.scale / camera.per_pixel(height).max(1e-9);
+        let nearest = cropping && screen_px_per_img_px >= 4.0;
+        let Some(texture) = self.texture_id(painter.ctx(), nearest) else { return };
+        let (corners, uvs) = if cropping {
+            (cfg.full_corner_pixels(), [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        } else {
+            let [x0, y0, x1, y1] = cfg.active_rect_pixels();
+            let (fw, fh) = (f64::from(cfg.width_px.max(1)), f64::from(cfg.height_px.max(1)));
+            let (u0, v0, u1, v1) = (x0 / fw, y0 / fh, x1 / fw, y1 / fh);
+            (cfg.corner_pixels(), [[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
+        };
         let alpha = (cfg.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = egui::Color32::from_white_alpha(alpha);
         let mut mesh = egui::Mesh::with_texture(texture);
@@ -925,7 +1340,25 @@ impl UnderlayState {
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3]);
         let clip = rect.intersect(painter.clip_rect());
-        painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+        let clipped = painter.with_clip_rect(clip);
+        clipped.add(egui::Shape::mesh(mesh));
+
+        // Live trace mask overlay (zero work on steady frames: cached TextureHandle + 4-vertex quad).
+        if self.show_trace_mask
+            && !cropping
+            && let Some(mask_tex) = self.mask_texture_id(painter.ctx(), cfg)
+        {
+            let mask_uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let mut mm = egui::Mesh::with_texture(mask_tex);
+            for (px, uv) in cfg.corner_pixels().iter().zip(mask_uvs) {
+                let world = cfg.pixel_to_world(*px);
+                let (x, y) = camera.offset(world, height);
+                let pos = rect.center() + egui::vec2(x as f32, y as f32);
+                mm.vertices.push(egui::epaint::Vertex { pos, uv: egui::pos2(uv[0] as f32, uv[1] as f32), color: egui::Color32::WHITE });
+            }
+            mm.indices.extend([0, 1, 2, 0, 2, 3]);
+            clipped.add(egui::Shape::mesh(mm));
+        }
     }
 
     /// Draws the anchor handles, two-point markers, attach anchor and snap marker above the sketch.
@@ -989,6 +1422,116 @@ impl UnderlayState {
                 let at = screen(cfg.pixel_to_world(cfg.anchor_points_pixels()[(*a).min(8)]));
                 painter.circle_filled(at, 5.0, palette.selected);
                 painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, palette.background_color));
+            }
+            Mode::Crop { first, hover, snapped_edge, draft_rect, .. } => {
+                let full_pts: Vec<egui::Pos2> = cfg.full_corner_pixels().iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
+                painter.add(egui::Shape::closed_line(full_pts, egui::Stroke::new(1.0, palette.name)));
+
+                // Pixel grid around cursor when zoomed in (1 image pixel >= 8 screen pixels).
+                let screen_px_per_img_px = cfg.scale / camera.per_pixel(height).max(1e-9);
+                if screen_px_per_img_px >= 8.0
+                    && let Some(hpx) = hover
+                {
+                    let half = 10u32;
+                    let gx0 = hpx[0].saturating_sub(half);
+                    let gy0 = hpx[1].saturating_sub(half);
+                    let gx1 = (hpx[0] + half).min(cfg.width_px);
+                    let gy1 = (hpx[1] + half).min(cfg.height_px);
+                    let grid_col = egui::Color32::from_rgba_unmultiplied(128, 128, 128, 80);
+                    let stroke = egui::Stroke::new(0.75, grid_col);
+                    for gx in gx0..=gx1 {
+                        let a = screen(cfg.pixel_to_world([f64::from(gx), f64::from(gy0)]));
+                        let b = screen(cfg.pixel_to_world([f64::from(gx), f64::from(gy1)]));
+                        painter.line_segment([a, b], stroke);
+                    }
+                    for gy in gy0..=gy1 {
+                        let a = screen(cfg.pixel_to_world([f64::from(gx0), f64::from(gy)]));
+                        let b = screen(cfg.pixel_to_world([f64::from(gx1), f64::from(gy)]));
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+
+                // Crosshair guide lines at hover pixel across the full image.
+                if let Some(hpx) = hover {
+                    let guide = egui::Stroke::new(0.8, palette.draft.gamma_multiply(0.55));
+                    let vx0 = screen(cfg.pixel_to_world([f64::from(hpx[0]), 0.0]));
+                    let vx1 = screen(cfg.pixel_to_world([f64::from(hpx[0]), f64::from(cfg.height_px)]));
+                    let hy0 = screen(cfg.pixel_to_world([0.0, f64::from(hpx[1])]));
+                    let hy1 = screen(cfg.pixel_to_world([f64::from(cfg.width_px), f64::from(hpx[1])]));
+                    painter.line_segment([vx0, vx1], guide);
+                    painter.line_segment([hy0, hy1], guide);
+                }
+
+                // Active / preview crop rectangle + 8 interactive handles (4 corners + 4 midpoints).
+                let crop_u32 = match (draft_rect, first, hover) {
+                    (Some(r), _, _) => Some(*r),
+                    (None, Some(a), Some(b)) => {
+                        let x0 = a[0].min(b[0]);
+                        let y0 = a[1].min(b[1]);
+                        Some([x0, y0, a[0].max(b[0]).saturating_sub(x0), a[1].max(b[1]).saturating_sub(y0)])
+                    }
+                    _ => cfg.crop,
+                };
+                if let Some([x, y, w, h]) = crop_u32
+                    && w > 0
+                    && h > 0
+                {
+                    let (x0, y0, x1, y1) = (f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h));
+                    let (xm, ym) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+                    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                    let pts: Vec<egui::Pos2> = corners.iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
+                    painter.add(egui::Shape::closed_line(pts, egui::Stroke::new(2.0, palette.selected)));
+                    for (i, hp) in [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [xm, y0], [x1, ym], [xm, y1], [x0, ym]].iter().enumerate() {
+                        let pt = screen(cfg.pixel_to_world(*hp));
+                        let r = if i < 4 { 4.5 } else { 3.5 };
+                        painter.circle_filled(pt, r, palette.selected);
+                        painter.circle_stroke(pt, r, egui::Stroke::new(1.0, palette.background_color));
+                    }
+                }
+
+                // Cursor marker + edge-snap badge + coordinate/size label.
+                if let Some(a) = first {
+                    let at = screen(cfg.pixel_to_world([f64::from(a[0]), f64::from(a[1])]));
+                    painter.circle_filled(at, 5.0, palette.selected);
+                    painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, palette.background_color));
+                }
+                if let Some(hpx) = hover {
+                    let at = screen(cfg.pixel_to_world([f64::from(hpx[0]), f64::from(hpx[1])]));
+                    let col = if *snapped_edge { palette.grid_snap } else { palette.draft };
+                    painter.circle_filled(at, 4.5, col);
+                    painter.circle_stroke(at, 4.5, egui::Stroke::new(1.2, palette.background_color));
+                    if *snapped_edge {
+                        painter.circle_stroke(at, 8.0, egui::Stroke::new(1.5, palette.grid_snap));
+                    }
+                    let label = if let Some([_, _, cw, ch]) = crop_u32.filter(|_| first.is_some() || draft_rect.is_some()) {
+                        let wm = f64::from(cw) * cfg.scale;
+                        let hm = f64::from(ch) * cfg.scale;
+                        format!("{cw} × {ch} px ({wm:.1} × {hm:.1} mm)")
+                    } else {
+                        format!("{}, {} px", hpx[0], hpx[1])
+                    };
+                    let font = egui::FontId::monospace(11.0);
+                    let galley = painter.layout_no_wrap(label, font, palette.background_color);
+                    let badge = egui::Rect::from_min_size(at + egui::vec2(10.0, -22.0), galley.size() + egui::vec2(8.0, 4.0));
+                    painter.rect_filled(badge, 3.0, col.gamma_multiply(0.9));
+                    painter.galley(badge.min + egui::vec2(4.0, 2.0), galley, palette.background_color);
+                }
+            }
+            Mode::TraceRoi { first, hover, .. } => {
+                if let (Some(a), Some(b)) = (first, hover) {
+                    let (x0, y0) = (f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])));
+                    let (x1, y1) = (f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1])));
+                    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                    let pts: Vec<egui::Pos2> = corners.iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
+                    painter.add(egui::Shape::closed_line(pts, egui::Stroke::new(2.0, palette.selected)));
+                }
+                if let Some(a) = first {
+                    let at = screen(cfg.pixel_to_world([f64::from(a[0]), f64::from(a[1])]));
+                    painter.circle_filled(at, 4.5, palette.selected);
+                } else if let Some(h) = hover {
+                    let at = screen(cfg.pixel_to_world([f64::from(h[0]), f64::from(h[1])]));
+                    painter.circle_filled(at, 4.0, palette.draft);
+                }
             }
             _ => {}
         }
@@ -1095,6 +1638,129 @@ impl SketchEdit {
         self.underlay.message = None;
     }
 
+    /// Reads saved `TraceSettings` for `layer` from non-hashed `feature.metadata`.
+    pub fn underlay_layer_trace_settings(&self, layer: &str) -> mcadr_trace::TraceSettings {
+        let key = mcadr_trace::layer_trace_metadata_key(layer);
+        self.json
+            .get("metadata")
+            .and_then(|m| m.get(&key))
+            .and_then(|v| serde_json::from_value::<mcadr_trace::TraceSettings>(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Syncs the cached live mask settings and color from the currently active sketch layer.
+    pub fn underlay_sync_mask(&mut self) {
+        let layer = self.active_layer.clone();
+        let settings = self.underlay_layer_trace_settings(&layer);
+        if let Some(c) = settings.color {
+            self.underlay.last_sampled_color = Some(c);
+        }
+        self.underlay.mask_settings = settings;
+        let rgb = self.layers_shared().get(&layer).and_then(|l| l.color).unwrap_or([35, 165, 80]);
+        self.underlay.mask_color = rgb;
+    }
+
+    /// Saves updated `TraceSettings` for the active layer into `feature.metadata` (no hash change).
+    pub fn underlay_set_layer_trace_settings(&mut self, settings: mcadr_trace::TraceSettings) -> Json {
+        let layer = self.active_layer.clone();
+        let key = mcadr_trace::layer_trace_metadata_key(&layer);
+        if let Some(c) = settings.color {
+            self.underlay.last_sampled_color = Some(c);
+        }
+        self.underlay.mask_settings = settings.clone();
+        let val = serde_json::to_value(&settings).unwrap_or(Json::Null);
+        if let Some(meta) = self.json.get_mut("metadata").and_then(Json::as_object_mut) {
+            meta.insert(key, val);
+        }
+        edit_layer_trace_params(&self.feature, &layer, &settings)
+    }
+
+    /// Builds `trace_underlay` command parameters for the active layer and given region JSON.
+    pub fn underlay_trace_params(&self, region: Json) -> Option<Json> {
+        let resolved = self.underlay.resolved.as_ref()?;
+        let layer = &self.active_layer;
+        let s = self.underlay_layer_trace_settings(layer);
+        let mut params = json!({
+            "name": self.feature,
+            "path": resolved.display().to_string(),
+            "layer": layer,
+            "width_px": s.width_px,
+            "width_tol_pct": s.width_tol_pct,
+            "color": s.color,
+            "color_tol": s.color_tol,
+            "luma_threshold": s.luma_threshold,
+            "fit_tol_mm": s.fit_tol_mm,
+            "round_step_mm": self.underlay.round_step_mm,
+            "region": region,
+        });
+        if layer == mcadr_sketch::DEFAULT_LAYER {
+            params.as_object_mut().map(|m| m.remove("layer"));
+        }
+        Some(params)
+    }
+
+    /// Starts the stroke eyedropper mode for the active layer.
+    pub fn underlay_start_pick_stroke(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay_sync_mask();
+        self.underlay.mode = Mode::PickStroke { error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
+    /// Starts rectangular ROI tracing mode for the active layer.
+    pub fn underlay_start_trace_roi(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay_sync_mask();
+        self.underlay.mode = Mode::TraceRoi { first: None, hover: None, error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
+    /// Starts single-contour click tracing mode for the active layer.
+    pub fn underlay_start_trace_contour(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay_sync_mask();
+        self.underlay.mode = Mode::TraceContour { error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
+    /// Starts the non-destructive rectangular crop mode.
+    pub fn underlay_start_crop(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay.mode = Mode::Crop { first: None, hover: None, snapped_edge: false, resize: None, draft_rect: None, error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
+    /// Clears the underlay crop rectangle without shifting pixels in sketch coordinates.
+    pub fn underlay_reset_crop(&mut self) -> Result<Json, UnderlayError> {
+        let cfg = self.underlay.config.clone().ok_or_else(|| UnderlayError::Invalid("no underlay".into()))?;
+        let next = cfg.with_crop(None).map_err(UnderlayError::Invalid)?;
+        self.underlay.commit(next.clone());
+        if matches!(self.underlay.mode, Mode::Crop { .. }) {
+            self.underlay_cancel_mode();
+        }
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
     pub fn underlay_cancel_mode(&mut self) {
         self.underlay.mode = Mode::None;
         self.underlay.preview = None;
@@ -1111,9 +1777,195 @@ impl SketchEdit {
 
     fn underlay_set_mode_error(&mut self, error: UnderlayError) {
         match &mut self.underlay.mode {
-            Mode::AttachPoint { error: slot, .. } | Mode::TwoPoint { error: slot, .. } => *slot = Some(error),
+            Mode::AttachPoint { error: slot, .. }
+            | Mode::TwoPoint { error: slot, .. }
+            | Mode::Crop { error: slot, .. }
+            | Mode::PickStroke { error: slot }
+            | Mode::TraceRoi { error: slot, .. }
+            | Mode::TraceContour { error: slot } => *slot = Some(error),
             Mode::None => {}
         }
+    }
+
+    fn snap_crop_pixel(cfg: &Underlay, world: [f64; 2]) -> [u32; 2] {
+        let px = cfg.world_to_pixel(world);
+        let x = px[0].round().clamp(0.0, f64::from(cfg.width_px)) as u32;
+        let y = px[1].round().clamp(0.0, f64::from(cfg.height_px)) as u32;
+        [x, y]
+    }
+
+    /// Snaps `world` to an integer pixel and (unless `Shift` / `crop_free` is held) magnetically
+    /// aligns to the nearest dark-pixel edge or image border within 10 screen pixels.
+    fn snap_crop_pixel_smart(&self, cfg: &Underlay, world: [f64; 2], height: f64) -> ([u32; 2], bool) {
+        let raw = Self::snap_crop_pixel(cfg, world);
+        if self.underlay.crop_free {
+            return (raw, false);
+        }
+        let per_pixel = self.camera.per_pixel(height);
+        let radius_px = ((10.0 * per_pixel / cfg.scale.max(1e-9)).round() as i32).clamp(1, 24);
+        self.underlay.snap_pixel_to_edge(cfg, raw, radius_px)
+    }
+
+    /// Picks one of the 8 resize handles (4 corners, 4 side midpoints) of an existing crop rect.
+    fn pick_crop_handle(&self, cfg: &Underlay, world: [f64; 2], height: f64) -> Option<(CropHandle, [u32; 4])> {
+        let rect = cfg.crop?;
+        let [x, y, w, h] = rect;
+        let (x0, y0, x1, y1) = (f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h));
+        let (xm, ym) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+        let handles = [
+            (CropHandle::TopLeft, [x0, y0]),
+            (CropHandle::TopRight, [x1, y0]),
+            (CropHandle::BottomRight, [x1, y1]),
+            (CropHandle::BottomLeft, [x0, y1]),
+            (CropHandle::Top, [xm, y0]),
+            (CropHandle::Right, [x1, ym]),
+            (CropHandle::Bottom, [xm, y1]),
+            (CropHandle::Left, [x0, ym]),
+        ];
+        let per_pixel = self.camera.per_pixel(height);
+        let mut best: Option<(f64, CropHandle)> = None;
+        for (handle, px) in handles {
+            let hw = cfg.pixel_to_world(px);
+            let d = libm::hypot(hw[0] - world[0], hw[1] - world[1]) / per_pixel.max(1e-9);
+            if d <= 16.0 && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, handle));
+            }
+        }
+        best.map(|(_, hnd)| (hnd, rect))
+    }
+
+    fn resize_crop_rect(start: [u32; 4], handle: CropHandle, pt: [u32; 2]) -> [u32; 4] {
+        let mut x0 = start[0];
+        let mut y0 = start[1];
+        let mut x1 = start[0] + start[2];
+        let mut y1 = start[1] + start[3];
+        match handle {
+            CropHandle::TopLeft => {
+                x0 = pt[0];
+                y0 = pt[1];
+            }
+            CropHandle::TopRight => {
+                x1 = pt[0];
+                y0 = pt[1];
+            }
+            CropHandle::BottomRight => {
+                x1 = pt[0];
+                y1 = pt[1];
+            }
+            CropHandle::BottomLeft => {
+                x0 = pt[0];
+                y1 = pt[1];
+            }
+            CropHandle::Top => y0 = pt[1],
+            CropHandle::Right => x1 = pt[0],
+            CropHandle::Bottom => y1 = pt[1],
+            CropHandle::Left => x0 = pt[0],
+        }
+        let lx0 = x0.min(x1);
+        let ly0 = y0.min(y1);
+        [lx0, ly0, x0.max(x1).saturating_sub(lx0), y0.max(y1).saturating_sub(ly0)]
+    }
+
+    fn apply_crop_corners(&mut self, cfg: &Underlay, a: [u32; 2], b: [u32; 2]) -> Result<Json, UnderlayError> {
+        let x0 = a[0].min(b[0]);
+        let y0 = a[1].min(b[1]);
+        let x1 = a[0].max(b[0]);
+        let y1 = a[1].max(b[1]);
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w == 0 || h == 0 {
+            self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+            return Err(UnderlayError::EmptyCrop);
+        }
+        let next = cfg.with_crop(Some([x0, y0, w, h])).map_err(|_| {
+            self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+            UnderlayError::EmptyCrop
+        })?;
+        self.underlay.commit(next.clone());
+        self.underlay_cancel_mode();
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
+    /// Starts a drag rectangle in `Mode::Crop` (either resizing an existing handle or drawing a
+    /// new crop frame) or `Mode::TraceRoi` from `dx, dy`.
+    pub fn underlay_crop_drag_start(&mut self, dx: f64, dy: f64, height: f64) -> bool {
+        if !matches!(self.underlay.mode, Mode::Crop { .. } | Mode::TraceRoi { .. }) {
+            return false;
+        }
+        let Some(cfg) = self.underlay.config.clone() else { return false };
+        let world = self.camera.at(dx, dy, height);
+        if matches!(self.underlay.mode, Mode::Crop { .. })
+            && let Some((handle, start_rect)) = self.pick_crop_handle(&cfg, world, height)
+        {
+            let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
+            if let Mode::Crop { first, hover, snapped_edge, resize, draft_rect, error } = &mut self.underlay.mode {
+                *first = None;
+                *hover = Some(pt);
+                *snapped_edge = snapped;
+                *resize = Some((handle, start_rect));
+                *draft_rect = Some(start_rect);
+                *error = None;
+            }
+            return true;
+        }
+        let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
+        match &mut self.underlay.mode {
+            Mode::Crop { first, hover, snapped_edge, resize, draft_rect, error } => {
+                *first = Some(pt);
+                *hover = Some(pt);
+                *snapped_edge = snapped;
+                *resize = None;
+                *draft_rect = None;
+                *error = None;
+            }
+            Mode::TraceRoi { first, hover, error } => {
+                *first = Some(pt);
+                *hover = Some(pt);
+                *error = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Finishes a drag rectangle in `Mode::Crop` or `Mode::TraceRoi` at `dx, dy`.
+    pub fn underlay_crop_drag_end(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<ModeAction>, UnderlayError> {
+        let Some(cfg) = self.underlay.config.clone() else { return Ok(None) };
+        let world = self.camera.at(dx, dy, height);
+        let (b, _) = self.snap_crop_pixel_smart(&cfg, world, height);
+        match self.underlay.mode {
+            Mode::Crop { resize: Some((handle, start_rect)), .. } => {
+                let r = Self::resize_crop_rect(start_rect, handle, b);
+                if r[2] == 0 || r[3] == 0 {
+                    self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+                    return Err(UnderlayError::EmptyCrop);
+                }
+                let next = cfg.with_crop(Some(r)).map_err(|_| {
+                    self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+                    UnderlayError::EmptyCrop
+                })?;
+                self.underlay.commit(next.clone());
+                self.underlay_cancel_mode();
+                Ok(Some(ModeAction::EditMetadata(edit_metadata_params(&self.feature, Some(&next)))))
+            }
+            Mode::Crop { first: Some(a), .. } => self.apply_crop_corners(&cfg, a, b).map(|j| Some(ModeAction::EditMetadata(j))),
+            Mode::TraceRoi { first: Some(a), .. } => self.apply_trace_roi_corners(a, b).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn apply_trace_roi_corners(&mut self, a: [u32; 2], b: [u32; 2]) -> Result<ModeAction, UnderlayError> {
+        let x0 = a[0].min(b[0]);
+        let y0 = a[1].min(b[1]);
+        let w = a[0].max(b[0]).saturating_sub(x0);
+        let h = a[1].max(b[1]).saturating_sub(y0);
+        if w == 0 || h == 0 {
+            self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+            return Err(UnderlayError::EmptyCrop);
+        }
+        self.underlay_cancel_mode();
+        let params = self.underlay_trace_params(json!({"roi": [x0, y0, w, h]})).ok_or(UnderlayError::ClickImage)?;
+        Ok(ModeAction::TraceUnderlay(params))
     }
 
     /// Updates the hover preview/markers of an active underlay mode from the cursor offset.
@@ -1153,13 +2005,28 @@ impl SketchEdit {
                     *hover = snapped;
                 }
             }
-            Mode::TwoPoint { .. } | Mode::None => {}
+            Mode::Crop { .. } => {
+                let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
+                if let Mode::Crop { hover, snapped_edge, resize, draft_rect, .. } = &mut self.underlay.mode {
+                    *hover = Some(pt);
+                    *snapped_edge = snapped;
+                    if let Some((handle, start_rect)) = *resize {
+                        *draft_rect = Some(Self::resize_crop_rect(start_rect, handle, pt));
+                    }
+                }
+            }
+            Mode::TraceRoi { .. } => {
+                let (pt, _) = self.snap_crop_pixel_smart(&cfg, world, height);
+                if let Mode::TraceRoi { hover, .. } = &mut self.underlay.mode {
+                    *hover = Some(pt);
+                }
+            }
+            Mode::TwoPoint { .. } | Mode::PickStroke { .. } | Mode::TraceContour { .. } | Mode::None => {}
         }
     }
 
-    /// One click in an active underlay mode; `Ok(Some(params))` sends the one `edit_metadata`
-    /// change (attaching a corner, or applying the two-point distance).
-    pub fn underlay_mode_click(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<Json>, UnderlayError> {
+    /// One click in an active underlay mode; returns an `EditMetadata` or `TraceUnderlay` action.
+    pub fn underlay_mode_click(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<ModeAction>, UnderlayError> {
         let world = self.camera.at(dx, dy, height);
         let Some(cfg) = self.underlay.config.clone() else { return Ok(None) };
         let mode = self.underlay.mode.clone();
@@ -1195,7 +2062,66 @@ impl SketchEdit {
                 let next = cfg.shifted_to_anchor(a, hit.at);
                 self.underlay.commit(next.clone());
                 self.underlay_cancel_mode();
-                Ok(Some(edit_metadata_params(&self.feature, Some(&next))))
+                Ok(Some(ModeAction::EditMetadata(edit_metadata_params(&self.feature, Some(&next)))))
+            }
+            Mode::Crop { first, .. } => {
+                let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
+                match first {
+                    None => {
+                        if let Mode::Crop { first, hover, snapped_edge, resize, draft_rect, error } = &mut self.underlay.mode {
+                            *first = Some(pt);
+                            *hover = Some(pt);
+                            *snapped_edge = snapped;
+                            *resize = None;
+                            *draft_rect = None;
+                            *error = None;
+                        }
+                        Ok(None)
+                    }
+                    Some(a) => self.apply_crop_corners(&cfg, a, pt).map(|j| Some(ModeAction::EditMetadata(j))),
+                }
+            }
+            Mode::PickStroke { .. } => {
+                let px = cfg.world_to_pixel(world);
+                if !cfg.contains_pixel(px) {
+                    self.underlay_set_mode_error(UnderlayError::ClickImage);
+                    return Err(UnderlayError::ClickImage);
+                }
+                let mut settings = self.underlay_layer_trace_settings(&self.active_layer);
+                let Some(sample) = self.underlay.sample_stroke_at(px, settings.luma_threshold) else {
+                    self.underlay_set_mode_error(UnderlayError::NoStroke);
+                    return Err(UnderlayError::NoStroke);
+                };
+                settings.width_px = (sample.width_px * 10.0).round() / 10.0;
+                settings.color = Some(sample.color);
+                self.underlay.show_trace_mask = true;
+                self.underlay_cancel_mode();
+                let params = self.underlay_set_layer_trace_settings(settings);
+                Ok(Some(ModeAction::EditMetadata(params)))
+            }
+            Mode::TraceRoi { first, .. } => {
+                let pt = Self::snap_crop_pixel(&cfg, world);
+                match first {
+                    None => {
+                        if let Mode::TraceRoi { first, hover, error } = &mut self.underlay.mode {
+                            *first = Some(pt);
+                            *hover = Some(pt);
+                            *error = None;
+                        }
+                        Ok(None)
+                    }
+                    Some(a) => self.apply_trace_roi_corners(a, pt).map(Some),
+                }
+            }
+            Mode::TraceContour { .. } => {
+                let px = cfg.world_to_pixel(world);
+                if !cfg.contains_pixel(px) {
+                    self.underlay_set_mode_error(UnderlayError::ClickImage);
+                    return Err(UnderlayError::ClickImage);
+                }
+                self.underlay_cancel_mode();
+                let params = self.underlay_trace_params(json!({"point": [px[0], px[1]]})).ok_or(UnderlayError::ClickImage)?;
+                Ok(Some(ModeAction::TraceUnderlay(params)))
             }
             Mode::TwoPoint { first, second, .. } => {
                 if second.is_some() {
@@ -1379,6 +2305,57 @@ impl SketchEdit {
         Ok(edit_metadata_params(&self.feature, Some(&cfg)))
     }
 
+    /// Changes the PDF page (1-based), re-renders the underlay and clears any crop.
+    pub fn underlay_set_page(&mut self, page: u32) -> Result<Json, UnderlayError> {
+        let cfg = self.underlay.config.clone().ok_or_else(|| UnderlayError::Invalid("no underlay".into()))?;
+        let resolved = self.underlay.resolved.clone().ok_or_else(|| UnderlayError::Invalid("no resolved underlay file".into()))?;
+        let dpi = cfg.dpi.unwrap_or(DEFAULT_PDF_DPI);
+        let image = decode_file_with_options(&resolved, Some(page), Some(dpi)).map_err(UnderlayError::Broken)?;
+        let mut next = cfg.clone();
+        next.page = Some(page);
+        next.dpi = Some(dpi);
+        next.width_px = image.size[0];
+        next.height_px = image.size[1];
+        next.crop = None;
+        if let Some(pdf_scale) = image.pdf_initial_scale_mm() {
+            next.scale = pdf_scale;
+        }
+        let next = next.validate().map_err(UnderlayError::Invalid)?;
+        self.underlay.set_loaded(next.clone(), resolved, image);
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
+    /// Changes the PDF rasterization DPI, re-renders the underlay and preserves its physical size
+    /// in mm (and scales any active crop proportionally).
+    pub fn underlay_set_dpi(&mut self, dpi: u16) -> Result<Json, UnderlayError> {
+        let cfg = self.underlay.config.clone().ok_or_else(|| UnderlayError::Invalid("no underlay".into()))?;
+        let resolved = self.underlay.resolved.clone().ok_or_else(|| UnderlayError::Invalid("no resolved underlay file".into()))?;
+        let page = cfg.page.unwrap_or(DEFAULT_PDF_PAGE);
+        let image = decode_file_with_options(&resolved, Some(page), Some(dpi)).map_err(UnderlayError::Broken)?;
+        let old_w = f64::from(cfg.width_px.max(1));
+        let old_h = f64::from(cfg.height_px.max(1));
+        let new_w = f64::from(image.size[0].max(1));
+        let new_h = f64::from(image.size[1].max(1));
+        let mut next = cfg.clone();
+        next.page = Some(page);
+        next.dpi = Some(dpi);
+        next.width_px = image.size[0];
+        next.height_px = image.size[1];
+        next.scale = cfg.scale * (old_w / new_w);
+        if let Some([cx, cy, cw, ch]) = cfg.crop {
+            let sx = new_w / old_w;
+            let sy = new_h / old_h;
+            let x = (f64::from(cx) * sx).round().clamp(0.0, new_w - 1.0) as u32;
+            let y = (f64::from(cy) * sy).round().clamp(0.0, new_h - 1.0) as u32;
+            let w = (f64::from(cw) * sx).round().clamp(1.0, (image.size[0].saturating_sub(x)).max(1) as f64) as u32;
+            let h = (f64::from(ch) * sy).round().clamp(1.0, (image.size[1].saturating_sub(y)).max(1) as f64) as u32;
+            next.crop = Some([x, y, w, h]);
+        }
+        let next = next.validate().map_err(UnderlayError::Invalid)?;
+        self.underlay.set_loaded(next.clone(), resolved, image);
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
     /// Removes the underlay; returns the one `edit_metadata` change.
     pub fn underlay_remove(&mut self) -> Json {
         self.underlay.clear();
@@ -1430,6 +2407,9 @@ mod tests {
             opacity: DEFAULT_OPACITY,
             visible: true,
             locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
         }
     }
 
@@ -1575,14 +2555,14 @@ mod tests {
     #[test]
     fn images_decode_png_and_jpeg_and_reject_broken() {
         let png = png_bytes(4, 3, [10, 20, 30, 255]);
-        let image = decode_bytes(&png).unwrap();
+        let image = decode_bytes_with_options(&png, None, None).unwrap();
         assert_eq!(image.size, [4, 3]);
         assert_eq!(image.image.pixels.len(), 12);
-        let jpeg = decode_bytes(JPEG_8X8).unwrap();
+        let jpeg = decode_bytes_with_options(JPEG_8X8, None, None).unwrap();
         assert_eq!(jpeg.size, [8, 8]);
         assert_eq!(jpeg.image.pixels.len(), 64);
         for bad in [&b""[..], b"not an image", &png[..20], &JPEG_8X8[..40]] {
-            assert!(decode_bytes(bad).is_err());
+            assert!(decode_bytes_with_options(bad, None, None).is_err());
         }
         let dir = std::env::temp_dir().join(format!("datum-underlay-decode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1649,6 +2629,7 @@ mod tests {
             opacity: 0.55,
             visible: true,
             locked: false,
+            ..Underlay::default()
         };
         s.execute("edit_metadata", &edit_metadata_params("outline", Some(&cfg))).unwrap();
         s.execute("save", &json!({"path": model.display().to_string()})).unwrap();
@@ -1689,6 +2670,7 @@ mod tests {
             opacity: 0.55,
             visible: true,
             locked: false,
+            ..Underlay::default()
         };
         run(&mut s, "edit_metadata", edit_metadata_params("outline", Some(&cfg)));
         let inspect = run(&mut s, "inspect", json!({}));
@@ -1705,5 +2687,231 @@ mod tests {
         let inspect = run(&mut s, "inspect", json!({}));
         assert_eq!(feature(&inspect, "outline")["metadata"]["underlay"], cfg.to_json());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Builds a minimal valid PDF with `pages` pages (each with a page-specific vector rectangle
+    /// or an embedded 2x2 raster image when `raster` is true).
+    fn build_test_pdf(page_sizes_pt: &[(f64, f64)], raster: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let n = page_sizes_pt.len();
+        // Object 1: Catalog, Object 2: Pages
+        // For each page i (0..n):
+        //   page_obj = 3 + i * 2
+        //   content_obj = 4 + i * 2
+        // Optional image XObject at 3 + n * 2 if raster
+        let img_obj = 3 + n * 2;
+        let write_obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &[u8]| {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        };
+        write_obj(&mut out, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        let kids: String = (0..n).map(|i| format!("{} 0 R", 3 + i * 2)).collect::<Vec<_>>().join(" ");
+        write_obj(&mut out, &mut offsets, 2, format!("<< /Type /Pages /Kids [ {kids} ] /Count {n} >>").as_bytes());
+        for (i, &(w, h)) in page_sizes_pt.iter().enumerate() {
+            let page_id = 3 + i * 2;
+            let content_id = 4 + i * 2;
+            let resources = if raster { format!("<< /XObject << /Im0 {img_obj} 0 R >> >>") } else { "<< >>".into() };
+            write_obj(
+                &mut out,
+                &mut offsets,
+                page_id,
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources {resources} /Contents {content_id} 0 R >>").as_bytes(),
+            );
+            let stream = if raster {
+                format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q")
+            } else {
+                format!("0 0 0 RG 1 w 10 10 {} {} re S", (w - 20.0).max(1.0), (h - 20.0).max(1.0))
+            };
+            write_obj(&mut out, &mut offsets, content_id, format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()).as_bytes());
+        }
+        if raster {
+            // 2x2 RGB raw image: 12 bytes
+            let raw: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 40, 40, 40];
+            let mut body = format!(
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
+                raw.len()
+            )
+            .into_bytes();
+            body.extend_from_slice(&raw);
+            body.extend_from_slice(b"\nendstream");
+            write_obj(&mut out, &mut offsets, img_obj, &body);
+        }
+        let xref_pos = out.len();
+        let total = offsets.len() + 1;
+        out.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {total} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    #[test]
+    fn old_json_is_backward_compatible_and_validates_pdf_and_crop_fields() {
+        let old = json!({"file": "scan.png", "width_px": 100, "height_px": 80, "scale": 0.2});
+        let u = Underlay::parse(&old).unwrap();
+        assert_eq!((u.page, u.dpi, u.crop), (None, None, None));
+        let serialized = u.to_json();
+        assert!(serialized.get("page").is_none());
+        assert!(serialized.get("dpi").is_none());
+        assert!(serialized.get("crop").is_none());
+
+        let with_pdf_crop = json!({
+            "file": "sheet.pdf", "width_px": 200, "height_px": 100, "scale": 0.127,
+            "page": 2, "dpi": 200, "crop": [10, 20, 50, 40]
+        });
+        let parsed = Underlay::parse(&with_pdf_crop).unwrap();
+        assert_eq!(parsed.page, Some(2));
+        assert_eq!(parsed.dpi, Some(200));
+        assert_eq!(parsed.crop, Some([10, 20, 50, 40]));
+        assert!(parsed.is_pdf());
+
+        for bad in [
+            json!({"file": "a.pdf", "width_px": 100, "height_px": 100, "scale": 1, "page": 0}),
+            json!({"file": "a.pdf", "width_px": 100, "height_px": 100, "scale": 1, "dpi": 10}),
+            json!({"file": "a.pdf", "width_px": 100, "height_px": 100, "scale": 1, "dpi": 5000}),
+            json!({"file": "a.png", "width_px": 100, "height_px": 100, "scale": 1, "crop": [10, 10, 0, 10]}),
+            json!({"file": "a.png", "width_px": 100, "height_px": 100, "scale": 1, "crop": [90, 10, 20, 10]}),
+            json!({"file": "a.png", "width_px": 100, "height_px": 100, "scale": 1, "crop": [10, 90, 10, 20]}),
+        ] {
+            assert!(Underlay::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn crop_preserves_pixel_world_coordinates_anchors_and_width_mm() {
+        let u = Underlay {
+            file: "scan.png".into(),
+            width_px: 100,
+            height_px: 80,
+            scale: 0.5,
+            center: [12.0, -7.0],
+            rotation_deg: 25.0,
+            opacity: DEFAULT_OPACITY,
+            visible: true,
+            locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
+        };
+        let test_px = [35.0, 42.0];
+        let world_before = u.pixel_to_world(test_px);
+        let cropped = u.with_crop(Some([20, 10, 60, 40])).unwrap();
+        let world_after = cropped.pixel_to_world(test_px);
+        assert!((world_before[0] - world_after[0]).abs() < 1e-12 && (world_before[1] - world_after[1]).abs() < 1e-12);
+        assert!((cropped.width_mm() - 30.0).abs() < 1e-12, "cropped width is 60 * 0.5 = 30 mm");
+        let anchors = cropped.anchor_points_pixels();
+        assert_eq!(anchors[0], [20.0, 10.0]);
+        assert_eq!(anchors[2], [80.0, 50.0]);
+        assert_eq!(anchors[8], [50.0, 30.0]);
+        assert!(cropped.contains_pixel([50.0, 30.0]));
+        assert!(!cropped.contains_pixel([5.0, 5.0]));
+
+        // Resetting crop restores original width_mm and keeps pixels at identical world coordinates.
+        let reset = cropped.with_crop(None).unwrap();
+        let world_reset = reset.pixel_to_world(test_px);
+        assert!((world_before[0] - world_reset[0]).abs() < 1e-12 && (world_before[1] - world_reset[1]).abs() < 1e-12);
+        assert!((reset.width_mm() - 50.0).abs() < 1e-12);
+
+        // Changing width_mm on a cropped underlay keeps the cropped centre fixed.
+        let old_centre = cropped.anchor_points_world()[8];
+        let resized = cropped.with_width_mm(60.0).unwrap();
+        let new_centre = resized.anchor_points_world()[8];
+        assert!((resized.width_mm() - 60.0).abs() < 1e-12);
+        assert!((old_centre[0] - new_centre[0]).abs() < 1e-10 && (old_centre[1] - new_centre[1]).abs() < 1e-10);
+    }
+
+    #[test]
+    fn pdf_multipage_and_raster_decode_with_physical_scale() {
+        // Two-page vector PDF: page 1 is 144x72 pt (2x1 inch = 50.8x25.4 mm), page 2 is 72x144 pt.
+        let vec_pdf = build_test_pdf(&[(144.0, 72.0), (72.0, 144.0)], false);
+        assert!(is_pdf_bytes(&vec_pdf));
+        let p1 = decode_bytes_with_options(&vec_pdf, Some(1), Some(72)).unwrap();
+        assert_eq!(p1.size, [144, 72]);
+        let info1 = p1.pdf.unwrap();
+        assert_eq!((info1.page, info1.page_count, info1.dpi), (1, 2, 72));
+        let scale1 = p1.pdf_initial_scale_mm().unwrap();
+        assert!((scale1 * f64::from(p1.size[0]) - 50.8).abs() < 1e-6, "page 1 width is 50.8 mm");
+
+        let p2 = decode_bytes_with_options(&vec_pdf, Some(2), Some(144)).unwrap();
+        assert_eq!(p2.size, [144, 288]);
+        let scale2 = p2.pdf_initial_scale_mm().unwrap();
+        assert!((scale2 * f64::from(p2.size[0]) - 25.4).abs() < 1e-6, "page 2 width is 25.4 mm");
+
+        // Out-of-range page and invalid DPI fail cleanly.
+        assert!(decode_bytes_with_options(&vec_pdf, Some(3), Some(72)).is_err());
+        assert!(decode_bytes_with_options(&vec_pdf, Some(0), Some(72)).is_err());
+        assert!(decode_bytes_with_options(&vec_pdf, Some(1), Some(10)).is_err());
+
+        // Raster-scan PDF renders non-white pixels.
+        let raster_pdf = build_test_pdf(&[(72.0, 72.0)], true);
+        let r = decode_bytes_with_options(&raster_pdf, Some(1), Some(72)).unwrap();
+        assert_eq!(r.size, [72, 72]);
+        assert!(r.image.pixels.iter().any(|c| c.r() != 255 || c.g() != 255 || c.b() != 255));
+    }
+
+    #[test]
+    fn pdf_generated_by_mcadr_drawing_renders_as_underlay() {
+        let dir = std::env::temp_dir().join(format!("datum-underlay-drawing-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (models, drawings) = (dir.join("models"), dir.join("drawings"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(root.join("tests/models/flange.json"), models.join("flange.json")).unwrap();
+        let drawing = drawings.join("flange.drawing.json");
+        std::fs::copy(root.join("tests/drawings/flange.drawing.json"), &drawing).unwrap();
+        let pdf_path = dir.join("flange.pdf");
+        mcadr_model::drawing::write_pdf_files([drawing.as_path()], None, None, &pdf_path, Default::default()).unwrap();
+
+        let img = decode_file_with_options(&pdf_path, Some(1), Some(72)).unwrap();
+        assert!(img.size[0] > 100 && img.size[1] > 100);
+        assert_eq!(img.pdf.unwrap().page_count, 1);
+        assert!(img.image.pixels.iter().any(|c| c.r() < 200 || c.g() < 200 || c.b() < 200), "drawing lines rendered");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crop_edge_snap_and_handle_resize_work() {
+        // 100x80 white image with a dark filled rectangle [30..70, 20..60].
+        let mut rgba = vec![255u8; 100 * 80 * 4];
+        for y in 20..60 {
+            for x in 30..70 {
+                let o = (y * 100 + x) * 4;
+                rgba[o] = 0;
+                rgba[o + 1] = 0;
+                rgba[o + 2] = 0;
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([100, 80], &rgba);
+        let cfg = Underlay {
+            file: "box.png".into(),
+            width_px: 100,
+            height_px: 80,
+            scale: 1.0,
+            center: [0.0, 0.0],
+            rotation_deg: 0.0,
+            opacity: DEFAULT_OPACITY,
+            visible: true,
+            locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
+        };
+        let mut state = UnderlayState::default();
+        state.set_loaded(cfg.clone(), PathBuf::from("box.png"), ImageData { size: [100, 80], image: Arc::new(img), pdf: None });
+
+        // Clicking near (27, 23) should magnetically snap to the dark rectangle corner (30, 20).
+        let (pt, snapped) = state.snap_pixel_to_edge(&cfg, [27, 23], 8);
+        assert!(snapped);
+        assert_eq!(pt, [30, 20]);
+
+        // Handle resize moves only the dragged side/corner.
+        assert_eq!(SketchEdit::resize_crop_rect([30, 20, 40, 40], CropHandle::Right, [80, 35]), [30, 20, 50, 40]);
+        assert_eq!(SketchEdit::resize_crop_rect([30, 20, 40, 40], CropHandle::TopLeft, [25, 15]), [25, 15, 45, 45]);
     }
 }

@@ -18,6 +18,7 @@ mcadr-ops = { workspace = true }
 mcadr-sketch = { workspace = true }
 mcadr-model = { workspace = true }
 mcadr-nest = { workspace = true }
+mcadr-trace = { workspace = true }
 mcadr-table = { workspace = true }
 mcadr-drawing = { workspace = true }
 libm = { workspace = true }
@@ -33,6 +34,7 @@ pollster = { workspace = true }
 png = { workspace = true }
 rfd = { workspace = true }
 zune-jpeg = { workspace = true }
+hayro = { workspace = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }

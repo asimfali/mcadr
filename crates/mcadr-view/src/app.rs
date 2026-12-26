@@ -932,8 +932,14 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 Request::Command(command, params) => match journaled(&mut session, command, &params) {
                     Ok(reply) => {
                         note(&reply);
-                        if command == "import_sketch_dxf" {
-                            sketch_import = Some(Ok(reply.clone()));
+                        if command == "import_sketch_dxf" || command == "import_sketch_pdf" || command == "trace_underlay" {
+                            let mut r = reply.clone();
+                            if command == "import_sketch_pdf" {
+                                r["__source"] = json!("pdf");
+                            } else if command == "trace_underlay" {
+                                r["__source"] = json!("trace");
+                            }
+                            sketch_import = Some(Ok(r));
                         }
                         if command == "save" {
                             wrote = params["path"].as_str().map(PathBuf::from);
@@ -942,7 +948,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     }
                     Err(e) => {
                         crate::log::write(&format!("{command} refused: {e}"));
-                        if command == "import_sketch_dxf" {
+                        if command == "import_sketch_dxf" || command == "import_sketch_pdf" || command == "trace_underlay" {
                             sketch_import = Some(Err(e.clone()));
                         }
                         error = Some(e);
@@ -2057,6 +2063,7 @@ struct Viewer {
     ui_text_color: Option<[u8; 3]>,
     icon_scale: f32,
     default_view_mm: f64,
+    rounding: crate::settings::RoundingSettings,
     /// The sketch grid: step, snap and whether its mode is on (F5).
     grid: crate::settings::PartGrid,
     /// Named DXF nesting profiles and the active profile name.
@@ -3329,6 +3336,7 @@ impl Viewer {
             ui_text_color,
             icon_scale,
             default_view_mm,
+            rounding,
             side_width,
             part_grid,
             nesting,
@@ -3432,6 +3440,7 @@ impl Viewer {
             ui_text_color,
             icon_scale,
             default_view_mm,
+            rounding,
             grid: part_grid,
             nesting,
             side_width,
@@ -5132,11 +5141,14 @@ impl Viewer {
         self.send(Request::Command("import_sketch_dxf", json!({"name": name, "path": path.display().to_string()})));
     }
 
-    /// The dialog to insert a PNG or JPEG underlay into the sketch being edited, in the working
-    /// folder.
+    /// The dialog to insert a PNG, JPEG or PDF underlay into the sketch being edited, in the
+    /// working folder.
     fn underlay_file_dialog(&self) -> rfd::FileDialog {
-        let dialog =
-            rfd::FileDialog::new().add_filter("PNG/JPEG", &["png", "jpg", "jpeg"]).add_filter("PNG", &["png"]).add_filter("JPEG", &["jpg", "jpeg"]);
+        let dialog = rfd::FileDialog::new()
+            .add_filter("PNG/JPEG/PDF", &["png", "jpg", "jpeg", "pdf"])
+            .add_filter("PDF", &["pdf"])
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"]);
         match self.working_folder().or_else(|| self.current_project()) {
             Some(d) => dialog.set_directory(d),
             None => dialog,
@@ -5150,7 +5162,7 @@ impl Viewer {
         }
     }
 
-    /// Decodes picture `path` and writes it into the sketch's `metadata.underlay` (one
+    /// Decodes picture or PDF `path` and writes it into the sketch's `metadata.underlay` (one
     /// `edit_metadata`). A broken or unsupported picture leaves a message in the underlay block,
     /// not an error of the model.
     fn insert_underlay_file(&mut self, path: &Path) {
@@ -5169,16 +5181,20 @@ impl Viewer {
                 let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
                 let stored = crate::underlay::store_file_path(&absolute, model_path.as_deref());
                 let resolved = crate::underlay::resolve_path(&stored, model_path.as_deref()).unwrap_or(absolute);
+                let scale = image.pdf_initial_scale_mm().unwrap_or_else(|| crate::underlay::initial_scale(image.size, &camera, aspect));
                 let cfg = crate::underlay::Underlay {
                     file: stored,
                     width_px: image.size[0],
                     height_px: image.size[1],
-                    scale: crate::underlay::initial_scale(image.size, &camera, aspect),
+                    scale,
                     center: camera.center,
                     rotation_deg: 0.0,
                     opacity: crate::underlay::DEFAULT_OPACITY,
                     visible: true,
                     locked: false,
+                    page: image.pdf.map(|p| p.page),
+                    dpi: image.pdf.map(|p| p.dpi),
+                    crop: None,
                 };
                 let params = crate::underlay::edit_metadata_params(&feature, Some(&cfg));
                 if let Some(sk) = self.docs[self.active].sketch.as_mut() {
@@ -8150,17 +8166,45 @@ impl Viewer {
             let message = match result {
                 Ok(reply) => {
                     let n = |k: &str| reply[k].as_u64().unwrap_or(0).to_string();
-                    self.i18n.f(
-                        "sketch-import-dxf-done",
-                        "DXF imported: { $points } points, { $lines } lines, { $arcs } arcs, { $circles } circles, skipped { $skipped }",
-                        &[
-                            ("points", &n("points")),
-                            ("lines", &n("lines")),
-                            ("arcs", &n("arcs")),
-                            ("circles", &n("circles")),
-                            ("skipped", &n("skipped")),
-                        ],
-                    )
+                    if reply["__source"] == "trace" {
+                        self.i18n.f(
+                            "sketch-trace-done",
+                            "Traced: { $points } points, { $lines } lines, { $arcs } arcs, { $circles } circles, { $beziers } Bezier curves, skipped { $skipped }",
+                            &[
+                                ("points", &n("points")),
+                                ("lines", &n("lines")),
+                                ("arcs", &n("arcs")),
+                                ("circles", &n("circles")),
+                                ("beziers", &n("beziers")),
+                                ("skipped", &n("skipped")),
+                            ],
+                        )
+                    } else if reply["__source"] == "pdf" {
+                        self.i18n.f(
+                            "sketch-import-pdf-done",
+                            "PDF imported: { $points } points, { $lines } lines, { $arcs } arcs, { $circles } circles, { $beziers } Bezier curves, skipped { $skipped }",
+                            &[
+                                ("points", &n("points")),
+                                ("lines", &n("lines")),
+                                ("arcs", &n("arcs")),
+                                ("circles", &n("circles")),
+                                ("beziers", &n("beziers")),
+                                ("skipped", &n("skipped")),
+                            ],
+                        )
+                    } else {
+                        self.i18n.f(
+                            "sketch-import-dxf-done",
+                            "DXF imported: { $points } points, { $lines } lines, { $arcs } arcs, { $circles } circles, skipped { $skipped }",
+                            &[
+                                ("points", &n("points")),
+                                ("lines", &n("lines")),
+                                ("arcs", &n("arcs")),
+                                ("circles", &n("circles")),
+                                ("skipped", &n("skipped")),
+                            ],
+                        )
+                    }
                 }
                 Err(error) => self.i18n.f("sketch-import-dxf-failed", "DXF import failed: { $error }", &[("error", &error)]),
             };
@@ -9424,8 +9468,10 @@ impl Viewer {
             if !local && !forming {
                 ui.collapsing(self.i18n.t("sketch-underlay", "Underlay"), |ui| {
                     if ui
-                        .button(self.i18n.t("sketch-underlay-insert", "Underlay PNG/JPEG…"))
-                        .on_hover_text(self.i18n.t("sketch-underlay-insert-hint", "Insert a raster underlay (PNG or JPEG) into the sketch plane"))
+                        .button(self.i18n.t("sketch-underlay-insert", "Underlay PNG/JPEG/PDF…"))
+                        .on_hover_text(
+                            self.i18n.t("sketch-underlay-insert-hint", "Insert a raster or PDF underlay (PNG, JPEG, PDF) into the sketch plane"),
+                        )
                         .clicked()
                     {
                         insert_underlay = true;
@@ -9447,6 +9493,47 @@ impl Viewer {
                     let name =
                         std::path::Path::new(&cfg.file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| cfg.file.clone());
                     ui.weak(self.i18n.f("sketch-underlay-file", "File: { $name }", &[("name", &name)])).on_hover_text(&cfg.file);
+                    if cfg.is_pdf() {
+                        let cur_page = cfg.page.unwrap_or(crate::underlay::DEFAULT_PDF_PAGE);
+                        let total_pages = sk.underlay.pdf_page_count.unwrap_or(cur_page).max(1);
+                        ui.horizontal(|ui| {
+                            ui.label(self.i18n.t("sketch-underlay-page", "Page"));
+                            if ui.add_enabled(cur_page > 1, egui::Button::new("◀").small()).clicked() {
+                                match sk.underlay_set_page(cur_page - 1) {
+                                    Ok(p) => sent.push(Request::Command("edit_metadata", p)),
+                                    Err(e) => sk.underlay.message = Some(e),
+                                }
+                            }
+                            ui.label(format!("{cur_page} / {total_pages}"));
+                            if ui.add_enabled(cur_page < total_pages, egui::Button::new("▶").small()).clicked() {
+                                match sk.underlay_set_page(cur_page + 1) {
+                                    Ok(p) => sent.push(Request::Command("edit_metadata", p)),
+                                    Err(e) => sk.underlay.message = Some(e),
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(self.i18n.t("sketch-underlay-dpi", "DPI"));
+                            let cur_dpi = cfg.dpi.unwrap_or(crate::underlay::DEFAULT_PDF_DPI);
+                            let mut dpi_val = sk.underlay.draft_dpi.unwrap_or(cur_dpi);
+                            let r = ui.add(
+                                egui::DragValue::new(&mut dpi_val).speed(5.0).range(crate::underlay::MIN_PDF_DPI..=crate::underlay::MAX_PDF_DPI),
+                            );
+                            if r.changed() {
+                                sk.underlay.draft_dpi = Some(dpi_val);
+                            }
+                            let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (r.drag_stopped() || r.lost_focus() || enter)
+                                && let Some(d) = sk.underlay.draft_dpi.take()
+                                && d != cur_dpi
+                            {
+                                match sk.underlay_set_dpi(d) {
+                                    Ok(p) => sent.push(Request::Command("edit_metadata", p)),
+                                    Err(e) => sk.underlay.message = Some(e),
+                                }
+                            }
+                        });
+                    }
                     let mut visible = cfg.visible;
                     if ui.checkbox(&mut visible, self.i18n.t("sketch-underlay-show", "Show")).changed()
                         && let Ok(p) = sk.underlay_set_visible(visible)
@@ -9510,6 +9597,7 @@ impl Viewer {
                     ui.horizontal_wrapped(|ui| {
                         let two = matches!(sk.underlay.mode, crate::underlay::Mode::TwoPoint { .. });
                         let attach = matches!(sk.underlay.mode, crate::underlay::Mode::AttachPoint { .. });
+                        let crop = matches!(sk.underlay.mode, crate::underlay::Mode::Crop { .. });
                         if ui
                             .selectable_label(two, self.i18n.t("sketch-underlay-scale-two", "Scale by two points"))
                             .on_hover_text(
@@ -9540,11 +9628,61 @@ impl Viewer {
                                 sk.underlay_start_attach();
                             }
                         }
+                        if ui
+                            .selectable_label(crop, self.i18n.t("sketch-underlay-crop", "Crop"))
+                            .on_hover_text(
+                                self.i18n.t("sketch-underlay-crop-hint", "Draw a crop frame on the underlay (non-destructive, snaps to pixels)"),
+                            )
+                            .clicked()
+                        {
+                            if crop {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_crop();
+                            }
+                        }
+                        if cfg.crop.is_some()
+                            && ui.button(self.i18n.t("sketch-underlay-crop-reset", "Reset crop")).clicked()
+                            && let Ok(p) = sk.underlay_reset_crop()
+                        {
+                            sent.push(Request::Command("edit_metadata", p));
+                        }
+                        if cfg.is_pdf()
+                            && let Some(resolved) = sk.underlay.resolved.clone()
+                            && ui
+                                .button(self.i18n.t("sketch-underlay-import-pdf", "Import PDF vectors"))
+                                .on_hover_text(
+                                    self.i18n.t("sketch-underlay-import-pdf-hint", "Import vector paths from the current PDF page into the sketch"),
+                                )
+                                .clicked()
+                        {
+                            let mut params = json!({
+                                "name": sk.feature,
+                                "path": resolved.display().to_string(),
+                                "use_underlay": true,
+                                "round_step_mm": self.rounding.active_step_mm(),
+                            });
+                            if sk.active_layer != mcadr_sketch::DEFAULT_LAYER {
+                                params["layer"] = json!(sk.active_layer);
+                            }
+                            sent.push(Request::Command("import_sketch_pdf", params));
+                        }
                         if ui.button(self.i18n.t("sketch-underlay-remove", "Remove")).clicked() {
                             let p = sk.underlay_remove();
                             sent.push(Request::Command("edit_metadata", p));
                         }
                     });
+                    if let crate::underlay::Mode::Crop { first, error, .. } = &sk.underlay.mode {
+                        let hint = if first.is_none() {
+                            self.i18n.t("sketch-underlay-crop-first", "Click or drag the first corner of the crop frame")
+                        } else {
+                            self.i18n.t("sketch-underlay-crop-second", "Click or release the opposite corner of the crop frame")
+                        };
+                        ui.weak(hint);
+                        if let Some(e) = error {
+                            ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                        }
+                    }
                     if let crate::underlay::Mode::TwoPoint { first, second, error, .. } = &sk.underlay.mode {
                         let hint = if first.is_none() {
                             self.i18n.t("sketch-underlay-two-first", "Click the first point on the underlay")
@@ -9568,6 +9706,180 @@ impl Viewer {
                         if let Some(e) = error {
                             ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
                         }
+                    }
+                    // Managed centerline tracing tied to the active sketch layer.
+                    ui.separator();
+                    sk.underlay.round_step_mm = self.rounding.active_step_mm();
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-round-step", "Rounding"))
+                            .on_hover_text(self.i18n.t("sketch-underlay-round-step-hint", "Rounding profile from Settings -> Part -> Rounding"));
+                        let mut selected = self.rounding.active.clone();
+                        let active_step = self.rounding.active_step_mm();
+                        egui::ComboBox::from_id_salt("underlay_rounding_profile")
+                            .selected_text(format!("{selected} ({active_step})"))
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (pname, &pstep) in &self.rounding.profiles {
+                                    ui.selectable_value(&mut selected, pname.clone(), format!("{pname} ({pstep} mm)"));
+                                }
+                            });
+                        if selected != self.rounding.active {
+                            self.rounding.active = selected;
+                            sk.underlay.round_step_mm = self.rounding.active_step_mm();
+                            if let Some(path) = self.settings.as_deref() {
+                                let _ = crate::settings::save_rounding(path, &self.rounding);
+                            }
+                        }
+                    });
+                    sk.underlay_sync_mask();
+                    let active_layer = sk.active_layer.clone();
+                    let mut trace_cfg = sk.underlay.mask_settings.clone();
+                    let mut trace_changed = false;
+                    let mut trace_commit = false;
+                    ui.strong(self.i18n.f("sketch-trace-title", "Trace into layer: { $layer }", &[("layer", active_layer.as_str())]));
+                    ui.horizontal_wrapped(|ui| {
+                        let picking = matches!(sk.underlay.mode, crate::underlay::Mode::PickStroke { .. });
+                        if ui
+                            .selectable_label(picking, self.i18n.t("sketch-trace-eyedropper", "Pick line width & color"))
+                            .on_hover_text(self.i18n.t(
+                                "sketch-trace-eyedropper-hint",
+                                "Click a stroke on the underlay to sample its thickness and color for the active layer",
+                            ))
+                            .clicked()
+                        {
+                            if picking {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_pick_stroke();
+                            }
+                        }
+                        ui.checkbox(&mut sk.underlay.show_trace_mask, self.i18n.t("sketch-trace-show-mask", "Show mask"));
+                    });
+                    let width_mm = trace_cfg.width_px * cfg.scale;
+                    ui.horizontal(|ui| {
+                        ui.weak(self.i18n.f(
+                            "sketch-trace-width-info",
+                            "Stroke: { $px } px ({ $mm } mm)",
+                            &[("px", &format!("{:.1}", trace_cfg.width_px)), ("mm", &format!("{width_mm:.2}"))],
+                        ));
+                        if let Some([r, g, b]) = trace_cfg.color.or(sk.underlay.last_sampled_color) {
+                            let (swatch, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            ui.painter().rect_filled(swatch, 2.0, egui::Color32::from_rgb(r, g, b));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-trace-width-tol", "Width tol, ±%"));
+                        let r = ui.add(egui::DragValue::new(&mut trace_cfg.width_tol_pct).speed(1.0).range(1.0..=100.0).max_decimals(0));
+                        if r.changed() {
+                            trace_changed = true;
+                        }
+                        if r.drag_stopped() || r.lost_focus() {
+                            trace_commit = true;
+                        }
+                    });
+                    let mut use_color = trace_cfg.color.is_some();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut use_color, self.i18n.t("sketch-trace-use-color", "Color filter")).changed() {
+                            trace_cfg.color = if use_color { Some(sk.underlay.last_sampled_color.unwrap_or([0, 0, 0])) } else { None };
+                            trace_changed = true;
+                            trace_commit = true;
+                        }
+                        if use_color {
+                            let r = ui.add(egui::DragValue::new(&mut trace_cfg.color_tol).speed(1.0).range(0..=255));
+                            if r.changed() {
+                                trace_changed = true;
+                            }
+                            if r.drag_stopped() || r.lost_focus() {
+                                trace_commit = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-trace-luma", "Luma threshold"));
+                        let r = ui.add(egui::DragValue::new(&mut trace_cfg.luma_threshold).speed(1.0).range(10..=250));
+                        if r.changed() {
+                            trace_changed = true;
+                        }
+                        if r.drag_stopped() || r.lost_focus() {
+                            trace_commit = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-trace-fit-tol", "Fit tol, mm"));
+                        let r = ui.add(crate::number::drag(&mut trace_cfg.fit_tol_mm).speed(0.01).range(0.02..=2.0).max_decimals(3));
+                        if r.changed() {
+                            trace_changed = true;
+                        }
+                        if r.drag_stopped() || r.lost_focus() {
+                            trace_commit = true;
+                        }
+                    });
+                    if trace_changed {
+                        sk.underlay.mask_settings = trace_cfg.clone();
+                    }
+                    if trace_commit {
+                        let p = sk.underlay_set_layer_trace_settings(trace_cfg);
+                        sent.push(Request::Command("edit_metadata", p));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(self.i18n.t("sketch-trace-full", "Trace full"))
+                            .on_hover_text(self.i18n.t("sketch-trace-full-hint", "Trace all matching strokes in the active (cropped) underlay"))
+                            .clicked()
+                            && let Some(p) = sk.underlay_trace_params(json!("full"))
+                        {
+                            sent.push(Request::Command("trace_underlay", p));
+                        }
+                        let roi_mode = matches!(sk.underlay.mode, crate::underlay::Mode::TraceRoi { .. });
+                        if ui
+                            .selectable_label(roi_mode, self.i18n.t("sketch-trace-roi", "Trace ROI"))
+                            .on_hover_text(self.i18n.t("sketch-trace-roi-hint", "Select a rectangular region on the underlay to trace"))
+                            .clicked()
+                        {
+                            if roi_mode {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_trace_roi();
+                            }
+                        }
+                        let contour_mode = matches!(sk.underlay.mode, crate::underlay::Mode::TraceContour { .. });
+                        if ui
+                            .selectable_label(contour_mode, self.i18n.t("sketch-trace-contour", "Trace contour"))
+                            .on_hover_text(self.i18n.t("sketch-trace-contour-hint", "Click a single stroke contour on the underlay to trace"))
+                            .clicked()
+                        {
+                            if contour_mode {
+                                sk.underlay_cancel_mode();
+                            } else {
+                                sk.underlay_start_trace_contour();
+                            }
+                        }
+                    });
+                    match &sk.underlay.mode {
+                        crate::underlay::Mode::PickStroke { error } => {
+                            ui.weak(self.i18n.t("sketch-trace-pick-hint", "Click a line on the underlay to measure its width and color"));
+                            if let Some(e) = error {
+                                ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                            }
+                        }
+                        crate::underlay::Mode::TraceRoi { first, error, .. } => {
+                            let hint = if first.is_none() {
+                                self.i18n.t("sketch-trace-roi-first", "Click or drag the first corner of the trace region")
+                            } else {
+                                self.i18n.t("sketch-trace-roi-second", "Click or release the opposite corner of the trace region")
+                            };
+                            ui.weak(hint);
+                            if let Some(e) = error {
+                                ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                            }
+                        }
+                        crate::underlay::Mode::TraceContour { error } => {
+                            ui.weak(self.i18n.t("sketch-trace-contour-click", "Click a contour on the underlay to trace it"));
+                            if let Some(e) = error {
+                                ui.colored_label(ui.visuals().error_fg_color, e.text(&self.i18n));
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -11821,8 +12133,17 @@ impl Viewer {
                     if let Some(table) = &table {
                         out = ed.show(ui, table, &editable, self.table_zoom, i18n, &extra);
                     } else if section == SettingsSection::Part {
-                        part_result =
-                            part_settings::PartSettings::show(part_settings, ui, i18n, grid, fillet_presets, chamfer_presets, nesting, path);
+                        part_result = part_settings::PartSettings::show(
+                            part_settings,
+                            ui,
+                            i18n,
+                            grid,
+                            fillet_presets,
+                            chamfer_presets,
+                            nesting,
+                            &mut self.rounding,
+                            path,
+                        );
                     } else {
                         drawing_saved = drawing_settings::DrawingSettings::show(
                             drawing_settings,
@@ -15151,6 +15472,7 @@ impl Viewer {
             sk.underlay_cancel_mode();
         }
         if sk.underlay_mode_active() && !typing {
+            sk.underlay.crop_free = ui.input(|i| i.modifiers.shift);
             let esc = !typing_field && ui.input(|i| i.key_pressed(egui::Key::Escape));
             if esc {
                 sk.underlay_cancel_mode();
@@ -15158,11 +15480,28 @@ impl Viewer {
                 if let Some((x, y)) = offset {
                     sk.underlay_mode_hover(x, y, h);
                 }
-                if r.clicked()
-                    && let Some((x, y)) = offset
-                    && let Ok(Some(p)) = sk.underlay_mode_click(x, y, h)
+                if r.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(o) = ui.input(|i| i.pointer.press_origin())
                 {
-                    sent.push(Request::Command("edit_metadata", p));
+                    let d = o - rect.center();
+                    sk.underlay_crop_drag_start(f64::from(d.x), f64::from(d.y), h);
+                }
+                if r.drag_stopped_by(egui::PointerButton::Primary)
+                    && let Some((x, y)) = offset
+                    && let Ok(Some(act)) = sk.underlay_crop_drag_end(x, y, h)
+                {
+                    match act {
+                        crate::underlay::ModeAction::EditMetadata(p) => sent.push(Request::Command("edit_metadata", p)),
+                        crate::underlay::ModeAction::TraceUnderlay(p) => sent.push(Request::Command("trace_underlay", p)),
+                    }
+                } else if r.clicked()
+                    && let Some((x, y)) = offset
+                    && let Ok(Some(act)) = sk.underlay_mode_click(x, y, h)
+                {
+                    match act {
+                        crate::underlay::ModeAction::EditMetadata(p) => sent.push(Request::Command("edit_metadata", p)),
+                        crate::underlay::ModeAction::TraceUnderlay(p) => sent.push(Request::Command("trace_underlay", p)),
+                    }
                 }
             }
             for r in sent {
@@ -17947,6 +18286,7 @@ mod tests {
             ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
+            rounding: crate::settings::RoundingSettings::default(),
             grid: crate::settings::PartGrid::default(),
             nesting: crate::settings::NestSettings::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
@@ -30242,9 +30582,18 @@ mod tests {
         h.run();
         h.get_by_label("Underlay").click();
         h.run();
-        for label in
-            ["Underlay PNG/JPEG…", "Show", "Lock", "Width, mm", "Rotation, °", "Opacity, %", "Scale by two points", "Attach point to point", "Remove"]
-        {
+        for label in [
+            "Underlay PNG/JPEG/PDF…",
+            "Show",
+            "Lock",
+            "Width, mm",
+            "Rotation, °",
+            "Opacity, %",
+            "Scale by two points",
+            "Attach point to point",
+            "Crop",
+            "Remove",
+        ] {
             let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
             let r = node.rect();
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
@@ -30397,7 +30746,10 @@ mod tests {
         let (cx, cy) = offset(corner_world);
         assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "corner chosen");
         let (tx, ty) = offset(target);
-        let params = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change");
+        let crate::underlay::ModeAction::EditMetadata(params) = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change")
+        else {
+            panic!("expected EditMetadata");
+        };
         assert_eq!(params["target"], "feature");
         let sk = v.docs[v.active].sketch.as_mut().unwrap();
         let cfg = sk.underlay.config.as_ref().unwrap();
@@ -30517,7 +30869,10 @@ mod tests {
         assert!(sk.underlay_mode_click(cx, cy, height).unwrap().is_none(), "centre anchor chosen");
         assert!(matches!(sk.underlay.mode, crate::underlay::Mode::AttachPoint { anchor: Some(8), .. }));
         let (tx, ty) = offset(target);
-        let params = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change");
+        let crate::underlay::ModeAction::EditMetadata(params) = sk.underlay_mode_click(tx, ty, height).unwrap().expect("the attach sends one change")
+        else {
+            panic!("expected EditMetadata");
+        };
         let after: crate::underlay::Underlay = serde_json::from_value(params["set"]["underlay"].clone()).unwrap();
         assert!(
             (after.center[0] - target[0]).abs() < 1e-9 && (after.center[1] - target[1]).abs() < 1e-9,
@@ -30701,12 +31056,152 @@ mod tests {
         h.get_by_label("Подложка").click();
         h.run();
         assert!(h.query_by_label_contains("Файл подложки не найден").is_some());
-        for label in ["Подложка PNG/JPEG…", "Показать", "Закрепить", "Ширина, мм", "Поворот, °", "Прозрачность, %", "Убрать"]
+        for label in ["Подложка PNG/JPEG/PDF…", "Показать", "Закрепить", "Ширина, мм", "Поворот, °", "Прозрачность, %", "Убрать"]
         {
             let node = h.query_by_label(label).unwrap_or_else(|| panic!("`{label}` is shown"));
             let r = node.rect();
             assert!(r.min.x >= -0.5 && r.max.x <= 200.5, "`{label}` is cut off: {r:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn underlay_pdf_page_dpi_crop_and_import_vectors_ui() {
+        let dir = std::env::temp_dir().join(format!("datum-underlay-pdf-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (models, drawings) = (dir.join("models"), dir.join("drawings"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(root.join("tests/models/flange.json"), models.join("flange.json")).unwrap();
+        let drawing = drawings.join("flange.drawing.json");
+        std::fs::copy(root.join("tests/drawings/flange.drawing.json"), &drawing).unwrap();
+        let pdf_path = dir.join("flange.pdf");
+        mcadr_model::drawing::write_pdf_files([drawing.as_path()], None, None, &pdf_path, Default::default()).unwrap();
+
+        let (mut v, inbox) = viewer_in_sketch();
+        v.insert_underlay_file(&pdf_path);
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0]["set"]["underlay"]["page"], 1);
+        assert_eq!(edits[0]["set"]["underlay"]["dpi"], crate::underlay::DEFAULT_PDF_DPI);
+
+        // Apply a crop via SketchEdit Mode::Crop click-click, then verify Reset crop + Import PDF vectors buttons.
+        {
+            let sk = v.docs[v.active].sketch.as_mut().unwrap();
+            let cfg = sk.underlay.config.clone().unwrap();
+            let w_px = f64::from(cfg.width_px);
+            let h_px = f64::from(cfg.height_px);
+            let h = 600.0;
+            let p1 = sk.camera.offset(cfg.pixel_to_world([10.0, 20.0]), h);
+            let p2 = sk.camera.offset(cfg.pixel_to_world([w_px - 10.0, h_px - 20.0]), h);
+            sk.underlay_start_crop();
+            sk.underlay.crop_free = true;
+            assert!(sk.underlay_mode_click(p1.0, p1.1, h).unwrap().is_none());
+            let crate::underlay::ModeAction::EditMetadata(crop_edit) = sk.underlay_mode_click(p2.0, p2.1, h).unwrap().unwrap() else {
+                panic!("expected EditMetadata");
+            };
+            assert_eq!(crop_edit["set"]["underlay"]["crop"], json!([10, 20, cfg.width_px - 20, cfg.height_px - 40]));
+        }
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([220.0, 1800.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        h.get_by_label("Underlay").click();
+        h.run();
+        assert!(h.query_by_label("Page").is_some());
+        assert!(h.query_by_label("DPI").is_some());
+        assert!(h.query_by_label("Reset crop").is_some());
+        assert!(h.query_by_label("Import PDF vectors").is_some());
+
+        inbox.try_iter().for_each(drop);
+        h.get_by_label("Import PDF vectors").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|r| matches!(r, Request::Command("import_sketch_pdf", p) if p["use_underlay"] == true && p["name"] == "outline")),
+            "expected import_sketch_pdf command: {sent:?}"
+        );
+
+        inbox.try_iter().for_each(drop);
+        h.get_by_label("Reset crop").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        let edits = underlay_metadata_params(&sent);
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0]["set"]["underlay"].get("crop").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn underlay_eyedropper_mask_and_trace_ui() {
+        let dir = std::env::temp_dir().join(format!("datum-underlay-trace-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Create a 120x80 white PNG with a black 5-px horizontal line across the middle.
+        let png_path = dir.join("scan.png");
+        {
+            let mut rgba = vec![255u8; 120 * 80 * 4];
+            for y in 38..=42 {
+                for x in 15..=105 {
+                    let o = (y * 120 + x) * 4;
+                    rgba[o] = 10;
+                    rgba[o + 1] = 10;
+                    rgba[o + 2] = 10;
+                }
+            }
+            let mut buf = Vec::new();
+            let mut enc = png::Encoder::new(&mut buf, 120, 80);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+            std::fs::write(&png_path, buf).unwrap();
+        }
+
+        let (mut v, inbox) = viewer_in_sketch();
+        v.insert_underlay_file(&png_path);
+        inbox.try_iter().for_each(drop);
+
+        // Select a custom layer, pick the stroke with the eyedropper, verify metadata + live mask.
+        {
+            let sk = v.docs[v.active].sketch.as_mut().unwrap();
+            sk.active_layer = "contour".into();
+            let cfg = sk.underlay.config.clone().unwrap();
+            let h = 600.0;
+            let mid = sk.camera.offset(cfg.pixel_to_world([60.0, 40.0]), h);
+            sk.underlay_start_pick_stroke();
+            let crate::underlay::ModeAction::EditMetadata(meta) = sk.underlay_mode_click(mid.0, mid.1, h).unwrap().unwrap() else {
+                panic!("expected EditMetadata from eyedropper");
+            };
+            let key = mcadr_trace::layer_trace_metadata_key("contour");
+            assert!(meta["set"][&key]["width_px"].as_f64().unwrap() >= 4.0);
+            assert!(sk.underlay.show_trace_mask, "eyedropper enables live mask preview");
+        }
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([220.0, 2200.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.sketch_section(ui), v);
+        h.run();
+        h.get_by_label("Underlay").click();
+        h.run();
+        assert!(h.query_by_label("Pick line width & color").is_some());
+        assert!(h.query_by_label("Show mask").is_some());
+        assert!(h.query_by_label("Trace full").is_some());
+        assert!(h.query_by_label("Trace ROI").is_some());
+        assert!(h.query_by_label("Trace contour").is_some());
+
+        inbox.try_iter().for_each(drop);
+        h.get_by_label("Trace full").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|r| matches!(r, Request::Command("trace_underlay", p) if p["layer"] == "contour" && p["region"] == "full")),
+            "expected trace_underlay command: {sent:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
