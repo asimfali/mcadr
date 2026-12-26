@@ -623,6 +623,9 @@ pub fn solve(sketch: &Sketch) -> Result<Solved, SketchError> {
 
 /// Solves only the connected components touching `touched` points, reusing the coordinates of
 /// unaffected components from `prev` (deterministic, bit-for-bit identical for untouched groups).
+///
+/// Preconditions: constraints and leading-circle diameters of untouched components match `prev`.
+/// When `touched` is empty, all components and unconstrained points are solved from `sketch`.
 pub fn solve_incremental(sketch: &Sketch, touched: &BTreeSet<String>, prev: &Solved) -> Result<Solved, SketchError> {
     solve_with(sketch, Some((touched, prev)))
 }
@@ -636,20 +639,23 @@ fn solve_with(sketch: &Sketch, incremental: Option<(&BTreeSet<String>, &Solved)>
             && !g.points.iter().any(|&p| touched.contains(&eq.names[p]))
             && g.points.iter().all(|&p| prev.points.contains_key(&eq.names[p]))
         {
-            let pts = g.points.iter().map(|&p| prev.points[&eq.names[p]]).collect();
-            let free =
-                if sketch.quick { Vec::new() } else { g.points.iter().filter_map(|&p| prev.free.get(&eq.names[p]).map(|&d| (p, d))).collect() };
-            return Ok(GroupResult { points: pts, dof: 0, free });
+            let pts: Vec<Vec2> = g.points.iter().map(|&p| prev.points[&eq.names[p]]).collect();
+            let (dof, free) = if sketch.quick { (0, Vec::new()) } else { eq.freedom(g, &eq.scale_points(&pts)) };
+            return Ok(GroupResult { points: pts, dof, free });
         }
         solve_group(&eq, g, sketch.quick)
     };
     let active_groups = match incremental {
-        Some((touched, _)) if !touched.is_empty() => groups.iter().filter(|g| g.points.iter().any(|&p| touched.contains(&eq.names[p]))).count(),
+        Some((touched, _)) if !touched.is_empty() && sketch.quick => {
+            groups.iter().filter(|g| g.points.iter().any(|&p| touched.contains(&eq.names[p]))).count()
+        }
         _ => groups.len(),
     };
     let solved: Vec<_> = if active_groups <= 1 { groups.iter().map(run_group).collect() } else { groups.par_iter().map(run_group).collect() };
     let mut points = eq.start.clone();
-    if let Some((touched, prev)) = incremental {
+    if let Some((touched, prev)) = incremental
+        && !touched.is_empty()
+    {
         for &p in &eq.unconstrained {
             if !touched.contains(&eq.names[p])
                 && let Some(&old) = prev.points.get(&eq.names[p])

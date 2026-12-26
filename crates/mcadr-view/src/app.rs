@@ -10242,17 +10242,17 @@ impl Viewer {
         if w == 0 || h == 0 {
             return (false, self.smooth);
         }
+        // When there is no 3D geometry or highlight (e.g. an empty sketch), the background color
+        // does not depend on the camera, so zooming/panning never triggers a 3D redraw or MSAA
+        // follow-up repaint.
+        let empty = geometry.is_empty() && highlight.is_none();
+        let (vp_key, eye_key) = if empty { ([0.0; 16], [0.0; 4]) } else { (view_projection, eye) };
         // While the camera moves, frames are drawn without multisampling, twice as fast on a weak
         // GPU; once it stops, the view is drawn smooth again.
-        let moving = self.drawn.is_some_and(|d| (d.1, d.2) != (view_projection, eye));
-        let smooth_now = self.smooth && !moving;
-        let drawn = (
-            Arc::as_ptr(geometry) as usize,
-            view_projection,
-            eye,
-            [w, h, u32::from(smooth_now)],
-            highlight.as_ref().map(|p| Arc::as_ptr(p) as usize),
-        );
+        let moving = !empty && self.drawn.is_some_and(|d| (d.1, d.2) != (vp_key, eye_key));
+        let smooth_now = !empty && self.smooth && !moving;
+        let drawn =
+            (Arc::as_ptr(geometry) as usize, vp_key, eye_key, [w, h, u32::from(smooth_now)], highlight.as_ref().map(|p| Arc::as_ptr(p) as usize));
         let mut redrawn = false;
         // No GPU (the lessons' test on a machine without one): all but the picture works.
         if self.drawn != Some(drawn)
@@ -10263,7 +10263,7 @@ impl Viewer {
             let encoder = renderer.draw(&rs.device, &rs.queue, &frame, w, h, smooth_now);
             // Submitted before egui's own commands of this frame, which show the picture.
             rs.queue.submit([encoder.finish()]);
-            if self.smooth && !smooth_now {
+            if !empty && self.smooth && !smooth_now {
                 ui.ctx().request_repaint();
             }
             if let Some(picture) = renderer.picture()
@@ -14560,6 +14560,13 @@ impl Viewer {
             sk.draft.press(Tool::Select);
         }
         let h = f64::from(rect.height());
+        // Never leave a drag stuck if the user switches tool, presses Escape, or enters a modal
+        // underlay mode while holding the mouse button.
+        if sk.drag.is_some()
+            && (sk.underlay_asking() || sk.underlay_mode_active() || sk.draft.tool != Tool::Select || ui.input(|i| i.key_pressed(egui::Key::Escape)))
+        {
+            sk.cancel_drag();
+        }
         // The two-point distance dialog is modal: the canvas takes no input while it is open.
         if sk.underlay_asking() {
             return;

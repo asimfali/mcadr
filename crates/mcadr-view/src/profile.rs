@@ -121,6 +121,9 @@ fn record(phase: Phase, ms: f64) {
 
 /// Records a `paint_frame` call and whether it redrew the picture and drew it smooth.
 pub fn record_frame3d(ms: f64, redrawn: bool, smooth: bool) {
+    if !enabled() {
+        return;
+    }
     RECORDER.with(|r| {
         let mut r = r.borrow_mut();
         r.frame.present = true;
