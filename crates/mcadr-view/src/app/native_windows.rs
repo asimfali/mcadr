@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-const STORAGE: &str = "datum_native_windows";
+const STORAGE: &str = "mcadr_native_windows";
+const LEGACY_STORAGE: &str = "datum_native_windows";
 const LEGACY: &str = "datum_rules_window";
 
 /// The window's own viewport, and the key its placement is remembered by (the same for every
@@ -31,7 +32,8 @@ struct Opening {
 
 impl NativeWindows {
     pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        let windows = storage.and_then(|s| s.get_string(STORAGE)).and_then(|s| serde_json::from_str(&s).ok());
+        let windows =
+            storage.and_then(|s| s.get_string(STORAGE).or_else(|| s.get_string(LEGACY_STORAGE))).and_then(|s| serde_json::from_str(&s).ok());
         let windows = windows.unwrap_or_else(|| {
             let mut windows = BTreeMap::new();
             if let Some(old) = storage.and_then(|s| s.get_string(LEGACY)).and_then(|s| serde_json::from_str(&s).ok()) {
@@ -45,6 +47,7 @@ impl NativeWindows {
     pub(super) fn save(&self, storage: &mut dyn eframe::Storage) {
         if let Ok(json) = serde_json::to_string(&self.windows) {
             storage.set_string(STORAGE, json);
+            storage.remove_string(LEGACY_STORAGE);
             storage.remove_string(LEGACY);
         }
     }

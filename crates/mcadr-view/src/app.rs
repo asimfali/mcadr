@@ -43,7 +43,7 @@ use stamp_preview::StampPreview;
 
 /// Decodes the bundled application icon for window viewports.
 pub(crate) fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../../../assets/icon/datum.png").as_slice()));
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../../../assets/icon/mcadr.png").as_slice()));
     let mut reader = decoder.read_info().ok()?;
     let mut rgba = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut rgba).ok()?;
@@ -86,8 +86,8 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             let info = rs.adapter.get_info();
             let adapter = format!("{} ({:?})", info.name, info.backend);
             crate::log::write(&format!("window on {adapter}"));
-            let maximized = cc.storage.and_then(|s| s.get_string(MAXIMIZED)).is_none_or(|m| m == "true");
-            let kept = |key| cc.storage.and_then(|s| s.get_string(key)).unwrap_or_default();
+            let maximized = storage_get(cc.storage, MAXIMIZED).is_none_or(|m| m == "true");
+            let kept = |key| storage_get(cc.storage, key).unwrap_or_default();
             let project = serde_json::from_str::<Option<PathBuf>>(&kept(PROJECT)).ok().flatten().filter(|p| is_project(p));
             let mut viewer = Viewer::new(path, project, cc.egui_ctx.clone());
             crate::fonts::register_with_ui(&cc.egui_ctx, viewer.ui_font.as_deref(), viewer.ui_font_size, viewer.ui_slant);
@@ -123,35 +123,44 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
 
 /// Whether the window was left maximized: kept apart from the window's size and place, which
 /// Windows does not restore maximized.
-const MAXIMIZED: &str = "datum_maximized";
+const MAXIMIZED: &str = "mcadr_maximized";
 /// Where the panes are (D161).
-const LAYOUT: &str = "datum_layout";
+const LAYOUT: &str = "mcadr_layout";
 /// Whether the drawing workspace shows one screen or the part beside the drawing.
-const WORKSPACE_MODE: &str = "datum_workspace_mode";
+const WORKSPACE_MODE: &str = "mcadr_workspace_mode";
 /// The split's first share (the 3D view beside or above the drawing), kept across runs.
-const WORKSPACE_SPLIT: &str = "datum_workspace_split";
-const WORKSPACE_SPLIT_AXIS: &str = "datum_workspace_split_axis";
+const WORKSPACE_SPLIT: &str = "mcadr_workspace_split";
+const WORKSPACE_SPLIT_AXIS: &str = "mcadr_workspace_split_axis";
 /// The language the menu chose (D174).
-const LANGUAGE: &str = "datum_language";
+const LANGUAGE: &str = "mcadr_language";
 /// The theme the menu chose.
-const THEME: &str = "datum_theme";
+const THEME: &str = "mcadr_theme";
 /// The side bar's side, set and sections (D162).
-const SIDE_BAR: &str = "datum_side_bar";
+const SIDE_BAR: &str = "mcadr_side_bar";
 /// Touchpad navigation on.
-const TOUCHPAD: &str = "datum_touchpad";
-const PERSPECTIVE: &str = "datum_perspective";
+const TOUCHPAD: &str = "mcadr_touchpad";
+const PERSPECTIVE: &str = "mcadr_perspective";
 
 /// The models opened or saved last, the latest first: state beside the window's, not a setting.
-const RECENT: &str = "datum_recent";
+const RECENT: &str = "mcadr_recent";
 const RECENT_KEPT: usize = 10;
-const LAST_OPENED: &str = "datum_last_opened";
-const DRAWING_DOCUMENTS: &str = "datum_drawing_documents";
+const LAST_OPENED: &str = "mcadr_last_opened";
+const DRAWING_DOCUMENTS: &str = "mcadr_drawing_documents";
 
 /// The project open, and the projects opened last, the latest first.
-const PROJECT: &str = "datum_project";
-const RECENT_PROJECTS: &str = "datum_recent_projects";
+const PROJECT: &str = "mcadr_project";
+const RECENT_PROJECTS: &str = "mcadr_recent_projects";
 
-/// Whether `folder` is a Datum project.
+/// Reads `key` from `storage`, falling back to its legacy `datum_*` key during migration.
+fn storage_get(storage: Option<&dyn eframe::Storage>, key: &str) -> Option<String> {
+    let s = storage?;
+    s.get_string(key).or_else(|| {
+        let rest = key.strip_prefix("mcadr_")?;
+        s.get_string(&format!("datum_{rest}"))
+    })
+}
+
+/// Whether `folder` is an MCADR project.
 fn is_project(folder: &std::path::Path) -> bool {
     mcadr_model::workspace::project_file(folder).is_some()
 }
@@ -225,7 +234,7 @@ pub(crate) enum Request {
 
 /// The window's hand: a cursor at `at`, with the key it last pressed beside it.
 fn paint_hand(ctx: &egui::Context, at: egui::Pos2, pressed: Option<&str>) {
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("datum_lesson_hand")));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("mcadr_lesson_hand")));
     let visuals = ctx.global_style().visuals.clone();
     let colour = visuals.warn_fg_color;
     let point = |x: f32, y: f32| at + egui::vec2(x, y) * 1.4;
@@ -4927,7 +4936,7 @@ impl Viewer {
         let mut choice: Option<Choice> = None;
         let modal = {
             let i18n = &self.i18n;
-            egui::Modal::new(egui::Id::new("datum_link_prompt")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::new("mcadr_link_prompt")).show(ctx, |ui| {
                 ui.set_min_width(340.0);
                 match &prompt {
                     LinkPrompt::Bodies { bodies } => {
@@ -5317,7 +5326,7 @@ impl Viewer {
         let i18n = &self.i18n;
         let mut export_clicked = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::new("datum_pdf_export")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("mcadr_pdf_export")).show(ctx, |ui| {
             ui.heading(i18n.t("pdf-dialog-title", "Export PDF"));
             ui.label(i18n.t("pdf-dialog-hint", "These choices apply to this export only."));
             egui::Grid::new("pdf_modes").num_columns(4).show(ui, |ui| {
@@ -5773,7 +5782,7 @@ impl Viewer {
         }
         let changed = self.unsaved_names();
         let mut choice = None;
-        egui::Modal::new(egui::Id::new("datum_unsaved_tabs")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::new("mcadr_unsaved_tabs")).show(ctx, |ui| {
             ui.set_min_width(320.0);
             ui.heading(self.i18n.t("unsaved-tabs-title", "Unsaved models"));
             for name in &changed {
@@ -5807,7 +5816,7 @@ impl Viewer {
         let mut close = None;
         let order = self.tab_order.clone();
         let current = self.active_tab();
-        egui::ScrollArea::horizontal().id_salt("datum_tabs_scroll").show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt("mcadr_tabs_scroll").show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for tab in order {
@@ -5979,7 +5988,7 @@ impl Viewer {
             if as_menu {
                 ui.menu_button(&name, |ui| self.lesson_tree(ui, Some(&path), true, chosen));
             } else {
-                egui::CollapsingHeader::new(&name).id_salt(("datum_lesson_group", &path)).show(ui, |ui| {
+                egui::CollapsingHeader::new(&name).id_salt(("mcadr_lesson_group", &path)).show(ui, |ui| {
                     self.lesson_tree(ui, Some(&path), false, chosen);
                 });
             }
@@ -6270,14 +6279,14 @@ impl Viewer {
             paint_hand(ctx, *at, pressed.as_deref());
         } else if let Some(rect) = now.and_then(|s| s.at.iter().find_map(|name| self.spots.get(name.as_str()))) {
             let beat = (libm::sin(ctx.input(|i| i.time) * 4.0) * 0.5 + 0.5) as f32;
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("datum_lesson_mark")));
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("mcadr_lesson_mark")));
             let stroke = egui::Stroke::new(2.0 + beat, ctx.global_style().visuals.warn_fg_color);
             painter.rect_stroke(rect.expand(2.0 + beat * 2.0), 4.0, stroke, egui::StrokeKind::Outside);
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         let mut open = true;
         let (mut finished, mut read, mut show, mut perform) = (false, false, false, false);
-        let window = egui::Window::new(&lesson.title).id(egui::Id::new("datum_lesson")).open(&mut open).collapsible(false).resizable(false);
+        let window = egui::Window::new(&lesson.title).id(egui::Id::new("mcadr_lesson")).open(&mut open).collapsible(false).resizable(false);
         window.anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0]).default_width(340.0).show(ctx, |ui| match now {
             Some(s) => {
                 let (n, m) = ((step + 1).to_string(), total.to_string());
@@ -6801,7 +6810,7 @@ impl Viewer {
         });
         // While dragged, the element's name follows the pointer.
         if let (Some(t), Some(pos)) = (egui::DragAndDrop::payload::<Json>(ui.ctx()), ui.input(|i| i.pointer.latest_pos())) {
-            egui::Area::new(egui::Id::new("datum_library_drag")).fixed_pos(pos + egui::vec2(12.0, 12.0)).order(egui::Order::Tooltip).show(
+            egui::Area::new(egui::Id::new("mcadr_library_drag")).fixed_pos(pos + egui::vec2(12.0, 12.0)).order(egui::Order::Tooltip).show(
                 ui.ctx(),
                 |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(t["name"].as_str().unwrap_or_default()));
@@ -6835,7 +6844,7 @@ impl Viewer {
             if !self.group_shown(&path, filter) {
                 continue;
             }
-            egui::CollapsingHeader::new(&name).id_salt(("datum_library_group", &path)).default_open(!filter.is_empty()).show(ui, |ui| {
+            egui::CollapsingHeader::new(&name).id_salt(("mcadr_library_group", &path)).default_open(!filter.is_empty()).show(ui, |ui| {
                 self.palette_tree(ui, Some(&path), filter, current, chosen, edit);
             });
         }
@@ -6923,7 +6932,7 @@ impl Viewer {
         let stamp = k.element.get("forming").is_some();
         let title = if stamp { self.i18n.t("keep-stamp", "Save stamp to library") } else { self.i18n.t("keep-title", "To library") };
         egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
-            egui::Grid::new("datum_keep").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("mcadr_keep").num_columns(2).show(ui, |ui| {
                 for (key, label) in [("name", self.i18n.t("table-name", "Name")), ("description", self.i18n.t("table-description", "Description"))] {
                     ui.label(label);
                     let mut text = k.element[key].as_str().unwrap_or_default().to_string();
@@ -6958,7 +6967,7 @@ impl Viewer {
             }
             // Where the element is put: the engineer's choice of its points (D98).
             let anchors = mcadr_model::library::anchors(&k.element);
-            egui::Grid::new("datum_keep_anchors").num_columns(3).show(ui, |ui| {
+            egui::Grid::new("mcadr_keep_anchors").num_columns(3).show(ui, |ui| {
                 for (i, label, hint) in [
                     (
                         0,
@@ -7027,7 +7036,7 @@ impl Viewer {
             }
             let names = parameter_names(&k.element).unwrap_or_default();
             let mut change: Option<Result<(), String>> = None;
-            egui::Grid::new("datum_keep_dims").num_columns(3).show(ui, |ui| {
+            egui::Grid::new("mcadr_keep_dims").num_columns(3).show(ui, |ui| {
                 for d in &dims {
                     let asked = d.value.as_str().map(str::trim).filter(|t| names.iter().any(|n| n == t)).map(str::to_string);
                     let mut on = asked.is_some();
@@ -8028,7 +8037,7 @@ impl Viewer {
         let mut pick_material: Option<Option<String>> = None;
         ui.add_enabled_ui(enabled, |ui| {
             ui.label(self.i18n.t("toolbar-material", "Material"));
-            let material_box = egui::ComboBox::from_id_salt("datum_toolbar_material")
+            let material_box = egui::ComboBox::from_id_salt("mcadr_toolbar_material")
                 .selected_text(material.as_deref().unwrap_or("—"))
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(material.is_none(), "—").clicked() {
@@ -8054,7 +8063,7 @@ impl Viewer {
             material_box.on_hover_text(self.i18n.t("toolbar-material-hint", "The active part's material; with no part, for the next new one"));
             ui.label(self.i18n.t("toolbar-rule", "Rule"));
             let rules = material.as_deref().map_or_else(Vec::new, |m| rules_of(&self.rules, Some(m), kind));
-            let r = egui::ComboBox::from_id_salt("datum_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
+            let r = egui::ComboBox::from_id_salt("mcadr_toolbar_rule").selected_text(rule.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
                 if ui.selectable_label(rule.is_none(), "—").clicked() {
                     apply = Some(None);
                 }
@@ -8273,7 +8282,7 @@ impl Viewer {
             ui.horizontal(|ui| {
                 ui.label(self.i18n.t("set", "Set"))
                     .on_hover_text(self.i18n.t("set-hint", "A product variant: the variant of each part and the parts hidden, switched at once"));
-                egui::ComboBox::from_id_salt("datum_set").selected_text(current.unwrap_or("—")).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("mcadr_set").selected_text(current.unwrap_or("—")).show_ui(ui, |ui| {
                     for n in m.inspect["sets"].as_array().into_iter().flatten().filter_map(Json::as_str) {
                         if ui.selectable_label(current == Some(n), n).clicked() {
                             set_cmd = Some(("apply_set", n.to_string()));
@@ -8342,7 +8351,7 @@ impl Viewer {
                         go = Some(chosen.clone());
                         clicked_part = Some(Some(part.to_string()));
                     }
-                    egui::ComboBox::from_id_salt(("datum_part", part)).selected_text(chosen.clone().unwrap_or_else(|| "base".into())).show_ui(
+                    egui::ComboBox::from_id_salt(("mcadr_part", part)).selected_text(chosen.clone().unwrap_or_else(|| "base".into())).show_ui(
                         ui,
                         |ui| {
                             if ui.selectable_label(chosen.is_none(), self.i18n.t("variant-none", "base")).clicked() {
@@ -8482,7 +8491,7 @@ impl Viewer {
                 }
                 let room = (ui.available_height() - HEADER * (list.len() - k - 1) as f32).max(HEADER);
                 egui::ScrollArea::vertical()
-                    .id_salt(("datum_section", *s))
+                    .id_salt(("mcadr_section", *s))
                     .auto_shrink([false, true])
                     .max_height(room)
                     .show(ui, |ui| self.diagnostics_section(ui));
@@ -8512,7 +8521,7 @@ impl Viewer {
                     }
                     let room = (ui.available_height() - HEADER * (list.len() - k - 1) as f32).max(HEADER);
                     egui::ScrollArea::vertical()
-                        .id_salt(("datum_section", *s))
+                        .id_salt(("mcadr_section", *s))
                         .auto_shrink([false, true])
                         .max_height(room)
                         .show(ui, |ui| self.drawing_section(ui, *s, index, active));
@@ -8538,7 +8547,7 @@ impl Viewer {
                 }
                 let room = (ui.available_height() - HEADER * (list.len() - k - 1) as f32).max(HEADER);
                 egui::ScrollArea::vertical()
-                    .id_salt(("datum_section", *s))
+                    .id_salt(("mcadr_section", *s))
                     .auto_shrink([false, true])
                     .max_height(room)
                     .show(ui, |ui| self.embedded_drawing_section(ui, *s));
@@ -8567,7 +8576,7 @@ impl Viewer {
             }
             // As tall as it is, leaving room for the titles below: a long one scrolls.
             let room = (ui.available_height() - HEADER * (list.len() - k - 1) as f32).max(HEADER);
-            egui::ScrollArea::vertical().id_salt(("datum_section", *s)).auto_shrink([false, true]).max_height(room).show(ui, |ui| match s {
+            egui::ScrollArea::vertical().id_salt(("mcadr_section", *s)).auto_shrink([false, true]).max_height(room).show(ui, |ui| match s {
                 Section::Parts => {
                     let editing = self.docs[self.active].sketch.is_some();
                     ui.add_enabled_ui(!editing, |ui| self.levels_panel(ui))
@@ -8824,7 +8833,7 @@ impl Viewer {
         let active = if self.side_bar.container == Container::Diagnostics { Container::Diagnostics } else { env_container };
         self.side_bar.container = active;
         // Under the icons: they take clicks, the bar drags.
-        let bar = ui.interact(ui.max_rect(), ui.id().with("datum_activity_bar"), egui::Sense::click_and_drag());
+        let bar = ui.interact(ui.max_rect(), ui.id().with("mcadr_activity_bar"), egui::Sense::click_and_drag());
         let mut menus = vec![bar.clone()];
         ui.add_space(6.0 * icon_scale);
         for c in Container::ALL {
@@ -8912,7 +8921,7 @@ impl Viewer {
             } else {
                 egui::Rect::from_min_max(screen.left_top(), egui::pos2(screen.left() + 60.0, screen.bottom()))
             };
-            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("datum_side_drop")));
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mcadr_side_drop")));
             painter.rect_filled(band, 0.0, ui.visuals().selection.bg_fill.gamma_multiply(0.5));
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
@@ -11946,7 +11955,7 @@ impl Viewer {
         let default = ui.visuals().panel_fill;
         let theme_color = [default.r(), default.g(), default.b()];
         let follow = i18n.t("settings-tab-colors-theme", "Match theme");
-        egui::Grid::new("datum_settings_tab_colors_grid").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+        egui::Grid::new("mcadr_settings_tab_colors_grid").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
             for (key, label) in [
                 ("part", i18n.t("settings-tab-colors-part", "Parts")),
                 ("drawing", i18n.t("settings-tab-colors-drawing", "Drawings")),
@@ -12118,7 +12127,7 @@ impl Viewer {
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
                     if section == SettingsSection::Interface {
-                        egui::Panel::bottom("datum_settings_tab_colors").frame(egui::Frame::NONE).show(ui, |ui| {
+                        egui::Panel::bottom("mcadr_settings_tab_colors").frame(egui::Frame::NONE).show(ui, |ui| {
                             ui.separator();
                             Self::tab_colors_controls(ui, i18n, tab_colors, tab_colors_dirty, tab_colors_error, path);
                             ui.separator();
@@ -12496,7 +12505,7 @@ impl Viewer {
                             return;
                         }
                         let rows = (6.0 * ui.spacing().interact_size.y).min(ui.available_height() * 0.3);
-                        egui::ScrollArea::vertical().id_salt("datum_rule_materials").max_height(rows).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("mcadr_rule_materials").max_height(rows).show(ui, |ui| {
                             for name in &materials {
                                 if ui.selectable_label(selected.as_ref() == Some(name), name).clicked() {
                                     picked = Some(name.clone());
@@ -13116,7 +13125,7 @@ impl Viewer {
                 ui.horizontal(|ui| {
                     ui.label(self.i18n.t("revolve-axis", "Axis"));
                     let current = f.lines.iter().find(|(n, _)| *n == f.axis).map_or_else(String::new, |(n, c)| show(n, *c));
-                    egui::ComboBox::from_id_salt("datum_revolve_axis").selected_text(current).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("mcadr_revolve_axis").selected_text(current).show_ui(ui, |ui| {
                         for (n, c) in &f.lines {
                             ui.selectable_value(&mut f.axis, n.clone(), show(n, *c));
                         }
@@ -13579,7 +13588,7 @@ impl Viewer {
         let (mut add, mut cancel) = (false, esc);
         let was_picking_instances = f.instances.picking;
         let at = if f.at.is_finite() { f.at } else { ctx.content_rect().center() };
-        egui::Area::new(egui::Id::new("datum_cut_pattern")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("mcadr_cut_pattern")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut f.circular, false, self.i18n.t("pattern-grid", "Pattern on a grid"));
@@ -13620,7 +13629,7 @@ impl Viewer {
                     }
                 } else {
                     f.picking_axis = false;
-                    egui::Grid::new("datum_cut_pattern_grid").num_columns(4).show(ui, |ui| {
+                    egui::Grid::new("mcadr_cut_pattern_grid").num_columns(4).show(ui, |ui| {
                         ui.label("");
                         ui.label(self.i18n.t("pattern-count", "Count"));
                         ui.label(self.i18n.t("pattern-step", "Step"));
@@ -14405,7 +14414,7 @@ impl Viewer {
                 self.docs[self.active].contour_hint = None;
             } else {
                 let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(at) + egui::vec2(14.0, 14.0);
-                egui::Area::new(egui::Id::new("datum_contour_hint")).fixed_pos(at).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+                egui::Area::new(egui::Id::new("mcadr_contour_hint")).fixed_pos(at).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         let text = match act {
                             Act::Revolve => self.i18n.t("revolve-pick", "Open a sketch with a profile and an axis line, then R"),
@@ -14440,7 +14449,7 @@ impl Viewer {
                 return;
             }
             let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(x.at) + egui::vec2(14.0, 14.0);
-            egui::Area::new(egui::Id::new("datum_extrusion_hint")).fixed_pos(at).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+            egui::Area::new(egui::Id::new("mcadr_extrusion_hint")).fixed_pos(at).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .show(ui, |ui| ui.label(self.i18n.t("extrude-pick", "Click a sketch in the tree, or an edge of the sheet for a flange")));
             });
@@ -14459,7 +14468,7 @@ impl Viewer {
         let (shown, params) = x.params(&sketch, on_face, next_rule.as_deref());
         let preview = d.model.as_ref().and_then(|m| m.preview.as_ref()).filter(|(p, _)| *p == params).map(|(_, r)| r);
         let (mut add, mut cancel) = (false, false);
-        egui::Area::new(egui::Id::new("datum_extrusion")).fixed_pos(x.at).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("mcadr_extrusion")).fixed_pos(x.at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 uses_note(ui, note.as_ref());
                 let through = x.through && shown == "cut";
@@ -14499,7 +14508,7 @@ impl Viewer {
                             return;
                         }
                         ui.label(if sheet { self.i18n.t("sheet-width", "Width") } else { self.i18n.t("extrude-depth", "Depth") });
-                        let id = egui::Id::new("datum_extrusion_depth");
+                        let id = egui::Id::new("mcadr_extrusion_depth");
                         let mut out = egui::TextEdit::singleline(&mut x.depth).id(id).desired_width(90.0).interactive(!through).show(ui);
                         // Typed over at once.
                         if !x.selected {
@@ -14808,7 +14817,7 @@ impl Viewer {
         }
         let mut end = End::Stay;
         let (esc, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
-        egui::Area::new(egui::Id::new("datum_sketch_menu")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("mcadr_sketch_menu")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| match menu {
                 Menu::Note { why, .. } => {
                     ui.label(why.as_str());
@@ -14847,7 +14856,7 @@ impl Viewer {
                                 form.flip[i] = !form.flip[i];
                             }
                         });
-                        egui::Grid::new(("datum_pattern_row", row)).num_columns(2).show(ui, |ui| {
+                        egui::Grid::new(("mcadr_pattern_row", row)).num_columns(2).show(ui, |ui| {
                             for k in keys {
                                 ui.label(crate::pattern::PatternForm::label(&self.i18n, k));
                                 if let Some(t) = form.fields.get_mut(k) {
@@ -14933,7 +14942,7 @@ impl Viewer {
                         None => ui.strong(self.i18n.f("pattern-copies", "{ $n } copies", &[("n", &count)])),
                     };
                     let axes = form.axes(sk, &self.i18n);
-                    egui::Grid::new("datum_copies_shift").num_columns(2).show(ui, |ui| {
+                    egui::Grid::new("mcadr_copies_shift").num_columns(2).show(ui, |ui| {
                         for (axis, shift) in axes.iter().zip(&mut form.shift) {
                             ui.label(*axis);
                             ui.add_sized([90.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(shift).hint_text("0"));
@@ -15039,7 +15048,7 @@ impl Viewer {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(i18n.t("sketch-underlay-two-point-ask", "Known distance between the marked points, mm"));
-                let id = egui::Id::new("datum_underlay_distance");
+                let id = egui::Id::new("mcadr_underlay_distance");
                 let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(140.0).hint_text("—"));
                 if !ui.memory(|m| m.has_focus(id)) {
                     r.request_focus();
@@ -15254,7 +15263,7 @@ impl Viewer {
         }
         // Its sizes by presets: the list by the base point, filtered by the text typed (the
         // field has the keyboard), ↑ ↓ move the chosen one, which the preview shows.
-        let filter_id = egui::Id::new("datum_sketch_preset_filter");
+        let filter_id = egui::Id::new("mcadr_sketch_preset_filter");
         let (mut picking, mut nothing_picked, mut picker_esc) = (false, false, false);
         if let (true, Some(base)) = (sizes && !presets.is_empty(), base) {
             let stored = ui.data(|d| d.get_temp::<String>(filter_id));
@@ -15266,9 +15275,9 @@ impl Viewer {
             let (x, y) = sk.camera.offset(base, h);
             let pos = rect.center() + egui::vec2(x as f32 + 14.0, y as f32 + 14.0);
             let draft = &mut sk.draft;
-            egui::Area::new(egui::Id::new("datum_sketch_presets")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            egui::Area::new(egui::Id::new("mcadr_sketch_presets")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    let o = egui::TextEdit::singleline(&mut text).id(egui::Id::new("datum_sketch_preset_text")).desired_width(160.0).show(ui);
+                    let o = egui::TextEdit::singleline(&mut text).id(egui::Id::new("mcadr_sketch_preset_text")).desired_width(160.0).show(ui);
                     o.response.request_focus();
                     let lower = text.to_lowercase();
                     let shown: Vec<&String> = presets.iter().filter(|n| n.to_lowercase().contains(&lower)).collect();
@@ -15338,7 +15347,7 @@ impl Viewer {
                 );
                 // The element may be placed mirrored instead (D258): the same switch as its
                 // parameter field below, and the M key, while the element is being placed.
-                egui::Area::new(egui::Id::new("datum_sketch_link")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+                egui::Area::new(egui::Id::new("mcadr_sketch_link")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.label(text);
                         place_mirror(ui, &self.keys, &self.i18n, &mut sk.draft.mirror);
@@ -15370,9 +15379,9 @@ impl Viewer {
             let (x, y) = sk.camera.offset(f.at, h);
             let pos = rect.center() + egui::vec2(x as f32 + 14.0, y as f32 + 14.0);
             let draft = &mut sk.draft;
-            egui::Area::new(egui::Id::new("datum_sketch_field")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            egui::Area::new(egui::Id::new("mcadr_sketch_field")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                 let asking = if let Entry::Parameter(k) = f.entry { Some(k) } else { None };
-                let id = egui::Id::new("datum_sketch_field_text").with(asking);
+                let id = egui::Id::new("mcadr_sketch_field_text").with(asking);
                 if let Some((k, element)) = asking.zip(draft.template.as_ref()) {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         parameter_done = PlacementParameters { element, names: &names, preset: &mut draft.preset, answers: &mut draft.answers }.show(
@@ -17345,7 +17354,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
     type Tab = crate::dock::Pane;
 
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
-        egui::Id::new(("datum_pane", *tab))
+        egui::Id::new(("mcadr_pane", *tab))
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
@@ -17726,7 +17735,7 @@ impl Viewer {
             let sketching = d.sketch.is_some();
             ui.horizontal(|ui| {
                 if m.flats.len() > 1 {
-                    egui::ComboBox::from_id_salt("datum_flat_chosen").selected_text(chosen.as_str()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("mcadr_flat_chosen").selected_text(chosen.as_str()).show_ui(ui, |ui| {
                         for (n, _) in &m.flats {
                             if ui.selectable_label(*n == chosen, n.as_str()).clicked() {
                                 d.flat.chosen = Some(n.clone());
@@ -17862,16 +17871,16 @@ impl Viewer {
     /// The panes, the workspace mode and its split share as last kept; the layout reopens its
     /// drawing on request (`restore_drawing`).
     fn restore_layout(&mut self, storage: Option<&dyn eframe::Storage>) {
-        if let Some(layout) = storage.and_then(|s| s.get_string(LAYOUT)) {
+        if let Some(layout) = storage_get(storage, LAYOUT) {
             self.dock = crate::dock::from_text(&layout);
         }
-        if let Some(mode) = storage.and_then(|s| s.get_string(WORKSPACE_MODE)) {
+        if let Some(mode) = storage_get(storage, WORKSPACE_MODE) {
             self.workspace_mode = WorkspaceMode::from_word(&mode);
         }
-        if let Some(fraction) = storage.and_then(|s| s.get_string(WORKSPACE_SPLIT)).and_then(|f| f.parse::<f32>().ok()) {
+        if let Some(fraction) = storage_get(storage, WORKSPACE_SPLIT).and_then(|f| f.parse::<f32>().ok()) {
             self.split_fraction = if fraction.is_finite() { fraction.clamp(0.05, 0.95) } else { 0.5 };
         }
-        if let Some(axis) = storage.and_then(|s| s.get_string(WORKSPACE_SPLIT_AXIS)) {
+        if let Some(axis) = storage_get(storage, WORKSPACE_SPLIT_AXIS) {
             self.split_axis = crate::dock::SplitAxis::from_word(&axis);
         }
     }
@@ -17915,8 +17924,8 @@ impl Viewer {
             ui.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.shortcuts(ui);
-        egui::Panel::top("datum_toolbar").show(ui, |ui| self.top_row(ui));
-        egui::Panel::top("datum_tabs").frame(egui::Frame::NONE.fill(ui.visuals().panel_fill)).exact_size(30.0).show(ui, |ui| self.tab_bar(ui));
+        egui::Panel::top("mcadr_toolbar").show(ui, |ui| self.top_row(ui));
+        egui::Panel::top("mcadr_tabs").frame(egui::Frame::NONE.fill(ui.visuals().panel_fill)).exact_size(30.0).show(ui, |ui| self.tab_bar(ui));
         // The title follows the active tab, once a click on the strip has chosen it.
         let t = title(self.project.as_deref(), self.title_path());
         if t != self.titled {
@@ -17929,16 +17938,16 @@ impl Viewer {
         let diagnostics_sidebar = self.side_bar.container == crate::sidebar::Container::Diagnostics;
         let drawing_sidebar = !diagnostics_sidebar && self.drawing_environment_active() && !self.local_sketch_editing();
         let side_id = if diagnostics_sidebar {
-            "datum_side_diagnostics"
+            "mcadr_side_diagnostics"
         } else if drawing_sidebar {
-            "datum_side_drawing"
+            "mcadr_side_drawing"
         } else {
-            "datum_side"
+            "mcadr_side"
         };
         let (activity, side) = if self.side_bar.right {
-            (egui::Panel::right("datum_activity"), egui::Panel::right(side_id))
+            (egui::Panel::right("mcadr_activity"), egui::Panel::right(side_id))
         } else {
-            (egui::Panel::left("datum_activity"), egui::Panel::left(side_id))
+            (egui::Panel::left("mcadr_activity"), egui::Panel::left(side_id))
         };
         activity.exact_size((44.0 * self.icon_scale).max(24.0)).resizable(false).show(ui, |ui| self.activity(ui));
         if self.side_bar.visible {
@@ -18338,7 +18347,7 @@ mod tests {
     #[test]
     fn reset_layout_forgets_the_side_bar_width() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let id = egui::Id::new("datum_side");
+        let id = egui::Id::new("mcadr_side");
         let mut h = egui_kittest::Harness::builder().with_size([800.0, 400.0]).build_ui(|ui| v.run(ui, Act::ResetLayout));
         let wide = egui::containers::panel::PanelState { outer_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 400.0)) };
         h.ctx.data_mut(|d| d.insert_persisted(id, wide));
@@ -18353,7 +18362,7 @@ mod tests {
     #[test]
     fn the_hand_takes_the_input_and_esc_stops_it() {
         let (mut v, inbox) = viewer("symmetric_plate.json");
-        let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [
+        let text = r#"{"format": "mcadr-lesson/1", "title": "t", "steps": [
             {"what": "w", "show": [{"key": "enter"}], "done": {"window": {"form": true}}}]}"#;
         v.lessons = vec![crate::lessons::Read { group: None, path: "a.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
         v.playing = Some(Playing { lesson: 0, draft: None, step: 0, showing: None, lost: None });
@@ -18396,7 +18405,7 @@ mod tests {
     }
 
     fn lesson_with_escape(v: &mut Viewer) {
-        let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [{"what": "w", "show": [{"point": "view"}]}]}"#;
+        let text = r#"{"format": "mcadr-lesson/1", "title": "t", "steps": [{"what": "w", "show": [{"point": "view"}]}]}"#;
         v.lessons = vec![crate::lessons::Read { group: None, path: "a.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
         v.playing = Some(Playing { lesson: 0, draft: None, step: 0, showing: None, lost: None });
     }
@@ -18559,7 +18568,7 @@ mod tests {
     /// way the engineer's do; a menu, key or form that changes breaks this test, not a learner.
     #[test]
     fn the_lessons_play_through_the_window() {
-        let project = std::env::temp_dir().join(format!("datum-lessons-window-{}", std::process::id()));
+        let project = std::env::temp_dir().join(format!("mcadr-lessons-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&project);
         std::fs::create_dir_all(project.join("part")).unwrap();
         std::fs::write(project.join(mcadr_model::workspace::PROJECT_FILE), "{}").unwrap();
@@ -18645,8 +18654,8 @@ mod tests {
         use egui_kittest::kittest::Queryable;
 
         let pid = std::process::id();
-        let project = std::env::temp_dir().join(format!("datum-lesson-editor-proj-{pid}"));
-        let lessons_dir = std::env::temp_dir().join(format!("datum-lesson-editor-dir-{pid}"));
+        let project = std::env::temp_dir().join(format!("mcadr-lesson-editor-proj-{pid}"));
+        let lessons_dir = std::env::temp_dir().join(format!("mcadr-lesson-editor-dir-{pid}"));
         let _ = std::fs::remove_dir_all(&project);
         let _ = std::fs::remove_dir_all(&lessons_dir);
         std::fs::create_dir_all(project.join("part")).unwrap();
@@ -18749,7 +18758,7 @@ mod tests {
         v.docs[v.active].next_rule = Some("Лист".into());
         v.docs[v.active].material = Some((None, "Сталь".into()));
         let step = |model: bool| format!(r#"{{"what": "w", "done": {{"window": {{"model": {model}}}}}}}"#);
-        let text = format!(r#"{{"format": "datum-lesson/1", "title": "t", "steps": [{}, {}, {}]}}"#, step(false), step(false), step(true));
+        let text = format!(r#"{{"format": "mcadr-lesson/1", "title": "t", "steps": [{}, {}, {}]}}"#, step(false), step(false), step(true));
         v.lessons = vec![crate::lessons::Read { group: None, path: "t.json".into(), lesson: crate::lessons::Lesson::parse(&text) }];
         v.start_lesson(0);
         assert!(v.docs[v.active].next_rule.is_none() && v.docs[v.active].material.is_none());
@@ -18769,10 +18778,10 @@ mod tests {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../lessons/02-new-part.json")).unwrap();
         let lesson = crate::lessons::Lesson::parse(&text).unwrap();
         let (sketch_done, plate_done) = (lesson.steps[4].done.model.as_ref().unwrap(), lesson.steps[5].done.model.as_ref().unwrap());
-        let root = std::env::temp_dir().join(format!("datum-lesson-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-lesson-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("part")).unwrap();
-        std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+        std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
         let mut s = Session::default();
         let mut run = |cmd: &str, p: Json| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
         run("new", json!({}));
@@ -18817,12 +18826,12 @@ mod tests {
             .collect()
     }
 
-    /// A fresh project folder in the temp directory, marked with `datum-project.json`.
+    /// A fresh project folder in the temp directory, marked with `mcadr-project.json`.
     fn project_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("datum-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("part")).unwrap();
-        std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+        std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
         root
     }
 
@@ -18887,7 +18896,7 @@ mod tests {
     #[test]
     fn a_step_to_read_waits_for_its_button() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [{"what": "read this"}]}"#;
+        let text = r#"{"format": "mcadr-lesson/1", "title": "t", "steps": [{"what": "read this"}]}"#;
         v.lessons = vec![crate::lessons::Read { group: None, path: "t.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
         let lesson = v.lessons[0].lesson.as_ref().unwrap();
         assert!(!v.step_done(&lesson.steps[0]));
@@ -18941,12 +18950,12 @@ mod tests {
     #[test]
     fn expressions_show_whole() {
         let (mut v, _inbox) = viewer("parametric.json");
-        // Layout needs no GPU; only a picture of the panel (`DATUM_VIEW_SHOT=file.png`) does.
-        let shot = std::env::var_os("DATUM_VIEW_SHOT");
+        // Layout needs no GPU; only a picture of the panel (`MCADR_VIEW_SHOT=file.png`) does.
+        let shot = std::env::var_os("MCADR_VIEW_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([360.0, 420.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| {
-            egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+            egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
         });
         h.run();
         for text in ["floor_count", "hole * 2.5", "w / 2"] {
@@ -18966,7 +18975,7 @@ mod tests {
         let (mut v, inbox) = viewer("symmetric_plate.json");
         {
             let mut h = egui_kittest::Harness::builder().with_size([360.0, 600.0]).build_ui(|ui| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             });
             h.run();
             h.get_by_label("Edit the sketch").click();
@@ -19462,7 +19471,7 @@ mod tests {
         v.i18n = crate::i18n::I18n::of("ru");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -19727,8 +19736,8 @@ mod tests {
                        "lines": {"bottom": {"from": "a", "to": "b"}, "right": {"from": "b", "to": "c"}, "top": {"from": "c", "to": "d"}, "left": {"from": "d", "to": "a"}},
                        "constraints": [{"type": "length", "line": "bottom", "value": "width"}, {"type": "length", "line": "left", "value": "height"}]}});
         v.docs[v.active].sketch.as_mut().unwrap().draft.choose(element);
-        // `DATUM_ELEMENT_SHOT=file.png` saves a picture of the field and the preview.
-        let shot = std::env::var_os("DATUM_ELEMENT_SHOT");
+        // `MCADR_ELEMENT_SHOT=file.png` saves a picture of the field and the preview.
+        let shot = std::env::var_os("MCADR_ELEMENT_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([600.0, 400.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| {
@@ -19778,7 +19787,7 @@ mod tests {
     }
 
     /// The whole plate kept in the library: its dimensions name w, h, pitch and hole, which the
-    /// dialog lists to be put in order; Up moves one up. `DATUM_KEEP_SHOT=file.png` saves a picture.
+    /// dialog lists to be put in order; Up moves one up. `MCADR_KEEP_SHOT=file.png` saves a picture.
     #[test]
     fn a_selection_kept_in_the_library() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
@@ -19797,7 +19806,7 @@ mod tests {
         let first = names(&element);
         assert_eq!(first.len(), 4, "w, h, pitch, hole: {element}");
         v.keeping = Some(Keep::new(element));
-        let shot = std::env::var_os("DATUM_KEEP_SHOT");
+        let shot = std::env::var_os("MCADR_KEEP_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([560.0, 560.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| v.keep(ui.ctx()));
@@ -19825,7 +19834,7 @@ mod tests {
     }
 
     /// Dimensions given as numbers (no model parameters at all): a tick asks one when placing,
-    /// under the name typed beside it. `DATUM_KEEP_SHOT=file.png` saves a picture.
+    /// under the name typed beside it. `MCADR_KEEP_SHOT=file.png` saves a picture.
     #[test]
     fn a_dimension_ticked_is_asked() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
@@ -19835,7 +19844,7 @@ mod tests {
                        "lines": {"l5": {"from": "p5", "to": "p6"}, "l6": {"from": "p6", "to": "p7"}},
                        "constraints": [{"type": "perpendicular", "lines": ["l5", "l6"]},
                                        {"type": "length", "line": "l5", "value": 8.900914}, {"type": "length", "line": "l6", "value": 6.62265}]}})));
-        let shot = std::env::var_os("DATUM_KEEP_SHOT");
+        let shot = std::env::var_os("MCADR_KEEP_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([560.0, 360.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| v.keep(ui.ctx()));
@@ -19872,7 +19881,7 @@ mod tests {
     }
 
     /// The library palette: a double click on an element starts placing it, a drag onto the
-    /// sketch puts it where it is let go. `DATUM_PALETTE_SHOT=file.png` saves a picture.
+    /// sketch puts it where it is let go. `MCADR_PALETTE_SHOT=file.png` saves a picture.
     #[test]
     fn the_palette_places_by_double_click_and_drag() {
         let (mut v, inbox) = viewer("symmetric_plate.json");
@@ -19884,9 +19893,9 @@ mod tests {
         }
         v.docs[v.active].entering = Some("outline".into());
         v.sync_sketch(v.active);
-        let shot = std::env::var_os("DATUM_PALETTE_SHOT");
+        let shot = std::env::var_os("MCADR_PALETTE_SHOT");
         let ui = |v: &mut Viewer, ui: &mut egui::Ui| {
-            egui::Panel::right("datum_library").min_size(200.0).show(ui, |ui| v.palette(ui));
+            egui::Panel::right("mcadr_library").min_size(200.0).show(ui, |ui| v.palette(ui));
             egui::CentralPanel::default().show(ui, |ui| {
                 let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                 let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
@@ -19942,7 +19951,7 @@ mod tests {
         }
         v.open_project(a, false);
         let ui = |v: &mut Viewer, ui: &mut egui::Ui| {
-            egui::Panel::right("datum_library").min_size(200.0).show(ui, |ui| v.palette(ui));
+            egui::Panel::right("mcadr_library").min_size(200.0).show(ui, |ui| v.palette(ui));
         };
         {
             let mut h = egui_kittest::Harness::builder().with_size([400.0, 600.0]).build_ui(|u| ui(&mut v, u));
@@ -19964,7 +19973,7 @@ mod tests {
     }
 
     /// The plate's sketch in the window: the `button` of a constraint, then a click on each
-    /// hole. `DATUM_CONSTRAIN_SHOT=file.png` saves a picture of the panel.
+    /// hole. `MCADR_CONSTRAIN_SHOT=file.png` saves a picture of the panel.
     /// A click on a face takes its contour on sheet metal alone: an ordinary part offers none.
     #[test]
     fn only_sheet_metal_has_contours_to_click() {
@@ -20100,7 +20109,7 @@ mod tests {
     fn f12_positions_each_opening_at_the_cursor() {
         let (mut v, _) = sketching();
         v.docs[v.active].sketch.as_mut().unwrap().selected = vec![Pick::Curve("bottom".into())];
-        let id = egui::Id::new(("datum_metadata", v.docs[v.active].id));
+        let id = egui::Id::new(("mcadr_metadata", v.docs[v.active].id));
         let mut h = egui_kittest::Harness::builder().with_size([700.0, 500.0]).build_ui_state(
             |ui, (v, rect): &mut (Viewer, Option<egui::Rect>)| {
                 v.shortcuts(ui);
@@ -21305,11 +21314,11 @@ mod tests {
     fn both_holes_by_hand(button: &str, kind: crate::constrain::Kind) -> (Viewer, std::sync::mpsc::Receiver<Request>) {
         let (mut v, inbox) = sketching();
         {
-            let shot = std::env::var_os("DATUM_CONSTRAIN_SHOT");
+            let shot = std::env::var_os("MCADR_CONSTRAIN_SHOT");
             let builder = egui_kittest::Harness::builder().with_size([360.0, 1000.0]);
             let builder = if shot.is_some() { builder.wgpu() } else { builder };
             let mut h = builder.build_ui(|ui| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             });
             h.run();
             if let Some(path) = shot {
@@ -21816,8 +21825,8 @@ mod tests {
         v.docs[v.active].path = Some("plate.json".into());
         assert!(!v.modified());
         {
-            // `DATUM_MENU_SHOT=file.png` saves a picture of the open File menu.
-            let shot = std::env::var_os("DATUM_MENU_SHOT");
+            // `MCADR_MENU_SHOT=file.png` saves a picture of the open File menu.
+            let shot = std::env::var_os("MCADR_MENU_SHOT");
             let builder = egui_kittest::Harness::builder().with_size([800.0, 300.0]);
             let builder = if shot.is_some() { builder.wgpu() } else { builder };
             let mut h = builder.build_ui(|ui| v.top_row(ui));
@@ -21999,9 +22008,9 @@ mod tests {
     fn the_activity_bar_shows_and_hides_the_side_bar() {
         let (mut v, _inbox) = viewer("wall_variants.json");
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 700.0]).with_pixels_per_point(1.0).build_ui(|ui| {
-            egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
+            egui::Panel::left("mcadr_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
             if v.side_bar.visible {
-                egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
             }
         });
         h.run();
@@ -22019,7 +22028,7 @@ mod tests {
         let (v, _inbox) = viewer("wall_variants.json");
         let mut h = egui_kittest::Harness::builder().with_size([800.0, 400.0]).with_pixels_per_point(1.0).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
+                egui::Panel::left("mcadr_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
             },
             v,
         );
@@ -22062,7 +22071,7 @@ mod tests {
             "the other side"
         );
         // A flat of a model with no levels: a bent sheet's blank, its bend lines drawn dashed.
-        if let Ok(dir) = std::env::var("DATUM_PICTURE") {
+        if let Ok(dir) = std::env::var("MCADR_PICTURE") {
             let (mut v, _inbox) = viewer("sheet_panel.json");
             let mut session = Session::default();
             let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_panel.json");
@@ -22126,7 +22135,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-folder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"Чертежи"}}"#).unwrap();
+        std::fs::write(dir.join("mcadr-project.json"), r#"{"folders":{"drawing":"Чертежи"}}"#).unwrap();
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         v.project = None;
         v.docs[v.active].path = Some(dir.join("Детали").join("part.json"));
@@ -23150,7 +23159,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("models")).unwrap();
         std::fs::create_dir_all(dir.join("drawings")).unwrap();
-        std::fs::write(dir.join("datum-project.json"), "{}").unwrap();
+        std::fs::write(dir.join("mcadr-project.json"), "{}").unwrap();
         let model = dir.join("models/flange.json");
         let model_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/flange.json");
         std::fs::copy(&model_fixture, &model).unwrap();
@@ -23495,7 +23504,7 @@ mod tests {
         let (v, _inbox) = viewer("sheet_panel.json");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 600.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -23521,7 +23530,7 @@ mod tests {
     fn a_work_plane_offset_changes_in_its_row() {
         let (mut v, inbox) = viewer("work_planes.json");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 600.0]).build_ui(|ui| {
-            egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+            egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
         });
         h.run();
         for row in ["front  ·  XZ +", "back  ·  front +", "on_top  ·  a face of block +"] {
@@ -23553,7 +23562,7 @@ mod tests {
         let h = egui_kittest::Harness::builder().with_size([600.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
                 v.extrusion_form(ui.ctx());
             },
             v,
@@ -24969,7 +24978,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size([600.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
                 v.extrusion_form(ui.ctx());
             },
             v,
@@ -26112,7 +26121,7 @@ mod tests {
     #[test]
     fn preset_ok_persists_both_chamfer_modes() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-preset-ok-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-preset-ok-{}", std::process::id()));
         let path = dir.join("settings.json");
         v.settings = Some(path.clone());
         let ed = crate::presets::Editor::of(&v.fillet_presets, &v.chamfer_presets);
@@ -26177,7 +26186,7 @@ mod tests {
 
     #[test]
     fn tab_colors_load_from_settings_and_pick_by_tab_kind() {
-        let path = std::env::temp_dir().join(format!("datum-viewer-tab-colors-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-viewer-tab-colors-{}.json", std::process::id()));
         std::fs::write(&path, r##"{"theme":"dark","ui_tab_colors":{"part":"#112233","drawing":"#445566","assembly":"#778899"}}"##).unwrap();
         let loaded = crate::settings::load(Some(&path));
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
@@ -26203,7 +26212,7 @@ mod tests {
     #[test]
     fn a_settings_edit_applies_and_is_written() {
         let (v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-window-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("folder").join("settings.json");
         let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
@@ -26254,7 +26263,7 @@ mod tests {
     #[test]
     fn settings_interface_shows_tab_colors_and_controls() {
         use crate::table::SettingsSection;
-        let dir = std::env::temp_dir().join(format!("datum-settings-tab-colors-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-tab-colors-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -26308,7 +26317,7 @@ mod tests {
     #[test]
     fn settings_tab_colors_show_a_write_error_under_the_controls() {
         use crate::table::SettingsSection;
-        let dir = std::env::temp_dir().join(format!("datum-settings-tab-colors-error-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-tab-colors-error-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -26338,7 +26347,7 @@ mod tests {
     fn the_settings_window_has_its_tabs() {
         use crate::table::SettingsSection;
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-tabs-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-tabs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         v.settings_editor = Some(Default::default());
@@ -26382,7 +26391,7 @@ mod tests {
     fn a_settings_theme_is_chosen_from_its_values() {
         use crate::table::SettingsSection;
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-choices-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-choices-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         v.settings_editor = Some(Default::default());
@@ -26408,7 +26417,7 @@ mod tests {
     #[test]
     fn the_settings_file_is_made_by_its_button() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-create-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-create-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("folder").join("settings.json");
         let ctx = egui::Context::default();
@@ -26443,7 +26452,7 @@ mod tests {
     #[test]
     fn a_captured_key_applies_and_is_written() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-capture-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-capture-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         v.settings_tab = crate::table::SettingsSection::Keys;
@@ -26478,7 +26487,7 @@ mod tests {
     #[test]
     fn escape_cancels_a_settings_capture() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-escape-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-escape-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         v.settings_tab = crate::table::SettingsSection::Keys;
@@ -26506,7 +26515,7 @@ mod tests {
     #[test]
     fn a_captured_key_taken_is_said_whose_it_was() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-taken-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-taken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         v.settings_tab = crate::table::SettingsSection::Keys;
@@ -26641,7 +26650,7 @@ mod tests {
     #[test]
     fn a_model_records_its_files_state() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
-        let path = std::env::temp_dir().join(format!("datum-stamp-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-stamp-{}.json", std::process::id()));
         std::fs::write(&path, "{}").unwrap();
         v.docs[0].path = Some(path.clone());
         let m = v.docs[0].model.take().unwrap();
@@ -26792,7 +26801,7 @@ mod tests {
         assert!(!v.quitting_dialog);
         assert_eq!(v.quitting, None, "the window stays");
         v.quitting_dialog = true;
-        v.docs[0].path = Some(std::env::temp_dir().join(format!("datum-tab-save-{}.json", std::process::id())));
+        v.docs[0].path = Some(std::env::temp_dir().join(format!("mcadr-tab-save-{}.json", std::process::id())));
         v.quit(Quit::SaveAll);
         assert!(!v.quitting_dialog);
         assert_eq!(v.quitting, Some(true));
@@ -26899,7 +26908,7 @@ mod tests {
         v.drawing_focus = true;
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -26940,14 +26949,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("part.json"),
-            json!({"format":"datum/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[60,0],[60,40],[0,40]],"z0":0,"z1":10}]}).to_string(),
+            json!({"format":"mcadr/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[60,0],[60,40],[0,40]],"z0":0,"z1":10}]}).to_string(),
         )
         .unwrap();
         let drawing = dir.join("drawing.mdw");
         std::fs::write(
             &drawing,
             json!({
-                "format": "datum-drawing/1",
+                "format": "mcadr-drawing/1",
                 "source": "part.json",
                 "sheets": [{
                     "name": "sheet", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4",
@@ -27038,7 +27047,7 @@ mod tests {
         inbox.try_iter().for_each(drop);
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 700.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -27074,7 +27083,7 @@ mod tests {
         v.shown_drawing_mut().unwrap().wait_preview();
         let mut side = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(400.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(400.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -27104,7 +27113,7 @@ mod tests {
 
         let mut side = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(400.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(400.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -27204,9 +27213,9 @@ mod tests {
             (Container::Part.title(&crate::i18n::I18n::default()).to_string(), Container::Drawing.title(&crate::i18n::I18n::default()).to_string());
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 700.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
+                egui::Panel::left("mcadr_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
                 if v.side_bar.visible {
-                    egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
+                    egui::Panel::left("mcadr_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
                 }
             },
             v,
@@ -27243,7 +27252,7 @@ mod tests {
         let (model_only, _inbox) = viewer("symmetric_plate.json");
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 700.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
+                egui::Panel::left("mcadr_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
             },
             model_only,
         );
@@ -27262,9 +27271,9 @@ mod tests {
         let (part_label, diag_label) = (Container::Part.title(&en).to_string(), Container::Diagnostics.title(&en).to_string());
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 700.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
+                egui::Panel::left("mcadr_activity").exact_size(44.0).resizable(false).show(ui, |ui| v.activity(ui));
                 if v.side_bar.visible {
-                    egui::Panel::left("datum_side")
+                    egui::Panel::left("mcadr_side")
                         .resizable(true)
                         .min_size(crate::settings::MIN_SIDE_WIDTH)
                         .exact_size(crate::settings::MIN_SIDE_WIDTH)
@@ -27280,7 +27289,7 @@ mod tests {
         assert!(lit(&h, &part_label) && !lit(&h, &diag_label));
         assert!(h.query_by_label_contains("Record actions for an agent").is_none());
         assert!(h.query_by_label_contains("A value may be a formula").is_none());
-        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("side bar laid out").outer_rect;
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("mcadr_side")).expect("side bar laid out").outer_rect;
         assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 30.0, "model side bar stays compact: {panel:?}");
 
         h.get_by_label(&diag_label).click();
@@ -27412,7 +27421,7 @@ mod tests {
         v.shown_drawing_mut().unwrap().wait_preview();
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -27450,7 +27459,7 @@ mod tests {
         v.side_width = crate::settings::MIN_SIDE_WIDTH;
         let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
-        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side_drawing"))
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("mcadr_side_drawing"))
             .expect("the drawing side bar was laid out")
             .outer_rect;
         assert!(panel.width() <= crate::settings::MIN_SIDE_WIDTH + 25.0, "the drawing side bar stays narrow: {panel:?}");
@@ -28233,7 +28242,7 @@ mod tests {
         v.side_bar.folded = vec![Section::Parts, Section::Parameters, Section::Features];
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -28265,7 +28274,7 @@ mod tests {
         v.i18n = crate::i18n::I18n::of("ru");
         let mut ru = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -28280,7 +28289,7 @@ mod tests {
         let (v, _inbox) = viewer("symmetric_plate.json");
         let mut h = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -28474,7 +28483,7 @@ mod tests {
         v.focus_dock_pane(Pane::Drawing);
         let mut h = egui_kittest::Harness::builder().with_size([1260.0, 1400.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).exact_size(360.0).show(ui, |ui| v.side(ui));
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| v.drawing_pane(ui));
             },
             v,
@@ -28580,7 +28589,7 @@ mod tests {
         let v = pane.into_state();
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -28590,7 +28599,7 @@ mod tests {
         v.docs[0].model.as_mut().unwrap().drawing = None;
         let mut side = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             v,
         );
@@ -28610,7 +28619,7 @@ mod tests {
         tv.focus_dock_pane(Pane::Drawing);
         let mut table = egui_kittest::Harness::builder().with_size([360.0, 900.0]).build_ui_state(
             |ui, v: &mut Viewer| {
-                egui::Panel::left("datum_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
+                egui::Panel::left("mcadr_side").resizable(true).min_size(340.0).show(ui, |ui| v.side(ui));
             },
             tv,
         );
@@ -29206,7 +29215,7 @@ mod tests {
     }
 
     fn write_link_drawing(path: &Path, sheets: Vec<Json>) {
-        let doc = json!({"format": "datum-drawing/1", "sheets": sheets});
+        let doc = json!({"format": "mcadr-drawing/1", "sheets": sheets});
         std::fs::write(path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
     }
 
@@ -29584,7 +29593,7 @@ mod tests {
 
         let notes = drawings.join("notes.drawing.json");
         let doc = json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "sketches": {"fragment1": {"points": {"a": [0, 0], "b": [10, 0]}, "lines": {"l": {"from": "a", "to": "b"}}}},
             "sheets": [{"name": "notes", "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
                 "metadata": {"drawing.fragments": [{"sketch": "fragment1", "origin": [40, 40], "scale": 1}]}}],
@@ -29793,7 +29802,7 @@ mod tests {
         let mlink = ModelLink { document: link::normalize_path(&model).unwrap(), level: None, body: "part3".into() };
         assert!(h.state_mut().search_drawing_links(&mlink).is_empty(), "no drawing yet");
         let path = drawings.join("d.drawing.json");
-        let doc = |name: &str| json!({"format": "datum-drawing/1", "sheets": [link_sheet(name, vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))]) ]});
+        let doc = |name: &str| json!({"format": "mcadr-drawing/1", "sheets": [link_sheet(name, vec![link_view("front", [40.0, 180.0], 1.0, Some(link_source(None, "part3")))]) ]});
         let first = serde_json::to_string_pretty(&doc("aaaa")).unwrap();
         let second = serde_json::to_string_pretty(&doc("bbbb")).unwrap();
         assert_eq!(first.len(), second.len(), "same byte length for the stamp cache test");
@@ -29819,7 +29828,7 @@ mod tests {
     fn the_settings_part_tab_edits_the_grid_and_writes_part_grid() {
         use crate::table::SettingsSection;
         let (mut v, _inbox) = viewer_in_sketch();
-        let dir = std::env::temp_dir().join(format!("datum-settings-part-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         std::fs::create_dir_all(&dir).unwrap();
@@ -30037,7 +30046,7 @@ mod tests {
     fn f5_toggles_the_grid_mode_in_the_window() {
         let (mut v, _inbox) = viewer_in_sketch();
         v.i18n = crate::i18n::I18n::of("ru");
-        let dir = std::env::temp_dir().join(format!("datum-grid-f5-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-grid-f5-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -30100,11 +30109,11 @@ mod tests {
     #[test]
     fn sketch_font_cache_is_reused_until_invalidated() {
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-sketch-fonts-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-sketch-fonts-{}", std::process::id()));
         let fonts = dir.join("fonts");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&fonts).unwrap();
-        let probe = "datumcacheprobefont";
+        let probe = "mcadrcacheprobefont";
         let file = fonts.join(format!("{probe}.ttf"));
         std::fs::write(&file, b"").unwrap();
         v.docs[v.active].path = Some(dir.join("part.json"));
@@ -30141,7 +30150,7 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Import DXF…").is_some(), "the button is in the sketch section");
 
-        let path = std::env::temp_dir().join(format!("datum-import-dxf-view-{}.dxf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-import-dxf-view-{}.dxf", std::process::id()));
         h.state_mut()
             .send_sketch_request(Request::Command("__import_sketch_dxf_dialog", json!({"name": "outline", "path": path.display().to_string()})));
         let sent: Vec<Request> = inbox.try_iter().collect();
@@ -30185,7 +30194,7 @@ mod tests {
     #[test]
     fn side_width_is_loaded_saved_and_kept_with_ui_settings() {
         use crate::table::SettingsSection;
-        let dir = std::env::temp_dir().join(format!("datum-side-width-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-side-width-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -30210,7 +30219,7 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
         assert_eq!(h.state().side_width, 300.0, "content does not overwrite the kept width");
-        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side panel was shown").outer_rect;
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("mcadr_side")).expect("the side panel was shown").outer_rect;
         let (panel_width, start) = (panel.width(), egui::pos2(panel.right(), 300.0));
         h.hover_at(start);
         h.run_steps(2);
@@ -30241,7 +30250,7 @@ mod tests {
         // Resize the side bar first.
         let initial_side_width = h.state().side_width;
         let side_before =
-            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("mcadr_side")).expect("the side bar was laid out").outer_rect;
         let start = egui::pos2(side_before.right(), 300.0);
         h.hover_at(start);
         h.run_steps(2);
@@ -30254,7 +30263,7 @@ mod tests {
         let side_width = h.state().side_width;
         assert!(side_width > initial_side_width + 10.0, "the side bar drag is recorded: {initial_side_width} -> {side_width}");
         let side_panel =
-            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("mcadr_side")).expect("the side bar was laid out").outer_rect;
         assert!(side_panel.width() > side_before.width() + 10.0, "the side bar was resized: {side_before:?} -> {side_panel:?}");
         let pane_rect = |state: &Viewer, pane: Pane| {
             let path = state.dock.find_tab(&pane).unwrap();
@@ -30294,7 +30303,7 @@ mod tests {
         assert!(library2 > library1 + 20.0, "the Library pane grew: {library1} -> {library2}");
         assert_eq!(h.state().side_width, side_width, "dragging the dock separator leaves the side width alone");
         let side_after =
-            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_side")).expect("the side bar was laid out").outer_rect;
+            egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("mcadr_side")).expect("the side bar was laid out").outer_rect;
         assert!(
             (side_after.width() - side_panel.width()).abs() < 1.0,
             "the side bar kept its width across dock drags: {side_panel:?} -> {side_after:?}"
@@ -30316,7 +30325,7 @@ mod tests {
     fn settings_window_switches_ui_font_and_size() {
         use crate::table::SettingsSection;
         let (mut v, _inbox) = viewer("parametric.json");
-        let dir = std::env::temp_dir().join(format!("datum-settings-font-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-font-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         v.settings_editor = Some(Default::default());
@@ -30364,7 +30373,7 @@ mod tests {
     #[test]
     fn font_slant_and_primary_text_color_load_apply_and_save() {
         use crate::table::SettingsSection;
-        let dir = std::env::temp_dir().join(format!("datum-ui-slant-color-app-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-slant-color-app-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -30419,7 +30428,7 @@ mod tests {
     #[test]
     fn settings_interface_slant_and_text_color_controls() {
         use crate::table::SettingsSection;
-        let dir = std::env::temp_dir().join(format!("datum-settings-slant-color-ui-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-settings-slant-color-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -30530,7 +30539,7 @@ mod tests {
 
     /// A temporary folder with `scan.png` (4 × 3, opaque) and the model path beside it.
     fn underlay_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("datum-underlay-app-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("scan.png");
@@ -31116,7 +31125,7 @@ mod tests {
 
     #[test]
     fn underlay_pdf_page_dpi_crop_and_import_vectors_ui() {
-        let dir = std::env::temp_dir().join(format!("datum-underlay-pdf-ui-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-pdf-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (models, drawings) = (dir.join("models"), dir.join("drawings"));
         std::fs::create_dir_all(&models).unwrap();
@@ -31187,7 +31196,7 @@ mod tests {
 
     #[test]
     fn underlay_eyedropper_mask_and_trace_ui() {
-        let dir = std::env::temp_dir().join(format!("datum-underlay-trace-ui-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-trace-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Create a 120x80 white PNG with a black 5-px horizontal line across the middle.
@@ -31292,7 +31301,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let parts_dir = dir.join("Parts");
         std::fs::create_dir_all(&parts_dir).unwrap();
-        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"Чертежи"}}"#).unwrap();
+        std::fs::write(dir.join("mcadr-project.json"), r#"{"folders":{"drawing":"Чертежи"}}"#).unwrap();
         let model_path = parts_dir.join("assembly.json");
         std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
         let (mut v, _inbox) = viewer("symmetric_plate.json");
@@ -31323,7 +31332,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let parts_dir = dir.join("part");
         std::fs::create_dir_all(&parts_dir).unwrap();
-        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"drawing"}}"#).unwrap();
+        std::fs::write(dir.join("mcadr-project.json"), r#"{"folders":{"drawing":"drawing"}}"#).unwrap();
         let model_path = parts_dir.join("test16.json");
         std::fs::copy(reference_model("symmetric_plate.json"), &model_path).unwrap();
         let (mut v, _inbox) = viewer("symmetric_plate.json");
@@ -31385,8 +31394,8 @@ mod tests {
         let mut h =
             egui_kittest::Harness::builder().with_size([1400.0, 900.0]).with_max_steps(32).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
         h.run();
-        let drawing_id = egui::Id::new("datum_side_drawing");
-        let model_id = egui::Id::new("datum_side");
+        let drawing_id = egui::Id::new("mcadr_side_drawing");
+        let model_id = egui::Id::new("mcadr_side");
         let narrow = egui::containers::panel::PanelState { outer_rect: egui::Rect::from_min_size(egui::pos2(44.0, 30.0), egui::vec2(210.0, 800.0)) };
         let wide = egui::containers::panel::PanelState { outer_rect: egui::Rect::from_min_size(egui::pos2(44.0, 30.0), egui::vec2(460.0, 800.0)) };
         h.ctx.data_mut(|d| {

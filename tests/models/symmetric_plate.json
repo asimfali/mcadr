@@ -1,5 +1,5 @@
 {
-  "format": "datum/1",
+  "format": "mcadr/1",
   "parameters": {"w": 80, "h": 40, "t": 4, "pitch": 50, "hole": 9},
   "features": [
     {

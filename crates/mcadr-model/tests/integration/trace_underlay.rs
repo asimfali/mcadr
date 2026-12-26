@@ -174,7 +174,7 @@ fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 /// - one red cubic Bezier (3 px)
 /// - one black circle (R = 40 px, 3 px stroke)
 fn write_synthetic_png(tag: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("datum-trace-underlay-{}-{}", tag, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-trace-underlay-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("drawing.png");

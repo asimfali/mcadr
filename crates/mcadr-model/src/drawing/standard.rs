@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn accepted_parent_is_portable_and_overrides_are_sparse() {
-        let root = std::env::temp_dir().join(format!("datum-inheritance-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-inheritance-{}", std::process::id()));
         let project = Some(root.as_path());
         let original = load_standard("ESKD", None).unwrap();
         let mut edited = original.clone();
@@ -364,7 +364,7 @@ mod tests {
     }
     #[test]
     fn legacy_company_file_moves_to_a_bundle_with_separate_forms_and_tables() {
-        let root = std::env::temp_dir().join(format!("datum-company-folder-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-company-folder-{}", std::process::id()));
         let project = Some(root.as_path());
         let original = load_standard("ESKD", None).unwrap();
         let mut edited = original.clone();
@@ -395,7 +395,7 @@ mod tests {
     }
     #[test]
     fn sheets_accept_revisions_independently_and_export_without_the_library() {
-        let root = std::env::temp_dir().join(format!("datum-standard-updates-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-standard-updates-{}", std::process::id()));
         let project = Some(root.as_path());
         let mut parent = load_standard("ESKD", None).unwrap();
         parent.name = "Plant".into();
@@ -414,7 +414,7 @@ mod tests {
             s.execute("export_pdf", &json!({"path":pdf})).unwrap();
             std::fs::read(&pdf).unwrap()
         };
-        let legacy = json!({"format":"datum/1","features":[{"op":"drawing_sheet","name":"first","standard":"Shop","format":"A4"}]});
+        let legacy = json!({"format":"mcadr/1","features":[{"op":"drawing_sheet","name":"first","standard":"Shop","format":"A4"}]});
         library::write(&input, &legacy).unwrap();
         s.execute("open", &json!({"path":input,"project":root})).unwrap();
         s.execute("add", &json!({"op":"drawing_sheet","name":"second","standard":"Shop","format":"A4"})).unwrap();
@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn provenance_tracks_origin_across_multi_level_inheritance() {
-        let root = std::env::temp_dir().join(format!("datum-provenance-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-provenance-{}", std::process::id()));
         let project = Some(root.as_path());
         let eskd = load_standard("ESKD", None).unwrap();
 
@@ -507,7 +507,7 @@ mod tests {
 
     #[test]
     fn layer_properties_and_assignments_inherit_partially_across_levels() {
-        let root = std::env::temp_dir().join(format!("datum-layer-inheritance-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-layer-inheritance-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let project = Some(root.as_path());
         let eskd = load_standard("ESKD", None).unwrap();
@@ -601,7 +601,7 @@ mod tests {
         s.execute("set_drawing_views", &json!({"sheet":"drawing","views":moved})).unwrap();
         let manual = page(&s).views;
         assert_eq!(origins(&manual), [[45., 180.], [45., 109.], [151., 180.]]);
-        let path = std::env::temp_dir().join(format!("datum-centers-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-centers-{}.json", std::process::id()));
         s.execute("save", &json!({"path":path})).unwrap();
         s.execute("open", &json!({"path":path})).unwrap();
         std::fs::remove_file(path).unwrap();

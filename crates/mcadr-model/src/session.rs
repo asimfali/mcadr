@@ -1098,7 +1098,7 @@ const COMMANDS: &[Command] = &[
         description: "The metadata presets the window offers (D277): `presets` by ID, each with its `set` of properties, its `label` (text \
                       or a dictionary of languages) and its `source` (`built-in`, `settings` or `project`); `diagnostics` says what could not \
                       be read. The shipped JSON first, then the engineer's `settings.json`, then `metadata_presets` of the active document's \
-                      `datum-project.json`; an ID replaces the whole entry, `null` hides it. A preset is only a way to fill `edit_metadata.set`: \
+                      `mcadr-project.json`; an ID replaces the whole entry, `null` hides it. A preset is only a way to fill `edit_metadata.set`: \
                       its values are written into the model, no reference to the settings.",
         params: no_params,
         run: |s, _| Ok(crate::presets::metadata_presets(workspace::settings_path().as_deref(), s.project().as_deref())),
@@ -1107,7 +1107,7 @@ const COMMANDS: &[Command] = &[
         name: "library",
         description: "The library's elements of a `level` (VISION §10; `sketch`, `material`, `rule`, `part` or `tool`, the punch press's): built in, then from `library/<level>` \
                       beside the program, then from `library/<level>` of the model's project (the nearest folder above the model \
-                      file with `datum-project.json`); one of a name already listed takes its place. Each with its `source`, \
+                      file with `mcadr-project.json`); one of a name already listed takes its place. Each with its `source`, \
                       `group` (the subfolder of `library/<level>` it lives in; none at the top) and \
                       all but its geometry: a sketch element's `parameters` in the order they are asked, `presets` (typical values \
                       by name) and `anchors`; a material's `designation` and `density`; a rule's `kind`, `material`, `thickness` and \

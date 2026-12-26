@@ -18,6 +18,9 @@ use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
 use mcadr_math::expr::parameter_values;
 
+const DRAWING_FORMAT: &str = "mcadr-drawing/1";
+const LEGACY_DRAWING_FORMAT: &str = "datum-drawing/1";
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct DrawingFile {
@@ -388,12 +391,8 @@ impl DrawingDocument {
 
     /// New standalone drawing with one default sheet; nothing is written until `save`.
     pub fn new_empty(path: &Path) -> Result<Self, String> {
-        let file = DrawingFile {
-            format: "datum-drawing/1".into(),
-            source: None,
-            sketches: BTreeMap::new(),
-            sheets: vec![sheet_fields("sheet", "ESKD", "A4")],
-        };
+        let file =
+            DrawingFile { format: DRAWING_FORMAT.into(), source: None, sketches: BTreeMap::new(), sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
         Self::new(path, file)
     }
 
@@ -401,7 +400,7 @@ impl DrawingDocument {
     pub fn new_from_model(path: &Path, model: &Path) -> Result<Self, String> {
         let source = relative_path(path, model).map_err(|e| format!("{}: {e}", path.display()))?;
         let file = DrawingFile {
-            format: "datum-drawing/1".into(),
+            format: DRAWING_FORMAT.into(),
             source: Some(source),
             sketches: BTreeMap::new(),
             sheets: vec![sheet_fields("sheet", "ESKD", "A4")],
@@ -955,7 +954,7 @@ impl DrawingDocument {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.file.format != "datum-drawing/1" {
+        if !matches!(self.file.format.as_str(), DRAWING_FORMAT | LEGACY_DRAWING_FORMAT) {
             return Err(format!("unsupported drawing format {}", self.file.format));
         }
         if let Some(source) = self.source() {
@@ -1320,10 +1319,10 @@ pub fn extract_embedded_drawing(source: &Path, model: &Path, drawing: &Path) -> 
     let text = read(source)?;
     let mut tree: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", source.display()))?;
     let format = tree.get("format").and_then(Value::as_str).ok_or_else(|| format!("{}: expected a model file", source.display()))?;
-    if format == "datum-drawing/1" {
+    if matches!(format, DRAWING_FORMAT | LEGACY_DRAWING_FORMAT) {
         return Err(format!("{}: expected a model with embedded sheets, found a standalone drawing", source.display()));
     }
-    if format != "datum/1" {
+    if !crate::is_supported_format(format) {
         return Err(format!("{}: unsupported model format `{format}`", source.display()));
     }
     crate::parse_doc(&text).map_err(|e| format!("{}: {e}", source.display()))?;
@@ -1369,7 +1368,7 @@ pub fn extract_embedded_drawing(source: &Path, model: &Path, drawing: &Path) -> 
     let copy = crate::parse_doc(&model_text).map_err(|e| format!("{}: {e}", model.display()))?;
     let source_path = relative_path(drawing, model)?;
     check_path(drawing, &source_path)?;
-    let file = DrawingFile { format: "datum-drawing/1".into(), source: Some(source_path), sketches: BTreeMap::new(), sheets };
+    let file = DrawingFile { format: DRAWING_FORMAT.into(), source: Some(source_path), sketches: BTreeMap::new(), sheets };
     let doc = DrawingDocument::new(drawing, file)?;
     let lookup = |path: &Path| absolute_path(path).ok().filter(|path| path == &model_abs).map(|_| &copy);
     doc.resolve(None, &lookup).map_err(|e| format!("{}: {e}", drawing.display()))?;
@@ -2711,14 +2710,14 @@ mod tests {
         let dir = temp_dir("incremental-view-layout");
         let model = dir.join("part.json");
         let model_text = json!({
-            "format": "datum/1",
+            "format": "mcadr/1",
             "features": [{"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
         })
         .to_string();
         fs::write(&model, &model_text).unwrap();
         let path = dir.join("drawing.drawing.json");
         let drawing = json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": "part.json",
             "sheets": [{
                 "name": "sheet", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4",
@@ -2791,11 +2790,11 @@ mod tests {
         let dir = temp_dir("projection-reuse-sheets-documents");
         fs::write(
             dir.join("part.json"),
-            json!({"format":"datum/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5}]}).to_string(),
+            json!({"format":"mcadr/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5}]}).to_string(),
         )
         .unwrap();
         let drawing = json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": "part.json",
             "sheets": [
                 {"name": "first", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"},
@@ -2865,13 +2864,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mcadr-view-source-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("drawing.json");
-        let mut model = json!({"format":"datum/1","levels":{"small":{"part":"base","parameters":{"width":12}}},"features":[
+        let mut model = json!({"format":"mcadr/1","levels":{"small":{"part":"base","parameters":{"width":12}}},"features":[
             {"name":"base","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5},
             {"name":"pin","op":"prism","polygon":[[0,0],[4,0],[4,4],[0,4]],"z0":0,"z1":10}
         ]});
         let output = ViewReference(crate::parse(&model.to_string()).unwrap().nodes()[0].id);
         let source = json!({"document":"part.json","level":"small","output":output});
-        let drawing = json!({"format":"datum-drawing/1","sheets":[
+        let drawing = json!({"format":"mcadr-drawing/1","sheets":[
             {"name":"sheet","op":"drawing_sheet","standard":"ESKD","format":"A4","metadata":{"drawing.views":[
                 {"direction":"top","origin":[50.,120.],"scale":1.,"parent":"front"},
                 {"direction":"front","origin":[50.,200.],"scale":1.,"source":source}
@@ -2908,10 +2907,10 @@ mod tests {
 
     #[test]
     fn offline_round_trip_preserves_names_and_resolves_collisions_only_for_pdf() {
-        let dir = std::env::temp_dir().join(format!("datum-offline-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-offline-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("drawing.json");
-        let mut expected = json!({"format":"datum-drawing/1","source":"model.json","sheets":[
+        let mut expected = json!({"format":"mcadr-drawing/1","source":"model.json","sheets":[
             {"name":"flange","op":"drawing_sheet","inputs":["flange"],"standard":"ESKD","format":"A4"},
             {"name":"next","op":"drawing_sheet","inputs":["flange","flange"],"standard":"ESKD","format":"A4"}
         ]});
@@ -2939,7 +2938,7 @@ mod tests {
 
     #[test]
     fn drawing_sources_cannot_form_cycles() {
-        let dir = std::env::temp_dir().join(format!("datum-cycle-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-cycle-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let write = |name: &str, source: &str| {
             let mut file: Value = serde_json::from_str(include_str!("../../../../tests/drawings/standalone.drawing.json")).unwrap();
@@ -2969,7 +2968,7 @@ mod tests {
     #[test]
     fn sheets_select_independent_outputs_of_one_source() {
         let graph = crate::parse(
-            r#"{"format":"datum/1","features":[
+            r#"{"format":"mcadr/1","features":[
             {"name":"base","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5},
             {"name":"pin","op":"prism","polygon":[[0,0],[4,0],[4,4],[0,4]],"z0":0,"z1":10}
         ]}"#,
@@ -3031,7 +3030,7 @@ mod tests {
         fs::write(&part, &bytes).unwrap();
         let first = dir.join("sheets/first.json");
         let second = dir.join("sheets/second.json");
-        let mut drawing = json!({"format":"datum-drawing/1","source":"../part.json","sheets":[sheet]});
+        let mut drawing = json!({"format":"mcadr-drawing/1","source":"../part.json","sheets":[sheet]});
         fs::write(&first, drawing.to_string()).unwrap();
         drawing["sheets"][0]["format"] = json!("A3");
         fs::write(&second, drawing.to_string()).unwrap();
@@ -3057,7 +3056,7 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("datum-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -3094,7 +3093,7 @@ mod tests {
         assert!(session.can_undo());
         let bytes = fs::read(&path).unwrap();
         let file: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(file["format"], json!("datum-drawing/1"));
+        assert_eq!(file["format"], json!("mcadr-drawing/1"));
         assert!(file.get("source").is_none());
         assert!(!String::from_utf8(bytes).unwrap().contains("failed"));
 
@@ -3227,7 +3226,7 @@ mod tests {
         assert_eq!(sheet["format"], json!("A4"));
         assert_eq!(sheet["orientation"], json!("portrait"));
 
-        fs::write(dir.join("datum-project.json"), "{}").unwrap();
+        fs::write(dir.join("mcadr-project.json"), "{}").unwrap();
         let mut shop = load_standard("ESKD", None).unwrap();
         shop.name = "Shop".into();
         crate::library::save_drawing_settings(&json!(shop), None, Some(&dir)).unwrap();
@@ -3294,7 +3293,7 @@ mod tests {
         let model = dir.join("part.mpt");
         fs::write(
             &model,
-            json!({"format":"datum/1","features":[
+            json!({"format":"mcadr/1","features":[
                 {"name":"outline","op":"sketch","sketch":{"points":{"a":[0,0],"b":[28,0]},"lines":{"edge":{"from":"a","to":"b"}}}}
             ]})
             .to_string(),
@@ -3330,7 +3329,7 @@ mod tests {
         let path = dir.join("sheet.drawing.json");
         let model = dir.join("part.json");
         let mut model_json = json!({
-            "format": "datum/1",
+            "format": "mcadr/1",
             "parameters": {"d": 10},
             "features": [
                 {
@@ -3537,7 +3536,7 @@ mod tests {
         let path = dir.join("sheet.drawing.json");
         let model = dir.join("part.json");
         let text = json!({
-            "format": "datum/1",
+            "format": "mcadr/1",
             "parameters": {"offset": 5},
             "features": [
                 {"name": "mid", "op": "plane", "base": "xy", "offset": "offset"},
@@ -3803,7 +3802,7 @@ mod tests {
         fs::write(
             dir.join("part.json"),
             json!({
-                "format": "datum/1",
+                "format": "mcadr/1",
                 "features": [{"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
             })
             .to_string(),
@@ -3812,7 +3811,7 @@ mod tests {
         let write = |name: &str, direction: &str, origin: [f64; 2]| {
             let path = dir.join(format!("{name}.drawing.json"));
             let drawing = json!({
-                "format": "datum-drawing/1",
+                "format": "mcadr-drawing/1",
                 "source": "part.json",
                 "sheets": [{
                     "name": "sheet", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4",
@@ -3956,7 +3955,7 @@ mod tests {
             "occurrences": []
         });
         let file = json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "sheets": [{
                 "name": "sheet",
                 "op": "drawing_sheet",
@@ -4055,7 +4054,7 @@ mod tests {
 
         let model_path = models_dir.join("part.json");
         let model_text = json!({
-            "format": "datum/1",
+            "format": "mcadr/1",
             "features": [
                 {
                     "name": "profile",
@@ -4339,5 +4338,22 @@ mod tests {
         assert_eq!(bytes_a, bytes_b, "PDF export for body-derived flat pattern must be deterministic");
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opens_legacy_drawing_format() {
+        let dir = std::env::temp_dir().join(format!("mcadr-legacy-drawing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.drawing.json");
+        let text = json!({
+            "format": LEGACY_DRAWING_FORMAT,
+            "sheets": [sheet_fields("sheet", "ESKD", "A4")]
+        })
+        .to_string();
+        fs::write(&path, text).unwrap();
+        let doc = DrawingDocument::open(&path).unwrap();
+        assert_eq!(doc.sheets().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

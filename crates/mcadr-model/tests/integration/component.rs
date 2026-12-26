@@ -138,7 +138,7 @@ fn metadata_in_an_embedded_part_changes_no_hash() {
     assert!(marked.get("error").is_none(), "{marked}");
     assert_eq!(marked["status"]["hash"], plain["status"]["hash"], "the tool's body is the same");
     // Saved and opened, the properties are in the part written into the model.
-    let dir = std::env::temp_dir().join(format!("datum-component-marks-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-component-marks-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("punch.json");
     run(&mut marked_session, "save", json!({"path": path.display().to_string()}));

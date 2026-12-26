@@ -35,7 +35,7 @@ fn blank(trim: Option<f64>) -> Flat {
 
 #[test]
 fn a_polyline_dxf_needs_consent_and_leaves_a_note() {
-    let dir = std::env::temp_dir().join(format!("datum-trim-dxf-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-trim-dxf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("trimmed.dxf");
     let note = dir.join("trimmed.dxf.txt");
@@ -52,7 +52,7 @@ fn a_polyline_dxf_needs_consent_and_leaves_a_note() {
     assert_eq!(mcadr_model::write_dxf(&trimmed, &path, true), Ok(1));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), dxf);
     let told = std::fs::read_to_string(&note).unwrap();
-    assert!(told.starts_with("Datum DXF note"), "{told}");
+    assert!(told.starts_with("MCADR DXF note"), "{told}");
     // A blank with none over the same path takes the note away.
     let plain = blank(None);
     assert_eq!(plain.polylines(), 0);
@@ -96,7 +96,7 @@ fn blank_on_itself() -> Flat {
 
 #[test]
 fn a_blank_on_itself_is_told_of_beside_its_dxf() {
-    let dir = std::env::temp_dir().join(format!("datum-overlap-dxf-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-overlap-dxf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("corner.dxf");
     let note = dir.join("corner.dxf.txt");
@@ -105,7 +105,7 @@ fn a_blank_on_itself_is_told_of_beside_its_dxf() {
     assert_eq!(mcadr_model::write_dxf(&flat, &path, false), Ok(0));
     assert!(path.exists());
     let told = std::fs::read_to_string(&note).unwrap();
-    assert!(told.starts_with("Datum DXF note"), "{told}");
+    assert!(told.starts_with("MCADR DXF note"), "{told}");
     assert!(told.contains(&format!("{} place(s)", flat.overlaps.len())), "{told}");
     // A blank without overlaps or polylines has no note.
     let plain = blank(None);

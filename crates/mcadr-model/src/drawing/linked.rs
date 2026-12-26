@@ -167,14 +167,14 @@ mod tests {
         standard.table_pagination.repeat_header = false;
         standard.table_pagination.continuation_title_block = "form2".into();
         let company = edited_standard(&parent, standard).unwrap();
-        let dir = std::env::temp_dir().join(format!("datum-pagination-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-pagination-{}", std::process::id()));
         library::save_drawing_settings(&company, None, Some(&dir)).unwrap();
         let snapshot = load_standard("Company", Some(&dir)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
 
         let parameters: BTreeMap<_, _> = (0..5).map(|i| (format!("p{i}"), i)).collect();
         let table: Value = serde_json::from_str(include_str!("../../../../library/table/parameters.json")).unwrap();
-        let model = json!({"format":"datum/1","parameters":parameters,"features":[{
+        let model = json!({"format":"mcadr/1","parameters":parameters,"features":[{
             "name":"data","op":"drawing_sheet","standard":"Company","format":"A4","title_block":"form2a",
             "metadata":{(STANDARD_KEY):snapshot,(TABLE_KEY):{"source":"parameters","template":table["table"]}}
         }]});
@@ -195,12 +195,12 @@ mod tests {
 
     #[test]
     fn linked_pages_rebuild_save_reopen_and_export() {
-        let dir = std::env::temp_dir().join(format!("datum-linked-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-linked-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.json");
         let pdf = dir.join("table.pdf");
         let parameters: BTreeMap<_, _> = (0..60).map(|i| (format!("p{i:02}"), i)).collect();
-        let model = json!({"format":"datum/1","parameters":parameters,"features":[
+        let model = json!({"format":"mcadr/1","parameters":parameters,"features":[
             {"name":"data","op":"drawing_sheet","standard":"ESKD","format":"A4","title_block":"form1"},
             {"name":"last","op":"drawing_sheet","standard":"ESKD","format":"A4","properties":{"title":"Крышка"},
              "metadata":{(TECHNICAL_REQUIREMENTS_KEY):["{title} ±0,2","Ø10"]}}

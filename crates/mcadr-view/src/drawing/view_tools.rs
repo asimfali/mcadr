@@ -4312,7 +4312,7 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("datum-view-tools-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("mcadr-view-tools-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -4333,7 +4333,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings");
         std::fs::copy(root.join("flange-drill.json"), dir.join("flange-drill.json")).unwrap();
         let doc = serde_json::json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": "flange-drill.json",
             "sheets": [{
                 "name": "sheet",
@@ -4862,7 +4862,7 @@ mod tests {
     fn auxiliary_view_tool_picks_inclined_edge_and_places_normal_view() {
         let dir = TempDir::new("auxiliary-edge-pick");
         let model = serde_json::json!({
-            "format": "datum/1",
+            "format": "mcadr/1",
             "features": [
                 {
                     "name": "profile",
@@ -4896,7 +4896,7 @@ mod tests {
         });
         std::fs::write(dir.path().join("bevel.json"), serde_json::to_string_pretty(&model).unwrap()).unwrap();
         let doc = serde_json::json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": "bevel.json",
             "sheets": [{
                 "name": "sheet",
@@ -5419,7 +5419,7 @@ mod tests {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_line_cut.json");
         std::fs::copy(&fixture, &model_path).unwrap();
         let doc_json = serde_json::json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "sheets": [{
                 "op": "drawing_sheet",
                 "name": "sheet1",

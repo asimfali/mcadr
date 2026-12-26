@@ -64,7 +64,7 @@ pub fn load_standard(name: &str, project: Option<&Path>) -> Result<StandardTempl
     resolve_standard(&entry.element).map_err(|e| format!("drawing standard `{name}`: {e}"))
 }
 
-/// Reads project-level drawing/document properties from `<project>/datum-project.json` under the
+/// Reads project-level drawing/document properties from `<project>/mcadr-project.json` under the
 /// optional `"properties"` object. Nested JSON objects are flattened with `.` separators (so
 /// `{"roles": {"developer": "Симанов"}}` yields `"roles.developer": "Симанов"`).
 pub fn project_properties(project: Option<&Path>) -> Result<BTreeMap<String, String>, String> {
@@ -1100,7 +1100,7 @@ pub(crate) fn sheet_orientation(o: DrawingOrientation) -> Orientation {
 /// Lays out all enabled `Op::DrawingSheet` nodes in `graph` along the horizontal X canvas (D379).
 ///
 /// Property cascade for each sheet (later wins):
-/// 1. Project properties (`datum-project.json` `"properties"`)
+/// 1. Project properties (`mcadr-project.json` `"properties"`)
 /// 2. Document / model properties (`doc_props`, e.g. computed `mass`, `material`, `designation`)
 /// 3. Automatic sheet numbering (`sheet` = 1-based index, `sheets` = total count)
 /// 4. Per-sheet `properties` on the `Op::DrawingSheet` node
@@ -8594,7 +8594,7 @@ mod tests {
 
     #[test]
     fn view_reference_feature_matches_graph_node_ids() {
-        let text = r#"{"format":"datum/1","features":[
+        let text = r#"{"format":"mcadr/1","features":[
             {"name":"part1","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":5},
             {"name":"part2","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8}
         ]}"#;
@@ -8739,7 +8739,7 @@ mod tests {
 
     fn layout_narrow_a4_views(fonts: &FontStore, views: Value) -> Result<Vec<DrawingPage>, String> {
         let source = r#"{
-            "format":"datum/1",
+            "format":"mcadr/1",
             "features":[
                 {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
                 {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait"}
@@ -8764,7 +8764,7 @@ mod tests {
     #[test]
     fn plots_orthographic_views_without_consuming_the_body() {
         let source = r#"{
-          "format":"datum/1",
+          "format":"mcadr/1",
           "features":[
             {"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10},
             {"name":"drawing","op":"drawing_sheet","inputs":["box"],"standard":"ESKD","format":"A4"}
@@ -8815,7 +8815,7 @@ mod tests {
     #[test]
     fn projection_geometry_preparation_accepts_placed_occurrences_and_scopes_supports() {
         let source = r#"{
-          "format":"datum/1",
+          "format":"mcadr/1",
           "features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]
         }"#;
         let graph = crate::parse(source).unwrap();
@@ -8850,7 +8850,7 @@ mod tests {
     fn projection_cache_tracks_each_source_value_ref() {
         let evaluate = |height: f64| {
             let source = format!(
-                r#"{{"format":"datum/1","features":[{{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":{height}}}]}}"#
+                r#"{{"format":"mcadr/1","features":[{{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":{height}}}]}}"#
             );
             let graph = crate::parse(&source).unwrap();
             let evaluation = Evaluator::default().evaluate(&graph);
@@ -8889,7 +8889,7 @@ mod tests {
     fn projection_cache_keys_content_placements_occurrences_and_stays_bounded() {
         let evaluate = |height: f64| {
             let source = format!(
-                r#"{{"format":"datum/1","features":[{{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":{height}}}]}}"#
+                r#"{{"format":"mcadr/1","features":[{{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":{height}}}]}}"#
             );
             let graph = crate::parse(&source).unwrap();
             let evaluation = Evaluator::default().evaluate(&graph);
@@ -8950,7 +8950,7 @@ mod tests {
 
     #[test]
     fn projection_cache_reprojects_when_a_moving_occurrence_changes_neighbor_visibility() {
-        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":2}]}"#;
+        let source = r#"{"format":"mcadr/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":2}]}"#;
         let graph = crate::parse(source).unwrap();
         let evaluation = Evaluator::default().evaluate(&graph);
         let value = evaluation.results[0].as_ref().unwrap().clone();
@@ -9024,7 +9024,7 @@ mod tests {
 
     #[test]
     fn projection_cache_deduplicates_repeated_miss_directions() {
-        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
+        let source = r#"{"format":"mcadr/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
         let graph = crate::parse(source).unwrap();
         let evaluation = Evaluator::default().evaluate(&graph);
         let value = evaluation.results[0].as_ref().unwrap().clone();
@@ -9051,7 +9051,7 @@ mod tests {
 
     #[test]
     fn projection_cache_reuses_unchanged_directions_when_a_new_direction_is_requested() {
-        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
+        let source = r#"{"format":"mcadr/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
         let graph = crate::parse(source).unwrap();
         let evaluation = Evaluator::default().evaluate(&graph);
         let value = evaluation.results[0].as_ref().unwrap().clone();
@@ -9155,7 +9155,7 @@ mod tests {
 
         let mut graph = crate::parse(
             r#"{
-            "format":"datum/1",
+            "format":"mcadr/1",
             "features":[
                 {"name":"part","op":"prism","polygon":[[0,0],[72,0],[72,12],[39,12],[39,20],[35,20],[35,15],[32,15],[32,23],[0,23]],"z0":0,"z1":10},
                 {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"landscape"}
@@ -9228,7 +9228,7 @@ mod tests {
 
         let mut graph = crate::parse(
             r#"{
-            "format":"datum/1",
+            "format":"mcadr/1",
             "features":[
                 {"name":"part","op":"prism","polygon":[[0,0],[40,0],[40,30],[38.5,30],[38.5,12],[3,12],[3,18],
                     [1.5,18],[1.5,30],[0,30]],"z0":0,"z1":10},
@@ -9318,7 +9318,7 @@ mod tests {
 
         let mut graph = crate::parse(
             r#"{
-            "format":"datum/1",
+            "format":"mcadr/1",
             "features":[
                 {"name":"part","op":"prism","polygon":[[0,0],[72,0],[72,10],[62,10],[62,15],[52,15],[52,20],
                     [20,20],[20,15],[10,15],[10,10],[0,10]],"z0":0,"z1":10},
@@ -9832,7 +9832,7 @@ mod tests {
             make_section(2, anchors.clone(), 5., "top", [110., 140.])
         ]);
         let (graph, eval) = flange_with_views(views);
-        let pdf_path = std::env::temp_dir().join(format!("datum-section-refuse-{}.pdf", std::process::id()));
+        let pdf_path = std::env::temp_dir().join(format!("mcadr-section-refuse-{}.pdf", std::process::id()));
         let _ = std::fs::remove_file(&pdf_path);
         let error = write_pdf(&graph, &eval, None, &pdf_path).unwrap_err();
         assert!(error.contains("lost its support") && error.contains("TangentSection"), "{error}");
@@ -11594,7 +11594,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let flange_text = include_str!("../../../tests/drawings/flange-drill.json");
-        let block_text = r#"{"format":"datum/1","features":[{"name":"block","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8}]}"#;
+        let block_text = r#"{"format":"mcadr/1","features":[{"name":"block","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8}]}"#;
         let output = |text: &str, name: &str| -> String {
             let graph = crate::parse(text).unwrap();
             let index = graph.find(name).unwrap() as usize;
@@ -11607,7 +11607,7 @@ mod tests {
         let anchors = json!({"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]});
         let drawing_path = dir.join("mixed.drawing.json");
         let drawing_json = json!({
-            "format":"datum-drawing/1",
+            "format":"mcadr-drawing/1",
             "sheets":[{
                 "name":"drawing","op":"drawing_sheet","standard":"ESKD","format":"A4","orientation":"landscape",
                 "metadata":{VIEWS_KEY:[
@@ -11938,7 +11938,7 @@ mod tests {
         assert!(pdf_curve_count(&pdf) > 0, "flange exports cubic Bezier arcs");
         let front_view = page.views.iter().find(|v| v.key() == DimensionView::Front).unwrap();
         assert_circle_contours_are_arcs(&page, front_view);
-        std::fs::write(std::env::temp_dir().join("datum-eskd-flange.pdf"), pdf).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-flange.pdf"), pdf).unwrap();
     }
 
     #[test]
@@ -12009,11 +12009,11 @@ mod tests {
         let bytes = render(&layout(&graph).unwrap());
         set(&mut graph, json!([large, small]));
         let reopened = crate::parse(&crate::to_json(&graph)).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-instances.json"), crate::to_json(&reopened)).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-instances.json"), crate::to_json(&reopened)).unwrap();
         let rebuilt = Evaluator::default().evaluate(&reopened);
         let page = layout_graph_sheets(&reopened, &rebuilt, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
         assert!(render(&page) == bytes, "reordering views changed the PDF");
-        std::fs::write(std::env::temp_dir().join("datum-eskd-instances.pdf"), bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-instances.pdf"), bytes).unwrap();
         set(&mut graph, json!([small]));
         assert_eq!(layout(&graph).unwrap().unresolved_dimensions, vec![second.placement]);
         set(&mut graph, json!([]));
@@ -12199,7 +12199,7 @@ mod tests {
             assert_eq!(broken.unresolved_dimensions.len(), dimensions.len());
         }
         let sheets: Vec<_> = pages.iter().map(|p| mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }).collect();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-ring.pdf"), mcadr_drawing::pdf::export(&sheets, &fonts).unwrap()).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-ring.pdf"), mcadr_drawing::pdf::export(&sheets, &fonts).unwrap()).unwrap();
     }
 
     #[test]
@@ -12284,7 +12284,7 @@ mod tests {
         check_axes(&mixed);
         for (name, p) in [("grid", &drawn), ("mixed", &mixed)] {
             let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap();
-            std::fs::write(std::env::temp_dir().join(format!("datum-eskd-{name}.pdf")), pdf).unwrap();
+            std::fs::write(std::env::temp_dir().join(format!("mcadr-eskd-{name}.pdf")), pdf).unwrap();
         }
     }
 
@@ -12622,7 +12622,7 @@ mod tests {
         let pdf = export(&model);
         assert!(pdf_curve_count(&pdf) > 0, "partial ring exports cubic Bezier arcs");
         assert_circle_contours_are_arcs(&drawn, initial.views.iter().find(|v| v.key() == view).unwrap());
-        std::fs::write(std::env::temp_dir().join("datum-eskd-partial-ring.pdf"), &pdf).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-partial-ring.pdf"), &pdf).unwrap();
         for threads in [1, 4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let other = pool.install(|| export(&model));
@@ -12916,7 +12916,7 @@ mod tests {
             });
             assert_eq!(other, pdf, "incomplete grid PDF differs at {threads} threads");
         }
-        std::fs::write(std::env::temp_dir().join("datum-eskd-incomplete-grid.pdf"), pdf).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-incomplete-grid.pdf"), pdf).unwrap();
     }
 
     #[test]
@@ -12954,7 +12954,7 @@ mod tests {
         use dimensions::{Anchor, AnchorKind};
         use serde_json::json;
 
-        let model = json!({"format": "datum/1", "features": [
+        let model = json!({"format": "mcadr/1", "features": [
             {"name": "outline", "op": "sketch", "sketch": {
                 "points": {"a": [0, 0], "b": [18, 0], "c": [20, 2], "d": [20, 12], "e": [0, 12], "center": [18, 2]},
                 "lines": {
@@ -13108,7 +13108,7 @@ mod tests {
             2
         );
 
-        let dir = std::env::temp_dir().join(format!("datum-arc-length-drawing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-arc-length-drawing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.json");
         let pdf_path = dir.join("drawing.pdf");
@@ -13134,7 +13134,7 @@ mod tests {
     }
 
     fn radius_example_model() -> Value {
-        serde_json::json!({"format": "datum/1", "features": [
+        serde_json::json!({"format": "mcadr/1", "features": [
             {"name": "outline", "op": "sketch", "sketch": {
                 "points": {"a": [-48, -14], "b": [48, -14], "base": [0, -5], "center": [0, 0]},
                 "lines": {"ab": {"from": "a", "to": "base"}, "bb": {"from": "base", "to": "b"}},
@@ -13176,7 +13176,7 @@ mod tests {
         let line = geometry.resolve_radius(&dimension).unwrap();
         let [x, y] = line.direction;
         assert_eq!(line.nominal_mm, 50.0);
-        let example = std::env::temp_dir().join(format!("datum-radius-drawing-{}", std::process::id()));
+        let example = std::env::temp_dir().join(format!("mcadr-radius-drawing-{}", std::process::id()));
         std::fs::create_dir_all(&example).unwrap();
         for (style, distance, offset, name) in [
             (RadiusStyle::Short, 65.0, 10.0, "short-outside"),
@@ -13391,7 +13391,7 @@ mod tests {
         use serde_json::json;
 
         let t = libm::tan(15.0_f64.to_radians());
-        let model = json!({"format":"datum/1","features":[
+        let model = json!({"format":"mcadr/1","features":[
             {"name":"part","op":"prism","polygon":[[0,0],[25,0],[25,25.0*t],[16,16.0*t],[16.0*t,16],[25.0*t,25],[0,25]],"z0":0,"z1":3},
             {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"landscape"}
         ]});
@@ -13453,7 +13453,7 @@ mod tests {
         use dimensions::AngularDimension;
         use serde_json::json;
 
-        let model = json!({"format": "datum/1", "features": [
+        let model = json!({"format": "mcadr/1", "features": [
             {"name": "outline", "op": "sketch", "sketch": {
                 "points": {"a": [0, 0], "b": [40, 0], "c": [20, 20]},
                 "lines": {
@@ -13510,7 +13510,7 @@ mod tests {
         model["features"].as_array_mut().unwrap().push(json!({
             "name": "drawing", "op": "drawing_sheet", "inputs": ["drilled"], "standard": "ESKD", "format": "A4"
         }));
-        let dir = std::env::temp_dir().join(format!("datum-orthographic-dimension-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-orthographic-dimension-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.json");
         let pdf_path = dir.join("drawing.pdf");
@@ -13813,7 +13813,7 @@ mod tests {
     fn flat_angle_on_the_blank() {
         use serde_json::json;
         let fonts = repo_fonts();
-        let model = json!({"format":"datum/1","features":[
+        let model = json!({"format":"mcadr/1","features":[
             {"name":"sketch1","op":"sketch","sketch":{"points":{"a":[0,0],"b":[60,0],"c":[30,30],"d":[0,30]},"lines":{"ab":{"from":"a","to":"b"},"bc":{"from":"b","to":"c"},"cd":{"from":"c","to":"d"},"da":{"from":"d","to":"a"}}}},
             {"name":"plate1","op":"plate","inputs":["sketch1"],"thickness":2},
             {"name":"flat","op":"unfold","inputs":["plate1"],"face":"38be82401c2aee62fb8866e88be8ce1e","k_factor":0.44},
@@ -13940,7 +13940,7 @@ mod tests {
         let plotted = page.strokes.iter().zip(&page.sources).filter(|(stroke, source)| stroke.dash_mm == dash_double_dot && source.is_some()).count();
         assert_eq!(plotted, 8, "ESKD uses dash_double_dot for both bend directions");
 
-        let root = std::env::temp_dir().join(format!("datum-line-styles-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-line-styles-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let project = Some(root.as_path());
         let eskd = load_standard("ESKD", None).unwrap();
@@ -14139,7 +14139,7 @@ mod tests {
         let mut model: Value = serde_json::from_str(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
         model["parameters"] = json!({"length": 800});
         model["features"][1]["z1"] = json!("length");
-        let dir = std::env::temp_dir().join(format!("datum-flat-dimensions-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-flat-dimensions-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("model.json");
         let output = dir.join("drawing.pdf");
@@ -14228,7 +14228,7 @@ mod tests {
         standard.pdf.thin_lines = true;
         let sheet = &mut model["features"][5];
         sheet["metadata"][STANDARD_KEY] = json!(standard);
-        let dir = std::env::temp_dir().join(format!("datum-pdf-switches-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-pdf-switches-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("sheet.json");
         let path = dir.join("sheet.pdf");
@@ -14332,14 +14332,14 @@ mod tests {
     #[test]
     fn pdf_command_exports_only_enabled_sheets() {
         let source = r#"{
-          "format": "datum/1",
+          "format": "mcadr/1",
           "parameters": {"hidden": 0},
           "features": [
             {"name": "hidden", "op": "drawing_sheet", "standard": "ESKD", "format": "A3", "enabled": "hidden"},
             {"name": "visible", "op": "drawing_sheet", "standard": "ESKD", "format": "A4"}
           ]
         }"#;
-        let dir = std::env::temp_dir().join(format!("datum-pdf-command-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-pdf-command-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("model.json");
         let output = dir.join("model.pdf");
@@ -14355,7 +14355,7 @@ mod tests {
     #[test]
     fn parses_evaluates_and_lays_out_chained_drawing_sheets_in_graph() {
         let json = r#"{
-          "format": "datum/1",
+          "format": "mcadr/1",
           "features": [
             {
               "name": "sheet1",
@@ -14412,7 +14412,7 @@ mod tests {
         use mcadr_drawing::dimension::RadiusStyle;
         use serde_json::json;
 
-        let mut model = json!({"format": "datum/1", "features": [
+        let mut model = json!({"format": "mcadr/1", "features": [
             {"name": "plate", "op": "sketch", "sketch": {
                 "points": {
                     "a": [0, 0], "b": [60, 0],
@@ -14434,7 +14434,7 @@ mod tests {
             {"name": "drawing", "op": "drawing_sheet", "inputs": ["pad"], "standard": "ESKD", "format": "A4"}
         ]});
         let fonts = repo_fonts();
-        let dir = std::env::temp_dir().join(format!("datum-eskd-radius-special-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-eskd-radius-special-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.json");
         std::fs::write(&model_path, model.to_string()).unwrap();
@@ -14501,7 +14501,7 @@ mod tests {
         assert!(page.sheet.texts.iter().any(|t| t.text == "1 Неуказанные радиусы 0,5 мм"));
         assert!(page.sheet.texts.iter().any(|t| t.text == "* Размеры для справок."));
         let pdf_bytes = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-radius-special.pdf"), &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-radius-special.pdf"), &pdf_bytes).unwrap();
 
         // Reject unequal radii on shared shelf.
         model["features"][0]["sketch"]["points"]["d1"] = json!([5, 40]);
@@ -14546,7 +14546,7 @@ mod tests {
         use serde_json::json;
 
         // Stepped cylindrical shaft (revolve with 3 outer diameters + axial bore) for figs. 22, 36, 69.
-        let mut model = json!({"format": "datum/1", "features": [
+        let mut model = json!({"format": "mcadr/1", "features": [
             {"name": "section", "op": "sketch", "sketch": {
                 "points": {
                     "o": [0, 0], "x": [100, 0],
@@ -14569,7 +14569,7 @@ mod tests {
             {"name": "drawing", "op": "drawing_sheet", "inputs": ["shaft"], "standard": "ESKD", "format": "A4"}
         ]});
         let fonts = repo_fonts();
-        let dir = std::env::temp_dir().join(format!("datum-eskd-diameter-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-eskd-diameter-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.json");
         std::fs::write(&model_path, model.to_string()).unwrap();
@@ -14740,7 +14740,7 @@ mod tests {
         let t82 = page.sheet.texts.iter().find(|t| t.text == "⌀82").unwrap();
         assert!(t82.style.angle_deg.abs() > 1.0, "⌀82 should sit directly on inclined broken line without shelf: {}", t82.style.angle_deg);
         let pdf_bytes = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-diameter.pdf"), &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-diameter.pdf"), &pdf_bytes).unwrap();
 
         // Associativity: change step radius 36 -> 40 and verify nominal updates.
         model["features"][0]["sketch"]["points"]["g"] = json!([20, 40]);
@@ -14766,7 +14766,7 @@ mod tests {
         use serde_json::json;
 
         let fonts = repo_fonts();
-        let dir = std::env::temp_dir().join(format!("datum-eskd-diameter-shelf-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-eskd-diameter-shelf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("drawing-flange.json");
         std::fs::write(&model_path, include_str!("../../../tests/models/drawing-flange.json")).unwrap();
@@ -14801,7 +14801,7 @@ mod tests {
         let label = page.sheet.texts.iter().find(|text| text.text == "⌀70").expect("⌀70 label");
         assert_eq!(label.style.angle_deg, 0.0, "the shelf number is horizontal");
         let pdf_bytes = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-diameter-shelf.pdf"), &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-diameter-shelf.pdf"), &pdf_bytes).unwrap();
     }
 
     #[test]
@@ -14811,7 +14811,7 @@ mod tests {
         use serde_json::json;
 
         let fonts = repo_fonts();
-        let dir = std::env::temp_dir().join(format!("datum-eskd-sphere-square-rect-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-eskd-sphere-square-rect-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // Page 1: sphere from revolve_ball.json with ○R and Сфера ⌀ (fig. 49).
@@ -14862,7 +14862,7 @@ mod tests {
         assert!(ball_done[0].sheet.texts.iter().any(|t| t.text.starts_with("Сфера ⌀")));
 
         // Page 2 & 3: square prism (□30) and rectangular plate (60×40 and 40×60).
-        let rect_model = json!({"format": "datum/1", "features": [
+        let rect_model = json!({"format": "mcadr/1", "features": [
             {"name": "plate", "op": "sketch", "sketch": {
                 "points": {"a": [0, 0], "b": [60, 0], "c": [60, 40], "d": [0, 40]},
                 "lines": {
@@ -14954,7 +14954,7 @@ mod tests {
             &fonts,
         )
         .unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-sphere-square-rect.pdf"), &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-sphere-square-rect.pdf"), &pdf_bytes).unwrap();
     }
 
     fn line_intersection([a, b]: [[f64; 2]; 2], [c, d]: [[f64; 2]; 2]) -> Option<[f64; 2]> {
@@ -14982,7 +14982,7 @@ mod tests {
             circles.insert(format!("c{i}"), json!({"center": name, "diameter": 6.0}));
             constraints.push(json!({"type": "fix", "point": name}));
         }
-        json!({"format": "datum/1", "features": [
+        json!({"format": "mcadr/1", "features": [
             {"name": "blank", "op": "sketch", "sketch": {
                 "points": points,
                 "lines": {"ab": {"from": "a", "to": "b"}, "bc": {"from": "b", "to": "c"},
@@ -15014,7 +15014,7 @@ mod tests {
             circles.insert(format!("c{i}"), json!({"center": name, "diameter": 6.0}));
             constraints.push(json!({"type": "fix", "point": name}));
         }
-        json!({"format": "datum/1", "features": [
+        json!({"format": "mcadr/1", "features": [
             {"name": "blank", "op": "sketch", "sketch": {
                 "points": points,
                 "lines": {"ab": {"from": "a", "to": "b"}, "bc": {"from": "b", "to": "c"},
@@ -15162,7 +15162,7 @@ mod tests {
             constraints.push(json!({"type": "fix", "point": name}));
             circles.insert(format!("c{i}"), json!({"center": name, "diameter": 3.0}));
         }
-        json!({"format": "datum/1", "features": [
+        json!({"format": "mcadr/1", "features": [
             {"name": "blank", "op": "sketch", "sketch": {
                 "points": points, "lines": lines, "circles": circles, "constraints": constraints
             }},
@@ -15379,7 +15379,7 @@ mod tests {
     fn closing_a_chain_marks_the_member_reference() {
         use serde_json::json;
 
-        let path = std::env::temp_dir().join(format!("datum-axis-zero-chain-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-axis-zero-chain-{}.json", std::process::id()));
         std::fs::write(&path, plate_row_source(&[-30.0, 0.0, 30.0])).unwrap();
         let mut session = crate::Session::default();
         session.execute("open", &json!({"path": path})).unwrap();
@@ -15462,7 +15462,7 @@ mod tests {
         use serde_json::json;
 
         let fonts = repo_fonts();
-        let dir = std::env::temp_dir().join(format!("datum-eskd-axis-zero-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-eskd-axis-zero-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let open = |source: &str, name: &str| {
             let path = dir.join(name);
@@ -15600,7 +15600,7 @@ mod tests {
             &fonts,
         )
         .unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-axis-zero.pdf"), &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-axis-zero.pdf"), &pdf_bytes).unwrap();
     }
 
     #[test]
@@ -15609,7 +15609,7 @@ mod tests {
 
         let fonts = repo_fonts();
         let source = r#"{
-            "format":"datum/1",
+            "format":"mcadr/1",
             "features":[
                 {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
                 {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait"}
@@ -15624,7 +15624,7 @@ mod tests {
         let page_with_sheet_scale = |views: Value, sheet_scale: &str| {
             let source = format!(
                 r#"{{
-                    "format":"datum/1",
+                    "format":"mcadr/1",
                     "features":[
                         {{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}},
                         {{"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait","properties":{{"scale":"{sheet_scale}"}}}}
@@ -15870,7 +15870,7 @@ mod tests {
 
         // With a different explicit sheet scale, the view's 1:1 label overflows above the sheet.
         let diff_source = r#"{
-            "format":"datum/1",
+            "format":"mcadr/1",
             "features":[
                 {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
                 {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait","properties":{"scale":"1:2"}}
@@ -16431,7 +16431,7 @@ mod tests {
         use serde_json::json;
 
         let fonts = repo_fonts();
-        let block = r#"{"format":"datum/1","features":[
+        let block = r#"{"format":"mcadr/1","features":[
             {"name":"block","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8},
             {"name":"drawing","op":"drawing_sheet","inputs":["block"],"standard":"ESKD","format":"A4"}
         ]}"#;
@@ -16716,7 +16716,7 @@ mod tests {
 
         // Export reference PDF for scripts/eskd-render.sh flange_61_section_hole_group.
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-flange-61-section.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-flange-61-section.pdf"), &pdf_1).unwrap();
 
         // Determinism across 1, 4, and 16 threads.
         for threads in [4, 16] {
@@ -16826,7 +16826,7 @@ mod tests {
              "section": {"supports": {"kind": "axis"}, "offset": -6.0, "kind": "removed", "rotation_deg": 90.0}}
         ]));
         let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &comparison.sheet, strokes: &comparison.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v4-sections.pdf"), pdf).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v4-sections.pdf"), pdf).unwrap();
     }
 
     #[test]
@@ -16918,7 +16918,7 @@ mod tests {
             assert!(texts.contains(&expected), "missing {expected} in {texts:?}");
         }
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v4-half-view.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v4-half-view.pdf"), &pdf_1).unwrap();
 
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
@@ -16979,7 +16979,7 @@ mod tests {
 
         let pdf =
             mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &rotated_page.sheet, strokes: &rotated_page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v5-aux-local.pdf"), pdf).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v5-aux-local.pdf"), pdf).unwrap();
     }
 
     #[test]
@@ -17101,7 +17101,7 @@ mod tests {
         }
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v5-detail.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v5-detail.pdf"), &pdf_1).unwrap();
 
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
@@ -17386,7 +17386,7 @@ mod tests {
         assert!(!page.dimensions.hatch.is_empty(), "expected hatching on cropped section view");
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v6-break.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v6-break.pdf"), &pdf_1).unwrap();
 
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
@@ -17490,7 +17490,7 @@ mod tests {
         assert_eq!(stroke_lines(&plain_page, top_key), stroke_lines(&broken_page, top_key));
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v6-local-section.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v6-local-section.pdf"), &pdf_1).unwrap();
 
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
@@ -17521,7 +17521,7 @@ mod tests {
                 circles.insert(format!("hole{i}"), json!({ "center": p, "diameter": "d" }));
             }
             let model = json!({
-                "format": "datum/1",
+                "format": "mcadr/1",
                 "parameters": { "len": 170, "h": 24, "t": 10, "d": 10, "pitch": 15, "n": 11 },
                 "features": [
                     {
@@ -17722,7 +17722,7 @@ mod tests {
         assert_eq!(hidden_page.unresolved_dimensions.len(), 1, "expected 1 unresolved dimension on hidden anchor");
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v7-fig65.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v7-fig65.pdf"), &pdf_1).unwrap();
 
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
@@ -17798,7 +17798,7 @@ mod tests {
         );
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v7-styles.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v7-styles.pdf"), &pdf_1).unwrap();
     }
 
     #[test]
@@ -17855,7 +17855,7 @@ mod tests {
         assert!(child_tf.breaks.is_some(), "expected linked child view to inherit parent break");
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v7-panel.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v7-panel.pdf"), &pdf_1).unwrap();
 
         // Exercise DrawingSession::set_view_breaks: move boundaries, undo, redo, and restore full length.
         let dir = std::env::temp_dir().join(format!("mcadr-v7-panel-{}", std::process::id()));
@@ -17865,7 +17865,7 @@ mod tests {
         let drawing_path = dir.join("panel.mdw");
         std::fs::write(&model_path, include_str!("../../../tests/models/sheet_panel.json")).unwrap();
         let mdw = json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": "panel.mpt",
             "sheets": [{
                 "name": "sheet1",
@@ -18002,7 +18002,7 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("1000")), "expected overall height 1000 in {texts:?}");
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v7-dual.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v7-dual.pdf"), &pdf_1).unwrap();
 
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
@@ -18065,7 +18065,7 @@ mod tests {
         assert!(!has_seam, "false vertical seam must not appear at transition X = 77");
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v8-stepped.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v8-stepped.pdf"), &pdf_1).unwrap();
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let pdf_n = pool.install(|| {
@@ -18110,7 +18110,7 @@ mod tests {
         ]);
         let build = || {
             let model = json!({
-                "format": "datum/1",
+                "format": "mcadr/1",
                 "features": [
                     {
                         "name": "outline", "op": "sketch",
@@ -18173,7 +18173,7 @@ mod tests {
         }
 
         let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v8-broken.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v8-broken.pdf"), &pdf_1).unwrap();
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let pdf_n = pool.install(|| {
@@ -18244,7 +18244,7 @@ mod tests {
                 },
                 {"name": "rib", "op": "extrude", "inputs": ["angle", "rib_sk"], "mode": "join", "z0": 7, "z1": 13}
             ]);
-            let pre_graph = crate::parse(&json!({"format": "datum/1", "features": base_features}).to_string()).unwrap();
+            let pre_graph = crate::parse(&json!({"format": "mcadr/1", "features": base_features}).to_string()).unwrap();
             let pre_eval = Evaluator::default().evaluate(&pre_graph);
             let rib_body = pre_eval.results[pre_graph.find("rib").unwrap() as usize].as_ref().unwrap().body().unwrap();
             let rib_top_face = rib_body
@@ -18270,7 +18270,7 @@ mod tests {
                     "metadata": { (VIEWS_KEY): views }
                 }),
             ]);
-            let model = json!({"format": "datum/1", "features": base_features});
+            let model = json!({"format": "mcadr/1", "features": base_features});
             let graph = crate::parse(&model.to_string()).unwrap();
             let eval = Evaluator::default().evaluate(&graph);
             layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
@@ -18297,7 +18297,7 @@ mod tests {
         let pdf_1 =
             mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page_unhatched.sheet, strokes: &page_unhatched.strokes }], &fonts)
                 .unwrap();
-        std::fs::write(std::env::temp_dir().join("datum-eskd-v8-rib.pdf"), &pdf_1).unwrap();
+        std::fs::write(std::env::temp_dir().join("mcadr-eskd-v8-rib.pdf"), &pdf_1).unwrap();
         for threads in [4, 16] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let pdf_n = pool.install(|| {

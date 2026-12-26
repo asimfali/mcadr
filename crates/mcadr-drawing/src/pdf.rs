@@ -431,7 +431,7 @@ fn embed(pdf: &mut Pdf, next: &mut Ref, font: &EmbeddedFont<'_>) -> Result<(), S
     let scaled = |n: i16| f32::from(n) * scale;
     let mut glyphs = vec![0, 0];
     let mut widths = Vec::with_capacity(font.codes.len());
-    let mut unicode = UnicodeCmap::new(Name(b"DatumUnicode"), CID_SYSTEM);
+    let mut unicode = UnicodeCmap::new(Name(b"McadrUnicode"), CID_SYSTEM);
     for (&ch, &code) in &font.codes {
         let gid = parsed.glyph_index(ch).ok_or_else(|| format!("missing glyph {ch:?} in {}", face.file_name()))?;
         glyphs.extend(gid.0.to_be_bytes());

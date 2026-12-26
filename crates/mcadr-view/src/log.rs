@@ -1,11 +1,11 @@
 //! The log of what went wrong, for testers to send: panics with their backtrace and refused
-//! commands, appended to `datum.log` beside the program, or in the temporary folder where the
+//! commands, appended to `mcadr.log` beside the program, or in the temporary folder where the
 //! program's own is not writable. The window's start and its GPU are logged too: a log that
 //! stops at "opening the window" means the process died in the GPU driver.
 //!
 //! Beside it, the journal of actions (D110), while the engineer records: every command the
 //! window runs, a JSON line as the agent's `execute` takes it (`{"command": …, "params": …}`,
-//! and `error` if refused), to the console and to `datum-actions.jsonl`, begun anew each time
+//! and `error` if refused), to the console and to `mcadr-actions.jsonl`, begun anew each time
 //! recording starts. Off by default: models may be confidential. The engineer shows a sequence
 //! of operations; the agent reads it, talks it over, repeats it.
 
@@ -112,7 +112,7 @@ mod tests {
     /// unless recording. In a file of its own, the window's switch left alone.
     #[test]
     fn actions_are_execute_calls() {
-        let path = std::env::temp_dir().join(format!("datum-actions-test-{}.jsonl", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcadr-actions-test-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let params = json!({"name": "s", "lines": {"l1": {"from": "p1", "to": "p2"}}});
         super::journal(&path, false, "add", &json!({"name": "secret"}), None);

@@ -259,7 +259,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("models")).unwrap();
         fs::create_dir_all(dir.join("drawings")).unwrap();
-        fs::write(dir.join("datum-project.json"), "{}").unwrap();
+        fs::write(dir.join("mcadr-project.json"), "{}").unwrap();
         let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/flange.json");
         fs::copy(model, dir.join("models/flange.json")).unwrap();
         dir
@@ -279,7 +279,7 @@ mod tests {
         let path = dir.join("drawings/chain.mdw");
         fs::write(
             dir.join("models/body.json"),
-            json!({"format":"datum/1","features":[
+            json!({"format":"mcadr/1","features":[
                 {"name":"body","op":"prism","polygon":[[0,0],[31,0],[31,7],[10,15],[0,15]],"z0":0,"z1":6}
             ]})
             .to_string(),
@@ -287,7 +287,7 @@ mod tests {
         .unwrap();
         fs::write(
             &path,
-            json!({"format":"datum-drawing/1","source":"../models/body.json","sheets":[
+            json!({"format":"mcadr-drawing/1","source":"../models/body.json","sheets":[
                 {"name":"sheet","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4",
                  "metadata":{"drawing.views":[
                     {"direction":"top","id":1,"origin":[80,160],"scale":2},
@@ -767,7 +767,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let project = dir.join("Старый проект");
         fs::create_dir_all(project.join("Детали")).unwrap();
-        fs::write(project.join("datum-project.json"), "{}").unwrap();
+        fs::write(project.join("mcadr-project.json"), "{}").unwrap();
         let model = project.join("Детали/Крышка.json");
         rich_legacy_model(&project, &model);
         let source_bytes = fs::read(&model).unwrap();
@@ -806,7 +806,7 @@ mod tests {
         let copy_doc = crate::parse_doc(&fs::read_to_string(&model_out).unwrap()).unwrap();
         assert!(copy_doc.root.nodes().iter().all(|node| !matches!(node.op, mcadr_ops::Op::DrawingSheet { .. })));
         let drawing: Value = serde_json::from_slice(&fs::read(&drawing_out).unwrap()).unwrap();
-        assert_eq!(drawing["format"], json!("datum-drawing/1"));
+        assert_eq!(drawing["format"], json!("mcadr-drawing/1"));
         assert_eq!(drawing["sheets"], Value::Array(old_sheets.clone()));
         let document = DrawingDocument::open(&drawing_out).unwrap();
         assert_eq!(document.source(), Some(Path::new("Крышка.mpt")));
@@ -841,7 +841,7 @@ mod tests {
         let second = project.join("Вторая.json");
         fs::write(
             &second,
-            json!({"format":"datum/1","features":[
+            json!({"format":"mcadr/1","features":[
                 {"name":"body","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":5},
                 {"name":"drawing","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4"}
             ]})
@@ -901,7 +901,7 @@ mod tests {
         let empty = moved.join("Пустая.json");
         fs::write(
             &empty,
-            json!({"format":"datum/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[10,0],[10,5],[0,5]],"z0":0,"z1":2}]}).to_string(),
+            json!({"format":"mcadr/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[10,0],[10,5],[0,5]],"z0":0,"z1":2}]}).to_string(),
         )
         .unwrap();
         let empty_bytes = fs::read(&empty).unwrap();
@@ -913,7 +913,7 @@ mod tests {
         let broken = moved.join("Битая.json");
         fs::write(
             &broken,
-            json!({"format":"datum/1","features":[
+            json!({"format":"mcadr/1","features":[
                 {"name":"body","op":"prism","polygon":[[0,0],[10,0],[10,5],[0,5]],"z0":0,"z1":2},
                 {"name":"drawing","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4",
                  "metadata":{"drawing.fragments":[{"sketch":"missing","origin":[0,0],"scale":1}]}}
@@ -930,7 +930,7 @@ mod tests {
         let legacy_named = moved.join("Старый.mpt");
         fs::write(
             &legacy_named,
-            json!({"format":"datum/1","features":[
+            json!({"format":"mcadr/1","features":[
                 {"name":"body","op":"prism","polygon":[[0,0],[10,0],[10,5],[0,5]],"z0":0,"z1":2},
                 {"name":"drawing","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4"}
             ]})

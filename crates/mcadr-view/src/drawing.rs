@@ -4066,7 +4066,7 @@ mod tests {
     fn standalone_relink_previews_all_sheets_before_saving() {
         use std::fs;
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
-        let dir = std::env::temp_dir().join(format!("datum-ui-relink-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-relink-{}", std::process::id()));
         let sheets = dir.join("sheets");
         fs::create_dir_all(&sheets).unwrap();
         let path = sheets.join("example.drawing.json");
@@ -4111,11 +4111,11 @@ mod tests {
     #[test]
     fn standalone_warns_about_missing_linked_sketch_source_and_keeps_local_fragment_editable() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("datum-ui-linked-sketch-missing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-linked-sketch-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let model = dir.join("part.json");
-        let text = r#"{"format":"datum/1","features":[{"name":"outline","op":"sketch","sketch":{"points":{"o":[0,0]},"circles":{"c":{"center":"o","diameter":10}}}}]}"#;
+        let text = r#"{"format":"mcadr/1","features":[{"name":"outline","op":"sketch","sketch":{"points":{"o":[0,0]},"circles":{"c":{"center":"o","diameter":10}}}}]}"#;
         fs::write(&model, text).unwrap();
         let parsed = mcadr_model::parse_doc(text).unwrap();
         let id = parsed.graph(None).unwrap().nodes().iter().find(|node| node.name == "outline").unwrap().id;
@@ -4209,7 +4209,7 @@ mod tests {
     #[test]
     fn standalone_session_edits_refresh_preview_save_undo_and_redo() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("datum-ui-standalone-session-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-standalone-session-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("standalone.drawing.json");
@@ -4378,7 +4378,7 @@ mod tests {
     #[test]
     fn attached_section_detaches_only_when_moved_across_its_link_axis() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("datum-section-detach-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-section-detach-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -4416,7 +4416,7 @@ mod tests {
     fn scaling_fixture(tag: &str) -> (PathBuf, PathBuf) {
         use std::fs;
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
-        let dir = std::env::temp_dir().join(format!("datum-ui-scale-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-scale-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::copy(fixtures.join("a.json"), dir.join("a.json")).unwrap();
@@ -4424,7 +4424,7 @@ mod tests {
         let source = example["sheets"][1]["metadata"][VIEWS_KEY][0]["source"].clone();
         let dimension = example["sheets"][1]["metadata"][METADATA_KEY][0].clone();
         let drawing = serde_json::json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "sheets": [{
                 "name": "scale",
                 "op": "drawing_sheet",
@@ -4667,7 +4667,7 @@ mod tests {
         use crate::table_designer::{TableDesignerState, show_table_designer};
         use mcadr_drawing::sheet::{BorderStyle, CellBorders};
         use serde_json::json;
-        let root = std::env::temp_dir().join(format!("datum-form1-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mcadr-form1-{}", std::process::id()));
         let mut standard = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
         standard.name = "Linked".into();
         let form = standard.title_blocks.get_mut("form1").unwrap();
@@ -4684,7 +4684,7 @@ mod tests {
         designer.textures_delta.clear();
         assert!(form.cells.iter().any(|c| (c.row, c.col) == at && c.rich.is_some()));
         mcadr_model::library::save_drawing_settings(&json!(standard), None, Some(&root)).unwrap();
-        let graph=mcadr_model::parse(&json!({"format":"datum/1","features":[
+        let graph=mcadr_model::parse(&json!({"format":"mcadr/1","features":[
             {"name":"drawing","op":"drawing_sheet","format":"A4","standard":"Linked","metadata":{(TECHNICAL_REQUIREMENTS_KEY):["{title} ±0,2","Ø10"]}}
         ]}).to_string()).unwrap();
         let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
@@ -4882,7 +4882,7 @@ mod tests {
     fn narrow_drawing_sidebar_wraps_long_sheet_view_and_document_names() {
         use egui_kittest::kittest::Queryable;
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("datum-drawing-narrow-sidebar-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-drawing-narrow-sidebar-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let long_model = "very_long_linked_model_file_name_for_narrow_sidebar_0123456789.json";
@@ -4890,7 +4890,7 @@ mod tests {
         let long_sheet = "Очень длинное имя листа для проверки узкой боковой панели 0123456789";
         fs::write(
             dir.join(long_model),
-            r#"{"format":"datum/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
+            r#"{"format":"mcadr/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
         )
         .unwrap();
         let path = dir.join(long_drawing);
@@ -4898,7 +4898,7 @@ mod tests {
         fs::write(
             &path,
             serde_json::to_string_pretty(&serde_json::json!({
-                "format": "datum-drawing/1",
+                "format": "mcadr-drawing/1",
                 "sheets": [{
                     "name": long_sheet, "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
                     "metadata": {"drawing.views": [{"id": 1, "direction": "front", "origin": [50, 150], "scale": 1,
@@ -4918,7 +4918,7 @@ mod tests {
         let lang = crate::i18n::I18n::of("en");
         let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
             |ui, drawing: &mut Standalone| {
-                egui::Panel::left("datum_drawing_side_narrow").resizable(true).default_size(180.0).min_size(180.0).max_size(800.0).show(ui, |ui| {
+                egui::Panel::left("mcadr_drawing_side_narrow").resizable(true).default_size(180.0).min_size(180.0).max_size(800.0).show(ui, |ui| {
                     drawing.show_tree(ui, &lang);
                     drawing.sections_for_test(ui, &lang, |_| None, OpenModels::default);
                 });
@@ -4926,7 +4926,7 @@ mod tests {
             drawing,
         );
         h.run();
-        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("datum_drawing_side_narrow"))
+        let panel = egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("mcadr_drawing_side_narrow"))
             .expect("the narrow drawing sidebar was laid out")
             .outer_rect;
         assert!(panel.width() < 230.0, "the drawing sidebar must stay narrow: {panel:?}");
@@ -4944,7 +4944,7 @@ mod tests {
     fn standalone_tree_edits_sheets_rename_and_undo_and_keeps_errors() {
         use egui_kittest::kittest::{NodeT, Queryable};
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("datum-ui-tree-edits-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-tree-edits-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("standalone.drawing.json");
@@ -5029,7 +5029,7 @@ mod tests {
     #[test]
     fn standalone_refresh_rereads_and_keeps_view_and_clamps_state() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("datum-ui-refresh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-refresh-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("standalone.drawing.json");

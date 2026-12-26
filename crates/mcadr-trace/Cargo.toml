@@ -1,6 +1,6 @@
 [package]
 name = "mcadr-trace"
-description = "PDF vector import and centerline raster underlay tracing for Datum sketches"
+description = "PDF vector import and centerline raster underlay tracing for MCADR sketches"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

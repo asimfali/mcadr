@@ -117,7 +117,7 @@ fn a_ball_is_outlined_from_any_view() {
 /// #119: a pattern's copies are drawn with their sketch outside it too, as the profiles they make.
 #[test]
 fn pattern_copies_are_drawn_with_the_sketch() {
-    let model = r#"{"format": "datum/1", "features": [{"name": "s", "op": "sketch", "sketch": {
+    let model = r#"{"format": "mcadr/1", "features": [{"name": "s", "op": "sketch", "sketch": {
         "points": {"o": [0, 0]}, "circles": {"hole": {"center": "o", "diameter": 4}},
         "patterns": {"row": {"of": "hole", "count": [3, 1], "step": [[10, 0], [0, 10]]}}}}]}"#;
     let g = mcadr_model::parse(model).unwrap();

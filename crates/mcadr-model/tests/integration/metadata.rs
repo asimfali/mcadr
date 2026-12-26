@@ -136,7 +136,7 @@ fn marks_follow_a_rename_and_go_with_a_curve() {
 /// Saved with the model and read back; a file with no marks is written as before, without them.
 #[test]
 fn marks_are_saved_and_opened() {
-    let dir = std::env::temp_dir().join(format!("datum-metadata-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-metadata-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("marks.json");
     let mut s = framed();
@@ -170,9 +170,9 @@ fn marks_are_saved_and_opened() {
 /// stand, the project's same ID replaces one whole, and a preset is only a way to fill `set`.
 #[test]
 fn presets_follow_the_open_documents_project() {
-    let dir = std::env::temp_dir().join(format!("datum-metadata-presets-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-metadata-presets-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("datum-project.json"), r#"{"metadata_presets": {"cut": {"label": "Резка", "set": {"stamp.role": "cut", "shop": 7}}}}"#)
+    std::fs::write(dir.join("mcadr-project.json"), r#"{"metadata_presets": {"cut": {"label": "Резка", "set": {"stamp.role": "cut", "shop": 7}}}}"#)
         .unwrap();
     let path = dir.join("model.json");
     let mut s = framed();
@@ -228,7 +228,7 @@ fn direct_sketch_json_is_normalized() {
 /// again later is new; one with an empty property name is refused, naming the feature.
 #[test]
 fn an_opened_file_with_stale_metadata_is_cleaned() {
-    let dir = std::env::temp_dir().join(format!("datum-metadata-open-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-metadata-open-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("stale.json");
     let mut s = framed();
@@ -273,7 +273,7 @@ fn feature_marks_round_trip_and_levels_override_individual_properties() {
 
     run(&mut s, "activate", json!({"level": null}));
     edit(&mut s, json!({"stamp.section_side": "inner", "note": "changed upstream"}), json!([]));
-    let dir = std::env::temp_dir().join(format!("datum-feature-metadata-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mcadr-feature-metadata-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("model.json");
     run(&mut s, "save", json!({"path": path}));

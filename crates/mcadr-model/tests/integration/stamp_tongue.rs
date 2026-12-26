@@ -507,7 +507,7 @@ fn straight_tongue_parameter_updates_both_profiles() {
 fn straight_tongue_tracks_a_sheet_rule_thickness_change() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stamp_tongue_rule_{}", std::process::id()));
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
 
     let mut session = Session::default();
     run(&mut session, "save", json!({"path": root.join("part/model.json")}));
@@ -559,7 +559,7 @@ fn straight_tongue_tracks_a_sheet_rule_thickness_change() {
 fn rounded_tongue_develops_at_the_current_sheet_rule() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rounded_tongue_rule_{}", std::process::id()));
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut session = Session::default();
     run(&mut session, "save", json!({"path": root.join("part/model.json")}));
     run(&mut session, "put_library", json!({"level": "material", "element": {"name": "Steel", "density": 7850}}));
@@ -682,7 +682,7 @@ fn nose_cut_end(flat: &mcadr_ops::Flat) -> f64 {
 fn nose_fillet_contour_moves_with_the_sheet_rule_and_keeps_its_radius() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("nose_fillet_rule_{}", std::process::id()));
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut session = Session::default();
     run(&mut session, "save", json!({"path": root.join("part/model.json")}));
     run(&mut session, "put_library", json!({"level": "material", "element": {"name": "Steel", "density": 7850}}));
@@ -833,7 +833,7 @@ fn rounded_slot_rebuilds_with_the_open_projects_sheet_rule() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("slot_project_{}", std::process::id()));
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("datum-project.json"), r#"{"folders":{"library":"Библиотека"}}"#).unwrap();
+    std::fs::write(project.join("mcadr-project.json"), r#"{"folders":{"library":"Библиотека"}}"#).unwrap();
     let path = root.join("stamp-slot-rounded.json");
     std::fs::write(&path, include_str!("../../../../tests/models/stamp-slot-rounded.json")).unwrap();
 

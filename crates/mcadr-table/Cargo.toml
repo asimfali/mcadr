@@ -1,6 +1,6 @@
 [package]
 name = "mcadr-table"
-description = "Tables of the Datum kernel: one model and layout for the editor, drawings and exports"
+description = "Tables of the MCADR kernel: one model and layout for the editor, drawings and exports"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

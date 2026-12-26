@@ -6,7 +6,7 @@ description: Track down a wrong or failed geometry result in MCADR — `Degenera
 Work from the smallest model that still fails. A wrong body is a claim about one operation, and the whole
 model is noise around it.
 
-1. Reproduce from the command line, not the window: `datum build <file>.json`, with `--level <name>` for a
+1. Reproduce from the command line, not the window: `mcadr build <file>.json`, with `--level <name>` for a
    model with levels (a plain build is the root alone, while `determinism-check` covers every level). Keep a
    copy of the model before cutting it down.
 2. Reduce: drop features from the end while it still fails, then inputs one by one. Ten lines of JSON that
@@ -21,7 +21,7 @@ model is noise around it.
    A missing, doubled or wrongly oriented face shows here before any code is read.
 5. Split the blame: build the input alone and check its volume. If the input is right, the operation is
    wrong, and the reverse.
-6. Determinism, when the result is "sometimes right": `datum determinism-check <file>` compares 1, 4 and 16
+6. Determinism, when the result is "sometimes right": `mcadr determinism-check <file>` compares 1, 4 and 16
    threads. Any difference is a bug — unsorted `HashMap` iteration, an unordered float reduction, parallel
    results collected without sorting — even when the picture looks right.
 7. Compare with the nearest reference model in `tests/models/` that exercises the same operation. If it broke

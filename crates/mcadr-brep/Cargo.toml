@@ -1,6 +1,6 @@
 [package]
 name = "mcadr-brep"
-description = "Immutable half-edge B-rep with origin-derived topology IDs for the Datum kernel"
+description = "Immutable half-edge B-rep with origin-derived topology IDs for the MCADR kernel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

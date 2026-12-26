@@ -56,7 +56,7 @@ fn failures_are_reported_not_hidden() {
 fn save_and_open_round_trip() {
     let mut s = Session::default();
     plate(&mut s);
-    let path = std::env::temp_dir().join(format!("datum-session-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("mcadr-session-{}.json", std::process::id()));
     run(&mut s, "save", json!({"path": path}));
     let mut t = Session::default();
     let r = run(&mut t, "open", json!({"path": path}));
@@ -125,7 +125,7 @@ fn parameters_drive_the_model() {
     // Saved and opened again, bit for bit.
     run(&mut s, "set_parameter", json!({"name": "w", "value": 40}));
     run(&mut s, "set_parameter", json!({"name": "n", "value": 3}));
-    let path = std::env::temp_dir().join(format!("datum-params-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("mcadr-params-{}.json", std::process::id()));
     run(&mut s, "save", json!({"path": path.display().to_string()}));
     let mut t = Session::default();
     run(&mut t, "open", json!({"path": path.display().to_string()}));
@@ -147,7 +147,7 @@ fn export_dxf() {
     let blank =
         &run(&mut s, "inspect", json!({}))["features"].as_array().unwrap().iter().find(|f| f["name"] == "blank").unwrap()["status"]["flat"].clone();
     assert_eq!((blank["lines"].as_u64(), blank["arcs"].as_u64(), blank["circles"].as_u64()), (Some(28), Some(24), Some(100)));
-    let path = std::env::temp_dir().join(format!("datum-blank-{}.dxf", std::process::id()));
+    let path = std::env::temp_dir().join(format!("mcadr-blank-{}.dxf", std::process::id()));
     let r = run(&mut s, "export_dxf", json!({"name": "blank", "path": path.display().to_string()}));
     assert_eq!(r["pieces"], 152);
     let dxf = std::fs::read_to_string(&path).unwrap();
@@ -284,7 +284,7 @@ fn the_project_library_comes_first() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("library/sketch")).unwrap();
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let own = json!({"name": "Rectangle", "description": "ours", "anchors": ["a"], "sketch": {"points": {"a": [0, 0]}}});
     std::fs::write(root.join("library/sketch/rect.json"), own.to_string()).unwrap();
     std::fs::write(root.join("library/sketch/broken.json"), "{\"name\": \"x\"}").unwrap();
@@ -304,7 +304,7 @@ fn the_project_library_comes_first() {
     assert_eq!(mcadr_model::workspace::root(Some(&model)), Some(root.clone()), "the project holds part, assembly, drawing, library");
     assert_eq!(mcadr_model::library::folder("sketch", Some(&model)), Ok(root.join("library/sketch")));
     // The project names its library otherwise (D141): read from there, the old folder said.
-    std::fs::write(root.join("datum-project.json"), r#"{"folders": {"library": "Библиотека"}}"#).unwrap();
+    std::fs::write(root.join("mcadr-project.json"), r#"{"folders": {"library": "Библиотека"}}"#).unwrap();
     std::fs::create_dir_all(root.join("Библиотека/sketch")).unwrap();
     let mut renamed = own.clone();
     renamed["description"] = json!("renamed");
@@ -323,7 +323,7 @@ fn the_library_folders_are_groups() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_groups");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/plate.json")}));
     let plate = json!({"name": "Плита", "anchors": ["a"], "sketch": {"points": {"a": [0, 0]}}});
@@ -379,7 +379,7 @@ fn materials_are_written_renamed_and_removed() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_material");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/plate.json")}));
     let names = |s: &mut Session| -> Vec<Value> {
@@ -414,7 +414,7 @@ fn rules_are_of_a_material() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_rule");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/plate.json")}));
     let put = |s: &mut Session, level: &str, element: Value| s.execute("put_library", &json!({"level": level, "element": element}));
@@ -452,7 +452,7 @@ fn a_selection_kept_in_the_library_and_placed_again() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_keep");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "set_parameter", json!({"name": "w", "value": 80}));
     run(&mut s, "set_parameter", json!({"name": "h", "value": 30}));
@@ -590,7 +590,7 @@ fn a_title_is_shown_saved_and_undone() {
     run(&mut s, "set_title", json!({"name": "plate", "title": "Основание"}));
     assert_eq!(title_of(&mut s, "plate"), json!("Основание"));
     assert_eq!(title_of(&mut s, "moved"), Value::Null);
-    let path = std::env::temp_dir().join(format!("datum-title-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("mcadr-title-{}.json", std::process::id()));
     run(&mut s, "save", json!({"path": path}));
     let mut t = Session::default();
     run(&mut t, "open", json!({"path": path}));
@@ -625,7 +625,7 @@ fn titles_are_unique_and_not_keys() {
         s.execute("add", &json!({"name": "third", "title": "moved", "op": "transform", "inputs": ["plate"], "translate": [0, 0, 1]})).unwrap_err();
     assert!(e.contains("`third`") && e.contains("`moved`"), "{e}");
     assert_eq!(s.graph().nodes().len(), 2);
-    let file = r#"{"format": "datum/1", "features": [
+    let file = r#"{"format": "mcadr/1", "features": [
         {"name": "a", "title": "Бобышка", "op": "prism", "polygon": [[0, 0], [1, 0], [1, 1]], "z0": 0, "z1": 1},
         {"name": "b", "title": "Бобышка", "op": "prism", "polygon": [[0, 0], [1, 0], [1, 1]], "z0": 0, "z1": 1}]}"#;
     let e = mcadr_model::parse(file).unwrap_err().to_string();
@@ -644,12 +644,12 @@ fn a_title_is_no_name_for_commands() {
     assert_eq!(s.execute("mass_properties", &json!({"name": "nothing"})).unwrap_err(), "no feature named `nothing`");
 }
 
-/// A project folder under the test directory, empty and marked with `datum-project.json`.
+/// A project folder under the test directory, empty and marked with `mcadr-project.json`.
 fn project_folder(name: &str) -> std::path::PathBuf {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     root
 }
 
@@ -837,7 +837,7 @@ fn restore_leaves_library_writes() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_checkpoint");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("part")).unwrap();
-    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    std::fs::write(root.join("mcadr-project.json"), "{}").unwrap();
     let mut s = Session::default();
     run(&mut s, "save", json!({"path": root.join("part/plate.json")}));
     let c = s.checkpoint();

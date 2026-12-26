@@ -208,7 +208,7 @@ mod tests {
         Spot { at, snap: Snap::Free }
     }
 
-    /// The template follows the cursor before the last click: `DATUM_TEMPLATE_SHOT=file.png`
+    /// The template follows the cursor before the last click: `MCADR_TEMPLATE_SHOT=file.png`
     /// saves a picture.
     #[test]
     fn previews_before_placing() {
@@ -219,7 +219,7 @@ mod tests {
         e.draft.template = Some(library(None)[1].entry.element.clone());
         e.draft.clicks = vec![Spot { at: [0.0, 0.0], snap: Snap::Point("origin".into()) }];
         e.draft.cursor = Some(free([12.0, 7.0]));
-        let shot = std::env::var_os("DATUM_TEMPLATE_SHOT");
+        let shot = std::env::var_os("MCADR_TEMPLATE_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([800.0, 500.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| {

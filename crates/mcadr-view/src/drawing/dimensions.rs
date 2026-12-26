@@ -1900,7 +1900,7 @@ mod tests {
 
     #[test]
     fn slope_and_taper_follow_visible_generators_after_json_roundtrip() {
-        let model = serde_json::json!({"format":"datum/1","features":[
+        let model = serde_json::json!({"format":"mcadr/1","features":[
             {"name":"outline","op":"sketch","sketch":{
                 "points":{"a":[0,-2],"b":[40,0],"c":[40,20],"d":[0,22]},
                 "lines":{"ab":{"from":"a","to":"b"},"bc":{"from":"b","to":"c"},"cd":{"from":"c","to":"d"},"da":{"from":"d","to":"a"}}}},
@@ -2470,14 +2470,14 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn bushing_fixture(name: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("datum-window-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-window-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/revolve.json");
         std::fs::copy(source, dir.join("bushing.json")).unwrap();
         let path = dir.join("sheet.drawing.json");
         let drawing = serde_json::json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": "bushing.json",
             "sheets": [{
                 "name": "sheet", "op": "drawing_sheet", "inputs": ["bushing"],
@@ -2495,7 +2495,7 @@ mod tests {
     }
 
     fn model_fixture(name: &str, model: &str, source: &str, input: &str, standard: Option<serde_json::Value>) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("datum-window-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-window-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(source), model).unwrap();
@@ -2508,7 +2508,7 @@ mod tests {
             sheet["metadata"] = serde_json::json!({"drawing_standard": standard});
         }
         let drawing = serde_json::json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "source": source,
             "sheets": [sheet]
         });
@@ -2525,7 +2525,7 @@ mod tests {
             let next = (index + 1) % points.len();
             lines.insert(format!("{}{}", names[index], names[next]), serde_json::json!({"from": names[index], "to": names[next]}));
         }
-        serde_json::json!({"format": "datum/1", "features": [
+        serde_json::json!({"format": "mcadr/1", "features": [
             {"name": "outline", "op": "sketch", "sketch": {"points": points, "lines": lines}},
             {"name": "body", "op": "extrude", "inputs": ["outline"], "mode": "new", "z0": 0, "z1": 10}
         ]})

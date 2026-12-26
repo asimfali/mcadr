@@ -1,5 +1,5 @@
 //! Floating lesson editor window in `mcadr-view` (D173, D230, D333).
-//! Allows creating, opening, editing, recording, testing, saving, and deleting `datum-lesson/1`
+//! Allows creating, opening, editing, recording, testing, saving, and deleting `mcadr-lesson/1`
 //! lessons inside nested `lessons/` chapters without hand-editing JSON.
 
 use std::path::{Path, PathBuf};
@@ -271,7 +271,7 @@ impl LessonEditor {
         let busy = is_recording || testing || picking_place;
 
         let resp = egui::Window::new(i18n.t("lesson-editor-title", "Lesson Editor"))
-            .id(egui::Id::new("datum_lesson_editor"))
+            .id(egui::Id::new("mcadr_lesson_editor"))
             .open(&mut open)
             .collapsible(true)
             .resizable(true)

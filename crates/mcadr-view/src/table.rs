@@ -179,7 +179,7 @@ impl Editor {
         // Taken from the last frame before the field, which may give up the focus itself (Escape),
         // so that this frame's keys stay where they began.
         let typing = std::mem::take(&mut self.search_focused);
-        let id = ui.make_persistent_id("datum_table_search");
+        let id = ui.make_persistent_id("mcadr_table_search");
         let mut fraction = false;
         ui.horizontal(|ui| {
             let button = ui.add_enabled(can, Button::new(i18n.t("table-fraction", "Fraction")));
@@ -222,7 +222,7 @@ impl Editor {
             for c in 0..columns {
                 let head = cell_rect((0, c));
                 let edge = Rect::from_center_size(Pos2::new(head.right(), head.center().y), Vec2::new(10.0, head.height()));
-                let handle = ui.interact(edge, ui.id().with(("datum_table_width", c)), Sense::click_and_drag());
+                let handle = ui.interact(edge, ui.id().with(("mcadr_table_width", c)), Sense::click_and_drag());
                 if handle.hovered() || handle.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
@@ -324,7 +324,7 @@ impl Editor {
                 options.insert(0, current.clone());
             }
             let mut chosen = false;
-            let area = egui::Area::new(ui.id().with("datum_table_choices"))
+            let area = egui::Area::new(ui.id().with("mcadr_table_choices"))
                 .fixed_pos(rect.left_bottom() + Vec2::new(0.0, 2.0))
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
@@ -552,7 +552,7 @@ impl Editor {
     /// Enter, Tab and Esc end it (read before the field, which would take them), a click elsewhere
     /// keeps what was typed.
     fn field(&mut self, ui: &mut egui::Ui, area: Rect, font: FontId, (rows, columns): (usize, usize), out: &mut Output) {
-        let id = egui::Id::new("datum_table_field");
+        let id = egui::Id::new("mcadr_table_field");
         let end = ui.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::Enter) {
                 Some(End::Down)

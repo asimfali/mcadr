@@ -1,6 +1,6 @@
 [package]
 name = "mcadr-mcp"
-description = "Datum MCP server: JSON-RPC 2.0 over stdio on top of the command registry"
+description = "MCADR MCP server: JSON-RPC 2.0 over stdio on top of the command registry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

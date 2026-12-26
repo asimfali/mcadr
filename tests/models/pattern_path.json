@@ -1,5 +1,5 @@
 {
-  "format": "datum/1",
+  "format": "mcadr/1",
   "parameters": {
     "t": 3,
     "bolts": 6,

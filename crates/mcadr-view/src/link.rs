@@ -468,7 +468,7 @@ mod tests {
     use serde_json::json;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("datum-link-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mcadr-link-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -491,7 +491,7 @@ mod tests {
 
     fn main_drawing() -> Value {
         json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "sketches": {
                 "fragment1": {
                     "points": {"a": [0, 0], "b": [10, 0]},
@@ -605,7 +605,7 @@ mod tests {
             &dir,
             "lost.drawing.json",
             &json!({
-                "format": "datum-drawing/1",
+                "format": "mcadr-drawing/1",
                 "sheets": [{
                     "name": "lost", "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
                     "metadata": { VIEWS_KEY: [
@@ -627,7 +627,7 @@ mod tests {
             &dir,
             "missing-body.drawing.json",
             &json!({
-                "format": "datum-drawing/1",
+                "format": "mcadr-drawing/1",
                 "sheets": [{
                     "name": "lost", "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
                     "metadata": { VIEWS_KEY: [
@@ -704,7 +704,7 @@ mod tests {
         let model = copy_model(&project);
         let sheet = |name: &str, view: &str, level: &str| {
             json!({
-                "format": "datum-drawing/1",
+                "format": "mcadr-drawing/1",
                 "sheets": [{
                     "name": name, "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
                     "metadata": { VIEWS_KEY: [
@@ -749,7 +749,7 @@ mod tests {
         std::fs::create_dir_all(&beside_dir).unwrap();
         let beside_model = copy_model(&beside_dir);
         let beside_sheet = json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "sheets": [{
                 "name": "beside", "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
                 "metadata": { VIEWS_KEY: [
@@ -768,7 +768,7 @@ mod tests {
 
     fn cache_doc(sheet: &str) -> String {
         let doc = json!({
-            "format": "datum-drawing/1",
+            "format": "mcadr-drawing/1",
             "sheets": [{
                 "name": sheet, "op": "drawing_sheet", "standard": "ESKD", "format": "A4",
                 "metadata": { VIEWS_KEY: [
@@ -839,7 +839,7 @@ mod tests {
     }
 
     fn legacy_drawing(source: &str, sheets: Value) -> Value {
-        json!({"format": "datum-drawing/1", "source": source, "sheets": sheets})
+        json!({"format": "mcadr-drawing/1", "source": source, "sheets": sheets})
     }
 
     #[test]

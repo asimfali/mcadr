@@ -2283,7 +2283,7 @@ fn compute_sheet_hash(
     colors: &BTreeMap<DrawingElement, [u8; 3]>,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"datum-drawing-sheet-v1");
+    h.update(b"mcadr-drawing-sheet-v1");
     h.update(&(format.len() as u64).to_le_bytes());
     h.update(format.as_bytes());
     hash_f64(&mut h, size_mm[0]);

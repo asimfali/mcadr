@@ -2174,7 +2174,7 @@ pub(crate) mod tests {
         assert_eq!([patch.fresh("p"), patch.fresh("p"), patch.fresh("l"), patch.fresh("a")], ["p4", "p5", "l4", "a1"]);
     }
 
-    /// What is half drawn shows: `DATUM_DRAFT_SHOT=file.png` saves a picture.
+    /// What is half drawn shows: `MCADR_DRAFT_SHOT=file.png` saves a picture.
     #[test]
     fn draws_the_draft() {
         let mut e = editor(rectangle(), false);
@@ -2186,7 +2186,7 @@ pub(crate) mod tests {
         let mut d = std::mem::take(&mut e.draft);
         d.track(&e, x, y, H, false);
         e.draft = d;
-        let shot = std::env::var_os("DATUM_DRAFT_SHOT");
+        let shot = std::env::var_os("MCADR_DRAFT_SHOT");
         let builder = egui_kittest::Harness::builder().with_size([900.0, 600.0]);
         let builder = if shot.is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_ui(|ui| {

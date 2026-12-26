@@ -534,11 +534,11 @@ impl Viewer {
         let invalid = self.docs[self.active].edge_finish.as_ref().is_some_and(|f| f.field.is_some()) && self.finish_input().is_none();
         if let Some(text) = self.docs[self.active].edge_finish.as_mut().and_then(|f| f.field.as_mut()) {
             let mut done = (false, false);
-            egui::Area::new(egui::Id::new("datum_edge_finish_field"))
+            egui::Area::new(egui::Id::new("mcadr_edge_finish_field"))
                 .fixed_pos(ctx.input(|i| i.pointer.latest_pos().unwrap_or_default()) + egui::vec2(14.0, 14.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    let field = egui::TextEdit::singleline(text).id(egui::Id::new("datum_edge_finish_text")).desired_width(140.0).show(ui);
+                    let field = egui::TextEdit::singleline(text).id(egui::Id::new("mcadr_edge_finish_text")).desired_width(140.0).show(ui);
                     field.response.request_focus();
                     if invalid {
                         ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("edge-finish-invalid", "Check the dimensions and expressions"));

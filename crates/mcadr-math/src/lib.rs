@@ -1,4 +1,4 @@
-//! Datum math: vectors, rigid transforms and exact geometric predicates.
+//! MCADR math: vectors, rigid transforms and exact geometric predicates.
 //!
 //! Decisions ("which side", "do they cross") go through exact predicates: [`orient2d`] on plain
 //! coordinates, and [`orient3d`], [`orient2d_along`], [`cmp_axis`] on [`Point`]s, which may be

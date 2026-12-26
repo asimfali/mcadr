@@ -1,4 +1,4 @@
-//! Datum feature graph: memoised, incremental, parallel evaluation (ARCHITECTURE §5).
+//! MCADR feature graph: memoised, incremental, parallel evaluation (ARCHITECTURE §5).
 //!
 //! A node's cache key is the hash of its feature ID, its parameters and the content hashes of its
 //! inputs. Every evaluation walks the whole graph and reuses cached bodies by key, so:

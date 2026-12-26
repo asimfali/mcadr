@@ -11,7 +11,7 @@ From WSL against the Windows build, pass the only accepted argument `windows`:
 
 The Windows executable path follows the profile of scripts/win-build.sh:
 Simanov's work mirror uses target/release, the home checkout uses
-DATUM_WIN (default /mnt/c/develop/datum) with target/debug. Temporary files
+MCADR_WIN (default /mnt/c/develop/mcadr, fallback /mnt/c/develop/datum) with target/debug. Temporary files
 are created under the Windows %TEMP% directory converted by wslpath.
 """
 
@@ -41,10 +41,16 @@ def windows_exe():
     """Return the Windows build's executable path following scripts/win-build.sh."""
     user = windows_command("echo %USERNAME%")
     if user in ("Simanov", "simanov"):
-        root = Path(f"/mnt/c/Users/{user}/datum-src")
+        preferred = Path(f"/mnt/c/Users/{user}/mcadr-src")
+        root = preferred if preferred.is_dir() else Path(f"/mnt/c/Users/{user}/datum-src")
         exe = root / "target/release/mcadr.exe"
     elif user == "simfali":
-        root = Path(os.environ.get("DATUM_WIN", "/mnt/c/develop/datum"))
+        env_root = os.environ.get("MCADR_WIN") or os.environ.get("DATUM_WIN")
+        if env_root:
+            root = Path(env_root)
+        else:
+            preferred = Path("/mnt/c/develop/mcadr")
+            root = preferred if preferred.is_dir() else Path("/mnt/c/develop/datum")
         exe = root / "target/debug/mcadr.exe"
     else:
         raise SystemExit(f"unknown Windows user '{user}': no build profile")
@@ -84,7 +90,7 @@ def main():
         raise SystemExit(f"missing {exe}; build it with cargo build -p mcadr-cli")
 
     temp_dir = windows_temp() if windows else Path("/tmp")
-    with tempfile.TemporaryDirectory(prefix="datum-22-", dir=temp_dir) as root:
+    with tempfile.TemporaryDirectory(prefix="mcadr-22-", dir=temp_dir) as root:
         folder = Path(root)
         source = folder / "flange.json"
         shutil.copyfile(ROOT / "tests/models/flange.json", source)

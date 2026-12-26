@@ -1,6 +1,6 @@
 [package]
 name = "mcadr-view"
-description = "Viewer of Datum models: egui + wgpu window, headless pictures"
+description = "Viewer of MCADR models: egui + wgpu window, headless pictures"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

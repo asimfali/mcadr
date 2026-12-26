@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds datum.exe on the Windows side of WSL. Two environments, chosen by the
+# Builds mcadr.exe on the Windows side of WSL. Two environments, chosen by the
 # Windows user name (no flag for that):
-#   Simanov (work): mirror C:\Users\<user>\datum-src without .git — synced from a
+#   Simanov (work): mirror C:\Users\<user>\mcadr-src (or legacy datum-src) without .git — synced from a
 #     committed branch via git archive + rsync --delete (target/ untouched), built
 #     with --release.
-#   simfali (home): git checkout C:\develop\datum, detached at the built commit,
+#   simfali (home): git checkout C:\develop\mcadr (or legacy datum), detached at the built commit,
 #     built with --debug.
 # Usage: win-build.sh [branch] [--test] [--win7]   (--test also runs the pinned-hash
 # check there, C4; --win7 builds for x86_64-win7-windows-msvc with the pinned
@@ -43,7 +43,11 @@ echo "profile: $mode ($win_user)"
 run_win() { /mnt/c/Windows/System32/cmd.exe /C "cd /d $1 && $2"; }
 
 if [ "$mode" = mirror ]; then
-  WIN=/mnt/c/Users/$win_user/datum-src
+  if [ -d "/mnt/c/Users/$win_user/mcadr-src" ]; then
+    WIN=/mnt/c/Users/$win_user/mcadr-src
+  else
+    WIN=/mnt/c/Users/$win_user/datum-src
+  fi
   WIN_DOS=$(wslpath -w "$WIN")
   [ -d "$WIN" ] || { echo "$WIN_DOS missing" >&2; exit 1; }
   [ -d "$WIN/target" ] || { echo "$WIN_DOS\\target missing: build once there first" >&2; exit 1; }
@@ -63,7 +67,14 @@ if [ "$mode" = mirror ]; then
   sha=$(git -C "$WSL" rev-parse --short "$branch")
   profile="cargo build -q -p mcadr-cli --release"
 else
-  WIN=${DATUM_WIN:-/mnt/c/develop/datum}
+  WIN=${MCADR_WIN:-${DATUM_WIN:-}}
+  if [ -z "$WIN" ]; then
+    if [ -d /mnt/c/develop/mcadr ]; then
+      WIN=/mnt/c/develop/mcadr
+    else
+      WIN=/mnt/c/develop/datum
+    fi
+  fi
   WIN_DOS=$(wslpath -w "$WIN")
   gw() { git -C "$WIN" -c safe.directory="$WIN" "$@"; }
 

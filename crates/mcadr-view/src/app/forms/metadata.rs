@@ -220,7 +220,7 @@ impl Viewer {
             window = window.current_pos(at);
         }
         window
-            .id(egui::Id::new(("datum_metadata", document_id)))
+            .id(egui::Id::new(("mcadr_metadata", document_id)))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -258,7 +258,7 @@ impl Viewer {
                 }
                 let mut picked: Option<String> = None;
                 if !form.presets.is_empty() {
-                    egui::ComboBox::from_id_salt("datum_metadata_preset").selected_text(self.i18n.t("metadata-preset", "Preset…")).show_ui(
+                    egui::ComboBox::from_id_salt("mcadr_metadata_preset").selected_text(self.i18n.t("metadata-preset", "Preset…")).show_ui(
                         ui,
                         |ui| {
                             for p in &form.presets {
@@ -307,7 +307,7 @@ impl Viewer {
                         ],
                     );
                 }
-                egui::Grid::new("datum_metadata_props").num_columns(3).striped(true).show(ui, |ui| {
+                egui::Grid::new("mcadr_metadata_props").num_columns(3).striped(true).show(ui, |ui| {
                     let keys: Vec<String> = form.values.keys().cloned().collect();
                     for k in keys {
                         if form.scope == Scope::SketchFeature && matches!(k.as_str(), STAMP_SIDE | STAMP_CUT | STAMP_ROUND) {
