@@ -859,7 +859,21 @@ struct Decoded {
 
 struct TextureCache {
     key: ImageKey,
+    nearest: bool,
     handle: egui::TextureHandle,
+}
+
+/// Which corner or side handle of an existing crop rectangle is being dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CropHandle {
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+    Top,
+    Right,
+    Bottom,
+    Left,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -904,6 +918,9 @@ pub enum Mode {
     Crop {
         first: Option<[u32; 2]>,
         hover: Option<[u32; 2]>,
+        snapped_edge: bool,
+        resize: Option<(CropHandle, [u32; 4])>,
+        draft_rect: Option<[u32; 4]>,
         error: Option<UnderlayError>,
     },
     PickStroke {
@@ -946,6 +963,8 @@ pub struct UnderlayState {
     pub mask_color: [u8; 3],
     pub mask_settings: mcadr_ops::TraceSettings,
     pub last_sampled_color: Option<[u8; 3]>,
+    /// When `Shift` is held during crop mode, disables dark-pixel edge snapping (free integer px).
+    pub crop_free: bool,
     /// Draft values while a numeric field is dragged or typed; committed on release/blur.
     pub draft_width: Option<f64>,
     pub draft_rotation: Option<f64>,
@@ -974,6 +993,7 @@ impl Default for UnderlayState {
             mask_color: [35, 165, 80],
             mask_settings: mcadr_ops::TraceSettings::default(),
             last_sampled_color: None,
+            crop_free: false,
             draft_width: None,
             draft_rotation: None,
             draft_opacity: None,
@@ -1135,14 +1155,102 @@ impl UnderlayState {
         self.message = None;
     }
 
-    fn texture_id(&self, ctx: &egui::Context) -> Option<egui::TextureId> {
+    fn texture_id(&self, ctx: &egui::Context, nearest: bool) -> Option<egui::TextureId> {
         let decoded = self.decoded.as_ref()?;
         let mut cache = self.texture.borrow_mut();
-        if cache.as_ref().is_none_or(|t| t.key != decoded.key) {
-            let handle = ctx.load_texture("datum_underlay", (*decoded.image).clone(), egui::TextureOptions::LINEAR);
-            *cache = Some(TextureCache { key: decoded.key.clone(), handle });
+        if cache.as_ref().is_none_or(|t| t.key != decoded.key || t.nearest != nearest) {
+            let opts = if nearest { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+            let handle = ctx.load_texture("datum_underlay", (*decoded.image).clone(), opts);
+            *cache = Some(TextureCache { key: decoded.key.clone(), nearest, handle });
         }
         cache.as_ref().map(|t| t.handle.id())
+    }
+
+    /// Snaps a pixel coordinate `[x, y]` to the nearest dark-pixel edge (light↔dark boundary)
+    /// along X and Y within `radius_px` image pixels, or to the image border. Zero allocations.
+    fn snap_pixel_to_edge(&self, cfg: &Underlay, raw: [u32; 2], radius_px: i32) -> ([u32; 2], bool) {
+        let Some(decoded) = self.decoded.as_ref() else {
+            return (raw, false);
+        };
+        let (w, h) = (cfg.width_px as i32, cfg.height_px as i32);
+        if w <= 1 || h <= 1 {
+            return (raw, false);
+        }
+        let pixels = &decoded.image.pixels;
+        if pixels.len() < (w as usize) * (h as usize) {
+            return (raw, false);
+        }
+        let thr = self.mask_settings.luma_threshold;
+        let is_ink = |x: i32, y: i32| -> bool {
+            let c = pixels[(y as usize) * (w as usize) + (x as usize)];
+            if c.a() < 128 {
+                return false;
+            }
+            let luma = ((u32::from(c.r()) * 77 + u32::from(c.g()) * 150 + u32::from(c.b()) * 29) >> 8) as u8;
+            luma < thr
+        };
+
+        let rx = raw[0] as i32;
+        let ry = raw[1] as i32;
+        let y_sample = ry.clamp(0, h - 1);
+
+        let mut best_x: Option<(i32, u32)> = None;
+        for border in [0, w] {
+            let d = (border - rx).abs();
+            if d <= radius_px && best_x.is_none_or(|(bd, _)| d < bd) {
+                best_x = Some((d, border as u32));
+            }
+        }
+        let x0 = (rx - radius_px).max(1);
+        let x1 = (rx + radius_px).min(w - 1);
+        for x in x0..=x1 {
+            let mut edge = false;
+            for dy in [-1, 0, 1] {
+                let yy = (y_sample + dy).clamp(0, h - 1);
+                if is_ink(x - 1, yy) != is_ink(x, yy) {
+                    edge = true;
+                    break;
+                }
+            }
+            if edge {
+                let d = (x - rx).abs();
+                if best_x.is_none_or(|(bd, _)| d < bd) {
+                    best_x = Some((d, x as u32));
+                }
+            }
+        }
+
+        // Sample Y along the snapped X (if any) so approaching a dark corner from outside catches
+        // both the vertical and horizontal edges of the corner.
+        let x_sample = best_x.map_or(rx, |(_, x)| x as i32).clamp(0, w - 1);
+        let mut best_y: Option<(i32, u32)> = None;
+        for border in [0, h] {
+            let d = (border - ry).abs();
+            if d <= radius_px && best_y.is_none_or(|(bd, _)| d < bd) {
+                best_y = Some((d, border as u32));
+            }
+        }
+        let y0 = (ry - radius_px).max(1);
+        let y1 = (ry + radius_px).min(h - 1);
+        for y in y0..=y1 {
+            let mut edge = false;
+            for dx in [-1, 0, 1] {
+                let xx = (x_sample + dx).clamp(0, w - 1);
+                if is_ink(xx, y - 1) != is_ink(xx, y) {
+                    edge = true;
+                    break;
+                }
+            }
+            if edge {
+                let d = (y - ry).abs();
+                if best_y.is_none_or(|(bd, _)| d < bd) {
+                    best_y = Some((d, y as u32));
+                }
+            }
+        }
+
+        let snapped = best_x.is_some() || best_y.is_some();
+        ([best_x.map_or(raw[0], |(_, x)| x), best_y.map_or(raw[1], |(_, y)| y)], snapped)
     }
 
     fn ensure_stroke_field(&self, cfg: &Underlay, luma_threshold: u8, color_filter: Option<([u8; 3], u8)>) -> Option<TraceFieldKey> {
@@ -1205,9 +1313,11 @@ impl UnderlayState {
         if !cfg.visible || cfg.opacity <= 0.0 {
             return;
         }
-        let Some(texture) = self.texture_id(painter.ctx()) else { return };
         let height = f64::from(rect.height());
         let cropping = matches!(self.mode, Mode::Crop { .. });
+        let screen_px_per_img_px = cfg.scale / camera.per_pixel(height).max(1e-9);
+        let nearest = cropping && screen_px_per_img_px >= 4.0;
+        let Some(texture) = self.texture_id(painter.ctx(), nearest) else { return };
         let (corners, uvs) = if cropping {
             (cfg.full_corner_pixels(), [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
         } else {
@@ -1310,32 +1420,98 @@ impl UnderlayState {
                 painter.circle_filled(at, 5.0, palette.selected);
                 painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, palette.background_color));
             }
-            Mode::Crop { first, hover, .. } => {
+            Mode::Crop { first, hover, snapped_edge, draft_rect, .. } => {
                 let full_pts: Vec<egui::Pos2> = cfg.full_corner_pixels().iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
                 painter.add(egui::Shape::closed_line(full_pts, egui::Stroke::new(1.0, palette.name)));
-                let crop_rect = match (first, hover) {
-                    (Some(a), Some(b)) => {
-                        Some([f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])), f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1]))])
+
+                // Pixel grid around cursor when zoomed in (1 image pixel >= 8 screen pixels).
+                let screen_px_per_img_px = cfg.scale / camera.per_pixel(height).max(1e-9);
+                if screen_px_per_img_px >= 8.0
+                    && let Some(hpx) = hover
+                {
+                    let half = 10u32;
+                    let gx0 = hpx[0].saturating_sub(half);
+                    let gy0 = hpx[1].saturating_sub(half);
+                    let gx1 = (hpx[0] + half).min(cfg.width_px);
+                    let gy1 = (hpx[1] + half).min(cfg.height_px);
+                    let grid_col = egui::Color32::from_rgba_unmultiplied(128, 128, 128, 80);
+                    let stroke = egui::Stroke::new(0.75, grid_col);
+                    for gx in gx0..=gx1 {
+                        let a = screen(cfg.pixel_to_world([f64::from(gx), f64::from(gy0)]));
+                        let b = screen(cfg.pixel_to_world([f64::from(gx), f64::from(gy1)]));
+                        painter.line_segment([a, b], stroke);
                     }
-                    _ => cfg.crop.map(|[x, y, w, h]| [f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)]),
-                };
-                if let Some([x0, y0, x1, y1]) = crop_rect {
-                    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-                    let pts: Vec<egui::Pos2> = corners.iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
-                    painter.add(egui::Shape::closed_line(pts.clone(), egui::Stroke::new(2.0, palette.selected)));
-                    for pt in pts {
-                        painter.circle_filled(pt, 4.5, palette.selected);
-                        painter.circle_stroke(pt, 4.5, egui::Stroke::new(1.0, palette.background_color));
+                    for gy in gy0..=gy1 {
+                        let a = screen(cfg.pixel_to_world([f64::from(gx0), f64::from(gy)]));
+                        let b = screen(cfg.pixel_to_world([f64::from(gx1), f64::from(gy)]));
+                        painter.line_segment([a, b], stroke);
                     }
                 }
+
+                // Crosshair guide lines at hover pixel across the full image.
+                if let Some(hpx) = hover {
+                    let guide = egui::Stroke::new(0.8, palette.draft.gamma_multiply(0.55));
+                    let vx0 = screen(cfg.pixel_to_world([f64::from(hpx[0]), 0.0]));
+                    let vx1 = screen(cfg.pixel_to_world([f64::from(hpx[0]), f64::from(cfg.height_px)]));
+                    let hy0 = screen(cfg.pixel_to_world([0.0, f64::from(hpx[1])]));
+                    let hy1 = screen(cfg.pixel_to_world([f64::from(cfg.width_px), f64::from(hpx[1])]));
+                    painter.line_segment([vx0, vx1], guide);
+                    painter.line_segment([hy0, hy1], guide);
+                }
+
+                // Active / preview crop rectangle + 8 interactive handles (4 corners + 4 midpoints).
+                let crop_u32 = match (draft_rect, first, hover) {
+                    (Some(r), _, _) => Some(*r),
+                    (None, Some(a), Some(b)) => {
+                        let x0 = a[0].min(b[0]);
+                        let y0 = a[1].min(b[1]);
+                        Some([x0, y0, a[0].max(b[0]).saturating_sub(x0), a[1].max(b[1]).saturating_sub(y0)])
+                    }
+                    _ => cfg.crop,
+                };
+                if let Some([x, y, w, h]) = crop_u32
+                    && w > 0
+                    && h > 0
+                {
+                    let (x0, y0, x1, y1) = (f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h));
+                    let (xm, ym) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+                    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                    let pts: Vec<egui::Pos2> = corners.iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
+                    painter.add(egui::Shape::closed_line(pts, egui::Stroke::new(2.0, palette.selected)));
+                    for (i, hp) in [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [xm, y0], [x1, ym], [xm, y1], [x0, ym]].iter().enumerate() {
+                        let pt = screen(cfg.pixel_to_world(*hp));
+                        let r = if i < 4 { 4.5 } else { 3.5 };
+                        painter.circle_filled(pt, r, palette.selected);
+                        painter.circle_stroke(pt, r, egui::Stroke::new(1.0, palette.background_color));
+                    }
+                }
+
+                // Cursor marker + edge-snap badge + coordinate/size label.
                 if let Some(a) = first {
                     let at = screen(cfg.pixel_to_world([f64::from(a[0]), f64::from(a[1])]));
                     painter.circle_filled(at, 5.0, palette.selected);
                     painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, palette.background_color));
-                } else if let Some(h) = hover {
-                    let at = screen(cfg.pixel_to_world([f64::from(h[0]), f64::from(h[1])]));
-                    painter.circle_filled(at, 4.5, palette.draft);
-                    painter.circle_stroke(at, 4.5, egui::Stroke::new(1.0, palette.background_color));
+                }
+                if let Some(hpx) = hover {
+                    let at = screen(cfg.pixel_to_world([f64::from(hpx[0]), f64::from(hpx[1])]));
+                    let col = if *snapped_edge { palette.grid_snap } else { palette.draft };
+                    painter.circle_filled(at, 4.5, col);
+                    painter.circle_stroke(at, 4.5, egui::Stroke::new(1.2, palette.background_color));
+                    if *snapped_edge {
+                        painter.circle_stroke(at, 8.0, egui::Stroke::new(1.5, palette.grid_snap));
+                    }
+                    let label = if let Some([_, _, cw, ch]) = crop_u32.filter(|_| first.is_some() || draft_rect.is_some()) {
+                        let wm = f64::from(cw) * cfg.scale;
+                        let hm = f64::from(ch) * cfg.scale;
+                        format!("{cw} × {ch} px ({wm:.1} × {hm:.1} mm)")
+                    } else {
+                        format!("{}, {} px", hpx[0], hpx[1])
+                    };
+                    let font = egui::FontId::monospace(11.0);
+                    let galley = painter.layout_no_wrap(label, font, palette.background_color);
+                    let badge = egui::Rect::from_min_size(at + egui::vec2(10.0, -22.0), galley.size() + egui::vec2(8.0, 4.0));
+                    painter.rect_filled(badge, 3.0, col.gamma_multiply(0.9));
+                    painter.galley(badge.min + egui::vec2(4.0, 2.0), galley, palette.background_color);
                 }
             }
             Mode::TraceRoi { first, hover, .. } => {
@@ -1564,7 +1740,7 @@ impl SketchEdit {
             return;
         }
         self.draft.take_up(crate::draw::Tool::Select);
-        self.underlay.mode = Mode::Crop { first: None, hover: None, error: None };
+        self.underlay.mode = Mode::Crop { first: None, hover: None, snapped_edge: false, resize: None, draft_rect: None, error: None };
         self.underlay.preview = None;
         self.underlay.snap_marker = None;
         self.underlay.message = None;
@@ -1614,6 +1790,78 @@ impl SketchEdit {
         [x, y]
     }
 
+    /// Snaps `world` to an integer pixel and (unless `Shift` / `crop_free` is held) magnetically
+    /// aligns to the nearest dark-pixel edge or image border within 10 screen pixels.
+    fn snap_crop_pixel_smart(&self, cfg: &Underlay, world: [f64; 2], height: f64) -> ([u32; 2], bool) {
+        let raw = Self::snap_crop_pixel(cfg, world);
+        if self.underlay.crop_free {
+            return (raw, false);
+        }
+        let per_pixel = self.camera.per_pixel(height);
+        let radius_px = ((10.0 * per_pixel / cfg.scale.max(1e-9)).round() as i32).clamp(1, 24);
+        self.underlay.snap_pixel_to_edge(cfg, raw, radius_px)
+    }
+
+    /// Picks one of the 8 resize handles (4 corners, 4 side midpoints) of an existing crop rect.
+    fn pick_crop_handle(&self, cfg: &Underlay, world: [f64; 2], height: f64) -> Option<(CropHandle, [u32; 4])> {
+        let rect = cfg.crop?;
+        let [x, y, w, h] = rect;
+        let (x0, y0, x1, y1) = (f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h));
+        let (xm, ym) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+        let handles = [
+            (CropHandle::TopLeft, [x0, y0]),
+            (CropHandle::TopRight, [x1, y0]),
+            (CropHandle::BottomRight, [x1, y1]),
+            (CropHandle::BottomLeft, [x0, y1]),
+            (CropHandle::Top, [xm, y0]),
+            (CropHandle::Right, [x1, ym]),
+            (CropHandle::Bottom, [xm, y1]),
+            (CropHandle::Left, [x0, ym]),
+        ];
+        let per_pixel = self.camera.per_pixel(height);
+        let mut best: Option<(f64, CropHandle)> = None;
+        for (handle, px) in handles {
+            let hw = cfg.pixel_to_world(px);
+            let d = libm::hypot(hw[0] - world[0], hw[1] - world[1]) / per_pixel.max(1e-9);
+            if d <= 16.0 && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, handle));
+            }
+        }
+        best.map(|(_, hnd)| (hnd, rect))
+    }
+
+    fn resize_crop_rect(start: [u32; 4], handle: CropHandle, pt: [u32; 2]) -> [u32; 4] {
+        let mut x0 = start[0];
+        let mut y0 = start[1];
+        let mut x1 = start[0] + start[2];
+        let mut y1 = start[1] + start[3];
+        match handle {
+            CropHandle::TopLeft => {
+                x0 = pt[0];
+                y0 = pt[1];
+            }
+            CropHandle::TopRight => {
+                x1 = pt[0];
+                y0 = pt[1];
+            }
+            CropHandle::BottomRight => {
+                x1 = pt[0];
+                y1 = pt[1];
+            }
+            CropHandle::BottomLeft => {
+                x0 = pt[0];
+                y1 = pt[1];
+            }
+            CropHandle::Top => y0 = pt[1],
+            CropHandle::Right => x1 = pt[0],
+            CropHandle::Bottom => y1 = pt[1],
+            CropHandle::Left => x0 = pt[0],
+        }
+        let lx0 = x0.min(x1);
+        let ly0 = y0.min(y1);
+        [lx0, ly0, x0.max(x1).saturating_sub(lx0), y0.max(y1).saturating_sub(ly0)]
+    }
+
     fn apply_crop_corners(&mut self, cfg: &Underlay, a: [u32; 2], b: [u32; 2]) -> Result<Json, UnderlayError> {
         let x0 = a[0].min(b[0]);
         let y0 = a[1].min(b[1]);
@@ -1634,16 +1882,39 @@ impl SketchEdit {
         Ok(edit_metadata_params(&self.feature, Some(&next)))
     }
 
-    /// Starts a drag rectangle in `Mode::Crop` or `Mode::TraceRoi` from `dx, dy`.
+    /// Starts a drag rectangle in `Mode::Crop` (either resizing an existing handle or drawing a
+    /// new crop frame) or `Mode::TraceRoi` from `dx, dy`.
     pub fn underlay_crop_drag_start(&mut self, dx: f64, dy: f64, height: f64) -> bool {
         if !matches!(self.underlay.mode, Mode::Crop { .. } | Mode::TraceRoi { .. }) {
             return false;
         }
         let Some(cfg) = self.underlay.config.clone() else { return false };
         let world = self.camera.at(dx, dy, height);
-        let pt = Self::snap_crop_pixel(&cfg, world);
+        if matches!(self.underlay.mode, Mode::Crop { .. })
+            && let Some((handle, start_rect)) = self.pick_crop_handle(&cfg, world, height)
+        {
+            let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
+            if let Mode::Crop { first, hover, snapped_edge, resize, draft_rect, error } = &mut self.underlay.mode {
+                *first = None;
+                *hover = Some(pt);
+                *snapped_edge = snapped;
+                *resize = Some((handle, start_rect));
+                *draft_rect = Some(start_rect);
+                *error = None;
+            }
+            return true;
+        }
+        let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
         match &mut self.underlay.mode {
-            Mode::Crop { first, hover, error } | Mode::TraceRoi { first, hover, error } => {
+            Mode::Crop { first, hover, snapped_edge, resize, draft_rect, error } => {
+                *first = Some(pt);
+                *hover = Some(pt);
+                *snapped_edge = snapped;
+                *resize = None;
+                *draft_rect = None;
+                *error = None;
+            }
+            Mode::TraceRoi { first, hover, error } => {
                 *first = Some(pt);
                 *hover = Some(pt);
                 *error = None;
@@ -1657,8 +1928,22 @@ impl SketchEdit {
     pub fn underlay_crop_drag_end(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<ModeAction>, UnderlayError> {
         let Some(cfg) = self.underlay.config.clone() else { return Ok(None) };
         let world = self.camera.at(dx, dy, height);
-        let b = Self::snap_crop_pixel(&cfg, world);
+        let (b, _) = self.snap_crop_pixel_smart(&cfg, world, height);
         match self.underlay.mode {
+            Mode::Crop { resize: Some((handle, start_rect)), .. } => {
+                let r = Self::resize_crop_rect(start_rect, handle, b);
+                if r[2] == 0 || r[3] == 0 {
+                    self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+                    return Err(UnderlayError::EmptyCrop);
+                }
+                let next = cfg.with_crop(Some(r)).map_err(|_| {
+                    self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+                    UnderlayError::EmptyCrop
+                })?;
+                self.underlay.commit(next.clone());
+                self.underlay_cancel_mode();
+                Ok(Some(ModeAction::EditMetadata(edit_metadata_params(&self.feature, Some(&next)))))
+            }
             Mode::Crop { first: Some(a), .. } => self.apply_crop_corners(&cfg, a, b).map(|j| Some(ModeAction::EditMetadata(j))),
             Mode::TraceRoi { first: Some(a), .. } => self.apply_trace_roi_corners(a, b).map(Some),
             _ => Ok(None),
@@ -1716,11 +2001,20 @@ impl SketchEdit {
                     *hover = snapped;
                 }
             }
-            Mode::Crop { .. } | Mode::TraceRoi { .. } => {
-                let pt = Self::snap_crop_pixel(&cfg, world);
-                match &mut self.underlay.mode {
-                    Mode::Crop { hover, .. } | Mode::TraceRoi { hover, .. } => *hover = Some(pt),
-                    _ => {}
+            Mode::Crop { .. } => {
+                let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
+                if let Mode::Crop { hover, snapped_edge, resize, draft_rect, .. } = &mut self.underlay.mode {
+                    *hover = Some(pt);
+                    *snapped_edge = snapped;
+                    if let Some((handle, start_rect)) = *resize {
+                        *draft_rect = Some(Self::resize_crop_rect(start_rect, handle, pt));
+                    }
+                }
+            }
+            Mode::TraceRoi { .. } => {
+                let (pt, _) = self.snap_crop_pixel_smart(&cfg, world, height);
+                if let Mode::TraceRoi { hover, .. } = &mut self.underlay.mode {
+                    *hover = Some(pt);
                 }
             }
             Mode::TwoPoint { .. } | Mode::PickStroke { .. } | Mode::TraceContour { .. } | Mode::None => {}
@@ -1767,12 +2061,15 @@ impl SketchEdit {
                 Ok(Some(ModeAction::EditMetadata(edit_metadata_params(&self.feature, Some(&next)))))
             }
             Mode::Crop { first, .. } => {
-                let pt = Self::snap_crop_pixel(&cfg, world);
+                let (pt, snapped) = self.snap_crop_pixel_smart(&cfg, world, height);
                 match first {
                     None => {
-                        if let Mode::Crop { first, hover, error } = &mut self.underlay.mode {
+                        if let Mode::Crop { first, hover, snapped_edge, resize, draft_rect, error } = &mut self.underlay.mode {
                             *first = Some(pt);
                             *hover = Some(pt);
+                            *snapped_edge = snapped;
+                            *resize = None;
+                            *draft_rect = None;
                             *error = None;
                         }
                         Ok(None)
@@ -2572,5 +2869,45 @@ mod tests {
         assert_eq!(img.pdf.unwrap().page_count, 1);
         assert!(img.image.pixels.iter().any(|c| c.r() < 200 || c.g() < 200 || c.b() < 200), "drawing lines rendered");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crop_edge_snap_and_handle_resize_work() {
+        // 100x80 white image with a dark filled rectangle [30..70, 20..60].
+        let mut rgba = vec![255u8; 100 * 80 * 4];
+        for y in 20..60 {
+            for x in 30..70 {
+                let o = (y * 100 + x) * 4;
+                rgba[o] = 0;
+                rgba[o + 1] = 0;
+                rgba[o + 2] = 0;
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([100, 80], &rgba);
+        let cfg = Underlay {
+            file: "box.png".into(),
+            width_px: 100,
+            height_px: 80,
+            scale: 1.0,
+            center: [0.0, 0.0],
+            rotation_deg: 0.0,
+            opacity: DEFAULT_OPACITY,
+            visible: true,
+            locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
+        };
+        let mut state = UnderlayState::default();
+        state.set_loaded(cfg.clone(), PathBuf::from("box.png"), ImageData { size: [100, 80], image: Arc::new(img), pdf: None });
+
+        // Clicking near (27, 23) should magnetically snap to the dark rectangle corner (30, 20).
+        let (pt, snapped) = state.snap_pixel_to_edge(&cfg, [27, 23], 8);
+        assert!(snapped);
+        assert_eq!(pt, [30, 20]);
+
+        // Handle resize moves only the dragged side/corner.
+        assert_eq!(SketchEdit::resize_crop_rect([30, 20, 40, 40], CropHandle::Right, [80, 35]), [30, 20, 50, 40]);
+        assert_eq!(SketchEdit::resize_crop_rect([30, 20, 40, 40], CropHandle::TopLeft, [25, 15]), [25, 15, 45, 45]);
     }
 }

@@ -15437,6 +15437,7 @@ impl Viewer {
             sk.underlay_cancel_mode();
         }
         if sk.underlay_mode_active() && !typing {
+            sk.underlay.crop_free = ui.input(|i| i.modifiers.shift);
             let esc = !typing_field && ui.input(|i| i.key_pressed(egui::Key::Escape));
             if esc {
                 sk.underlay_cancel_mode();
@@ -31060,6 +31061,7 @@ mod tests {
             let p1 = sk.camera.offset(cfg.pixel_to_world([10.0, 20.0]), h);
             let p2 = sk.camera.offset(cfg.pixel_to_world([w_px - 10.0, h_px - 20.0]), h);
             sk.underlay_start_crop();
+            sk.underlay.crop_free = true;
             assert!(sk.underlay_mode_click(p1.0, p1.1, h).unwrap().is_none());
             let crate::underlay::ModeAction::EditMetadata(crop_edit) = sk.underlay_mode_click(p2.0, p2.1, h).unwrap().unwrap() else {
                 panic!("expected EditMetadata");

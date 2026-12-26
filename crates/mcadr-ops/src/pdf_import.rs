@@ -20,6 +20,26 @@ const MIN_ARC_SPAN_RAD: f64 = 0.05;
 const MAX_ARC_SPAN_RAD: f64 = PI - 1e-3;
 const MAX_ARC_RADIUS_MM: f64 = 1e6;
 
+const POLY_CIRCLE_MIN_SEGS: usize = 8;
+const POLY_CIRCLE_MIN_RADIUS_MM: f64 = 0.05;
+const POLY_CIRCLE_REL_TOL: f64 = 0.015;
+const POLY_CIRCLE_ABS_TOL_MM: f64 = 0.02;
+const POLY_CIRCLE_MAX_CHORD_RATIO: f64 = 3.0;
+const POLY_CIRCLE_MAX_CHORD_RADIUS_RATIO: f64 = 0.9;
+
+const POLY_ARC_MIN_SEGS: usize = 4;
+const POLY_ARC_MAX_TURN_RAD: f64 = 40.0 * PI / 180.0;
+const POLY_ARC_MIN_SWEEP_RAD: f64 = 10.0 * PI / 180.0;
+const POLY_ARC_MIN_CUM_TURN_RAD: f64 = 9.0 * PI / 180.0;
+const POLY_ARC_MAX_SWEEP_RAD: f64 = 350.0 * PI / 180.0;
+const POLY_ARC_REL_TOL: f64 = 0.015;
+const POLY_ARC_ABS_TOL_MM: f64 = 0.015;
+const POLY_ARC_MIN_SAGITTA_MM: f64 = 0.01;
+const POLY_ARC_MAX_RADIUS_CHORD_RATIO: f64 = 50.0;
+const POLY_ARC_MAX_CHORD_RATIO: f64 = 3.0;
+
+const COLLINEAR_TOL_RAD: f64 = 1e-4;
+
 /// Underlay placement parameters matching `mcadr-view`'s `Underlay::pixel_to_world`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdfPlacement {
@@ -290,22 +310,30 @@ impl VectorDevice {
                 }
             }
 
-            for seg in sp.segs {
-                if !self.mapper.in_crop(seg) {
-                    self.skipped += 1;
-                    continue;
-                }
+            let all_lines = sp.segs.iter().all(|s| matches!(s, RawSeg::Line(_, _)));
+            if all_lines {
+                self.push_line_run(&sp.segs, sp.closed, stroke_width_mm, stroke_rgb);
+                continue;
+            }
+
+            let mut line_start: Option<usize> = None;
+            for (idx, &seg) in sp.segs.iter().enumerate() {
                 match seg {
-                    RawSeg::Line(a, b) => {
-                        let from = self.mapper.to_world(a);
-                        let to = self.mapper.to_world(b);
-                        if dist(from, to) <= DEGENERATE_TOL_MM {
-                            self.skipped += 1;
-                        } else {
-                            self.items.push(PdfVectorItem { curve: PdfCurve::Line { from, to }, stroke_width_mm, stroke_rgb });
+                    RawSeg::Line(_, _) => {
+                        if line_start.is_none() {
+                            line_start = Some(idx);
                         }
                     }
                     RawSeg::Cubic(p0, p1, p2, p3) => {
+                        if let Some(ls) = line_start.take()
+                            && let Some(slice) = sp.segs.get(ls..idx)
+                        {
+                            self.push_line_run(slice, false, stroke_width_mm, stroke_rgb);
+                        }
+                        if !self.mapper.in_crop(seg) {
+                            self.skipped += 1;
+                            continue;
+                        }
                         let from = self.mapper.to_world(p0);
                         let c1 = self.mapper.to_world(p1);
                         let c2 = self.mapper.to_world(p2);
@@ -319,6 +347,109 @@ impl VectorDevice {
                     }
                 }
             }
+            if let Some(ls) = line_start
+                && let Some(slice) = sp.segs.get(ls..)
+            {
+                self.push_line_run(slice, false, stroke_width_mm, stroke_rgb);
+            }
+        }
+    }
+
+    fn push_line_run(&mut self, segs: &[RawSeg], closed: bool, stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>) {
+        let mut chain: Option<PolyChain> = None;
+        for &seg in segs {
+            let RawSeg::Line(a, b) = seg else { continue };
+            let from = self.mapper.to_world(a);
+            let to = self.mapper.to_world(b);
+            if dist(from, to) <= DEGENERATE_TOL_MM {
+                self.skipped += 1;
+                continue;
+            }
+            let seg_in_crop = self.mapper.in_crop(seg);
+            if let Some(ref mut ch) = chain {
+                let connected = ch.verts.last().is_some_and(|&prev| dist(prev, from) <= DEGENERATE_TOL_MM * 10.0);
+                if connected {
+                    ch.verts.push(to);
+                    ch.in_crop.push(seg_in_crop);
+                    ch.raw_counts.push(1);
+                    continue;
+                }
+                if let Some(finished) = chain.take() {
+                    self.emit_polyline_chain(finished, stroke_width_mm, stroke_rgb);
+                }
+            }
+            chain = Some(PolyChain { verts: vec![from, to], in_crop: vec![seg_in_crop], raw_counts: vec![1], closed: false });
+        }
+
+        if let Some(mut ch) = chain {
+            let _ = closed;
+            let touches_start = ch.verts.len() >= 3
+                && match (ch.verts.first(), ch.verts.last()) {
+                    (Some(&first), Some(&last)) => dist(first, last) <= DEGENERATE_TOL_MM * 10.0,
+                    _ => false,
+                };
+            if touches_start {
+                ch.verts.pop();
+                ch.closed = true;
+            }
+            self.emit_polyline_chain(ch, stroke_width_mm, stroke_rgb);
+        }
+    }
+
+    fn emit_polyline_chain(&mut self, mut chain: PolyChain, stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>) {
+        if chain.in_crop.is_empty() {
+            return;
+        }
+        if chain.closed {
+            if chain.verts.len() >= POLY_CIRCLE_MIN_SEGS
+                && let Some(circle) = try_fit_polyline_circle(&chain.verts)
+            {
+                if chain.in_crop.iter().any(|&b| b) {
+                    self.items.push(PdfVectorItem { curve: circle, stroke_width_mm, stroke_rgb });
+                } else {
+                    self.skipped += chain.raw_counts.iter().sum::<usize>();
+                }
+                return;
+            }
+            rotate_closed_chain(&mut chain);
+        }
+
+        let chain = merge_collinear_chain(chain);
+        let seg_count = chain.in_crop.len();
+        if seg_count == 0 || chain.verts.len() != seg_count + 1 {
+            return;
+        }
+
+        let mut turns = vec![0.0f64; chain.verts.len()];
+        for k in 1..seg_count {
+            if let (Some(&a), Some(&b), Some(&c), Some(slot)) = (chain.verts.get(k - 1), chain.verts.get(k), chain.verts.get(k + 1), turns.get_mut(k))
+            {
+                *slot = turning_angle(a, b, c);
+            }
+        }
+
+        let mut i = 0;
+        while i < seg_count {
+            if let Some((end, arc)) = find_best_polyline_arc(&chain.verts, &turns, i) {
+                let any_in_crop = chain.in_crop.get(i..end).is_some_and(|s| s.iter().any(|&b| b));
+                if any_in_crop {
+                    self.items.push(PdfVectorItem { curve: arc, stroke_width_mm, stroke_rgb });
+                } else {
+                    self.skipped += chain.raw_counts.get(i..end).map_or(0, |s| s.iter().sum());
+                }
+                i = end;
+                continue;
+            }
+
+            let in_crop = chain.in_crop.get(i).copied().unwrap_or(false);
+            if in_crop {
+                if let (Some(&from), Some(&to)) = (chain.verts.get(i), chain.verts.get(i + 1)) {
+                    self.items.push(PdfVectorItem { curve: PdfCurve::Line { from, to }, stroke_width_mm, stroke_rgb });
+                }
+            } else {
+                self.skipped += chain.raw_counts.get(i).copied().unwrap_or(0);
+            }
+            i += 1;
         }
     }
 }
@@ -642,6 +773,425 @@ fn try_fit_arc(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2) -> Option<PdfCurve> {
     Some(PdfCurve::Arc { center, from, to })
 }
 
+struct PolyChain {
+    verts: Vec<Vec2>,
+    in_crop: Vec<bool>,
+    raw_counts: Vec<usize>,
+    closed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FittedPolyArc {
+    center: Vec2,
+    radius: f64,
+    signed_sweep: f64,
+    max_chord: f64,
+    sum_chord: f64,
+}
+
+fn turning_angle(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    let dx1 = b.x - a.x;
+    let dy1 = b.y - a.y;
+    let dx2 = c.x - b.x;
+    let dy2 = c.y - b.y;
+    let cross = dx1 * dy2 - dy1 * dx2;
+    let dot = dx1 * dx2 + dy1 * dy2;
+    libm::atan2(cross, dot)
+}
+
+/// Centroid-shifted Kasa algebraic circle fit. Returns `(center, radius, max_radial_err)`.
+fn kasa_circle_fit(pts: &[Vec2]) -> Option<(Vec2, f64, f64)> {
+    let n = pts.len();
+    if n < 3 {
+        return None;
+    }
+    let inv_n = 1.0 / (n as f64);
+    let mut mx = 0.0;
+    let mut my = 0.0;
+    for p in pts {
+        mx += p.x;
+        my += p.y;
+    }
+    mx *= inv_n;
+    my *= inv_n;
+
+    let mut suu = 0.0;
+    let mut suv = 0.0;
+    let mut svv = 0.0;
+    let mut suuu = 0.0;
+    let mut svvv = 0.0;
+    let mut suvv = 0.0;
+    let mut svuu = 0.0;
+    for p in pts {
+        let u = p.x - mx;
+        let v = p.y - my;
+        let uu = u * u;
+        let vv = v * v;
+        suu += uu;
+        suv += u * v;
+        svv += vv;
+        suuu += uu * u;
+        svvv += vv * v;
+        suvv += u * vv;
+        svuu += v * uu;
+    }
+
+    let det = suu * svv - suv * suv;
+    let trace = suu + svv;
+    let scale = trace * trace;
+    if !det.is_finite() || !scale.is_finite() || scale <= 0.0 || libm::fabs(det) <= 1e-12 * scale {
+        return None;
+    }
+
+    let rhs_u = 0.5 * (suuu + suvv);
+    let rhs_v = 0.5 * (svvv + svuu);
+    let a = (rhs_u * svv - rhs_v * suv) / det;
+    let b = (suu * rhs_v - suv * rhs_u) / det;
+    let cx = mx + a;
+    let cy = my + b;
+    if !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+    let center = Vec2::new(cx, cy);
+
+    let mut r_sum = 0.0;
+    for p in pts {
+        r_sum += dist(*p, center);
+    }
+    let radius = r_sum * inv_n;
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+
+    let mut max_err = 0.0f64;
+    for p in pts {
+        let err = libm::fabs(dist(*p, center) - radius);
+        if err > max_err {
+            max_err = err;
+        }
+    }
+    if !max_err.is_finite() {
+        return None;
+    }
+
+    Some((center, radius, max_err))
+}
+
+/// Recognizes a closed polyline with `>= 8` segments approximating a full circle.
+fn try_fit_polyline_circle(verts: &[Vec2]) -> Option<PdfCurve> {
+    let n = verts.len();
+    if n < POLY_CIRCLE_MIN_SEGS {
+        return None;
+    }
+    let (center, radius, max_err) = kasa_circle_fit(verts)?;
+    if radius < POLY_CIRCLE_MIN_RADIUS_MM || radius >= MAX_ARC_RADIUS_MM {
+        return None;
+    }
+    let tol = (radius * POLY_CIRCLE_REL_TOL).max(POLY_CIRCLE_ABS_TOL_MM);
+    if max_err > tol {
+        return None;
+    }
+
+    let mut quad_mask: u8 = 0;
+    let mut chord_sum = 0.0;
+    let mut max_chord = 0.0f64;
+    let mut signed_sum = 0.0;
+    let mut expected_sign = 0.0f64;
+
+    for i in 0..n {
+        let a = *verts.get(i)?;
+        let b = *verts.get((i + 1) % n)?;
+        let dx = a.x - center.x;
+        let dy = a.y - center.y;
+        let quad = match (dx >= 0.0, dy >= 0.0) {
+            (true, true) => 0b0001,
+            (false, true) => 0b0010,
+            (false, false) => 0b0100,
+            (true, false) => 0b1000,
+        };
+        quad_mask |= quad;
+
+        let chord = dist(a, b);
+        if chord <= DEGENERATE_TOL_MM {
+            return None;
+        }
+        chord_sum += chord;
+        if chord > max_chord {
+            max_chord = chord;
+        }
+
+        let d_ang = wrap_signed_angle(angle_from(center, b) - angle_from(center, a));
+        if d_ang == 0.0 || libm::fabs(d_ang) >= PI {
+            return None;
+        }
+        if expected_sign == 0.0 {
+            expected_sign = if d_ang > 0.0 { 1.0 } else { -1.0 };
+        } else if d_ang * expected_sign <= 0.0 {
+            return None;
+        }
+        signed_sum += d_ang;
+    }
+
+    if quad_mask != 0b1111 {
+        return None;
+    }
+    let avg_chord = chord_sum / (n as f64);
+    if max_chord > avg_chord * POLY_CIRCLE_MAX_CHORD_RATIO || max_chord > radius * POLY_CIRCLE_MAX_CHORD_RADIUS_RATIO {
+        return None;
+    }
+    if libm::fabs(libm::fabs(signed_sum) - 2.0 * PI) > 0.1 {
+        return None;
+    }
+
+    Some(PdfCurve::Circle { center, radius })
+}
+
+/// Validates and fits a circular arc to an open vertex run `verts`.
+fn try_fit_polyline_arc(verts: &[Vec2]) -> Option<FittedPolyArc> {
+    let seg_count = verts.len().checked_sub(1)?;
+    if seg_count < POLY_ARC_MIN_SEGS {
+        return None;
+    }
+
+    let mut turn_sign = 0.0f64;
+    for k in 1..seg_count {
+        let a = *verts.get(k - 1)?;
+        let b = *verts.get(k)?;
+        let c = *verts.get(k + 1)?;
+        let t = turning_angle(a, b, c);
+        if !t.is_finite() || libm::fabs(t) <= COLLINEAR_TOL_RAD || libm::fabs(t) >= POLY_ARC_MAX_TURN_RAD {
+            return None;
+        }
+        if turn_sign == 0.0 {
+            turn_sign = if t > 0.0 { 1.0 } else { -1.0 };
+        } else if t * turn_sign <= 0.0 {
+            return None;
+        }
+    }
+
+    let (center, radius, max_err) = kasa_circle_fit(verts)?;
+    if radius < POLY_CIRCLE_MIN_RADIUS_MM || radius >= MAX_ARC_RADIUS_MM {
+        return None;
+    }
+    let tol = (radius * POLY_ARC_REL_TOL).max(POLY_ARC_ABS_TOL_MM);
+    if max_err > tol {
+        return None;
+    }
+
+    let mut signed_sweep = 0.0;
+    let mut sum_chord = 0.0;
+    let mut max_chord = 0.0f64;
+    for k in 0..seg_count {
+        let a = *verts.get(k)?;
+        let b = *verts.get(k + 1)?;
+        let seg_len = dist(a, b);
+        if seg_len <= DEGENERATE_TOL_MM {
+            return None;
+        }
+        sum_chord += seg_len;
+        if seg_len > max_chord {
+            max_chord = seg_len;
+        }
+        let d_ang = wrap_signed_angle(angle_from(center, b) - angle_from(center, a));
+        if d_ang * turn_sign <= 0.0 || libm::fabs(d_ang) >= PI {
+            return None;
+        }
+        signed_sweep += d_ang;
+    }
+
+    let abs_sweep = libm::fabs(signed_sweep);
+    if !(POLY_ARC_MIN_SWEEP_RAD..POLY_ARC_MAX_SWEEP_RAD).contains(&abs_sweep) {
+        return None;
+    }
+    let sagitta = radius * (1.0 - libm::cos(0.5 * abs_sweep));
+    if sagitta <= POLY_ARC_MIN_SAGITTA_MM {
+        return None;
+    }
+    let p_start = *verts.first()?;
+    let p_end = *verts.get(seg_count)?;
+    let chord = dist(p_start, p_end);
+    if chord <= DEGENERATE_TOL_MM || radius > chord * POLY_ARC_MAX_RADIUS_CHORD_RATIO {
+        return None;
+    }
+    let avg_chord = sum_chord / (seg_count as f64);
+    if max_chord > avg_chord * POLY_ARC_MAX_CHORD_RATIO {
+        return None;
+    }
+
+    Some(FittedPolyArc { center, radius, signed_sweep, max_chord, sum_chord })
+}
+
+/// Opens a closed chain at its sharpest corner so arcs and collinear sides are not split across the seam.
+fn rotate_closed_chain(chain: &mut PolyChain) {
+    let n = chain.verts.len();
+    if n < 3 {
+        if let Some(&first) = chain.verts.first() {
+            chain.verts.push(first);
+        }
+        chain.closed = false;
+        return;
+    }
+    let mut best_idx = 0usize;
+    let mut best_turn = -1.0f64;
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let next = (i + 1) % n;
+        if let (Some(&a), Some(&b), Some(&c)) = (chain.verts.get(prev), chain.verts.get(i), chain.verts.get(next)) {
+            let abs_t = libm::fabs(turning_angle(a, b, c));
+            if abs_t > best_turn {
+                best_turn = abs_t;
+                best_idx = i;
+            }
+        }
+    }
+    if best_idx > 0 {
+        chain.verts.rotate_left(best_idx);
+        chain.in_crop.rotate_left(best_idx);
+        chain.raw_counts.rotate_left(best_idx);
+    }
+    if let Some(&first) = chain.verts.first() {
+        chain.verts.push(first);
+    }
+    chain.closed = false;
+}
+
+/// Merges consecutive collinear segments (same direction within `COLLINEAR_TOL_RAD`) of an open chain.
+fn merge_collinear_chain(chain: PolyChain) -> PolyChain {
+    let seg_count = chain.in_crop.len();
+    if seg_count < 2 || chain.verts.len() != seg_count + 1 {
+        return chain;
+    }
+    let Some(&first) = chain.verts.first() else { return chain };
+    let mut verts = Vec::with_capacity(chain.verts.len());
+    let mut in_crop = Vec::with_capacity(seg_count);
+    let mut raw_counts = Vec::with_capacity(seg_count);
+    verts.push(first);
+
+    for i in 0..seg_count {
+        let (Some(&to), Some(&seg_crop), Some(&raw_cnt)) = (chain.verts.get(i + 1), chain.in_crop.get(i), chain.raw_counts.get(i)) else {
+            break;
+        };
+        let should_merge = if verts.len() >= 2 {
+            match (verts.get(verts.len() - 2), verts.last()) {
+                (Some(&prev_a), Some(&prev_b)) => libm::fabs(turning_angle(prev_a, prev_b, to)) <= COLLINEAR_TOL_RAD,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if should_merge {
+            if let Some(last) = verts.last_mut() {
+                *last = to;
+            }
+            if let Some(last_crop) = in_crop.last_mut() {
+                *last_crop |= seg_crop;
+            }
+            if let Some(last_cnt) = raw_counts.last_mut() {
+                *last_cnt += raw_cnt;
+            }
+        } else {
+            verts.push(to);
+            in_crop.push(seg_crop);
+            raw_counts.push(raw_cnt);
+        }
+    }
+
+    PolyChain { verts, in_crop, raw_counts, closed: false }
+}
+
+/// Finds the longest valid circular arc run starting at vertex index `start`.
+fn find_best_polyline_arc(verts: &[Vec2], turns: &[f64], start: usize) -> Option<(usize, PdfCurve)> {
+    let seg_count = verts.len().checked_sub(1)?;
+    if start + POLY_ARC_MIN_SEGS > seg_count {
+        return None;
+    }
+    let t0 = *turns.get(start + 1)?;
+    if !t0.is_finite() || libm::fabs(t0) <= COLLINEAR_TOL_RAD || libm::fabs(t0) >= POLY_ARC_MAX_TURN_RAD {
+        return None;
+    }
+    let sign = if t0 > 0.0 { 1.0 } else { -1.0 };
+
+    let mut last_interior = start;
+    let mut cum_turn = 0.0;
+    let mut min_end: Option<usize> = None;
+    for k in (start + 1)..seg_count {
+        let t = *turns.get(k)?;
+        if !t.is_finite() || t * sign <= 0.0 || libm::fabs(t) <= COLLINEAR_TOL_RAD || libm::fabs(t) >= POLY_ARC_MAX_TURN_RAD {
+            break;
+        }
+        last_interior = k;
+        cum_turn += libm::fabs(t);
+        if min_end.is_none() && k + 1 >= start + POLY_ARC_MIN_SEGS && cum_turn >= POLY_ARC_MIN_CUM_TURN_RAD {
+            min_end = Some(k + 1);
+        }
+    }
+    let max_end = last_interior + 1;
+    let min_end = min_end?;
+
+    let mut best_fit = try_fit_polyline_arc(verts.get(start..=min_end)?)?;
+    let mut best_end = min_end;
+    let mut last_refit_end = min_end;
+    let mut running_sweep = best_fit.signed_sweep;
+    let mut running_max_chord = best_fit.max_chord;
+    let mut running_sum_chord = best_fit.sum_chord;
+    let p_start = *verts.get(start)?;
+
+    for cand_end in (min_end + 1)..=max_end {
+        let prev = *verts.get(cand_end - 1)?;
+        let curr = *verts.get(cand_end)?;
+        let seg_len = dist(prev, curr);
+        let next_max_chord = running_max_chord.max(seg_len);
+        let next_sum_chord = running_sum_chord + seg_len;
+        let segs = (cand_end - start) as f64;
+        if next_max_chord > (next_sum_chord / segs) * POLY_ARC_MAX_CHORD_RATIO {
+            break;
+        }
+
+        let tol = (best_fit.radius * POLY_ARC_REL_TOL).max(POLY_ARC_ABS_TOL_MM);
+        let d_ang = wrap_signed_angle(angle_from(best_fit.center, curr) - angle_from(best_fit.center, prev));
+        let next_sweep = running_sweep + d_ang;
+        let next_abs_sweep = libm::fabs(next_sweep);
+        let chord = dist(p_start, curr);
+        let sagitta = best_fit.radius * (1.0 - libm::cos(0.5 * next_abs_sweep));
+
+        let fast_ok = libm::fabs(dist(curr, best_fit.center) - best_fit.radius) <= tol
+            && d_ang * sign > 0.0
+            && libm::fabs(d_ang) < PI
+            && next_abs_sweep < POLY_ARC_MAX_SWEEP_RAD
+            && sagitta > POLY_ARC_MIN_SAGITTA_MM
+            && chord > DEGENERATE_TOL_MM
+            && best_fit.radius <= chord * POLY_ARC_MAX_RADIUS_CHORD_RATIO;
+
+        if fast_ok {
+            best_end = cand_end;
+            running_sweep = next_sweep;
+            running_max_chord = next_max_chord;
+            running_sum_chord = next_sum_chord;
+        } else if let Some(refit) = verts.get(start..=cand_end).and_then(try_fit_polyline_arc) {
+            best_fit = refit;
+            best_end = cand_end;
+            last_refit_end = cand_end;
+            running_sweep = refit.signed_sweep;
+            running_max_chord = refit.max_chord;
+            running_sum_chord = refit.sum_chord;
+        } else {
+            break;
+        }
+    }
+
+    let (final_end, final_fit) = if best_end == last_refit_end {
+        (best_end, best_fit)
+    } else if let Some(verified) = verts.get(start..=best_end).and_then(try_fit_polyline_arc) {
+        (best_end, verified)
+    } else {
+        (last_refit_end, best_fit)
+    };
+
+    let p_end = *verts.get(final_end)?;
+    let (from, to) = if final_fit.signed_sweep > 0.0 { (p_start, p_end) } else { (p_end, p_start) };
+    Some((final_end, PdfCurve::Arc { center: final_fit.center, from, to }))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -845,5 +1395,150 @@ mod tests {
         assert_eq!(p3, Point::new(100.0, 0.0));
         assert!((c1.x - 100.0 / 3.0).abs() < 1e-9 && (c1.y - 200.0 / 3.0).abs() < 1e-9);
         assert!((c2.x - 200.0 / 3.0).abs() < 1e-9 && (c2.y - 200.0 / 3.0).abs() < 1e-9);
+    }
+
+    fn polyline_pdf_cmd(pts_mm: &[(f64, f64)], close: bool) -> String {
+        let mut s = String::new();
+        for (i, &(x, y)) in pts_mm.iter().enumerate() {
+            let op = if i == 0 { 'm' } else { 'l' };
+            s.push_str(&format!("{:.4} {:.4} {op}\n", x / PT_TO_MM, y / PT_TO_MM));
+        }
+        if close {
+            s.push_str("h\n");
+        }
+        s.push('S');
+        s
+    }
+
+    #[test]
+    fn recognizes_closed_polyline_circle_32gon() {
+        let (cx, cy, r) = (40.0, 50.0, 12.0);
+        let n = 32usize;
+        let pts: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let ang = 2.0 * PI * (i as f64) / (n as f64);
+                (cx + r * libm::cos(ang), cy + r * libm::sin(ang))
+            })
+            .collect();
+        let content = format!("0.5 w\n{}", polyline_pdf_cmd(&pts, true));
+        let pdf = build_pdf(283.4646, 283.4646, &content, None);
+        let v = extract_pdf_vectors(&pdf, &PdfImportOptions::default()).unwrap();
+        assert_eq!(v.items.len(), 1, "{:?}", v.items);
+        let PdfCurve::Circle { center, radius } = v.items[0].curve else { panic!("expected circle: {:?}", v.items[0].curve) };
+        assert!((center.x - cx).abs() < 0.02 && (center.y - cy).abs() < 0.02, "{center:?}");
+        assert!((radius - r).abs() < 0.02, "{radius}");
+    }
+
+    #[test]
+    fn recognizes_rounded_corner_rectangle_with_fillet_arc() {
+        // Rectangle [10, 10]..[50, 30] with R=5 fillet at top-right corner (center (45, 25)), 12 segments.
+        let (fcx, fcy, fr) = (45.0, 25.0, 5.0);
+        let n_arc = 12usize;
+        let mut pts = vec![(10.0, 10.0), (50.0, 10.0)];
+        for i in 0..=n_arc {
+            let ang = (PI * 0.5) * (i as f64) / (n_arc as f64);
+            pts.push((fcx + fr * libm::cos(ang), fcy + fr * libm::sin(ang)));
+        }
+        pts.push((10.0, 30.0));
+
+        let content = format!("0.5 w\n{}", polyline_pdf_cmd(&pts, true));
+        let pdf = build_pdf(283.4646, 283.4646, &content, None);
+        let v = extract_pdf_vectors(&pdf, &PdfImportOptions::default()).unwrap();
+
+        let lines = v.items.iter().filter(|it| matches!(it.curve, PdfCurve::Line { .. })).count();
+        let arcs: Vec<_> = v
+            .items
+            .iter()
+            .filter_map(|it| match it.curve {
+                PdfCurve::Arc { center, from, to } => Some((center, from, to)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, 4, "expected 4 lines: {:?}", v.items);
+        assert_eq!(arcs.len(), 1, "expected 1 arc: {:?}", v.items);
+        assert_eq!(v.items.len(), 5, "{:?}", v.items);
+
+        let (center, from, to) = arcs[0];
+        assert!((center.x - fcx).abs() < 0.02 && (center.y - fcy).abs() < 0.02, "{center:?}");
+        assert!((dist(from, center) - fr).abs() < 0.02 && (dist(to, center) - fr).abs() < 0.02);
+        let cross = (from.x - center.x) * (to.y - center.y) - (from.y - center.y) * (to.x - center.x);
+        assert!(cross > 0.0, "arc must be CCW, cross={cross}");
+
+        // Same contour reversed (CW) and rotated to start in the middle of the fillet arc.
+        let mut cw_pts = pts;
+        cw_pts.reverse();
+        cw_pts.rotate_left(8);
+        let content_cw = format!("0.5 w\n{}", polyline_pdf_cmd(&cw_pts, true));
+        let pdf_cw = build_pdf(283.4646, 283.4646, &content_cw, None);
+        let v_cw = extract_pdf_vectors(&pdf_cw, &PdfImportOptions::default()).unwrap();
+        let lines_cw = v_cw.items.iter().filter(|it| matches!(it.curve, PdfCurve::Line { .. })).count();
+        let arcs_cw: Vec<_> = v_cw
+            .items
+            .iter()
+            .filter_map(|it| match it.curve {
+                PdfCurve::Arc { center, from, to } => Some((center, from, to)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines_cw, 4, "CW rotated expected 4 lines: {:?}", v_cw.items);
+        assert_eq!(arcs_cw.len(), 1, "CW rotated expected 1 arc: {:?}", v_cw.items);
+        let (c_cw, f_cw, t_cw) = arcs_cw[0];
+        let cross_cw = (f_cw.x - c_cw.x) * (t_cw.y - c_cw.y) - (f_cw.y - c_cw.y) * (t_cw.x - c_cw.x);
+        assert!(cross_cw > 0.0, "CW fillet arc must be emitted CCW, cross={cross_cw}");
+    }
+
+    #[test]
+    fn keeps_rectangle_and_sharp_polygons_as_lines() {
+        // Rectangle (4 sides, 90 deg corners)
+        let rect = vec![(10.0, 10.0), (60.0, 10.0), (60.0, 40.0), (10.0, 40.0)];
+        let content = format!("0.5 w\n{}", polyline_pdf_cmd(&rect, true));
+        let pdf = build_pdf(283.4646, 283.4646, &content, None);
+        let v = extract_pdf_vectors(&pdf, &PdfImportOptions::default()).unwrap();
+        assert_eq!(v.items.len(), 4, "{:?}", v.items);
+        assert!(v.items.iter().all(|it| matches!(it.curve, PdfCurve::Line { .. })));
+
+        // Open regular hexagon (5 segments, 60 deg turn) and open octagon (7 segments, 45 deg turn)
+        for sides in [6usize, 8usize] {
+            let pts: Vec<(f64, f64)> = (0..sides)
+                .map(|i| {
+                    let ang = 2.0 * PI * (i as f64) / (sides as f64);
+                    (50.0 + 10.0 * libm::cos(ang), 50.0 + 10.0 * libm::sin(ang))
+                })
+                .collect();
+            let c = format!("0.5 w\n{}", polyline_pdf_cmd(&pts, false));
+            let p = build_pdf(283.4646, 283.4646, &c, None);
+            let res = extract_pdf_vectors(&p, &PdfImportOptions::default()).unwrap();
+            assert_eq!(res.items.len(), sides - 1, "sides={sides}: {:?}", res.items);
+            assert!(res.items.iter().all(|it| matches!(it.curve, PdfCurve::Line { .. })));
+        }
+    }
+
+    #[test]
+    fn recognizes_finely_tessellated_open_arc_and_merges_collinear_lines() {
+        // 64-segment 90 deg arc (4 segments = 5.625 deg < 10 deg)
+        let (cx, cy, r) = (20.0, 20.0, 15.0);
+        let n = 64usize;
+        let arc_pts: Vec<(f64, f64)> = (0..=n)
+            .map(|i| {
+                let ang = (PI * 0.5) * (i as f64) / (n as f64);
+                (cx + r * libm::cos(ang), cy + r * libm::sin(ang))
+            })
+            .collect();
+        let content_arc = format!("0.5 w\n{}", polyline_pdf_cmd(&arc_pts, false));
+        let pdf_arc = build_pdf(283.4646, 283.4646, &content_arc, None);
+        let v_arc = extract_pdf_vectors(&pdf_arc, &PdfImportOptions::default()).unwrap();
+        assert_eq!(v_arc.items.len(), 1, "{:?}", v_arc.items);
+        let PdfCurve::Arc { center, from, to } = v_arc.items[0].curve else { panic!("expected arc: {:?}", v_arc.items[0].curve) };
+        assert!((center.x - cx).abs() < 0.02 && (center.y - cy).abs() < 0.02, "{center:?}");
+        assert!((dist(from, center) - r).abs() < 0.02 && (dist(to, center) - r).abs() < 0.02);
+
+        // Collinear subdivided segment -> merged into 1 line
+        let line_pts = vec![(10.0, 10.0), (20.0, 10.0), (35.0, 10.0), (60.0, 10.0)];
+        let content_line = format!("0.5 w\n{}", polyline_pdf_cmd(&line_pts, false));
+        let pdf_line = build_pdf(283.4646, 283.4646, &content_line, None);
+        let v_line = extract_pdf_vectors(&pdf_line, &PdfImportOptions::default()).unwrap();
+        assert_eq!(v_line.items.len(), 1, "{:?}", v_line.items);
+        let PdfCurve::Line { from, to } = v_line.items[0].curve else { panic!("expected line") };
+        assert!((from.x - 10.0).abs() < 0.01 && (to.x - 60.0).abs() < 0.01);
     }
 }
