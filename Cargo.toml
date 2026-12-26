@@ -44,6 +44,8 @@ rfd = "0.17"
 sys-locale = "0.3"
 egui_kittest = "0.36"
 zune-jpeg = "0.5"
+hayro = { version = "0.10", default-features = false, features = ["embed-fonts"] }
+hayro-interpret = { version = "0.10", default-features = false }
 
 [workspace.lints.rust]
 # Denied, not forbidden: the one exception (Windows, `mcadr-cli`) is allowed where it stands.

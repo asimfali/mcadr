@@ -243,6 +243,48 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "import_sketch_pdf",
+        description: "Import vector paths from a PDF page at `path` into sketch feature `name` as its own points, lines, arcs, \
+                      circles and cubic Beziers. Closed 4-segment cubic loops matching a circle become `circles`; tight single-segment \
+                      circular cubics become `arcs`; other cubics stay `beziers`. Endpoints closer than `CONNECT_TOL` (0.001 mm) are \
+                      welded to one point. Optionally aligns coordinates with `metadata.underlay` (`use_underlay: true`), filters by \
+                      `crop` or stroke width (`min_stroke_mm`, `max_stroke_mm`), and groups curves into style layers (`group_by_style: true`). \
+                      Replies with counts (`points`, `lines`, `arcs`, `circles`, `beziers`, `skipped`, `page`, `page_count`, `layers`) \
+                      as one undo step. Refuses raster-only scans and non-sketch features.",
+        params: || {
+            json!({"type": "object", "properties": {
+                "name": {"type": "string"},
+                "path": {"type": "string"},
+                "page": {"type": "integer", "minimum": 1},
+                "layer": {"type": ["string", "null"]},
+                "use_underlay": {"type": "boolean"},
+                "crop": {
+                    "type": ["array", "null"],
+                    "items": {"type": "integer", "minimum": 0},
+                    "minItems": 4,
+                    "maxItems": 4
+                },
+                "min_stroke_mm": {"type": ["number", "null"], "minimum": 0},
+                "max_stroke_mm": {"type": ["number", "null"], "minimum": 0},
+                "group_by_style": {"type": "boolean"}
+            }, "required": ["name", "path"]})
+        },
+        run: |s, p| {
+            let page = parse_optional_u32(p, "page")?;
+            let layer = p.get("layer").and_then(Value::as_str);
+            let use_underlay = parse_optional_bool(p, "use_underlay")?.unwrap_or(false);
+            let crop = parse_optional_crop(p, "crop")?;
+            let min_stroke_mm = parse_optional_f64(p, "min_stroke_mm")?;
+            let max_stroke_mm = parse_optional_f64(p, "max_stroke_mm")?;
+            let group_by_style = parse_optional_bool(p, "group_by_style")?.unwrap_or(false);
+            s.import_sketch_pdf(
+                text(p, "name")?,
+                &PathBuf::from(text(p, "path")?),
+                PdfImportParams { page, layer, use_underlay, crop, min_stroke_mm, max_stroke_mm, group_by_style },
+            )
+        },
+    },
+    Command {
         name: "export_pdf",
         description: "Write enabled drawing sheets of the current document level as a vector PDF to `path`.",
         params: || {
@@ -1915,8 +1957,8 @@ fn sketch_patch_from_dxf(feature: &Value, dxf: &mcadr_nest::DxfGeometry, target_
     for curve in curves {
         match curve {
             ImportedCurve::Line(a, b, layer) => {
-                let from = imported_point(&mut patch, &mut point_names, &positions, a);
-                let to = imported_point(&mut patch, &mut point_names, &positions, b);
+                let from = imported_point(&mut patch, &mut point_names, &positions, a, "dxf_p");
+                let to = imported_point(&mut patch, &mut point_names, &positions, b, "dxf_p");
                 let name = patch.fresh("dxf_l");
                 let mut v = json!({"from": from, "to": to});
                 if let Some(l) = layer {
@@ -1926,9 +1968,9 @@ fn sketch_patch_from_dxf(feature: &Value, dxf: &mcadr_nest::DxfGeometry, target_
                 lines += 1;
             }
             ImportedCurve::Arc { center, from, to, layer } => {
-                let center = imported_point(&mut patch, &mut point_names, &positions, center);
-                let from = imported_point(&mut patch, &mut point_names, &positions, from);
-                let to = imported_point(&mut patch, &mut point_names, &positions, to);
+                let center = imported_point(&mut patch, &mut point_names, &positions, center, "dxf_p");
+                let from = imported_point(&mut patch, &mut point_names, &positions, from, "dxf_p");
+                let to = imported_point(&mut patch, &mut point_names, &positions, to, "dxf_p");
                 let name = patch.fresh("dxf_a");
                 let mut v = json!({"center": center, "from": from, "to": to});
                 if let Some(l) = layer {
@@ -1938,7 +1980,7 @@ fn sketch_patch_from_dxf(feature: &Value, dxf: &mcadr_nest::DxfGeometry, target_
                 arcs += 1;
             }
             ImportedCurve::Circle { center, diameter, layer } => {
-                let center = imported_point(&mut patch, &mut point_names, &positions, center);
+                let center = imported_point(&mut patch, &mut point_names, &positions, center, "dxf_p");
                 let name = patch.fresh("dxf_c");
                 let mut v = json!({"center": center, "diameter": diameter});
                 if let Some(l) = layer {
@@ -1954,15 +1996,255 @@ fn sketch_patch_from_dxf(feature: &Value, dxf: &mcadr_nest::DxfGeometry, target_
     SketchDxfPatch { params, points, lines, arcs, circles, skipped }
 }
 
-fn imported_point(patch: &mut SketchPatch, names: &mut [Option<String>], positions: &[Vec2], index: usize) -> String {
+fn imported_point(patch: &mut SketchPatch, names: &mut [Option<String>], positions: &[Vec2], index: usize, prefix: &str) -> String {
     if let Some(name) = &names[index] {
         return name.clone();
     }
-    let name = patch.fresh("dxf_p");
+    let name = patch.fresh(prefix);
     let p = positions[index];
     patch.set("points", &name, json!([p.x, p.y]));
     names[index] = Some(name.clone());
     name
+}
+
+struct PdfImportParams<'a> {
+    page: Option<u32>,
+    layer: Option<&'a str>,
+    use_underlay: bool,
+    crop: Option<[u32; 4]>,
+    min_stroke_mm: Option<f64>,
+    max_stroke_mm: Option<f64>,
+    group_by_style: bool,
+}
+
+struct SketchPdfPatch {
+    params: Map<String, Value>,
+    points: usize,
+    lines: usize,
+    arcs: usize,
+    circles: usize,
+    beziers: usize,
+    skipped: usize,
+    layers: Vec<String>,
+}
+
+enum ImportedPdfCurve {
+    Line(usize, usize, Option<String>),
+    Arc { center: usize, from: usize, to: usize, layer: Option<String> },
+    Circle { center: usize, diameter: f64, layer: Option<String> },
+    Bezier { from: usize, c1: usize, c2: usize, to: usize, layer: Option<String> },
+}
+
+fn parse_optional_bool(p: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| format!("expected boolean `{key}`")),
+    }
+}
+
+fn parse_optional_u32(p: &Map<String, Value>, key: &str) -> Result<Option<u32>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some).ok_or_else(|| format!("expected non-negative integer `{key}`")),
+    }
+}
+
+fn parse_optional_f64(p: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().filter(|n| n.is_finite()).map(Some).ok_or_else(|| format!("expected finite number `{key}`")),
+    }
+}
+
+fn parse_crop_array(v: &Value, key: &str) -> Result<[u32; 4], String> {
+    let arr = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| format!("expected 4-element array `{key}`"))?;
+    let mut out = [0u32; 4];
+    for (i, item) in arr.iter().enumerate() {
+        out[i] = item.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("expected non-negative integer at `{key}[{i}]`"))?;
+    }
+    Ok(out)
+}
+
+fn parse_optional_crop(p: &Map<String, Value>, key: &str) -> Result<Option<[u32; 4]>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => parse_crop_array(v, key).map(Some),
+    }
+}
+
+fn parse_pdf_underlay(metadata: &BTreeMap<String, Value>, crop_override: Option<[u32; 4]>) -> Result<(mcadr_ops::PdfPlacement, Option<u32>), String> {
+    let u = metadata.get("underlay").and_then(Value::as_object).ok_or("sketch has no `metadata.underlay`")?;
+    let u32_field = |key: &str| -> Result<u32, String> {
+        u.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("underlay: missing or invalid `{key}`"))
+    };
+    let f64_field = |key: &str| -> Result<f64, String> {
+        u.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| format!("underlay: missing or invalid `{key}`"))
+    };
+    let width_px = u32_field("width_px")?;
+    let height_px = u32_field("height_px")?;
+    let scale = f64_field("scale")?;
+    let center_arr = u.get("center").and_then(Value::as_array).filter(|a| a.len() == 2).ok_or("underlay: missing or invalid `center`")?;
+    let cx = center_arr[0].as_f64().filter(|n| n.is_finite()).ok_or("underlay: invalid `center[0]`")?;
+    let cy = center_arr[1].as_f64().filter(|n| n.is_finite()).ok_or("underlay: invalid `center[1]`")?;
+    let rotation_deg = match u.get("rotation_deg") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v.as_f64().filter(|n| n.is_finite()).ok_or("underlay: invalid `rotation_deg`")?,
+    };
+    let underlay_crop = match u.get("crop") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_crop_array(v, "underlay.crop")?),
+    };
+    let page = match u.get("page") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("underlay: invalid `page`")?),
+    };
+    Ok((mcadr_ops::PdfPlacement { width_px, height_px, scale, center: [cx, cy], rotation_deg, crop: crop_override.or(underlay_crop) }, page))
+}
+
+fn pdf_style_layer_name(stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>) -> String {
+    match stroke_rgb {
+        Some([r, g, b]) => format!("pdf_{stroke_width_mm:.2}mm_#{r:02x}{g:02x}{b:02x}"),
+        None => format!("pdf_{stroke_width_mm:.2}mm"),
+    }
+}
+
+fn sketch_patch_from_pdf(feature: &Value, vectors: &mcadr_ops::PdfVectors, target_layer: Option<&str>, group_by_style: bool) -> SketchPdfPatch {
+    let fixed_layer = target_layer.filter(|l| !l.is_empty() && *l != mcadr_sketch::DEFAULT_LAYER).map(String::from);
+    let mut positions: Vec<Vec2> = Vec::new();
+    let mut curves: Vec<ImportedPdfCurve> = Vec::new();
+    let mut style_layers: BTreeMap<String, Option<[u8; 3]>> = BTreeMap::new();
+    let mut skipped = vectors.skipped;
+
+    for item in &vectors.items {
+        let layer = if target_layer.is_some() {
+            fixed_layer.clone()
+        } else if group_by_style {
+            let name = pdf_style_layer_name(item.stroke_width_mm, item.stroke_rgb);
+            style_layers.entry(name.clone()).or_insert(item.stroke_rgb);
+            Some(name)
+        } else {
+            None
+        };
+        match item.curve {
+            mcadr_ops::PdfCurve::Line { from, to } => {
+                let a = weld_point(&mut positions, from);
+                let b = weld_point(&mut positions, to);
+                if a == b {
+                    skipped += 1;
+                } else {
+                    curves.push(ImportedPdfCurve::Line(a, b, layer));
+                }
+            }
+            mcadr_ops::PdfCurve::Arc { center, from, to } => {
+                let c = weld_point(&mut positions, center);
+                let f = weld_point(&mut positions, from);
+                let t = weld_point(&mut positions, to);
+                if c == f || c == t || f == t {
+                    skipped += 1;
+                } else {
+                    curves.push(ImportedPdfCurve::Arc { center: c, from: f, to: t, layer });
+                }
+            }
+            mcadr_ops::PdfCurve::Circle { center, radius } => {
+                if radius <= mcadr_nest::CONNECT_TOL {
+                    skipped += 1;
+                } else {
+                    let c = weld_point(&mut positions, center);
+                    curves.push(ImportedPdfCurve::Circle { center: c, diameter: 2.0 * radius, layer });
+                }
+            }
+            mcadr_ops::PdfCurve::Bezier { from, c1, c2, to } => {
+                let f = weld_point(&mut positions, from);
+                let p1 = weld_point(&mut positions, c1);
+                let p2 = weld_point(&mut positions, c2);
+                let t = weld_point(&mut positions, to);
+                if f == t && f == p1 && f == p2 {
+                    skipped += 1;
+                } else {
+                    curves.push(ImportedPdfCurve::Bezier { from: f, c1: p1, c2: p2, to: t, layer });
+                }
+            }
+        }
+    }
+
+    let mut patch = SketchPatch::new(feature);
+    let existing_layers = feature["sketch"]["layers"].as_object();
+    let mut created_layers: Vec<String> = Vec::new();
+    if let Some(l) = &fixed_layer {
+        if existing_layers.is_none_or(|m| !m.contains_key(l)) {
+            patch.set("layers", l, json!({}));
+        }
+        created_layers.push(l.clone());
+    } else if group_by_style {
+        for (layer_name, rgb) in &style_layers {
+            created_layers.push(layer_name.clone());
+            if existing_layers.is_some_and(|m| m.contains_key(layer_name)) {
+                continue;
+            }
+            let mut def = Map::new();
+            if let Some(rgb) = rgb {
+                def.insert("color".into(), json!(rgb));
+            }
+            patch.set("layers", layer_name, Value::Object(def));
+        }
+    }
+
+    let mut point_names: Vec<Option<String>> = vec![None; positions.len()];
+    let (mut lines, mut arcs, mut circles, mut beziers) = (0usize, 0usize, 0usize, 0usize);
+    for curve in curves {
+        match curve {
+            ImportedPdfCurve::Line(a, b, layer) => {
+                let from = imported_point(&mut patch, &mut point_names, &positions, a, "pdf_p");
+                let to = imported_point(&mut patch, &mut point_names, &positions, b, "pdf_p");
+                let name = patch.fresh("pdf_l");
+                let mut v = json!({"from": from, "to": to});
+                if let Some(l) = layer {
+                    v["layer"] = json!(l);
+                }
+                patch.set("lines", &name, v);
+                lines += 1;
+            }
+            ImportedPdfCurve::Arc { center, from, to, layer } => {
+                let center = imported_point(&mut patch, &mut point_names, &positions, center, "pdf_p");
+                let from = imported_point(&mut patch, &mut point_names, &positions, from, "pdf_p");
+                let to = imported_point(&mut patch, &mut point_names, &positions, to, "pdf_p");
+                let name = patch.fresh("pdf_a");
+                let mut v = json!({"center": center, "from": from, "to": to});
+                if let Some(l) = layer {
+                    v["layer"] = json!(l);
+                }
+                patch.set("arcs", &name, v);
+                arcs += 1;
+            }
+            ImportedPdfCurve::Circle { center, diameter, layer } => {
+                let center = imported_point(&mut patch, &mut point_names, &positions, center, "pdf_p");
+                let name = patch.fresh("pdf_c");
+                let mut v = json!({"center": center, "diameter": diameter});
+                if let Some(l) = layer {
+                    v["layer"] = json!(l);
+                }
+                patch.set("circles", &name, v);
+                circles += 1;
+            }
+            ImportedPdfCurve::Bezier { from, c1, c2, to, layer } => {
+                let from = imported_point(&mut patch, &mut point_names, &positions, from, "pdf_p");
+                let c1 = imported_point(&mut patch, &mut point_names, &positions, c1, "pdf_p");
+                let c2 = imported_point(&mut patch, &mut point_names, &positions, c2, "pdf_p");
+                let to = imported_point(&mut patch, &mut point_names, &positions, to, "pdf_p");
+                let name = patch.fresh("pdf_b");
+                let mut v = json!({"from": from, "c1": c1, "c2": c2, "to": to});
+                if let Some(l) = layer {
+                    v["layer"] = json!(l);
+                }
+                patch.set("beziers", &name, v);
+                beziers += 1;
+            }
+        }
+    }
+
+    let points = point_names.iter().filter(|n| n.is_some()).count();
+    let params = patch.done().unwrap_or_default();
+    SketchPdfPatch { params, points, lines, arcs, circles, beziers, skipped, layers: created_layers }
 }
 
 fn feature_metadata_target(p: &Map<String, Value>) -> Result<bool, String> {
@@ -2191,6 +2473,57 @@ impl Session {
         reply["circles"] = json!(circles);
         reply["skipped"] = json!(skipped);
         reply["layers"] = json!(dxf.layers.keys().collect::<Vec<_>>());
+        Ok(reply)
+    }
+
+    /// Imports vector paths of a PDF page at `path` into sketch feature `name` as one undoable edit.
+    fn import_sketch_pdf(&mut self, name: &str, path: &Path, p: PdfImportParams<'_>) -> Result<Value, String> {
+        let ix = self.find(name)?;
+        let node = &self.graph.nodes()[ix as usize];
+        if !matches!(node.op, Op::Sketch { .. }) {
+            return Err(format!("`{name}` is not a sketch"));
+        }
+        let (placement, underlay_page) = if p.use_underlay {
+            let (pl, pg) = parse_pdf_underlay(&node.metadata, p.crop)?;
+            (Some(pl), pg)
+        } else {
+            if p.crop.is_some() {
+                return Err("`crop` requires `use_underlay: true`".into());
+            }
+            (None, None)
+        };
+        let page = p.page.or(underlay_page).unwrap_or(1);
+        let bytes = std::fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        let options = mcadr_ops::PdfImportOptions { page, placement, min_stroke_mm: p.min_stroke_mm, max_stroke_mm: p.max_stroke_mm };
+        let vectors = mcadr_ops::extract_pdf_vectors(&bytes, &options).map_err(|e| format!("{}: {e}", path.display()))?;
+        if vectors.items.is_empty() {
+            if vectors.raster_images > 0 {
+                return Err(format!(
+                    "`{}` (page {}): no vector paths found ({} raster image(s) detected; looks like a raster scan)",
+                    path.display(),
+                    vectors.page,
+                    vectors.raster_images
+                ));
+            }
+            return Err(format!("`{}` (page {}): no vector paths found", path.display(), vectors.page));
+        }
+        let feature = serde_json::to_value(&self.graph.nodes()[ix as usize].op).map_err(|e| e.to_string())?;
+        let SketchPdfPatch { mut params, points, lines, arcs, circles, beziers, skipped, layers } =
+            sketch_patch_from_pdf(&feature, &vectors, p.layer, p.group_by_style);
+        if lines + arcs + circles + beziers == 0 {
+            return Err(format!("`{}` (page {}): no usable vector geometry (degenerate curves only)", path.display(), vectors.page));
+        }
+        params.insert("name".into(), json!(name));
+        let mut reply = self.edit_sketch(name, None, &params)?;
+        reply["points"] = json!(points);
+        reply["lines"] = json!(lines);
+        reply["arcs"] = json!(arcs);
+        reply["circles"] = json!(circles);
+        reply["beziers"] = json!(beziers);
+        reply["skipped"] = json!(skipped);
+        reply["page"] = json!(vectors.page);
+        reply["page_count"] = json!(vectors.page_count);
+        reply["layers"] = json!(layers);
         Ok(reply)
     }
 

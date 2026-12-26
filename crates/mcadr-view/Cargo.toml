@@ -33,6 +33,7 @@ pollster = { workspace = true }
 png = { workspace = true }
 rfd = { workspace = true }
 zune-jpeg = { workspace = true }
+hayro = { workspace = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }

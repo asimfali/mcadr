@@ -21,6 +21,18 @@ use crate::sketch::SketchEdit;
 pub const KEY: &str = "underlay";
 /// The default opacity of a freshly inserted underlay.
 pub const DEFAULT_OPACITY: f64 = 0.55;
+/// The default 1-based page number for a PDF underlay.
+pub const DEFAULT_PDF_PAGE: u32 = 1;
+/// The default rasterization DPI for a PDF underlay.
+pub const DEFAULT_PDF_DPI: u16 = 200;
+/// Minimum allowed PDF rasterization DPI.
+pub const MIN_PDF_DPI: u16 = 36;
+/// Maximum allowed PDF rasterization DPI.
+pub const MAX_PDF_DPI: u16 = 1200;
+/// Maximum width or height in pixels for a rasterized PDF page.
+const MAX_PDF_DIM_PX: f32 = 16_384.0;
+/// Millimetres per PDF point (1 pt = 1/72 inch).
+const PDF_PT_TO_MM: f64 = 25.4 / 72.0;
 
 /// How far outside the picture's edge, in screen pixels, a drag may still grab the underlay.
 const DRAG_EDGE_MARGIN_PX: f64 = 10.0;
@@ -32,7 +44,8 @@ const ANCHOR_PICK_PX: f64 = 26.0;
 /// The underlay as stored in `metadata.underlay` of the sketch feature. Width and height in
 /// pixels are those of the decoded picture; `scale` is millimetres per pixel (positive); `center`
 /// is the picture's centre in sketch millimetres; `rotation_deg` turns it counterclockwise
-/// around its centre.
+/// around its centre. For PDF files, `page` (1-based) and `dpi` select the rasterized page.
+/// `crop` is an optional non-destructive rectangle `[x, y, w, h]` in pixels of the original image.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Underlay {
@@ -46,6 +59,12 @@ pub struct Underlay {
     pub opacity: f64,
     pub visible: bool,
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[u32; 4]>,
 }
 
 impl Default for Underlay {
@@ -60,6 +79,9 @@ impl Default for Underlay {
             opacity: DEFAULT_OPACITY,
             visible: true,
             locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
         }
     }
 }
@@ -91,6 +113,21 @@ impl Underlay {
         if !self.opacity.is_finite() || !(0.0..=1.0).contains(&self.opacity) {
             return Err("underlay: `opacity` must be between 0 and 1".into());
         }
+        if let Some(page) = self.page
+            && page == 0
+        {
+            return Err("underlay: `page` must be at least 1".into());
+        }
+        if let Some(dpi) = self.dpi
+            && !(MIN_PDF_DPI..=MAX_PDF_DPI).contains(&dpi)
+        {
+            return Err(format!("underlay: `dpi` must be between {MIN_PDF_DPI} and {MAX_PDF_DPI}"));
+        }
+        if let Some([x, y, w, h]) = self.crop
+            && (w == 0 || h == 0 || x.saturating_add(w) > self.width_px || y.saturating_add(h) > self.height_px)
+        {
+            return Err(format!("underlay: `crop` [{x}, {y}, {w}, {h}] is empty or outside {} × {}", self.width_px, self.height_px));
+        }
         Ok(self)
     }
 
@@ -99,9 +136,28 @@ impl Underlay {
         serde_json::to_value(self).unwrap_or(Json::Null)
     }
 
-    /// The picture's width in sketch millimetres.
+    /// Whether this underlay comes from a PDF file.
+    pub fn is_pdf(&self) -> bool {
+        self.page.is_some() || self.dpi.is_some() || self.file.to_ascii_lowercase().ends_with(".pdf")
+    }
+
+    /// The active rectangle `[x0, y0, x1, y1]` in full-image pixel coordinates (the crop
+    /// rectangle when set, else the whole image).
+    pub fn active_rect_pixels(&self) -> [f64; 4] {
+        match self.crop {
+            Some([x, y, w, h]) => [f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)],
+            None => [0.0, 0.0, f64::from(self.width_px), f64::from(self.height_px)],
+        }
+    }
+
+    /// Width in pixels of the active (cropped) region.
+    pub fn active_width_px(&self) -> u32 {
+        self.crop.map_or(self.width_px, |c| c[2])
+    }
+
+    /// The active (cropped) picture's width in sketch millimetres.
     pub fn width_mm(&self) -> f64 {
-        f64::from(self.width_px) * self.scale
+        f64::from(self.active_width_px()) * self.scale
     }
 
     fn sincos(&self) -> (f64, f64) {
@@ -109,7 +165,7 @@ impl Underlay {
         libm::sincos(a)
     }
 
-    /// A picture pixel (origin at its top-left, Y down) in sketch millimetres.
+    /// A picture pixel (origin at full image's top-left, Y down) in sketch millimetres.
     pub fn pixel_to_world(&self, px: [f64; 2]) -> [f64; 2] {
         let (s, c) = self.sincos();
         let x = (px[0] - 0.5 * f64::from(self.width_px)) * self.scale;
@@ -117,7 +173,7 @@ impl Underlay {
         [self.center[0] + c * x - s * y, self.center[1] + s * x + c * y]
     }
 
-    /// Sketch millimetres back to a picture pixel.
+    /// Sketch millimetres back to a full-image picture pixel.
     pub fn world_to_pixel(&self, q: [f64; 2]) -> [f64; 2] {
         let (s, c) = self.sincos();
         let dx = q[0] - self.center[0];
@@ -127,19 +183,20 @@ impl Underlay {
         [x / self.scale + 0.5 * f64::from(self.width_px), 0.5 * f64::from(self.height_px) - y / self.scale]
     }
 
-    /// Whether a picture pixel lies inside the image.
+    /// Whether a picture pixel lies inside the active (cropped) image.
     pub fn contains_pixel(&self, px: [f64; 2]) -> bool {
-        px[0] >= 0.0 && px[0] <= f64::from(self.width_px) && px[1] >= 0.0 && px[1] <= f64::from(self.height_px)
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        px[0] >= x0 && px[0] <= x1 && px[1] >= y0 && px[1] <= y1
     }
 
-    /// Whether a sketch point lies inside the image.
+    /// Whether a sketch point lies inside the active (cropped) image.
     pub fn contains_world(&self, q: [f64; 2]) -> bool {
         self.contains_pixel(self.world_to_pixel(q))
     }
 
-    /// Whether a sketch point `q` grabs the picture on screen: it lies inside the image, within
-    /// the edge margin, or near one of the nine anchors, with `per_pixel` millimetres per screen
-    /// pixel. Rotation is respected through [`Self::world_to_pixel`].
+    /// Whether a sketch point `q` grabs the picture on screen: it lies inside the active image,
+    /// within the edge margin, or near one of the nine anchors, with `per_pixel` millimetres per
+    /// screen pixel. Rotation is respected through [`Self::world_to_pixel`].
     pub fn captures_world(&self, q: [f64; 2], per_pixel: f64) -> bool {
         if self.contains_world(q) {
             return true;
@@ -149,25 +206,33 @@ impl Underlay {
         }
         let px = self.world_to_pixel(q);
         let edge = DRAG_EDGE_MARGIN_PX * per_pixel / self.scale;
-        let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
-        if px[0] >= -edge && px[0] <= w + edge && px[1] >= -edge && px[1] <= h + edge {
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        if px[0] >= x0 - edge && px[0] <= x1 + edge && px[1] >= y0 - edge && px[1] <= y1 + edge {
             return true;
         }
         let radius = DRAG_ANCHOR_RADIUS_PX * per_pixel;
         self.anchor_points_world().iter().any(|a| libm::hypot(a[0] - q[0], a[1] - q[1]) <= radius)
     }
 
-    /// The four corners in picture pixels: top-left, top-right, bottom-right, bottom-left.
-    pub fn corner_pixels(&self) -> [[f64; 2]; 4] {
+    /// The four corners of the full uncropped image in picture pixels.
+    pub fn full_corner_pixels(&self) -> [[f64; 2]; 4] {
         let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
         [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
     }
 
-    /// The nine anchor points in picture pixels: four corners, then four side midpoints, then
-    /// the centre.
+    /// The four corners of the active (cropped) region in picture pixels: top-left, top-right,
+    /// bottom-right, bottom-left.
+    pub fn corner_pixels(&self) -> [[f64; 2]; 4] {
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    /// The nine anchor points of the active (cropped) region in picture pixels: four corners,
+    /// then four side midpoints, then the centre.
     pub fn anchor_points_pixels(&self) -> [[f64; 2]; 9] {
-        let (w, h) = (f64::from(self.width_px), f64::from(self.height_px));
-        [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h], [0.5 * w, 0.0], [w, 0.5 * h], [0.5 * w, h], [0.0, 0.5 * h], [0.5 * w, 0.5 * h]]
+        let [x0, y0, x1, y1] = self.active_rect_pixels();
+        let (xm, ym) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [xm, y0], [x1, ym], [xm, y1], [x0, ym], [xm, ym]]
     }
 
     /// The nine anchor points in sketch millimetres.
@@ -175,13 +240,25 @@ impl Underlay {
         self.anchor_points_pixels().map(|p| self.pixel_to_world(p))
     }
 
-    /// The same underlay with a new width in millimetres; proportions stay.
+    /// The same underlay with a new active width in millimetres; proportions and the active
+    /// centre stay fixed.
     pub fn with_width_mm(&self, width_mm: f64) -> Result<Self, String> {
         if !width_mm.is_finite() || width_mm <= 0.0 {
             return Err("underlay: width must be a positive number".into());
         }
+        let old_centre = self.anchor_points_world()[8];
         let mut out = self.clone();
-        out.scale = width_mm / f64::from(self.width_px);
+        out.scale = width_mm / f64::from(self.active_width_px());
+        let new_centre = out.anchor_points_world()[8];
+        out.center = [out.center[0] + old_centre[0] - new_centre[0], out.center[1] + old_centre[1] - new_centre[1]];
+        out.validate()
+    }
+
+    /// The same underlay with a new non-destructive crop rectangle (or `None` to clear crop).
+    /// All remaining pixels stay at the exact same world coordinates.
+    pub fn with_crop(&self, crop: Option<[u32; 4]>) -> Result<Self, String> {
+        let mut out = self.clone();
+        out.crop = crop;
         out.validate()
     }
 
@@ -256,6 +333,7 @@ pub enum UnderlayError {
     NoTarget,
     ClickImage,
     BadDistance,
+    EmptyCrop,
 }
 
 impl UnderlayError {
@@ -269,6 +347,7 @@ impl UnderlayError {
             Self::NoTarget => i18n.t("underlay-no-target", "No sketch snap under the cursor").into(),
             Self::ClickImage => i18n.t("underlay-click-image", "Click the underlay to mark a point").into(),
             Self::BadDistance => i18n.t("underlay-bad-distance", "Enter a positive distance between two different points").into(),
+            Self::EmptyCrop => i18n.t("underlay-empty-crop", "Select a non-empty crop rectangle inside the underlay").into(),
         }
     }
 }
@@ -581,28 +660,99 @@ pub fn normalize_path_text(path: &Path) -> String {
 
 // --- images ---------------------------------------------------------------------------------
 
+/// Metadata for a rasterized PDF page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfInfo {
+    pub page: u32,
+    pub page_count: u32,
+    pub dpi: u16,
+    pub page_size_pt: [f64; 2],
+}
+
 /// A decoded picture ready for the GPU.
 pub struct ImageData {
     pub size: [u32; 2],
     pub image: Arc<egui::ColorImage>,
+    pub pdf: Option<PdfInfo>,
 }
 
-/// Reads and decodes a PNG or JPEG file.
+impl ImageData {
+    /// Physical millimetres per pixel for a rasterized PDF page (derived from page size in pt).
+    pub fn pdf_initial_scale_mm(&self) -> Option<f64> {
+        let info = self.pdf?;
+        let w = f64::from(self.size[0].max(1));
+        let scale = (info.page_size_pt[0] * PDF_PT_TO_MM) / w;
+        (scale.is_finite() && scale > 0.0).then_some(scale)
+    }
+}
+
+/// Returns `true` when `bytes` contain a PDF header signature (`%PDF-`) within the first 1024 bytes.
+pub fn is_pdf_bytes(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(1024)];
+    prefix.windows(5).any(|w| w == b"%PDF-")
+}
+
+/// Reads and decodes a PNG, JPEG or PDF file using default PDF page/DPI.
 pub fn decode_file(path: &Path) -> Result<ImageData, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    decode_bytes(&bytes)
+    decode_file_with_options(path, None, None)
 }
 
-/// Decodes PNG or JPEG bytes; unsupported formats and broken files give a clear message.
-pub fn decode_bytes(bytes: &[u8]) -> Result<ImageData, String> {
+/// Reads and decodes a PNG, JPEG or PDF file with optional PDF `page` (1-based) and `dpi`.
+pub fn decode_file_with_options(path: &Path, page: Option<u32>, dpi: Option<u16>) -> Result<ImageData, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    decode_bytes_with_options(&bytes, page, dpi)
+}
+
+/// Decodes PNG, JPEG or PDF bytes; unsupported formats and broken files give a clear message.
+pub fn decode_bytes_with_options(bytes: &[u8], page: Option<u32>, dpi: Option<u16>) -> Result<ImageData, String> {
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     if bytes.starts_with(&PNG) {
         decode_png(bytes)
     } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         decode_jpeg(bytes)
+    } else if is_pdf_bytes(bytes) {
+        decode_pdf(bytes, page.unwrap_or(DEFAULT_PDF_PAGE), dpi.unwrap_or(DEFAULT_PDF_DPI))
     } else {
-        Err("unsupported image format (PNG or JPEG expected)".into())
+        Err("unsupported image format (PNG, JPEG or PDF expected)".into())
     }
+}
+
+fn decode_pdf(bytes: &[u8], page: u32, dpi: u16) -> Result<ImageData, String> {
+    if !(MIN_PDF_DPI..=MAX_PDF_DPI).contains(&dpi) {
+        return Err(format!("PDF: DPI {dpi} out of range ({MIN_PDF_DPI}..={MAX_PDF_DPI})"));
+    }
+    let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes.to_vec())).map_err(|e| format!("PDF: {e:?}"))?;
+    let pages = pdf.pages();
+    let page_count = pages.len() as u32;
+    if page_count == 0 {
+        return Err("PDF: document has no pages".into());
+    }
+    if page == 0 || page > page_count {
+        return Err(format!("PDF: page {page} is out of range (1..={page_count})"));
+    }
+    let pdf_page = &pages[(page - 1) as usize];
+    let (pw, ph) = pdf_page.render_dimensions();
+    if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+        return Err("PDF: page has non-positive dimensions".into());
+    }
+    let scale = f32::from(dpi) / 72.0;
+    if pw * scale > MAX_PDF_DIM_PX || ph * scale > MAX_PDF_DIM_PX {
+        return Err(format!("PDF: page at {dpi} DPI exceeds maximum bitmap size ({} px); lower DPI", MAX_PDF_DIM_PX as u32));
+    }
+    let cache = hayro::RenderCache::new();
+    let pixmap = hayro::render(
+        pdf_page,
+        &cache,
+        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings { x_scale: scale, y_scale: scale, bg_color: hayro::vello_cpu::color::palette::css::WHITE },
+    );
+    let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
+    if w == 0 || h == 0 {
+        return Err("PDF: page rendered to an empty image".into());
+    }
+    let image = egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pixmap.data_as_u8_slice());
+    Ok(ImageData { size: [w, h], image: Arc::new(image), pdf: Some(PdfInfo { page, page_count, dpi, page_size_pt: [f64::from(pw), f64::from(ph)] }) })
 }
 
 fn decode_png(bytes: &[u8]) -> Result<ImageData, String> {
@@ -638,7 +788,7 @@ fn decode_png(bytes: &[u8]) -> Result<ImageData, String> {
     }
     let size = [info.width, info.height];
     let image = egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &rgba);
-    Ok(ImageData { size, image: Arc::new(image) })
+    Ok(ImageData { size, image: Arc::new(image), pdf: None })
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<ImageData, String> {
@@ -663,7 +813,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<ImageData, String> {
     }
     let size = [w as u32, h as u32];
     let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-    Ok(ImageData { size, image: Arc::new(image) })
+    Ok(ImageData { size, image: Arc::new(image), pdf: None })
 }
 
 // --- state and interaction ------------------------------------------------------------------
@@ -675,11 +825,13 @@ struct ImageKey {
     len: u64,
     width: u32,
     height: u32,
+    page: Option<u32>,
+    dpi: Option<u16>,
 }
 
-fn image_key(path: &Path, width: u32, height: u32) -> ImageKey {
+fn image_key(path: &Path, width: u32, height: u32, page: Option<u32>, dpi: Option<u16>) -> ImageKey {
     let (modified, len) = std::fs::metadata(path).map_or((None, 0), |m| (m.modified().ok(), m.len()));
-    ImageKey { path: path.to_path_buf(), modified, len, width, height }
+    ImageKey { path: path.to_path_buf(), modified, len, width, height, page, dpi }
 }
 
 #[derive(Clone)]
@@ -694,7 +846,7 @@ struct TextureCache {
 }
 
 /// What the window is doing with the underlay right now: placing a two-point scale, attaching
-/// an anchor point, or dragging it.
+/// an anchor point, cropping with a rectangle, or dragging it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Mode {
     #[default]
@@ -708,6 +860,11 @@ pub enum Mode {
     },
     AttachPoint {
         anchor: Option<usize>,
+        error: Option<UnderlayError>,
+    },
+    Crop {
+        first: Option<[u32; 2]>,
+        hover: Option<[u32; 2]>,
         error: Option<UnderlayError>,
     },
 }
@@ -728,6 +885,8 @@ pub struct UnderlayState {
     pub diagnostic: Option<UnderlayError>,
     /// A message from the last action (insert error, no snap, ...).
     pub message: Option<UnderlayError>,
+    /// Number of pages when the underlay is a PDF file.
+    pub pdf_page_count: Option<u32>,
     pub mode: Mode,
     pub preview: Option<Underlay>,
     pub snap_marker: Option<[f64; 2]>,
@@ -735,6 +894,7 @@ pub struct UnderlayState {
     pub draft_width: Option<f64>,
     pub draft_rotation: Option<f64>,
     pub draft_opacity: Option<f64>,
+    pub draft_dpi: Option<u16>,
     drag: Option<Drag>,
     decoded: Option<Decoded>,
     texture: RefCell<Option<TextureCache>>,
@@ -748,12 +908,14 @@ impl Default for UnderlayState {
             resolved: None,
             diagnostic: None,
             message: None,
+            pdf_page_count: None,
             mode: Mode::None,
             preview: None,
             snap_marker: None,
             draft_width: None,
             draft_rotation: None,
             draft_opacity: None,
+            draft_dpi: None,
             drag: None,
             decoded: None,
             texture: RefCell::new(None),
@@ -778,12 +940,14 @@ impl UnderlayState {
         self.resolved = None;
         self.diagnostic = None;
         self.message = None;
+        self.pdf_page_count = None;
         self.mode = Mode::None;
         self.preview = None;
         self.snap_marker = None;
         self.draft_width = None;
         self.draft_rotation = None;
         self.draft_opacity = None;
+        self.draft_dpi = None;
         self.drag = None;
         self.decoded = None;
         self.texture.replace(None);
@@ -838,13 +1002,20 @@ impl UnderlayState {
                 return;
             }
         };
-        let key =
-            ImageKey { path: resolved.clone(), modified: meta.modified().ok(), len: meta.len(), width: parsed.width_px, height: parsed.height_px };
+        let key = ImageKey {
+            path: resolved.clone(),
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            width: parsed.width_px,
+            height: parsed.height_px,
+            page: parsed.page,
+            dpi: parsed.dpi,
+        };
         if self.decoded.as_ref().is_some_and(|d| d.key == key) {
             self.diagnostic = None;
             return;
         }
-        match decode_file(&resolved) {
+        match decode_file_with_options(&resolved, parsed.page, parsed.dpi) {
             Ok(image) => {
                 if image.size != [parsed.width_px, parsed.height_px] {
                     self.diagnostic = Some(UnderlayError::Broken(format!(
@@ -852,9 +1023,11 @@ impl UnderlayState {
                         image.size[0], image.size[1], parsed.width_px, parsed.height_px
                     )));
                     self.decoded = None;
+                    self.pdf_page_count = image.pdf.map(|p| p.page_count);
                     self.texture.replace(None);
                 } else {
                     self.decoded = Some(Decoded { key: key.clone(), image: image.image });
+                    self.pdf_page_count = image.pdf.map(|p| p.page_count);
                     self.diagnostic = None;
                     if self.texture.borrow().as_ref().is_some_and(|t| t.key != key) {
                         self.texture.replace(None);
@@ -864,19 +1037,22 @@ impl UnderlayState {
             Err(e) => {
                 self.diagnostic = Some(UnderlayError::Broken(e));
                 self.decoded = None;
+                self.pdf_page_count = None;
                 self.texture.replace(None);
             }
         }
     }
 
-    /// Installs a freshly decoded picture (insertion): no re-decode until the file changes.
+    /// Installs a freshly decoded picture (insertion or PDF page/DPI change): no re-decode until
+    /// the file or PDF parameters change.
     pub fn set_loaded(&mut self, cfg: Underlay, resolved: PathBuf, image: ImageData) {
-        let key = image_key(&resolved, cfg.width_px, cfg.height_px);
+        let key = image_key(&resolved, cfg.width_px, cfg.height_px, cfg.page, cfg.dpi);
         self.present = true;
         self.config = Some(cfg);
         self.resolved = Some(resolved);
         self.diagnostic = None;
         self.message = None;
+        self.pdf_page_count = image.pdf.map(|p| p.page_count);
         self.preview = None;
         self.mode = Mode::None;
         self.snap_marker = None;
@@ -902,6 +1078,7 @@ impl UnderlayState {
     }
 
     /// Draws the picture in the sketch plane under the grid and the geometry, clipped to `rect`.
+    /// When `crop` is active (outside `Mode::Crop`), only the cropped sub-rectangle is drawn.
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, camera: &SketchCamera, _palette: &Palette) {
         if !self.drawable() {
             return;
@@ -912,8 +1089,15 @@ impl UnderlayState {
         }
         let Some(texture) = self.texture_id(painter.ctx()) else { return };
         let height = f64::from(rect.height());
-        let corners = cfg.corner_pixels();
-        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let cropping = matches!(self.mode, Mode::Crop { .. });
+        let (corners, uvs) = if cropping {
+            (cfg.full_corner_pixels(), [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        } else {
+            let [x0, y0, x1, y1] = cfg.active_rect_pixels();
+            let (fw, fh) = (f64::from(cfg.width_px.max(1)), f64::from(cfg.height_px.max(1)));
+            let (u0, v0, u1, v1) = (x0 / fw, y0 / fh, x1 / fw, y1 / fh);
+            (cfg.corner_pixels(), [[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
+        };
         let alpha = (cfg.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = egui::Color32::from_white_alpha(alpha);
         let mut mesh = egui::Mesh::with_texture(texture);
@@ -989,6 +1173,34 @@ impl UnderlayState {
                 let at = screen(cfg.pixel_to_world(cfg.anchor_points_pixels()[(*a).min(8)]));
                 painter.circle_filled(at, 5.0, palette.selected);
                 painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, palette.background_color));
+            }
+            Mode::Crop { first, hover, .. } => {
+                let full_pts: Vec<egui::Pos2> = cfg.full_corner_pixels().iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
+                painter.add(egui::Shape::closed_line(full_pts, egui::Stroke::new(1.0, palette.name)));
+                let crop_rect = match (first, hover) {
+                    (Some(a), Some(b)) => {
+                        Some([f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])), f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1]))])
+                    }
+                    _ => cfg.crop.map(|[x, y, w, h]| [f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)]),
+                };
+                if let Some([x0, y0, x1, y1]) = crop_rect {
+                    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                    let pts: Vec<egui::Pos2> = corners.iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
+                    painter.add(egui::Shape::closed_line(pts.clone(), egui::Stroke::new(2.0, palette.selected)));
+                    for pt in pts {
+                        painter.circle_filled(pt, 4.5, palette.selected);
+                        painter.circle_stroke(pt, 4.5, egui::Stroke::new(1.0, palette.background_color));
+                    }
+                }
+                if let Some(a) = first {
+                    let at = screen(cfg.pixel_to_world([f64::from(a[0]), f64::from(a[1])]));
+                    painter.circle_filled(at, 5.0, palette.selected);
+                    painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, palette.background_color));
+                } else if let Some(h) = hover {
+                    let at = screen(cfg.pixel_to_world([f64::from(h[0]), f64::from(h[1])]));
+                    painter.circle_filled(at, 4.5, palette.draft);
+                    painter.circle_stroke(at, 4.5, egui::Stroke::new(1.0, palette.background_color));
+                }
             }
             _ => {}
         }
@@ -1095,6 +1307,29 @@ impl SketchEdit {
         self.underlay.message = None;
     }
 
+    /// Starts the non-destructive rectangular crop mode.
+    pub fn underlay_start_crop(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay.mode = Mode::Crop { first: None, hover: None, error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
+    /// Clears the underlay crop rectangle without shifting pixels in sketch coordinates.
+    pub fn underlay_reset_crop(&mut self) -> Result<Json, UnderlayError> {
+        let cfg = self.underlay.config.clone().ok_or_else(|| UnderlayError::Invalid("no underlay".into()))?;
+        let next = cfg.with_crop(None).map_err(UnderlayError::Invalid)?;
+        self.underlay.commit(next.clone());
+        if matches!(self.underlay.mode, Mode::Crop { .. }) {
+            self.underlay_cancel_mode();
+        }
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
     pub fn underlay_cancel_mode(&mut self) {
         self.underlay.mode = Mode::None;
         self.underlay.preview = None;
@@ -1111,9 +1346,63 @@ impl SketchEdit {
 
     fn underlay_set_mode_error(&mut self, error: UnderlayError) {
         match &mut self.underlay.mode {
-            Mode::AttachPoint { error: slot, .. } | Mode::TwoPoint { error: slot, .. } => *slot = Some(error),
+            Mode::AttachPoint { error: slot, .. } | Mode::TwoPoint { error: slot, .. } | Mode::Crop { error: slot, .. } => *slot = Some(error),
             Mode::None => {}
         }
+    }
+
+    fn snap_crop_pixel(cfg: &Underlay, world: [f64; 2]) -> [u32; 2] {
+        let px = cfg.world_to_pixel(world);
+        let x = px[0].round().clamp(0.0, f64::from(cfg.width_px)) as u32;
+        let y = px[1].round().clamp(0.0, f64::from(cfg.height_px)) as u32;
+        [x, y]
+    }
+
+    fn apply_crop_corners(&mut self, cfg: &Underlay, a: [u32; 2], b: [u32; 2]) -> Result<Json, UnderlayError> {
+        let x0 = a[0].min(b[0]);
+        let y0 = a[1].min(b[1]);
+        let x1 = a[0].max(b[0]);
+        let y1 = a[1].max(b[1]);
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w == 0 || h == 0 {
+            self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+            return Err(UnderlayError::EmptyCrop);
+        }
+        let next = cfg.with_crop(Some([x0, y0, w, h])).map_err(|_| {
+            self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+            UnderlayError::EmptyCrop
+        })?;
+        self.underlay.commit(next.clone());
+        self.underlay_cancel_mode();
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
+    /// Starts a drag-crop rectangle in `Mode::Crop` from `dx, dy`.
+    pub fn underlay_crop_drag_start(&mut self, dx: f64, dy: f64, height: f64) -> bool {
+        if !matches!(self.underlay.mode, Mode::Crop { .. }) {
+            return false;
+        }
+        let Some(cfg) = self.underlay.config.clone() else { return false };
+        let world = self.camera.at(dx, dy, height);
+        let pt = Self::snap_crop_pixel(&cfg, world);
+        if let Mode::Crop { first, hover, error } = &mut self.underlay.mode {
+            *first = Some(pt);
+            *hover = Some(pt);
+            *error = None;
+        }
+        true
+    }
+
+    /// Finishes a drag-crop rectangle in `Mode::Crop` at `dx, dy`.
+    pub fn underlay_crop_drag_end(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<Json>, UnderlayError> {
+        let Mode::Crop { first: Some(a), .. } = self.underlay.mode else {
+            return Ok(None);
+        };
+        let Some(cfg) = self.underlay.config.clone() else { return Ok(None) };
+        let world = self.camera.at(dx, dy, height);
+        let b = Self::snap_crop_pixel(&cfg, world);
+        self.apply_crop_corners(&cfg, a, b).map(Some)
     }
 
     /// Updates the hover preview/markers of an active underlay mode from the cursor offset.
@@ -1151,6 +1440,12 @@ impl SketchEdit {
                 }
                 if let Mode::TwoPoint { hover, .. } = &mut self.underlay.mode {
                     *hover = snapped;
+                }
+            }
+            Mode::Crop { .. } => {
+                let pt = Self::snap_crop_pixel(&cfg, world);
+                if let Mode::Crop { hover, .. } = &mut self.underlay.mode {
+                    *hover = Some(pt);
                 }
             }
             Mode::TwoPoint { .. } | Mode::None => {}
@@ -1196,6 +1491,20 @@ impl SketchEdit {
                 self.underlay.commit(next.clone());
                 self.underlay_cancel_mode();
                 Ok(Some(edit_metadata_params(&self.feature, Some(&next))))
+            }
+            Mode::Crop { first, .. } => {
+                let pt = Self::snap_crop_pixel(&cfg, world);
+                match first {
+                    None => {
+                        if let Mode::Crop { first, hover, error } = &mut self.underlay.mode {
+                            *first = Some(pt);
+                            *hover = Some(pt);
+                            *error = None;
+                        }
+                        Ok(None)
+                    }
+                    Some(a) => self.apply_crop_corners(&cfg, a, pt).map(Some),
+                }
             }
             Mode::TwoPoint { first, second, .. } => {
                 if second.is_some() {
@@ -1379,6 +1688,57 @@ impl SketchEdit {
         Ok(edit_metadata_params(&self.feature, Some(&cfg)))
     }
 
+    /// Changes the PDF page (1-based), re-renders the underlay and clears any crop.
+    pub fn underlay_set_page(&mut self, page: u32) -> Result<Json, UnderlayError> {
+        let cfg = self.underlay.config.clone().ok_or_else(|| UnderlayError::Invalid("no underlay".into()))?;
+        let resolved = self.underlay.resolved.clone().ok_or_else(|| UnderlayError::Invalid("no resolved underlay file".into()))?;
+        let dpi = cfg.dpi.unwrap_or(DEFAULT_PDF_DPI);
+        let image = decode_file_with_options(&resolved, Some(page), Some(dpi)).map_err(UnderlayError::Broken)?;
+        let mut next = cfg.clone();
+        next.page = Some(page);
+        next.dpi = Some(dpi);
+        next.width_px = image.size[0];
+        next.height_px = image.size[1];
+        next.crop = None;
+        if let Some(pdf_scale) = image.pdf_initial_scale_mm() {
+            next.scale = pdf_scale;
+        }
+        let next = next.validate().map_err(UnderlayError::Invalid)?;
+        self.underlay.set_loaded(next.clone(), resolved, image);
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
+    /// Changes the PDF rasterization DPI, re-renders the underlay and preserves its physical size
+    /// in mm (and scales any active crop proportionally).
+    pub fn underlay_set_dpi(&mut self, dpi: u16) -> Result<Json, UnderlayError> {
+        let cfg = self.underlay.config.clone().ok_or_else(|| UnderlayError::Invalid("no underlay".into()))?;
+        let resolved = self.underlay.resolved.clone().ok_or_else(|| UnderlayError::Invalid("no resolved underlay file".into()))?;
+        let page = cfg.page.unwrap_or(DEFAULT_PDF_PAGE);
+        let image = decode_file_with_options(&resolved, Some(page), Some(dpi)).map_err(UnderlayError::Broken)?;
+        let old_w = f64::from(cfg.width_px.max(1));
+        let old_h = f64::from(cfg.height_px.max(1));
+        let new_w = f64::from(image.size[0].max(1));
+        let new_h = f64::from(image.size[1].max(1));
+        let mut next = cfg.clone();
+        next.page = Some(page);
+        next.dpi = Some(dpi);
+        next.width_px = image.size[0];
+        next.height_px = image.size[1];
+        next.scale = cfg.scale * (old_w / new_w);
+        if let Some([cx, cy, cw, ch]) = cfg.crop {
+            let sx = new_w / old_w;
+            let sy = new_h / old_h;
+            let x = (f64::from(cx) * sx).round().clamp(0.0, new_w - 1.0) as u32;
+            let y = (f64::from(cy) * sy).round().clamp(0.0, new_h - 1.0) as u32;
+            let w = (f64::from(cw) * sx).round().clamp(1.0, (image.size[0].saturating_sub(x)).max(1) as f64) as u32;
+            let h = (f64::from(ch) * sy).round().clamp(1.0, (image.size[1].saturating_sub(y)).max(1) as f64) as u32;
+            next.crop = Some([x, y, w, h]);
+        }
+        let next = next.validate().map_err(UnderlayError::Invalid)?;
+        self.underlay.set_loaded(next.clone(), resolved, image);
+        Ok(edit_metadata_params(&self.feature, Some(&next)))
+    }
+
     /// Removes the underlay; returns the one `edit_metadata` change.
     pub fn underlay_remove(&mut self) -> Json {
         self.underlay.clear();
@@ -1430,6 +1790,9 @@ mod tests {
             opacity: DEFAULT_OPACITY,
             visible: true,
             locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
         }
     }
 
@@ -1575,14 +1938,14 @@ mod tests {
     #[test]
     fn images_decode_png_and_jpeg_and_reject_broken() {
         let png = png_bytes(4, 3, [10, 20, 30, 255]);
-        let image = decode_bytes(&png).unwrap();
+        let image = decode_bytes_with_options(&png, None, None).unwrap();
         assert_eq!(image.size, [4, 3]);
         assert_eq!(image.image.pixels.len(), 12);
-        let jpeg = decode_bytes(JPEG_8X8).unwrap();
+        let jpeg = decode_bytes_with_options(JPEG_8X8, None, None).unwrap();
         assert_eq!(jpeg.size, [8, 8]);
         assert_eq!(jpeg.image.pixels.len(), 64);
         for bad in [&b""[..], b"not an image", &png[..20], &JPEG_8X8[..40]] {
-            assert!(decode_bytes(bad).is_err());
+            assert!(decode_bytes_with_options(bad, None, None).is_err());
         }
         let dir = std::env::temp_dir().join(format!("datum-underlay-decode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1649,6 +2012,7 @@ mod tests {
             opacity: 0.55,
             visible: true,
             locked: false,
+            ..Underlay::default()
         };
         s.execute("edit_metadata", &edit_metadata_params("outline", Some(&cfg))).unwrap();
         s.execute("save", &json!({"path": model.display().to_string()})).unwrap();
@@ -1689,6 +2053,7 @@ mod tests {
             opacity: 0.55,
             visible: true,
             locked: false,
+            ..Underlay::default()
         };
         run(&mut s, "edit_metadata", edit_metadata_params("outline", Some(&cfg)));
         let inspect = run(&mut s, "inspect", json!({}));
@@ -1704,6 +2069,192 @@ mod tests {
         run(&mut s, "redo", json!({}));
         let inspect = run(&mut s, "inspect", json!({}));
         assert_eq!(feature(&inspect, "outline")["metadata"]["underlay"], cfg.to_json());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Builds a minimal valid PDF with `pages` pages (each with a page-specific vector rectangle
+    /// or an embedded 2x2 raster image when `raster` is true).
+    fn build_test_pdf(page_sizes_pt: &[(f64, f64)], raster: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let n = page_sizes_pt.len();
+        // Object 1: Catalog, Object 2: Pages
+        // For each page i (0..n):
+        //   page_obj = 3 + i * 2
+        //   content_obj = 4 + i * 2
+        // Optional image XObject at 3 + n * 2 if raster
+        let img_obj = 3 + n * 2;
+        let write_obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &[u8]| {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        };
+        write_obj(&mut out, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        let kids: String = (0..n).map(|i| format!("{} 0 R", 3 + i * 2)).collect::<Vec<_>>().join(" ");
+        write_obj(&mut out, &mut offsets, 2, format!("<< /Type /Pages /Kids [ {kids} ] /Count {n} >>").as_bytes());
+        for (i, &(w, h)) in page_sizes_pt.iter().enumerate() {
+            let page_id = 3 + i * 2;
+            let content_id = 4 + i * 2;
+            let resources = if raster { format!("<< /XObject << /Im0 {img_obj} 0 R >> >>") } else { "<< >>".into() };
+            write_obj(
+                &mut out,
+                &mut offsets,
+                page_id,
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources {resources} /Contents {content_id} 0 R >>").as_bytes(),
+            );
+            let stream = if raster {
+                format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q")
+            } else {
+                format!("0 0 0 RG 1 w 10 10 {} {} re S", (w - 20.0).max(1.0), (h - 20.0).max(1.0))
+            };
+            write_obj(&mut out, &mut offsets, content_id, format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()).as_bytes());
+        }
+        if raster {
+            // 2x2 RGB raw image: 12 bytes
+            let raw: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 40, 40, 40];
+            let mut body = format!(
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
+                raw.len()
+            )
+            .into_bytes();
+            body.extend_from_slice(&raw);
+            body.extend_from_slice(b"\nendstream");
+            write_obj(&mut out, &mut offsets, img_obj, &body);
+        }
+        let xref_pos = out.len();
+        let total = offsets.len() + 1;
+        out.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {total} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    #[test]
+    fn old_json_is_backward_compatible_and_validates_pdf_and_crop_fields() {
+        let old = json!({"file": "scan.png", "width_px": 100, "height_px": 80, "scale": 0.2});
+        let u = Underlay::parse(&old).unwrap();
+        assert_eq!((u.page, u.dpi, u.crop), (None, None, None));
+        let serialized = u.to_json();
+        assert!(serialized.get("page").is_none());
+        assert!(serialized.get("dpi").is_none());
+        assert!(serialized.get("crop").is_none());
+
+        let with_pdf_crop = json!({
+            "file": "sheet.pdf", "width_px": 200, "height_px": 100, "scale": 0.127,
+            "page": 2, "dpi": 200, "crop": [10, 20, 50, 40]
+        });
+        let parsed = Underlay::parse(&with_pdf_crop).unwrap();
+        assert_eq!(parsed.page, Some(2));
+        assert_eq!(parsed.dpi, Some(200));
+        assert_eq!(parsed.crop, Some([10, 20, 50, 40]));
+        assert!(parsed.is_pdf());
+
+        for bad in [
+            json!({"file": "a.pdf", "width_px": 100, "height_px": 100, "scale": 1, "page": 0}),
+            json!({"file": "a.pdf", "width_px": 100, "height_px": 100, "scale": 1, "dpi": 10}),
+            json!({"file": "a.pdf", "width_px": 100, "height_px": 100, "scale": 1, "dpi": 5000}),
+            json!({"file": "a.png", "width_px": 100, "height_px": 100, "scale": 1, "crop": [10, 10, 0, 10]}),
+            json!({"file": "a.png", "width_px": 100, "height_px": 100, "scale": 1, "crop": [90, 10, 20, 10]}),
+            json!({"file": "a.png", "width_px": 100, "height_px": 100, "scale": 1, "crop": [10, 90, 10, 20]}),
+        ] {
+            assert!(Underlay::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn crop_preserves_pixel_world_coordinates_anchors_and_width_mm() {
+        let u = Underlay {
+            file: "scan.png".into(),
+            width_px: 100,
+            height_px: 80,
+            scale: 0.5,
+            center: [12.0, -7.0],
+            rotation_deg: 25.0,
+            opacity: DEFAULT_OPACITY,
+            visible: true,
+            locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
+        };
+        let test_px = [35.0, 42.0];
+        let world_before = u.pixel_to_world(test_px);
+        let cropped = u.with_crop(Some([20, 10, 60, 40])).unwrap();
+        let world_after = cropped.pixel_to_world(test_px);
+        assert!((world_before[0] - world_after[0]).abs() < 1e-12 && (world_before[1] - world_after[1]).abs() < 1e-12);
+        assert!((cropped.width_mm() - 30.0).abs() < 1e-12, "cropped width is 60 * 0.5 = 30 mm");
+        let anchors = cropped.anchor_points_pixels();
+        assert_eq!(anchors[0], [20.0, 10.0]);
+        assert_eq!(anchors[2], [80.0, 50.0]);
+        assert_eq!(anchors[8], [50.0, 30.0]);
+        assert!(cropped.contains_pixel([50.0, 30.0]));
+        assert!(!cropped.contains_pixel([5.0, 5.0]));
+
+        // Resetting crop restores original width_mm and keeps pixels at identical world coordinates.
+        let reset = cropped.with_crop(None).unwrap();
+        let world_reset = reset.pixel_to_world(test_px);
+        assert!((world_before[0] - world_reset[0]).abs() < 1e-12 && (world_before[1] - world_reset[1]).abs() < 1e-12);
+        assert!((reset.width_mm() - 50.0).abs() < 1e-12);
+
+        // Changing width_mm on a cropped underlay keeps the cropped centre fixed.
+        let old_centre = cropped.anchor_points_world()[8];
+        let resized = cropped.with_width_mm(60.0).unwrap();
+        let new_centre = resized.anchor_points_world()[8];
+        assert!((resized.width_mm() - 60.0).abs() < 1e-12);
+        assert!((old_centre[0] - new_centre[0]).abs() < 1e-10 && (old_centre[1] - new_centre[1]).abs() < 1e-10);
+    }
+
+    #[test]
+    fn pdf_multipage_and_raster_decode_with_physical_scale() {
+        // Two-page vector PDF: page 1 is 144x72 pt (2x1 inch = 50.8x25.4 mm), page 2 is 72x144 pt.
+        let vec_pdf = build_test_pdf(&[(144.0, 72.0), (72.0, 144.0)], false);
+        assert!(is_pdf_bytes(&vec_pdf));
+        let p1 = decode_bytes_with_options(&vec_pdf, Some(1), Some(72)).unwrap();
+        assert_eq!(p1.size, [144, 72]);
+        let info1 = p1.pdf.unwrap();
+        assert_eq!((info1.page, info1.page_count, info1.dpi), (1, 2, 72));
+        let scale1 = p1.pdf_initial_scale_mm().unwrap();
+        assert!((scale1 * f64::from(p1.size[0]) - 50.8).abs() < 1e-6, "page 1 width is 50.8 mm");
+
+        let p2 = decode_bytes_with_options(&vec_pdf, Some(2), Some(144)).unwrap();
+        assert_eq!(p2.size, [144, 288]);
+        let scale2 = p2.pdf_initial_scale_mm().unwrap();
+        assert!((scale2 * f64::from(p2.size[0]) - 25.4).abs() < 1e-6, "page 2 width is 25.4 mm");
+
+        // Out-of-range page and invalid DPI fail cleanly.
+        assert!(decode_bytes_with_options(&vec_pdf, Some(3), Some(72)).is_err());
+        assert!(decode_bytes_with_options(&vec_pdf, Some(0), Some(72)).is_err());
+        assert!(decode_bytes_with_options(&vec_pdf, Some(1), Some(10)).is_err());
+
+        // Raster-scan PDF renders non-white pixels.
+        let raster_pdf = build_test_pdf(&[(72.0, 72.0)], true);
+        let r = decode_bytes_with_options(&raster_pdf, Some(1), Some(72)).unwrap();
+        assert_eq!(r.size, [72, 72]);
+        assert!(r.image.pixels.iter().any(|c| c.r() != 255 || c.g() != 255 || c.b() != 255));
+    }
+
+    #[test]
+    fn pdf_generated_by_mcadr_drawing_renders_as_underlay() {
+        let dir = std::env::temp_dir().join(format!("datum-underlay-drawing-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (models, drawings) = (dir.join("models"), dir.join("drawings"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(root.join("tests/models/flange.json"), models.join("flange.json")).unwrap();
+        let drawing = drawings.join("flange.drawing.json");
+        std::fs::copy(root.join("tests/drawings/flange.drawing.json"), &drawing).unwrap();
+        let pdf_path = dir.join("flange.pdf");
+        mcadr_model::drawing::write_pdf_files([drawing.as_path()], None, None, &pdf_path, Default::default()).unwrap();
+
+        let img = decode_file_with_options(&pdf_path, Some(1), Some(72)).unwrap();
+        assert!(img.size[0] > 100 && img.size[1] > 100);
+        assert_eq!(img.pdf.unwrap().page_count, 1);
+        assert!(img.image.pixels.iter().any(|c| c.r() < 200 || c.g() < 200 || c.b() < 200), "drawing lines rendered");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
