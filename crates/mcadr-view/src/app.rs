@@ -2063,7 +2063,7 @@ struct Viewer {
     ui_text_color: Option<[u8; 3]>,
     icon_scale: f32,
     default_view_mm: f64,
-    underlay_round_step_mm: f64,
+    rounding: crate::settings::RoundingSettings,
     /// The sketch grid: step, snap and whether its mode is on (F5).
     grid: crate::settings::PartGrid,
     /// Named DXF nesting profiles and the active profile name.
@@ -3336,7 +3336,7 @@ impl Viewer {
             ui_text_color,
             icon_scale,
             default_view_mm,
-            underlay_round_step_mm,
+            rounding,
             side_width,
             part_grid,
             nesting,
@@ -3440,7 +3440,7 @@ impl Viewer {
             ui_text_color,
             icon_scale,
             default_view_mm,
-            underlay_round_step_mm,
+            rounding,
             grid: part_grid,
             nesting,
             side_width,
@@ -9660,7 +9660,7 @@ impl Viewer {
                                 "name": sk.feature,
                                 "path": resolved.display().to_string(),
                                 "use_underlay": true,
-                                "round_step_mm": self.underlay_round_step_mm,
+                                "round_step_mm": self.rounding.active_step_mm(),
                             });
                             if sk.active_layer != mcadr_sketch::DEFAULT_LAYER {
                                 params["layer"] = json!(sk.active_layer);
@@ -9709,22 +9709,26 @@ impl Viewer {
                     }
                     // Managed centerline tracing tied to the active sketch layer.
                     ui.separator();
-                    sk.underlay.round_step_mm = self.underlay_round_step_mm;
+                    sk.underlay.round_step_mm = self.rounding.active_step_mm();
                     ui.horizontal(|ui| {
-                        ui.label(self.i18n.t("sketch-underlay-round-step", "Rounding, mm")).on_hover_text(self.i18n.t(
-                            "sketch-underlay-round-step-hint",
-                            "Snap step for imported diameters in mm (0 = off, 0.01–0.1 mechanical, 1–10 architectural)",
-                        ));
-                        let mut step = self.underlay_round_step_mm;
-                        let r = ui.add(crate::number::drag(&mut step).speed(0.01).range(0.0..=1000.0).max_decimals(3));
-                        if r.changed() {
-                            self.underlay_round_step_mm = step;
-                            sk.underlay.round_step_mm = step;
-                        }
-                        if (r.drag_stopped() || r.lost_focus())
-                            && let Some(path) = self.settings.as_deref()
-                        {
-                            let _ = crate::settings::save_underlay_round_step(path, self.underlay_round_step_mm);
+                        ui.label(self.i18n.t("sketch-underlay-round-step", "Rounding"))
+                            .on_hover_text(self.i18n.t("sketch-underlay-round-step-hint", "Rounding profile from Settings -> Part -> Rounding"));
+                        let mut selected = self.rounding.active.clone();
+                        let active_step = self.rounding.active_step_mm();
+                        egui::ComboBox::from_id_salt("underlay_rounding_profile")
+                            .selected_text(format!("{selected} ({active_step})"))
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (pname, &pstep) in &self.rounding.profiles {
+                                    ui.selectable_value(&mut selected, pname.clone(), format!("{pname} ({pstep} mm)"));
+                                }
+                            });
+                        if selected != self.rounding.active {
+                            self.rounding.active = selected;
+                            sk.underlay.round_step_mm = self.rounding.active_step_mm();
+                            if let Some(path) = self.settings.as_deref() {
+                                let _ = crate::settings::save_rounding(path, &self.rounding);
+                            }
                         }
                     });
                     sk.underlay_sync_mask();
@@ -12129,8 +12133,17 @@ impl Viewer {
                     if let Some(table) = &table {
                         out = ed.show(ui, table, &editable, self.table_zoom, i18n, &extra);
                     } else if section == SettingsSection::Part {
-                        part_result =
-                            part_settings::PartSettings::show(part_settings, ui, i18n, grid, fillet_presets, chamfer_presets, nesting, path);
+                        part_result = part_settings::PartSettings::show(
+                            part_settings,
+                            ui,
+                            i18n,
+                            grid,
+                            fillet_presets,
+                            chamfer_presets,
+                            nesting,
+                            &mut self.rounding,
+                            path,
+                        );
                     } else {
                         drawing_saved = drawing_settings::DrawingSettings::show(
                             drawing_settings,
@@ -18273,7 +18286,7 @@ mod tests {
             ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
-            underlay_round_step_mm: crate::settings::DEFAULT_UNDERLAY_ROUND_STEP_MM,
+            rounding: crate::settings::RoundingSettings::default(),
             grid: crate::settings::PartGrid::default(),
             nesting: crate::settings::NestSettings::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,

@@ -92,9 +92,55 @@ pub(crate) const UI_TEXT_COLOR_PROBLEM: &str = "`ui`: `text_color` is #RRGGBB or
 pub(crate) const ICON_SCALE_PROBLEM: &str = "`ui`: `icon_scale` from 0.5 to 3 (1 stands)";
 pub const DEFAULT_VIEW_MM: f64 = 100.0;
 pub(crate) const DEFAULT_VIEW_PROBLEM: &str = "`ui`: `default_view_mm` from 1 to 1000000 (100 stands)";
-/// Default rounding step in mm for PDF vector import and underlay tracing (`0` = no rounding).
+/// Default rounding step in mm for imported / traced geometry (`0` = no rounding).
 pub const DEFAULT_UNDERLAY_ROUND_STEP_MM: f64 = 0.1;
-pub(crate) const UNDERLAY_ROUND_STEP_PROBLEM: &str = "`ui`: `underlay_round_step_mm` from 0 to 1000 (0.1 stands)";
+pub(crate) const ROUNDING: &str = "rounding";
+pub const DEFAULT_ROUNDING_PROFILE: &str = "Машиностроение";
+
+/// Named rounding profiles (e.g. mechanical vs architectural), stored in `settings.json`'s
+/// `rounding` section. Step `0` disables rounding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundingSettings {
+    pub active: String,
+    pub profiles: BTreeMap<String, f64>,
+}
+
+impl Default for RoundingSettings {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert("Машиностроение".into(), 0.1);
+        profiles.insert("Точная механика".into(), 0.01);
+        profiles.insert("Строительство".into(), 1.0);
+        profiles.insert("Без округления".into(), 0.0);
+        Self { active: DEFAULT_ROUNDING_PROFILE.into(), profiles }
+    }
+}
+
+impl RoundingSettings {
+    /// Step in millimetres of the active profile (`0.0` disables rounding).
+    pub fn active_step_mm(&self) -> f64 {
+        self.profiles.get(&self.active).copied().unwrap_or(DEFAULT_UNDERLAY_ROUND_STEP_MM)
+    }
+
+    pub fn profile_names(&self) -> Vec<String> {
+        self.profiles.keys().cloned().collect()
+    }
+}
+
+pub(crate) fn rounding_json(r: &RoundingSettings) -> Json {
+    let mut map = serde_json::Map::new();
+    for (name, &step) in &r.profiles {
+        map.insert(name.clone(), json!(step));
+    }
+    json!({
+        "active": r.active,
+        "profiles": Json::Object(map),
+    })
+}
+
+pub(crate) fn save_rounding(path: &std::path::Path, r: &RoundingSettings) -> Result<(), String> {
+    save(path, &[(ROUNDING.into(), rounding_json(r))])
+}
 pub const DEFAULT_SIDE_WIDTH: f32 = 360.0;
 pub const MIN_SIDE_WIDTH: f32 = 180.0;
 pub const MAX_SIDE_WIDTH: f32 = 800.0;
@@ -234,8 +280,8 @@ pub struct Settings {
     pub icon_scale: f32,
     /// Default empty-document / sketch view span in millimetres.
     pub default_view_mm: f64,
-    /// Rounding step in mm for imported PDF / traced underlay dimensions (`0` disables rounding).
-    pub underlay_round_step_mm: f64,
+    /// Named rounding profiles (Part settings tab).
+    pub rounding: RoundingSettings,
     /// The side bar's width in pixels, dragged by the engineer.
     pub side_width: f32,
     /// The sketch grid: step, snap and whether its mode is on.
@@ -269,7 +315,7 @@ impl Default for Settings {
             ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: DEFAULT_VIEW_MM,
-            underlay_round_step_mm: DEFAULT_UNDERLAY_ROUND_STEP_MM,
+            rounding: RoundingSettings::default(),
             side_width: DEFAULT_SIDE_WIDTH,
             part_grid: PartGrid::default(),
             nesting: NestSettings::default(),
@@ -313,6 +359,7 @@ pub(crate) fn parse(text: &str) -> Settings {
                 "fillet_presets",
                 "chamfer_presets",
                 "part_grid",
+                ROUNDING,
                 NESTING,
             ]
             .contains(&k.as_str())
@@ -418,14 +465,6 @@ pub(crate) fn parse(text: &str) -> Settings {
                 None => settings.problems.push(DEFAULT_VIEW_PROBLEM.into()),
             }
         }
-        if let Some(round_val) = ui_sec.get("underlay_round_step_mm")
-            && !round_val.is_null()
-        {
-            match round_val.as_f64().filter(|v| v.is_finite() && (0.0..=1000.0).contains(v)) {
-                Some(v) => settings.underlay_round_step_mm = v,
-                None => settings.problems.push(UNDERLAY_ROUND_STEP_PROBLEM.into()),
-            }
-        }
         if let Some(width_val) = ui_sec.get("side_width")
             && !width_val.is_null()
         {
@@ -441,6 +480,34 @@ pub(crate) fn parse(text: &str) -> Settings {
                 Some(v) => settings.drawing_white_sheet_in_dark = v,
                 None => settings.problems.push(WHITE_SHEET_IN_DARK_PROBLEM.into()),
             }
+        }
+    }
+    if let Some(rnd) = sections.get(ROUNDING) {
+        if let Some(obj) = rnd.as_object() {
+            if let Some(profs) = obj.get("profiles").and_then(Json::as_object) {
+                let mut parsed = BTreeMap::new();
+                for (name, val) in profs {
+                    if !name.trim().is_empty()
+                        && let Some(step) = val.as_f64().filter(|v| v.is_finite() && (0.0..=1000.0).contains(v))
+                    {
+                        parsed.insert(name.clone(), step);
+                    } else {
+                        settings.problems.push(format!("`{ROUNDING}`: invalid profile `{name}` (step 0..=1000)"));
+                    }
+                }
+                if !parsed.is_empty() {
+                    settings.rounding.profiles = parsed;
+                }
+            }
+            if let Some(active) = obj.get("active").and_then(Json::as_str) {
+                if settings.rounding.profiles.contains_key(active) {
+                    settings.rounding.active = active.to_string();
+                } else if let Some(first) = settings.rounding.profiles.keys().next().cloned() {
+                    settings.rounding.active = first;
+                }
+            }
+        } else {
+            settings.problems.push(format!("`{ROUNDING}`: expected an object (the defaults stand)"));
         }
     }
     if let Some(grid) = sections.get("part_grid") {
@@ -708,10 +775,6 @@ pub(crate) fn save_text_color(path: &std::path::Path, color: Option<[u8; 3]>) ->
 /// Writes only `ui.white_sheet_in_dark`, keeping the section's other keys.
 pub(crate) fn save_white_sheet_in_dark(path: &std::path::Path, white: bool) -> Result<(), String> {
     save_ui_key(path, "white_sheet_in_dark", Json::Bool(white))
-}
-
-pub(crate) fn save_underlay_round_step(path: &std::path::Path, step_mm: f64) -> Result<(), String> {
-    save_ui_key(path, "underlay_round_step_mm", json!(step_mm))
 }
 
 /// The `ui` section as the file writes it.
