@@ -1868,17 +1868,20 @@ version = "0.6.4"
 dependencies = [
  "blake3",
  "criterion",
+ "hayro",
  "hayro-interpret",
  "libm",
  "mcadr-brep",
  "mcadr-math",
  "mcadr-sketch",
+ "png",
  "proptest",
  "rayon",
  "schemars",
  "serde",
  "serde_json",
  "smallvec",
+ "zune-jpeg",
 ]
 
 [[package]]

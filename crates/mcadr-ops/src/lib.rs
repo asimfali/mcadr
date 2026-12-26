@@ -22,6 +22,7 @@ mod revolve;
 mod rib;
 mod sheet;
 mod sketch;
+mod trace;
 mod trim;
 mod unfold;
 
@@ -58,6 +59,10 @@ pub use sketch::{ChainPiece, within_rounding};
 pub use sketch::{
     Developed, DragSketch, FlatSide, ORIGIN, OriginPlane, Placed, Projection, SketchPlane, Source, chosen, contour_at, crosses, depth_to,
     extrude_sketch, face_plane, open_curves, parallel, place, prepare_drag, profile_curves, profile_regions,
+};
+pub use trace::{
+    DEFAULT_COLOR_TOL, DEFAULT_FIT_TOL_MM, DEFAULT_LUMA_THRESHOLD, DEFAULT_WIDTH_PX, DEFAULT_WIDTH_TOL_PCT, RasterRgba, StrokeField, StrokeSample,
+    TracePlacement, TraceRegion, TraceResult, TraceSettings, TracedCurve, layer_trace_metadata_key, trace_raster, trace_stroke_field,
 };
 pub use unfold::{
     BendCenter, BendDirection, DxfCurveMode, DxfText, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers,

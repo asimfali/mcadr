@@ -27,5 +27,6 @@ mod stamp_emboss_window;
 mod stamp_louver;
 mod stamp_tongue;
 mod step;
+mod trace_underlay;
 mod trim_export;
 mod work_axis;

@@ -322,6 +322,21 @@ pub fn edit_metadata_params(feature: &str, cfg: Option<&Underlay>) -> Json {
     }
 }
 
+/// The commit parameters of `edit_metadata` for per-layer trace settings (non-hashed metadata).
+pub fn edit_layer_trace_params(feature: &str, layer: &str, settings: &mcadr_ops::TraceSettings) -> Json {
+    let mut set = serde_json::Map::new();
+    let key = mcadr_ops::layer_trace_metadata_key(layer);
+    set.insert(key, serde_json::to_value(settings).unwrap_or(Json::Null));
+    json!({"target": "feature", "name": feature, "set": Json::Object(set)})
+}
+
+/// Action returned by an underlay canvas click or drag completion.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModeAction {
+    EditMetadata(Json),
+    TraceUnderlay(Json),
+}
+
 /// Why an underlay is not shown, or why an interaction was refused. The window formats it in
 /// its language.
 #[derive(Clone, Debug, PartialEq)]
@@ -334,6 +349,7 @@ pub enum UnderlayError {
     ClickImage,
     BadDistance,
     EmptyCrop,
+    NoStroke,
 }
 
 impl UnderlayError {
@@ -348,6 +364,7 @@ impl UnderlayError {
             Self::ClickImage => i18n.t("underlay-click-image", "Click the underlay to mark a point").into(),
             Self::BadDistance => i18n.t("underlay-bad-distance", "Enter a positive distance between two different points").into(),
             Self::EmptyCrop => i18n.t("underlay-empty-crop", "Select a non-empty crop rectangle inside the underlay").into(),
+            Self::NoStroke => i18n.t("underlay-no-stroke", "No dark stroke found under the cursor").into(),
         }
     }
 }
@@ -845,8 +862,30 @@ struct TextureCache {
     handle: egui::TextureHandle,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TraceFieldKey {
+    image: ImageKey,
+    crop: Option<[u32; 4]>,
+    luma_threshold: u8,
+    color_filter: Option<([u8; 3], u8)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MaskCacheKey {
+    field: TraceFieldKey,
+    width_px_bits: u64,
+    width_tol_bits: u64,
+    rgb: [u8; 3],
+}
+
+struct MaskTextureCache {
+    key: MaskCacheKey,
+    rgba_buf: Vec<u8>,
+    handle: egui::TextureHandle,
+}
+
 /// What the window is doing with the underlay right now: placing a two-point scale, attaching
-/// an anchor point, cropping with a rectangle, or dragging it.
+/// an anchor point, cropping with a rectangle, picking a stroke, or tracing a region/contour.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Mode {
     #[default]
@@ -867,6 +906,17 @@ pub enum Mode {
         hover: Option<[u32; 2]>,
         error: Option<UnderlayError>,
     },
+    PickStroke {
+        error: Option<UnderlayError>,
+    },
+    TraceRoi {
+        first: Option<[u32; 2]>,
+        hover: Option<[u32; 2]>,
+        error: Option<UnderlayError>,
+    },
+    TraceContour {
+        error: Option<UnderlayError>,
+    },
 }
 
 struct Drag {
@@ -875,7 +925,8 @@ struct Drag {
 }
 
 /// The underlay of the sketch being edited: its validated metadata, loaded picture and texture,
-/// a live preview during a drag, and the active interaction mode.
+/// a live preview during a drag, cached distance-transform stroke field + live mask texture, and
+/// the active interaction mode.
 pub struct UnderlayState {
     /// Whether the feature metadata names an underlay at all (even one that is invalid).
     pub present: bool,
@@ -890,6 +941,11 @@ pub struct UnderlayState {
     pub mode: Mode,
     pub preview: Option<Underlay>,
     pub snap_marker: Option<[f64; 2]>,
+    /// Live highlight mask of strokes matching the active layer's trace settings.
+    pub show_trace_mask: bool,
+    pub mask_color: [u8; 3],
+    pub mask_settings: mcadr_ops::TraceSettings,
+    pub last_sampled_color: Option<[u8; 3]>,
     /// Draft values while a numeric field is dragged or typed; committed on release/blur.
     pub draft_width: Option<f64>,
     pub draft_rotation: Option<f64>,
@@ -898,6 +954,8 @@ pub struct UnderlayState {
     drag: Option<Drag>,
     decoded: Option<Decoded>,
     texture: RefCell<Option<TextureCache>>,
+    trace_field: RefCell<Option<(TraceFieldKey, mcadr_ops::StrokeField)>>,
+    mask_texture: RefCell<Option<MaskTextureCache>>,
 }
 
 impl Default for UnderlayState {
@@ -912,6 +970,10 @@ impl Default for UnderlayState {
             mode: Mode::None,
             preview: None,
             snap_marker: None,
+            show_trace_mask: false,
+            mask_color: [35, 165, 80],
+            mask_settings: mcadr_ops::TraceSettings::default(),
+            last_sampled_color: None,
             draft_width: None,
             draft_rotation: None,
             draft_opacity: None,
@@ -919,6 +981,8 @@ impl Default for UnderlayState {
             drag: None,
             decoded: None,
             texture: RefCell::new(None),
+            trace_field: RefCell::new(None),
+            mask_texture: RefCell::new(None),
         }
     }
 }
@@ -944,6 +1008,8 @@ impl UnderlayState {
         self.mode = Mode::None;
         self.preview = None;
         self.snap_marker = None;
+        self.show_trace_mask = false;
+        self.last_sampled_color = None;
         self.draft_width = None;
         self.draft_rotation = None;
         self.draft_opacity = None;
@@ -951,6 +1017,8 @@ impl UnderlayState {
         self.drag = None;
         self.decoded = None;
         self.texture.replace(None);
+        self.trace_field.replace(None);
+        self.mask_texture.replace(None);
     }
 
     /// Applies the metadata value of the sketch feature (`None` when there is no underlay) and
@@ -1077,8 +1145,58 @@ impl UnderlayState {
         cache.as_ref().map(|t| t.handle.id())
     }
 
+    fn ensure_stroke_field(&self, cfg: &Underlay, luma_threshold: u8, color_filter: Option<([u8; 3], u8)>) -> Option<TraceFieldKey> {
+        let decoded = self.decoded.as_ref()?;
+        let key = TraceFieldKey { image: decoded.key.clone(), crop: cfg.crop, luma_threshold, color_filter };
+        let mut cache = self.trace_field.borrow_mut();
+        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let rgba = decoded.image.as_raw();
+            let field = mcadr_ops::StrokeField::compute(rgba, cfg.width_px, cfg.height_px, cfg.crop, luma_threshold, color_filter);
+            *cache = Some((key.clone(), field));
+        }
+        Some(key)
+    }
+
+    /// Samples the stroke width (px) and RGB color at full-image pixel `px_full`.
+    pub fn sample_stroke_at(&self, px_full: [f64; 2], luma_threshold: u8) -> Option<mcadr_ops::StrokeSample> {
+        let cfg = self.config.as_ref()?;
+        let decoded = self.decoded.as_ref()?;
+        // Sample using full ink (no color filter) so the user can pick any colored stroke.
+        self.ensure_stroke_field(cfg, luma_threshold, None)?;
+        let cache = self.trace_field.borrow();
+        let (_, field) = cache.as_ref()?;
+        field.sample_stroke(decoded.image.as_raw(), cfg.width_px, px_full)
+    }
+
+    fn mask_texture_id(&self, ctx: &egui::Context, cfg: &Underlay) -> Option<egui::TextureId> {
+        let settings = &self.mask_settings;
+        let color_filter = settings.color.map(|c| (c, settings.color_tol));
+        let field_key = self.ensure_stroke_field(cfg, settings.luma_threshold, color_filter)?;
+        let mask_key = MaskCacheKey {
+            field: field_key,
+            width_px_bits: settings.width_px.to_bits(),
+            width_tol_bits: settings.width_tol_pct.to_bits(),
+            rgb: self.mask_color,
+        };
+        let mut mask_cache = self.mask_texture.borrow_mut();
+        if mask_cache.as_ref().is_none_or(|c| c.key != mask_key) {
+            let field_borrow = self.trace_field.borrow();
+            let (_, field) = field_borrow.as_ref()?;
+            if field.width == 0 || field.height == 0 {
+                return None;
+            }
+            let mut rgba_buf = mask_cache.take().map(|c| c.rgba_buf).unwrap_or_default();
+            field.build_overlay_rgba(settings.width_px, settings.width_tol_pct, self.mask_color, 170, &mut rgba_buf);
+            let img = egui::ColorImage::from_rgba_unmultiplied([field.width as usize, field.height as usize], &rgba_buf);
+            let handle = ctx.load_texture("datum_underlay_mask", img, egui::TextureOptions::NEAREST);
+            *mask_cache = Some(MaskTextureCache { key: mask_key, rgba_buf, handle });
+        }
+        mask_cache.as_ref().map(|c| c.handle.id())
+    }
+
     /// Draws the picture in the sketch plane under the grid and the geometry, clipped to `rect`.
     /// When `crop` is active (outside `Mode::Crop`), only the cropped sub-rectangle is drawn.
+    /// When live trace mask highlight is active, draws the cached mask texture over the active region.
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, camera: &SketchCamera, _palette: &Palette) {
         if !self.drawable() {
             return;
@@ -1109,7 +1227,25 @@ impl UnderlayState {
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3]);
         let clip = rect.intersect(painter.clip_rect());
-        painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+        let clipped = painter.with_clip_rect(clip);
+        clipped.add(egui::Shape::mesh(mesh));
+
+        // Live trace mask overlay (zero work on steady frames: cached TextureHandle + 4-vertex quad).
+        if self.show_trace_mask
+            && !cropping
+            && let Some(mask_tex) = self.mask_texture_id(painter.ctx(), cfg)
+        {
+            let mask_uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let mut mm = egui::Mesh::with_texture(mask_tex);
+            for (px, uv) in cfg.corner_pixels().iter().zip(mask_uvs) {
+                let world = cfg.pixel_to_world(*px);
+                let (x, y) = camera.offset(world, height);
+                let pos = rect.center() + egui::vec2(x as f32, y as f32);
+                mm.vertices.push(egui::epaint::Vertex { pos, uv: egui::pos2(uv[0] as f32, uv[1] as f32), color: egui::Color32::WHITE });
+            }
+            mm.indices.extend([0, 1, 2, 0, 2, 3]);
+            clipped.add(egui::Shape::mesh(mm));
+        }
     }
 
     /// Draws the anchor handles, two-point markers, attach anchor and snap marker above the sketch.
@@ -1200,6 +1336,22 @@ impl UnderlayState {
                     let at = screen(cfg.pixel_to_world([f64::from(h[0]), f64::from(h[1])]));
                     painter.circle_filled(at, 4.5, palette.draft);
                     painter.circle_stroke(at, 4.5, egui::Stroke::new(1.0, palette.background_color));
+                }
+            }
+            Mode::TraceRoi { first, hover, .. } => {
+                if let (Some(a), Some(b)) = (first, hover) {
+                    let (x0, y0) = (f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])));
+                    let (x1, y1) = (f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1])));
+                    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                    let pts: Vec<egui::Pos2> = corners.iter().map(|p| screen(cfg.pixel_to_world(*p))).collect();
+                    painter.add(egui::Shape::closed_line(pts, egui::Stroke::new(2.0, palette.selected)));
+                }
+                if let Some(a) = first {
+                    let at = screen(cfg.pixel_to_world([f64::from(a[0]), f64::from(a[1])]));
+                    painter.circle_filled(at, 4.5, palette.selected);
+                } else if let Some(h) = hover {
+                    let at = screen(cfg.pixel_to_world([f64::from(h[0]), f64::from(h[1])]));
+                    painter.circle_filled(at, 4.0, palette.draft);
                 }
             }
             _ => {}
@@ -1307,6 +1459,105 @@ impl SketchEdit {
         self.underlay.message = None;
     }
 
+    /// Reads saved `TraceSettings` for `layer` from non-hashed `feature.metadata`.
+    pub fn underlay_layer_trace_settings(&self, layer: &str) -> mcadr_ops::TraceSettings {
+        let key = mcadr_ops::layer_trace_metadata_key(layer);
+        self.json
+            .get("metadata")
+            .and_then(|m| m.get(&key))
+            .and_then(|v| serde_json::from_value::<mcadr_ops::TraceSettings>(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Syncs the cached live mask settings and color from the currently active sketch layer.
+    pub fn underlay_sync_mask(&mut self) {
+        let layer = self.active_layer.clone();
+        let settings = self.underlay_layer_trace_settings(&layer);
+        if let Some(c) = settings.color {
+            self.underlay.last_sampled_color = Some(c);
+        }
+        self.underlay.mask_settings = settings;
+        let rgb = self.layers_shared().get(&layer).and_then(|l| l.color).unwrap_or([35, 165, 80]);
+        self.underlay.mask_color = rgb;
+    }
+
+    /// Saves updated `TraceSettings` for the active layer into `feature.metadata` (no hash change).
+    pub fn underlay_set_layer_trace_settings(&mut self, settings: mcadr_ops::TraceSettings) -> Json {
+        let layer = self.active_layer.clone();
+        let key = mcadr_ops::layer_trace_metadata_key(&layer);
+        if let Some(c) = settings.color {
+            self.underlay.last_sampled_color = Some(c);
+        }
+        self.underlay.mask_settings = settings.clone();
+        let val = serde_json::to_value(&settings).unwrap_or(Json::Null);
+        if let Some(meta) = self.json.get_mut("metadata").and_then(Json::as_object_mut) {
+            meta.insert(key, val);
+        }
+        edit_layer_trace_params(&self.feature, &layer, &settings)
+    }
+
+    /// Builds `trace_underlay` command parameters for the active layer and given region JSON.
+    pub fn underlay_trace_params(&self, region: Json) -> Option<Json> {
+        let resolved = self.underlay.resolved.as_ref()?;
+        let layer = &self.active_layer;
+        let s = self.underlay_layer_trace_settings(layer);
+        let mut params = json!({
+            "name": self.feature,
+            "path": resolved.display().to_string(),
+            "layer": layer,
+            "width_px": s.width_px,
+            "width_tol_pct": s.width_tol_pct,
+            "color": s.color,
+            "color_tol": s.color_tol,
+            "luma_threshold": s.luma_threshold,
+            "fit_tol_mm": s.fit_tol_mm,
+            "region": region,
+        });
+        if layer == mcadr_sketch::DEFAULT_LAYER {
+            params.as_object_mut().map(|m| m.remove("layer"));
+        }
+        Some(params)
+    }
+
+    /// Starts the stroke eyedropper mode for the active layer.
+    pub fn underlay_start_pick_stroke(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay_sync_mask();
+        self.underlay.mode = Mode::PickStroke { error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
+    /// Starts rectangular ROI tracing mode for the active layer.
+    pub fn underlay_start_trace_roi(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay_sync_mask();
+        self.underlay.mode = Mode::TraceRoi { first: None, hover: None, error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
+    /// Starts single-contour click tracing mode for the active layer.
+    pub fn underlay_start_trace_contour(&mut self) {
+        if self.underlay.config.is_none() {
+            return;
+        }
+        self.draft.take_up(crate::draw::Tool::Select);
+        self.underlay_sync_mask();
+        self.underlay.mode = Mode::TraceContour { error: None };
+        self.underlay.preview = None;
+        self.underlay.snap_marker = None;
+        self.underlay.message = None;
+    }
+
     /// Starts the non-destructive rectangular crop mode.
     pub fn underlay_start_crop(&mut self) {
         if self.underlay.config.is_none() {
@@ -1346,7 +1597,12 @@ impl SketchEdit {
 
     fn underlay_set_mode_error(&mut self, error: UnderlayError) {
         match &mut self.underlay.mode {
-            Mode::AttachPoint { error: slot, .. } | Mode::TwoPoint { error: slot, .. } | Mode::Crop { error: slot, .. } => *slot = Some(error),
+            Mode::AttachPoint { error: slot, .. }
+            | Mode::TwoPoint { error: slot, .. }
+            | Mode::Crop { error: slot, .. }
+            | Mode::PickStroke { error: slot }
+            | Mode::TraceRoi { error: slot, .. }
+            | Mode::TraceContour { error: slot } => *slot = Some(error),
             Mode::None => {}
         }
     }
@@ -1378,31 +1634,49 @@ impl SketchEdit {
         Ok(edit_metadata_params(&self.feature, Some(&next)))
     }
 
-    /// Starts a drag-crop rectangle in `Mode::Crop` from `dx, dy`.
+    /// Starts a drag rectangle in `Mode::Crop` or `Mode::TraceRoi` from `dx, dy`.
     pub fn underlay_crop_drag_start(&mut self, dx: f64, dy: f64, height: f64) -> bool {
-        if !matches!(self.underlay.mode, Mode::Crop { .. }) {
+        if !matches!(self.underlay.mode, Mode::Crop { .. } | Mode::TraceRoi { .. }) {
             return false;
         }
         let Some(cfg) = self.underlay.config.clone() else { return false };
         let world = self.camera.at(dx, dy, height);
         let pt = Self::snap_crop_pixel(&cfg, world);
-        if let Mode::Crop { first, hover, error } = &mut self.underlay.mode {
-            *first = Some(pt);
-            *hover = Some(pt);
-            *error = None;
+        match &mut self.underlay.mode {
+            Mode::Crop { first, hover, error } | Mode::TraceRoi { first, hover, error } => {
+                *first = Some(pt);
+                *hover = Some(pt);
+                *error = None;
+            }
+            _ => return false,
         }
         true
     }
 
-    /// Finishes a drag-crop rectangle in `Mode::Crop` at `dx, dy`.
-    pub fn underlay_crop_drag_end(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<Json>, UnderlayError> {
-        let Mode::Crop { first: Some(a), .. } = self.underlay.mode else {
-            return Ok(None);
-        };
+    /// Finishes a drag rectangle in `Mode::Crop` or `Mode::TraceRoi` at `dx, dy`.
+    pub fn underlay_crop_drag_end(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<ModeAction>, UnderlayError> {
         let Some(cfg) = self.underlay.config.clone() else { return Ok(None) };
         let world = self.camera.at(dx, dy, height);
         let b = Self::snap_crop_pixel(&cfg, world);
-        self.apply_crop_corners(&cfg, a, b).map(Some)
+        match self.underlay.mode {
+            Mode::Crop { first: Some(a), .. } => self.apply_crop_corners(&cfg, a, b).map(|j| Some(ModeAction::EditMetadata(j))),
+            Mode::TraceRoi { first: Some(a), .. } => self.apply_trace_roi_corners(a, b).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn apply_trace_roi_corners(&mut self, a: [u32; 2], b: [u32; 2]) -> Result<ModeAction, UnderlayError> {
+        let x0 = a[0].min(b[0]);
+        let y0 = a[1].min(b[1]);
+        let w = a[0].max(b[0]).saturating_sub(x0);
+        let h = a[1].max(b[1]).saturating_sub(y0);
+        if w == 0 || h == 0 {
+            self.underlay_set_mode_error(UnderlayError::EmptyCrop);
+            return Err(UnderlayError::EmptyCrop);
+        }
+        self.underlay_cancel_mode();
+        let params = self.underlay_trace_params(json!({"roi": [x0, y0, w, h]})).ok_or(UnderlayError::ClickImage)?;
+        Ok(ModeAction::TraceUnderlay(params))
     }
 
     /// Updates the hover preview/markers of an active underlay mode from the cursor offset.
@@ -1442,19 +1716,19 @@ impl SketchEdit {
                     *hover = snapped;
                 }
             }
-            Mode::Crop { .. } => {
+            Mode::Crop { .. } | Mode::TraceRoi { .. } => {
                 let pt = Self::snap_crop_pixel(&cfg, world);
-                if let Mode::Crop { hover, .. } = &mut self.underlay.mode {
-                    *hover = Some(pt);
+                match &mut self.underlay.mode {
+                    Mode::Crop { hover, .. } | Mode::TraceRoi { hover, .. } => *hover = Some(pt),
+                    _ => {}
                 }
             }
-            Mode::TwoPoint { .. } | Mode::None => {}
+            Mode::TwoPoint { .. } | Mode::PickStroke { .. } | Mode::TraceContour { .. } | Mode::None => {}
         }
     }
 
-    /// One click in an active underlay mode; `Ok(Some(params))` sends the one `edit_metadata`
-    /// change (attaching a corner, or applying the two-point distance).
-    pub fn underlay_mode_click(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<Json>, UnderlayError> {
+    /// One click in an active underlay mode; returns an `EditMetadata` or `TraceUnderlay` action.
+    pub fn underlay_mode_click(&mut self, dx: f64, dy: f64, height: f64) -> Result<Option<ModeAction>, UnderlayError> {
         let world = self.camera.at(dx, dy, height);
         let Some(cfg) = self.underlay.config.clone() else { return Ok(None) };
         let mode = self.underlay.mode.clone();
@@ -1490,7 +1764,7 @@ impl SketchEdit {
                 let next = cfg.shifted_to_anchor(a, hit.at);
                 self.underlay.commit(next.clone());
                 self.underlay_cancel_mode();
-                Ok(Some(edit_metadata_params(&self.feature, Some(&next))))
+                Ok(Some(ModeAction::EditMetadata(edit_metadata_params(&self.feature, Some(&next)))))
             }
             Mode::Crop { first, .. } => {
                 let pt = Self::snap_crop_pixel(&cfg, world);
@@ -1503,8 +1777,50 @@ impl SketchEdit {
                         }
                         Ok(None)
                     }
-                    Some(a) => self.apply_crop_corners(&cfg, a, pt).map(Some),
+                    Some(a) => self.apply_crop_corners(&cfg, a, pt).map(|j| Some(ModeAction::EditMetadata(j))),
                 }
+            }
+            Mode::PickStroke { .. } => {
+                let px = cfg.world_to_pixel(world);
+                if !cfg.contains_pixel(px) {
+                    self.underlay_set_mode_error(UnderlayError::ClickImage);
+                    return Err(UnderlayError::ClickImage);
+                }
+                let mut settings = self.underlay_layer_trace_settings(&self.active_layer);
+                let Some(sample) = self.underlay.sample_stroke_at(px, settings.luma_threshold) else {
+                    self.underlay_set_mode_error(UnderlayError::NoStroke);
+                    return Err(UnderlayError::NoStroke);
+                };
+                settings.width_px = (sample.width_px * 10.0).round() / 10.0;
+                settings.color = Some(sample.color);
+                self.underlay.show_trace_mask = true;
+                self.underlay_cancel_mode();
+                let params = self.underlay_set_layer_trace_settings(settings);
+                Ok(Some(ModeAction::EditMetadata(params)))
+            }
+            Mode::TraceRoi { first, .. } => {
+                let pt = Self::snap_crop_pixel(&cfg, world);
+                match first {
+                    None => {
+                        if let Mode::TraceRoi { first, hover, error } = &mut self.underlay.mode {
+                            *first = Some(pt);
+                            *hover = Some(pt);
+                            *error = None;
+                        }
+                        Ok(None)
+                    }
+                    Some(a) => self.apply_trace_roi_corners(a, pt).map(Some),
+                }
+            }
+            Mode::TraceContour { .. } => {
+                let px = cfg.world_to_pixel(world);
+                if !cfg.contains_pixel(px) {
+                    self.underlay_set_mode_error(UnderlayError::ClickImage);
+                    return Err(UnderlayError::ClickImage);
+                }
+                self.underlay_cancel_mode();
+                let params = self.underlay_trace_params(json!({"point": [px[0], px[1]]})).ok_or(UnderlayError::ClickImage)?;
+                Ok(Some(ModeAction::TraceUnderlay(params)))
             }
             Mode::TwoPoint { first, second, .. } => {
                 if second.is_some() {
