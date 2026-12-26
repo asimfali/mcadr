@@ -2772,6 +2772,8 @@ struct Extrusion {
     name: String,
     /// The curves chosen in the sketch, each standing for the loop it lies on; none: every loop.
     profiles: Vec<String>,
+    /// Optional sketch layer filter for extrusion profiles.
+    layer: Option<String>,
     depth: String,
     symmetric: bool,
     /// A cut through to the opposite face: no depth, no symmetry.
@@ -2804,6 +2806,9 @@ impl Extrusion {
         let mut p = json!({"name": self.name});
         if let Some(picked) = &self.picked {
             p["profiles"] = json!(picked);
+        }
+        if let Some(layer) = &self.layer {
+            p["layer"] = json!(layer);
         }
         match self.kind {
             Kind::Extrusion => {
@@ -2917,6 +2922,9 @@ impl Extrusion {
         };
         if !self.profiles.is_empty() {
             params["profiles"] = json!(self.profiles);
+        }
+        if let Some(layer) = &self.layer {
+            params["layer"] = json!(layer);
         }
         if let (Some(rule), "new") = (next_rule, mode) {
             params["rule"] = json!(rule);
@@ -9169,6 +9177,138 @@ impl Viewer {
                     "Click to place · type a number for the length (diameter, radius), Enter · snaps to points, middles, curves and the face's edges · Shift: no snaps · Esc, a right click or the tool's button again ends the command",
                 ),
             };
+            // Sketch layers: compact list of layers with color swatch, active toggle, visibility,
+            // lock, construction flag, add/remove and moving selected curves between layers.
+            ui.collapsing(self.i18n.t("sketch-layers", "Layers"), |ui| {
+                const PALETTE: [[u8; 3]; 6] = [[35, 165, 80], [45, 120, 225], [225, 130, 30], [180, 65, 195], [25, 170, 185], [215, 55, 55]];
+                let layers_map = sk.layers_shared();
+                let mut entries: Vec<(String, mcadr_sketch::SketchLayer)> = Vec::with_capacity(layers_map.len() + 1);
+                let default_def = layers_map.get(mcadr_sketch::DEFAULT_LAYER).cloned().unwrap_or_default();
+                entries.push((mcadr_sketch::DEFAULT_LAYER.to_string(), default_def));
+                for (name, def) in layers_map.iter() {
+                    if name != mcadr_sketch::DEFAULT_LAYER {
+                        entries.push((name.clone(), def.clone()));
+                    }
+                }
+                let mut layer_update: Option<(String, mcadr_sketch::SketchLayer)> = None;
+                let mut layer_remove: Option<String> = None;
+                for (lname, mut def) in entries {
+                    let is_default = lname == mcadr_sketch::DEFAULT_LAYER;
+                    let is_active = sk.active_layer == lname;
+                    let label = if is_default { self.i18n.t("sketch-layers-default", "0 (Default)") } else { lname.as_str() };
+                    ui.horizontal(|ui| {
+                        let mut rgb = def.color.unwrap_or([128, 128, 128]);
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            def.color = Some(rgb);
+                            layer_update = Some((lname.clone(), def.clone()));
+                        }
+                        if ui.selectable_label(is_active, label).clicked() {
+                            sk.active_layer = lname.clone();
+                        }
+                        let eye = if def.visible { Icon::Eye } else { Icon::EyeOff };
+                        if crate::icons::tile(
+                            ui,
+                            self.i18n.t("sketch-layers-visible-hint", "Show or hide layer"),
+                            self.i18n.t("sketch-layers-visible-hint", "Show or hide layer"),
+                            !def.visible,
+                            true,
+                            |p, c, col| crate::icons::paint(p, c, eye, col),
+                        )
+                        .clicked()
+                        {
+                            def.visible = !def.visible;
+                            layer_update = Some((lname.clone(), def.clone()));
+                        }
+                        let lock = if def.locked { Icon::Lock } else { Icon::Unlock };
+                        if crate::icons::tile(
+                            ui,
+                            self.i18n.t("sketch-layers-lock-hint", "Lock layer (snaps and dimensions work, drag and delete are blocked)"),
+                            self.i18n.t("sketch-layers-lock-hint", "Lock layer (snaps and dimensions work, drag and delete are blocked)"),
+                            def.locked,
+                            true,
+                            |p, c, col| crate::icons::paint(p, c, lock, col),
+                        )
+                        .clicked()
+                        {
+                            def.locked = !def.locked;
+                            layer_update = Some((lname.clone(), def.clone()));
+                        }
+                        if ui
+                            .selectable_label(def.construction, "Q")
+                            .on_hover_text(self.i18n.t("sketch-layers-construction-hint", "Construction layer (bounds no extrusion profiles)"))
+                            .clicked()
+                        {
+                            def.construction = !def.construction;
+                            layer_update = Some((lname.clone(), def.clone()));
+                        }
+                        if !is_default
+                            && crate::icons::tile(
+                                ui,
+                                self.i18n.t("sketch-layers-delete-hint", "Delete layer (primitives move to default layer 0)"),
+                                self.i18n.t("sketch-layers-delete-hint", "Delete layer (primitives move to default layer 0)"),
+                                false,
+                                true,
+                                |p, c, col| crate::icons::paint(p, c, Icon::Remove, col),
+                            )
+                            .clicked()
+                        {
+                            layer_remove = Some(lname.clone());
+                        }
+                    });
+                }
+                if let Some((lname, def)) = layer_update {
+                    sent.push(Request::Command("edit_sketch", sk.set_layer(&lname, def)));
+                }
+                if let Some(lname) = layer_remove
+                    && let Some(p) = sk.remove_layer(&lname)
+                {
+                    sent.push(Request::Command("edit_sketch", p));
+                }
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut sk.new_layer_name)
+                            .desired_width(110.0)
+                            .hint_text(self.i18n.t("sketch-layers-new-hint", "New layer name")),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let add_clicked = ui.button(self.i18n.t("sketch-layers-add", "+ Layer")).clicked();
+                    if (add_clicked || enter) && !sk.new_layer_name.trim().is_empty() {
+                        let color = PALETTE[layers_map.len() % PALETTE.len()];
+                        let name = sk.new_layer_name.trim().to_string();
+                        if let Some(p) = sk.add_layer(&name, Some(color)) {
+                            sent.push(Request::Command("edit_sketch", p));
+                            sk.new_layer_name.clear();
+                        }
+                    }
+                });
+                let has_selected_curves = sk.selected.iter().any(|p| matches!(p, Pick::Curve(_)));
+                if has_selected_curves && !layers_map.is_empty() {
+                    let mut move_to: Option<Option<String>> = None;
+                    ui.horizontal(|ui| {
+                        crate::icons::mark(ui, Icon::Layers, ui.visuals().text_color());
+                        ui.label(self.i18n.t("sketch-layers-move-selected", "Move to layer:"));
+                        egui::ComboBox::from_id_salt("sketch_move_to_layer")
+                            .selected_text(self.i18n.t("sketch-layers", "Layers"))
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(false, self.i18n.t("sketch-layers-default", "0 (Default)")).clicked() {
+                                    move_to = Some(None);
+                                }
+                                for name in layers_map.keys().filter(|n| n.as_str() != mcadr_sketch::DEFAULT_LAYER) {
+                                    if ui.selectable_label(false, name).clicked() {
+                                        move_to = Some(Some(name.clone()));
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text(self.i18n.t("sketch-layers-move-hint", "Move selected primitives to the chosen layer"));
+                    });
+                    if let Some(target) = move_to
+                        && let Some(p) = sk.move_selection_to_layer(target.as_deref())
+                    {
+                        sent.push(Request::Command("edit_sketch", p));
+                    }
+                }
+            });
             // Text blocks in the sketch (with optional stencil bridges for DXF cutting).
             let mut export_sketch_dxf = None;
             let mut import_sketch_dxf: Option<String> = None;
@@ -12153,6 +12293,7 @@ impl Viewer {
             sketch,
             name,
             profiles,
+            layer: None,
             depth: "10".into(),
             symmetric: false,
             through: false,
@@ -12458,6 +12599,7 @@ impl Viewer {
                     sketch,
                     name: name.to_string(),
                     profiles: f["profiles"].as_array().into_iter().flatten().filter_map(Json::as_str).map(String::from).collect(),
+                    layer: f["layer"].as_str().map(String::from),
                     depth,
                     symmetric,
                     through: f["through"] == true,
@@ -13943,6 +14085,13 @@ impl Viewer {
             return;
         };
         let on_face = Self::on_face(d.model.as_ref(), &sketch);
+        let sketch_layers: Vec<String> = d
+            .model
+            .as_ref()
+            .and_then(|m| m.feature_values.get(&sketch))
+            .and_then(|v| v.sketch())
+            .map(|p| p.layers.iter().filter(|(n, l)| n.as_str() != mcadr_sketch::DEFAULT_LAYER && !l.construction).map(|(n, _)| n.clone()).collect())
+            .unwrap_or_default();
         // The preview of what the form says now; until it comes, none (a reply to an earlier
         // depth must not let Enter make this one).
         let (shown, params) = x.params(&sketch, on_face, next_rule.as_deref());
@@ -14033,6 +14182,24 @@ impl Viewer {
                         // Through: a cut's only (D187).
                         if shown == "cut" && ui.selectable_label(x.through, self.i18n.t("extrude-through", "Through")).clicked() {
                             x.through = !x.through;
+                        }
+                    });
+                }
+                if !sketch_layers.is_empty() && matches!(x.kind, Kind::Extrusion | Kind::SheetCut) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(self.i18n.t("extrude-layer", "Layer:"));
+                        if ui.selectable_label(x.layer.is_none(), self.i18n.t("extrude-layer-all", "All layers")).clicked() {
+                            x.layer = None;
+                        }
+                        if ui.selectable_label(x.layer.as_deref() == Some(mcadr_sketch::DEFAULT_LAYER), mcadr_sketch::DEFAULT_LAYER).clicked() {
+                            x.layer = Some(mcadr_sketch::DEFAULT_LAYER.to_string());
+                            x.profiles.clear();
+                        }
+                        for lname in &sketch_layers {
+                            if ui.selectable_label(x.layer.as_deref() == Some(lname.as_str()), lname).clicked() {
+                                x.layer = Some(lname.clone());
+                                x.profiles.clear();
+                            }
                         }
                     });
                 }
@@ -24679,6 +24846,7 @@ mod tests {
             sketch: None,
             name: "e".into(),
             profiles: Vec::new(),
+            layer: None,
             depth: "5".into(),
             symmetric: false,
             through: false,
@@ -24776,6 +24944,7 @@ mod tests {
             sketch: None,
             name: "e".into(),
             profiles: Vec::new(),
+            layer: None,
             depth: "5".into(),
             symmetric: false,
             through: false,

@@ -101,6 +101,16 @@ pub enum Icon {
     More,
     /// A terminal frame with a prompt chevron and cursor: diagnostics and agent recording.
     Diagnostics,
+    /// Stacked planes: sketch layers.
+    Layers,
+    /// Open eye: layer visible.
+    Eye,
+    /// Slashed eye: layer hidden.
+    EyeOff,
+    /// Closed padlock: layer locked.
+    Lock,
+    /// Open padlock: layer unlocked.
+    Unlock,
 }
 
 /// A square button with `paint` drawing its face in the given colour: `name` for screen
@@ -466,6 +476,29 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             painter.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 6.0), at(-7.0, 6.0)], stroke));
             painter.add(egui::Shape::line(vec![at(-4.0, -2.5), at(-1.0, 0.0), at(-4.0, 2.5)], stroke));
             painter.line_segment([at(0.5, 2.5), at(4.0, 2.5)], stroke);
+        }
+        Icon::Layers => {
+            painter.add(egui::Shape::closed_line(vec![at(0.0, -6.5), at(7.0, -2.5), at(0.0, 1.5), at(-7.0, -2.5)], stroke));
+            painter.add(egui::Shape::line(vec![at(-7.0, 1.0), at(0.0, 5.0), at(7.0, 1.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-7.0, 4.0), at(0.0, 8.0), at(7.0, 4.0)], stroke));
+        }
+        Icon::Eye => {
+            painter.add(egui::Shape::line(vec![at(-7.0, 0.0), at(-3.5, -3.5), at(0.0, -4.5), at(3.5, -3.5), at(7.0, 0.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-7.0, 0.0), at(-3.5, 3.5), at(0.0, 4.5), at(3.5, 3.5), at(7.0, 0.0)], stroke));
+            painter.circle_filled(at(0.0, 0.0), 2.0 * s, colour);
+        }
+        Icon::EyeOff => {
+            painter.add(egui::Shape::line(vec![at(-7.0, 0.0), at(-3.5, -3.5), at(0.0, -4.5), at(3.5, -3.5), at(7.0, 0.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-7.0, 0.0), at(-3.5, 3.5), at(0.0, 4.5), at(3.5, 3.5), at(7.0, 0.0)], stroke));
+            painter.line_segment([at(-6.0, 5.5), at(6.0, -5.5)], stroke);
+        }
+        Icon::Lock => {
+            painter.add(egui::Shape::closed_line(vec![at(-4.5, -1.0), at(4.5, -1.0), at(4.5, 6.0), at(-4.5, 6.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-2.8, -1.0), at(-2.8, -4.0), at(-1.4, -5.8), at(1.4, -5.8), at(2.8, -4.0), at(2.8, -1.0)], stroke));
+        }
+        Icon::Unlock => {
+            painter.add(egui::Shape::closed_line(vec![at(-4.5, -1.0), at(4.5, -1.0), at(4.5, 6.0), at(-4.5, 6.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(-2.8, -1.0), at(-2.8, -4.2), at(-1.4, -5.8), at(1.4, -5.8), at(2.8, -4.2)], stroke));
         }
     }
 }

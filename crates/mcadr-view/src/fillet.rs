@@ -126,7 +126,7 @@ fn ends_at(sk: &Sketch, v: &str) -> Vec<End> {
     let mut out = Vec::new();
     for key in ["lines", "arcs"] {
         for (n, c) in json[key].as_object().into_iter().flatten() {
-            if c["construction"] == true {
+            if c["construction"] == true || sk.edit.is_locked_curve(n) || !sk.edit.is_visible_curve(n) {
                 continue;
             }
             for end in ["from", "to"] {

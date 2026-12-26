@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, BrepError, Curve, Cylinder, Development, Ix, ProfileArc, ProfileLoop, Region, Surface, TopoId, extrude};
 use mcadr_math::{Rigid, Sign, Vec2, Vec3, orient2d, orient3d_coords};
-use mcadr_sketch::{Arc, Circle, Constraint, Contours, Line, Sketch, Solved, Step, contours_by, solve, solve_incremental};
+use mcadr_sketch::{
+    Arc, Circle, Constraint, Contours, Line, Sketch, SketchLayer, Solved, Step, contours_by_layers, effective_layer, layer_is_construction, solve,
+    solve_incremental,
+};
 use rayon::prelude::*;
 
 use crate::copies::{Copies, moved, place_patterns};
@@ -230,6 +233,8 @@ pub struct Placed {
     pub groups: BTreeMap<String, Vec<String>>,
     /// The patterns, by name: their profiles are made with the sketch's own.
     pub patterns: Vec<Copies>,
+    /// Named layers of the sketch (`"0"` is the implicit default layer).
+    pub layers: BTreeMap<String, SketchLayer>,
     pub hash: [u8; 32],
 }
 
@@ -239,9 +244,19 @@ impl Placed {
         self.point_aliases.get(name).map_or(name, String::as_str)
     }
 
+    /// Whether a curve on `layer` with explicit `construction` flag behaves as construction geometry.
+    pub fn is_construction(&self, construction: bool, layer: Option<&str>) -> bool {
+        construction || (!self.layers.is_empty() && layer_is_construction(&self.layers, layer))
+    }
+
     /// The lines and arcs `keep` keeps, joined at their shared or explicitly coincident ends.
     pub fn contours(&self, keep: &dyn Fn(&str, bool) -> bool) -> Contours<'_> {
-        contours_by(&self.lines, &self.arcs, &|name| self.canonical_point(name), keep)
+        self.contours_on_layer(None, keep)
+    }
+
+    /// Like [`Placed::contours`], optionally restricted to a single layer (`Some(name)`).
+    pub fn contours_on_layer(&self, layer: Option<&str>, keep: &dyn Fn(&str, bool) -> bool) -> Contours<'_> {
+        contours_by_layers(&self.lines, &self.arcs, &self.layers, layer, &|name| self.canonical_point(name), keep)
     }
 }
 
@@ -531,7 +546,7 @@ fn projected<'a>(
                 }
                 Shape::Line(a, b) => {
                     let (from, to) = (add(&mut s, format!("{name}.start"), a)?, add(&mut s, format!("{name}.end"), b)?);
-                    s.lines.insert(name.clone(), Line { from, to, construction });
+                    s.lines.insert(name.clone(), Line { from, to, construction, layer: None });
                 }
                 // At a slant, an ellipse (D218).
                 Shape::Arc(c, a, b, axis) if !parallel(axis, normal) => {
@@ -562,10 +577,10 @@ fn projected<'a>(
                         Some((a, b)) => {
                             let (start, end) = (add(&mut s, format!("{name}.start"), a)?, add(&mut s, format!("{name}.end"), b)?);
                             let (from, to) = if axis.dot(normal) > 0.0 { (start, end) } else { (end, start) };
-                            s.arcs.insert(name.clone(), Arc { center, from, to, construction });
+                            s.arcs.insert(name.clone(), Arc { center, from, to, construction, layer: None });
                         }
                         None => {
-                            s.circles.insert(name.clone(), Circle { center, diameter: (2.0 * r).into(), through: None, construction });
+                            s.circles.insert(name.clone(), Circle { center, diameter: (2.0 * r).into(), through: None, construction, layer: None });
                         }
                     }
                 }
@@ -592,11 +607,11 @@ fn projected<'a>(
                     let center = add(&mut s, format!("{name}.center"), c)?;
                     let (start, end) = (add(&mut s, format!("{name}.start"), a)?, add(&mut s, format!("{name}.end"), b)?);
                     let (from, to) = if axis.dot(normal) > 0.0 { (start, end) } else { (end, start) };
-                    s.arcs.insert(name.clone(), Arc { center, from, to, construction });
+                    s.arcs.insert(name.clone(), Arc { center, from, to, construction, layer: None });
                 }
                 Shape::Circle(c, _, d) => {
                     let center = add(&mut s, format!("{name}.center"), c)?;
-                    s.circles.insert(name.clone(), Circle { center, diameter: d.into(), through: None, construction });
+                    s.circles.insert(name.clone(), Circle { center, diameter: d.into(), through: None, construction, layer: None });
                 }
             }
         }
@@ -1140,6 +1155,7 @@ pub fn place<'a>(
             })
             .collect(),
         patterns: Vec::new(),
+        layers: sketch.layers.clone(),
         hash: [0; 32],
     };
     placed.patterns = place_patterns(sketch, &placed)?;
@@ -1253,6 +1269,45 @@ fn placed_hash(placed: &Placed, raw_circles: &BTreeMap<String, Circle>) -> [u8; 
             bytes(&c.to_bits().to_le_bytes());
         }
         bytes(&[u8::from(d.mirrored)]);
+    }
+    // Only a sketch with layers or curve layer assignments hashes them: existing sketches keep
+    // their hashes bit-for-bit.
+    if !placed.layers.is_empty()
+        || placed.lines.values().any(|l| l.layer.is_some())
+        || placed.arcs.values().any(|a| a.layer.is_some())
+        || raw_circles.values().any(|c| c.layer.is_some())
+    {
+        bytes(b"layers");
+        for (name, layer) in &placed.layers {
+            bytes(name.as_bytes());
+            if let Some(rgb) = layer.color {
+                bytes(&[1, rgb[0], rgb[1], rgb[2]]);
+            } else {
+                bytes(&[0]);
+            }
+            bytes(&[u8::from(layer.visible), u8::from(layer.locked), u8::from(layer.construction)]);
+        }
+        for (name, l) in &placed.lines {
+            if let Some(layer) = &l.layer {
+                bytes(b"line_layer");
+                bytes(name.as_bytes());
+                bytes(layer.as_bytes());
+            }
+        }
+        for (name, a) in &placed.arcs {
+            if let Some(layer) = &a.layer {
+                bytes(b"arc_layer");
+                bytes(name.as_bytes());
+                bytes(layer.as_bytes());
+            }
+        }
+        for (name, c) in raw_circles {
+            if let Some(layer) = &c.layer {
+                bytes(b"circle_layer");
+                bytes(name.as_bytes());
+                bytes(layer.as_bytes());
+            }
+        }
     }
     *h.finalize().as_bytes()
 }
@@ -1387,11 +1442,17 @@ pub(crate) fn profile_loops(feature: TopoId, s: &Placed) -> Result<Vec<Found>, B
 /// an error, as lines of a skeleton do not cross. A pattern stays when every curve of its cell
 /// does.
 pub fn chosen<'s>(feature: TopoId, s: &'s Placed, names: &[String]) -> Result<Cow<'s, Placed>, BrepError> {
-    let (found, loops, curves) = named_loops(feature, s)?;
+    chosen_on_layer(feature, s, names, None)
+}
+
+/// Like [`chosen`], optionally restricted to profiles on `layer` (`Some(name)`).
+pub fn chosen_on_layer<'s>(feature: TopoId, s: &'s Placed, names: &[String], layer: Option<&str>) -> Result<Cow<'s, Placed>, BrepError> {
+    let (found, loops, curves) = named_loops_on_layer(feature, s, layer)?;
     if loops.is_empty() {
-        return Err(BrepError::Sketch(match found.ends.first() {
-            Some(p) => format!("the sketch has no closed profile: it is open at point `{p}`"),
-            None => "the sketch has no profile lines, arcs or circles".into(),
+        return Err(BrepError::Sketch(match (layer, found.ends.first()) {
+            (Some(l), _) => format!("layer `{l}` has no closed profile"),
+            (None, Some(p)) => format!("the sketch has no closed profile: it is open at point `{p}`"),
+            (None, None) => "the sketch has no profile lines, arcs or circles".into(),
         }));
     }
     let picked: Vec<usize> = if names.is_empty() {
@@ -1421,14 +1482,21 @@ pub fn chosen<'s>(feature: TopoId, s: &'s Placed, names: &[String]) -> Result<Co
         taken.extend((0..n).filter(|&b| holders[b].contains(&a) && holders[b].len() == holders[a].len() + 1));
     }
     let kept: BTreeSet<&str> = taken.iter().flat_map(|&k| curves[k].iter().copied()).collect();
-    let all = s.lines.iter().map(|(n, l)| (n, l.construction)).chain(s.arcs.iter().map(|(n, a)| (n, a.construction)));
-    if all.chain(s.circles.iter().map(|(n, c)| (n, c.construction))).all(|(n, c)| c || kept.contains(n.as_str())) {
+    let all = s
+        .lines
+        .iter()
+        .map(|(n, l)| (n, s.is_construction(l.construction, l.layer.as_deref())))
+        .chain(s.arcs.iter().map(|(n, a)| (n, s.is_construction(a.construction, a.layer.as_deref()))));
+    if all
+        .chain(s.circles.iter().map(|(n, c)| (n, s.is_construction(c.construction, c.layer.as_deref()))))
+        .all(|(n, c)| c || kept.contains(n.as_str()))
+    {
         return Ok(Cow::Borrowed(s));
     }
     let mut out = s.clone();
-    out.lines.retain(|n, l| l.construction || kept.contains(n.as_str()));
-    out.arcs.retain(|n, a| a.construction || kept.contains(n.as_str()));
-    out.circles.retain(|n, c| c.construction || kept.contains(n.as_str()));
+    out.lines.retain(|n, l| s.is_construction(l.construction, l.layer.as_deref()) || kept.contains(n.as_str()));
+    out.arcs.retain(|n, a| s.is_construction(a.construction, a.layer.as_deref()) || kept.contains(n.as_str()));
+    out.circles.retain(|n, c| s.is_construction(c.construction, c.layer.as_deref()) || kept.contains(n.as_str()));
     out.patterns.retain(|p| p.cell.iter().all(|c| kept.contains(c.as_str())));
     Ok(Cow::Owned(out))
 }
@@ -1492,14 +1560,29 @@ pub fn profile_curves(feature: TopoId, s: &Placed) -> Result<Vec<Vec<String>>, B
 }
 
 fn named_loops(feature: TopoId, s: &Placed) -> Result<Named<'_>, BrepError> {
+    named_loops_on_layer(feature, s, None)
+}
+
+fn named_loops_on_layer<'s>(feature: TopoId, s: &'s Placed, layer: Option<&str>) -> Result<Named<'s>, BrepError> {
     no_ellipse(s, &|_| true)?;
     let keep = |_: &str, construction: bool| !construction;
-    let found = s.contours(&keep);
+    let found = s.contours_on_layer(layer, &keep);
     if let Some(p) = found.branches.first() {
         return Err(BrepError::Sketch(format!("the profile branches at point `{p}`")));
     }
-    let loops = rings(feature, s, &found.loops, &keep);
-    let circles = s.circles.iter().filter(|(_, c)| !c.construction).map(|(n, _)| vec![n.as_str()]);
+    let want = layer.map(|l| effective_layer(Some(l)));
+    let keep_circle = |name: &str, construction: bool| {
+        if construction {
+            return false;
+        }
+        match want {
+            Some(w) => s.circles.get(name).is_some_and(|c| effective_layer(c.layer.as_deref()) == w),
+            None => true,
+        }
+    };
+    let loops = rings(feature, s, &found.loops, &keep_circle);
+    let circles =
+        s.circles.iter().filter(|(n, c)| keep_circle(n, s.is_construction(c.construction, c.layer.as_deref()))).map(|(n, _)| vec![n.as_str()]);
     let curves = found.loops.iter().map(|c| c.iter().map(|st| st.curve).collect()).chain(circles).collect();
     Ok((found, loops, curves))
 }
@@ -1562,7 +1645,7 @@ fn rings(feature: TopoId, s: &Placed, chains: &[Vec<Step>], keep: &dyn Fn(&str, 
             Found { ring, name: chain[0].from.to_string(), copy: None }
         })
         .collect();
-    let circles = s.circles.iter().filter(|(n, c)| keep(n, c.construction));
+    let circles = s.circles.iter().filter(|(n, c)| keep(n, s.is_construction(c.construction, c.layer.as_deref())));
     for (name, c) in circles {
         let (centre, r) = (point(&c.center), 0.5 * diameter(c));
         let ids = |tag: &str, layer: Option<u64>, k: usize| {

@@ -724,16 +724,18 @@ impl Draft {
             };
             return nearest(points.collect(), SNAP_POINT).or_else(|| nearest(curves.collect(), SNAP_CURVE)).or_else(face).unwrap_or_else(free_spot);
         }
+        let has_layers = edit.has_layers();
         let points = p
             .solved
             .points
             .iter()
-            .filter(|(n, _)| Some(n.as_str()) != skip)
+            .filter(|(n, _)| Some(n.as_str()) != skip && (!has_layers || edit.is_visible_point(n)))
             .map(|(n, v)| (px([v.x, v.y]), Spot { at: [v.x, v.y], snap: Snap::Point(n.clone()) }));
         let middles = p
             .lines
             .keys()
             .chain(p.arcs.keys())
+            .filter(|n| !has_layers || edit.is_visible_curve(n))
             .filter_map(|n| SketchEdit::middle(p, n).map(|m| (px(m), Spot { at: m, snap: Snap::Middle(n.clone()) })));
         if let Some(s) = nearest(points.chain(middles).collect(), SNAP_POINT) {
             return s;
@@ -743,6 +745,9 @@ impl Draft {
         let snap_world = SNAP_CURVE * edit.camera.per_pixel(height);
         let mut on = Vec::new();
         for n in p.lines.keys().chain(p.arcs.keys()).chain(p.circles.keys()) {
+            if has_layers && !edit.is_visible_curve(n) {
+                continue;
+            }
             let Some(cv) = curves.get(n) else { continue };
             if at[0] < cv.lo[0] - snap_world || at[0] > cv.hi[0] + snap_world || at[1] < cv.lo[1] - snap_world || at[1] > cv.hi[1] + snap_world {
                 continue;
@@ -1605,7 +1610,9 @@ impl std::ops::DerefMut for Patch {
 
 impl Patch {
     pub(crate) fn new(edit: &SketchEdit) -> Self {
-        Self(SketchPatch::new(&edit.json))
+        let mut patch = SketchPatch::new(&edit.json);
+        patch.set_active_layer(Some(&edit.active_layer));
+        Self(patch)
     }
 
     /// An arc's point `p` level with (horizontal) or plumb above (vertical) its centre `c`.

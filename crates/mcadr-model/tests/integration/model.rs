@@ -73,8 +73,168 @@ fn a_cut_pattern_moves_into_its_sketch() {
         through: true,
         wall: false,
         profiles: Vec::new(),
+        layer: None,
         blank_only: false,
         kerf: None,
     };
     assert_eq!(g.nodes()[1].op, through);
+}
+
+#[test]
+fn master_sketch_two_layers_extrude_and_layer_commands() {
+    let mut s = mcadr_model::Session::default();
+    let run = |s: &mut mcadr_model::Session, cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+
+    run(
+        &mut s,
+        "add",
+        serde_json::json!({
+            "name": "master",
+            "op": "sketch",
+            "sketch": {
+                "layers": {
+                    "board": {"color": [30, 165, 80], "locked": true},
+                    "substrate": {"color": [45, 120, 225]}
+                },
+                "points": {
+                    "a": [0, 0], "b": [100, 0], "c": [100, 60], "d": [0, 60],
+                    "e": [-10, -10], "f": [110, -10], "g": [110, 70], "h": [-10, 70]
+                },
+                "lines": {
+                    "b1": {"from": "a", "to": "b", "layer": "board"},
+                    "b2": {"from": "b", "to": "c", "layer": "board"},
+                    "b3": {"from": "c", "to": "d", "layer": "board"},
+                    "b4": {"from": "d", "to": "a", "layer": "board"},
+                    "s1": {"from": "e", "to": "f", "layer": "substrate"},
+                    "s2": {"from": "f", "to": "g", "layer": "substrate"},
+                    "s3": {"from": "g", "to": "h", "layer": "substrate"},
+                    "s4": {"from": "h", "to": "e", "layer": "substrate"}
+                }
+            }
+        }),
+    );
+
+    // Two independent extrusions from one master sketch by layer filter.
+    run(&mut s, "extrude", serde_json::json!({"name": "board_body", "sketch": "master", "mode": "new", "z1": 2.0, "layer": "board"}));
+    run(
+        &mut s,
+        "extrude",
+        serde_json::json!({"name": "substrate_body", "sketch": "master", "mode": "new", "z0": -3.0, "z1": 0.0, "layer": "substrate"}),
+    );
+
+    let board_mass = run(&mut s, "mass_properties", serde_json::json!({"name": "board_body"}));
+    let sub_mass = run(&mut s, "mass_properties", serde_json::json!({"name": "substrate_body"}));
+    assert!((board_mass["volume"].as_f64().unwrap() - 100.0 * 60.0 * 2.0).abs() < 1e-6);
+    assert!((sub_mass["volume"].as_f64().unwrap() - 120.0 * 80.0 * 3.0).abs() < 1e-6);
+
+    let feature = |s: &mut mcadr_model::Session, name: &str| {
+        s.execute("inspect", &serde_json::json!({})).unwrap()["features"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned().unwrap()
+    };
+
+    // Rename layer, move primitive, delete layer (moves primitives to "0") and Undo.
+    run(&mut s, "edit_sketch", serde_json::json!({"name": "master", "rename_layer": {"from": "substrate", "to": "base"}}));
+    let insp = feature(&mut s, "master");
+    assert_eq!(insp["sketch"]["lines"]["s1"]["layer"], "base");
+
+    run(&mut s, "edit_sketch", serde_json::json!({"name": "master", "set_layer": {"layer": "board", "elements": ["s1"]}}));
+    let insp = feature(&mut s, "master");
+    assert_eq!(insp["sketch"]["lines"]["s1"]["layer"], "board");
+
+    run(&mut s, "edit_sketch", serde_json::json!({"name": "master", "layers": {"base": null}}));
+    let insp = feature(&mut s, "master");
+    assert!(insp["sketch"]["layers"].get("base").is_none());
+    assert!(insp["sketch"]["lines"]["s2"].get("layer").is_none(), "deleted layer primitives move to default layer 0");
+
+    // Undo restores deleted layer.
+    run(&mut s, "undo", serde_json::json!({}));
+    let insp = feature(&mut s, "master");
+    assert!(insp["sketch"]["layers"].get("base").is_some());
+    assert_eq!(insp["sketch"]["lines"]["s2"]["layer"], "base");
+}
+
+#[test]
+fn import_sketch_dxf_preserves_layers_and_aci_colors() {
+    let dxf = "\
+0
+SECTION
+2
+TABLES
+0
+TABLE
+2
+LAYER
+0
+LAYER
+2
+CUT_OUTER
+62
+3
+0
+LAYER
+2
+HOLES
+62
+5
+0
+ENDTAB
+0
+ENDSEC
+0
+SECTION
+2
+ENTITIES
+0
+LINE
+8
+CUT_OUTER
+10
+0.0
+20
+0.0
+11
+50.0
+21
+0.0
+0
+CIRCLE
+8
+HOLES
+10
+25.0
+20
+10.0
+40
+5.0
+0
+ENDSEC
+0
+EOF
+";
+    let dir = std::env::temp_dir().join(format!("mcadr_dxf_layers_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("layered.dxf");
+    std::fs::write(&path, dxf).unwrap();
+
+    let mut s = mcadr_model::Session::default();
+    s.execute("add", &serde_json::json!({"name": "sk", "op": "sketch", "sketch": {"points": {}}})).unwrap();
+    let reply = s.execute("import_sketch_dxf", &serde_json::json!({"name": "sk", "path": path.to_str().unwrap()})).unwrap();
+    assert_eq!(reply["lines"], 1);
+    assert_eq!(reply["circles"], 1);
+
+    let feature = |s: &mut mcadr_model::Session, name: &str| {
+        s.execute("inspect", &serde_json::json!({})).unwrap()["features"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned().unwrap()
+    };
+    let insp = feature(&mut s, "sk");
+    assert_eq!(insp["sketch"]["layers"]["CUT_OUTER"]["color"], serde_json::json!([35, 170, 75]));
+    assert_eq!(insp["sketch"]["layers"]["HOLES"]["color"], serde_json::json!([45, 110, 225]));
+    assert_eq!(insp["sketch"]["lines"]["dxf_l1"]["layer"], "CUT_OUTER");
+    assert_eq!(insp["sketch"]["circles"]["dxf_c1"]["layer"], "HOLES");
+
+    // Importing into an explicit target layer places everything on that layer.
+    s.execute("import_sketch_dxf", &serde_json::json!({"name": "sk", "path": path.to_str().unwrap(), "layer": "imported"})).unwrap();
+    let insp = feature(&mut s, "sk");
+    assert_eq!(insp["sketch"]["lines"]["dxf_l2"]["layer"], "imported");
+    assert_eq!(insp["sketch"]["circles"]["dxf_c2"]["layer"], "imported");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

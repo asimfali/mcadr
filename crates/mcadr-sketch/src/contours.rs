@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Arc, Line};
+use crate::{Arc, Line, SketchLayer, effective_layer, layer_is_construction};
 
 /// One curve of a chain, the way the chain runs: from point `from` to point `to`; `forward` if
 /// the curve itself runs that way (an arc: counterclockwise).
@@ -57,10 +57,37 @@ pub fn contours_by<'a>(
     point: &dyn Fn(&'a str) -> &'a str,
     keep: &dyn Fn(&str, bool) -> bool,
 ) -> Contours<'a> {
+    contours_by_layers(lines, arcs, &BTreeMap::new(), None, point, keep)
+}
+
+/// Like [`contours_by`], also treating curves on `construction` layers as construction and
+/// optionally restricting to a single layer (`layer: Some(name)`).
+pub fn contours_by_layers<'a>(
+    lines: &'a BTreeMap<String, Line>,
+    arcs: &'a BTreeMap<String, Arc>,
+    layers: &BTreeMap<String, SketchLayer>,
+    layer: Option<&str>,
+    point: &dyn Fn(&'a str) -> &'a str,
+    keep: &dyn Fn(&str, bool) -> bool,
+) -> Contours<'a> {
     // Curves at each point: (curve, the other end, whether it starts here).
     let mut at: BTreeMap<&str, Vec<(&str, &str, bool)>> = BTreeMap::new();
-    let ends = lines.iter().map(|(n, l)| (n, &l.from, &l.to, l.construction)).chain(arcs.iter().map(|(n, a)| (n, &a.from, &a.to, a.construction)));
-    for (name, from, to, _) in ends.filter(|(n, _, _, c)| keep(n, *c)) {
+    let want_layer = layer.map(|l| effective_layer(Some(l)));
+    let has_layers = !layers.is_empty();
+    let ends = lines
+        .iter()
+        .map(|(n, l)| (n, &l.from, &l.to, l.construction, l.layer.as_deref()))
+        .chain(arcs.iter().map(|(n, a)| (n, &a.from, &a.to, a.construction, a.layer.as_deref())));
+    for (name, from, to, construction, curve_layer) in ends {
+        if let Some(want) = want_layer
+            && effective_layer(curve_layer) != want
+        {
+            continue;
+        }
+        let is_construction = construction || (has_layers && layer_is_construction(layers, curve_layer));
+        if !keep(name, is_construction) {
+            continue;
+        }
         let (from, to) = (point(from), point(to));
         at.entry(from).or_default().push((name, to, true));
         at.entry(to).or_default().push((name, from, false));
@@ -151,7 +178,7 @@ mod tests {
     use super::*;
 
     fn lines(ls: &[(&str, &str, &str)]) -> BTreeMap<String, Line> {
-        ls.iter().map(|(n, a, b)| (n.to_string(), Line { from: a.to_string(), to: b.to_string(), construction: false })).collect()
+        ls.iter().map(|(n, a, b)| (n.to_string(), Line { from: a.to_string(), to: b.to_string(), construction: false, layer: None })).collect()
     }
 
     fn names<'a>(chains: &[Vec<Step<'a>>]) -> Vec<Vec<&'a str>> {
@@ -172,7 +199,9 @@ mod tests {
             ("chord", "m", "n"),
         ]);
         let arcs: BTreeMap<String, Arc> =
-            [("cap".to_string(), Arc { center: "o".into(), from: "n".into(), to: "m".into(), construction: false })].into_iter().collect();
+            [("cap".to_string(), Arc { center: "o".into(), from: "n".into(), to: "m".into(), construction: false, layer: None })]
+                .into_iter()
+                .collect();
         let c = contours(&ls, &arcs, &|_, _| true);
         assert_eq!(names(&c.loops), [vec!["s1", "s2", "s3", "s4"], vec!["chord", "cap"]]);
         assert_eq!(c.loops[1][1], Step { curve: "cap", from: "n", to: "m", forward: true });

@@ -95,6 +95,9 @@ pub struct Text {
     /// Number of bridges per falling island (`1..=4`, default `1`; e.g. `2` = top+bottom, `4` = all four sides).
     #[serde(default = "default_bridge_count", skip_serializing_if = "is_default_bridge_count")]
     pub bridge_count: u8,
+    /// Optional sketch layer name; `None` means the default layer (`"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 /// One exact curve segment of a text outline in sketch coordinates (millimetres).

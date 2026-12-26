@@ -25,8 +25,10 @@ impl Session {
             return Err(format!("`{sketch}` is not a sketch"));
         }
         let plane = p.get("plane").map(|_| text(p, "plane")).transpose()?;
-        let mut fields: Map<String, Value> =
-            ["z0", "z1", "symmetric", "through", "profiles", "blank_only"].iter().filter_map(|&k| Some((k.into(), p.get(k)?.clone()))).collect();
+        let mut fields: Map<String, Value> = ["z0", "z1", "symmetric", "through", "profiles", "layer", "blank_only"]
+            .iter()
+            .filter_map(|&k| Some((k.into(), p.get(k)?.clone())))
+            .collect();
         fields.insert("op".into(), "extrude".into());
         fields.insert("mode".into(), serde_json::to_value(mode).map_err(|e| e.to_string())?);
         let target = match mode {

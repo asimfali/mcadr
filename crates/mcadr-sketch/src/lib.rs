@@ -25,9 +25,66 @@ use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use contours::{Contours, Step, contours, contours_by, reversed};
+pub use contours::{Contours, Step, contours, contours_by, contours_by_layers, reversed};
 use equations::{Equations, Group};
 pub use text::{CurveSeg, Text, TextAlign, TextLoop, TextOutlines, TextVAlign, text_outlines};
+
+/// Default sketch layer name (primitives with `layer: None` belong to it).
+pub const DEFAULT_LAYER: &str = "0";
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// A named layer inside a sketch (display color, visibility, lock, construction flag).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SketchLayer {
+    /// Display RGB color `[r, g, b]`; `None` uses the sketch editor's theme color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    /// Whether primitives on this layer are visible in the sketch editor.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub visible: bool,
+    /// Whether primitives on this layer are locked against dragging/editing/deleting
+    /// (they remain snappable and constrainable).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    /// When `true`, every primitive on this layer behaves as construction geometry and does not
+    /// bound extrusion profiles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub construction: bool,
+}
+
+impl Default for SketchLayer {
+    fn default() -> Self {
+        Self { color: None, visible: true, locked: false, construction: false }
+    }
+}
+
+/// Effective layer name for a primitive (`None` or empty → `"0"`).
+pub fn effective_layer(layer: Option<&str>) -> &str {
+    layer.filter(|s| !s.is_empty()).unwrap_or(DEFAULT_LAYER)
+}
+
+/// Whether `layer` is marked as construction in `layers`.
+pub fn layer_is_construction(layers: &BTreeMap<String, SketchLayer>, layer: Option<&str>) -> bool {
+    layers.get(effective_layer(layer)).is_some_and(|l| l.construction)
+}
+
+/// Whether `layer` is locked in `layers`.
+pub fn layer_is_locked(layers: &BTreeMap<String, SketchLayer>, layer: Option<&str>) -> bool {
+    layers.get(effective_layer(layer)).is_some_and(|l| l.locked)
+}
+
+/// Whether `layer` is visible in `layers` (defaults to `true` when absent).
+pub fn layer_is_visible(layers: &BTreeMap<String, SketchLayer>, layer: Option<&str>) -> bool {
+    layers.get(effective_layer(layer)).is_none_or(|l| l.visible)
+}
 
 /// A sketch in its own plane. In JSON:
 /// `{"points": {"a": [0, 0], …}, "lines": {"bottom": {"from": "a", "to": "b"}, …},
@@ -66,6 +123,9 @@ pub struct Sketch {
     /// Patterns by name: copies of a group's profiles (or of one curve's).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub patterns: BTreeMap<String, Pattern>,
+    /// Named layers inside the sketch (`"0"` is the implicit default layer).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layers: BTreeMap<String, SketchLayer>,
     /// Properties of the sketch's own primitives, by element name, then property name
     /// (D275, D276): `{"<line>": {"stamp.role": "cut", "note": [1, 2]}}`. Any property name and
     /// any JSON value; what one means is for whoever reads it — a preset names `stamp.role`, the
@@ -87,9 +147,9 @@ pub struct Sketch {
 impl fmt::Debug for Sketch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Destructured whole, so a field added later is not left out of the key without a word.
-        let Sketch { points, lines, arcs, circles, texts, constraints, measures, groups, patterns, metadata: _, quick } = self;
-        f.debug_struct("Sketch")
-            .field("points", points)
+        let Sketch { points, lines, arcs, circles, texts, constraints, measures, groups, patterns, layers, metadata: _, quick } = self;
+        let mut dbg = f.debug_struct("Sketch");
+        dbg.field("points", points)
             .field("lines", lines)
             .field("arcs", arcs)
             .field("circles", circles)
@@ -97,9 +157,11 @@ impl fmt::Debug for Sketch {
             .field("constraints", constraints)
             .field("measures", measures)
             .field("groups", groups)
-            .field("patterns", patterns)
-            .field("quick", quick)
-            .finish()
+            .field("patterns", patterns);
+        if !layers.is_empty() {
+            dbg.field("layers", layers);
+        }
+        dbg.field("quick", quick).finish()
     }
 }
 
@@ -242,6 +304,9 @@ pub struct Line {
     /// A construction line guides other geometry but bounds no profile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
+    /// Optional sketch layer name; `None` means the default layer (`"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 /// An arc counterclockwise around `center` from `from` to `to`. Its ends stay at one distance
@@ -254,6 +319,9 @@ pub struct Arc {
     pub to: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
+    /// Optional sketch layer name; `None` means the default layer (`"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 /// A circle around the point `center`, with a diameter given explicitly or derived from `through`.
@@ -267,6 +335,9 @@ pub struct Circle {
     pub through: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
+    /// Optional sketch layer name; `None` means the default layer (`"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 fn zero_diameter() -> Num {
@@ -423,6 +494,45 @@ impl Sketch {
             || self.arcs.contains_key(n)
             || self.circles.contains_key(n)
             || self.texts.contains_key(n)
+    }
+
+    /// Raw layer assignment of curve or text `name`, if any.
+    pub fn element_layer(&self, name: &str) -> Option<&str> {
+        self.lines
+            .get(name)
+            .and_then(|l| l.layer.as_deref())
+            .or_else(|| self.arcs.get(name).and_then(|a| a.layer.as_deref()))
+            .or_else(|| self.circles.get(name).and_then(|c| c.layer.as_deref()))
+            .or_else(|| self.texts.get(name).and_then(|t| t.layer.as_deref()))
+    }
+
+    /// Effective layer name of curve or text `name` (`"0"` when unset).
+    pub fn effective_layer(&self, name: &str) -> &str {
+        effective_layer(self.element_layer(name))
+    }
+
+    /// Whether curve `name` behaves as construction geometry (`curve.construction || layer.construction`).
+    pub fn is_construction_curve(&self, name: &str) -> bool {
+        if let Some(l) = self.lines.get(name) {
+            return l.construction || layer_is_construction(&self.layers, l.layer.as_deref());
+        }
+        if let Some(a) = self.arcs.get(name) {
+            return a.construction || layer_is_construction(&self.layers, a.layer.as_deref());
+        }
+        if let Some(c) = self.circles.get(name) {
+            return c.construction || layer_is_construction(&self.layers, c.layer.as_deref());
+        }
+        false
+    }
+
+    /// Whether curve or text `name` belongs to a locked layer.
+    pub fn is_locked_curve(&self, name: &str) -> bool {
+        !self.layers.is_empty() && layer_is_locked(&self.layers, self.element_layer(name))
+    }
+
+    /// Whether curve or text `name` belongs to a visible layer.
+    pub fn is_visible_curve(&self, name: &str) -> bool {
+        self.layers.is_empty() || layer_is_visible(&self.layers, self.element_layer(name))
     }
 
     pub fn metadata_elements(&self) -> impl Iterator<Item = &String> {

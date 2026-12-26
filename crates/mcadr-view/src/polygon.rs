@@ -154,7 +154,7 @@ fn put(patch: &mut Patch, edit: &SketchEdit, curve: &str, closed: bool, s: Shape
     let lines: Vec<String> = (0..segments)
         .map(|k| {
             let l = patch.fresh("l");
-            patch.set("lines", &l, json!({"from": points[k], "to": points[(k + 1) % vertices]}));
+            patch.add("lines", &l, json!({"from": points[k], "to": points[(k + 1) % vertices]}), false);
             l
         })
         .collect();

@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 pub struct SketchPatch {
     taken: Vec<String>,
     params: Map<String, Value>,
+    active_layer: Option<String>,
 }
 
 impl SketchPatch {
@@ -19,7 +20,12 @@ impl SketchPatch {
             .flat_map(|m| m.keys().cloned())
             .collect();
         taken.extend(feature["project"].as_object().into_iter().flat_map(|m| m.keys().cloned()));
-        Self { taken, params: Map::new() }
+        Self { taken, params: Map::new(), active_layer: None }
+    }
+
+    /// Sets the active layer applied to newly added curves (`"0"` or `None` means default layer).
+    pub fn set_active_layer(&mut self, layer: Option<&str>) {
+        self.active_layer = layer.filter(|l| !l.is_empty() && *l != mcadr_sketch::DEFAULT_LAYER).map(String::from);
     }
 
     /// `prefix` numbered past every `prefix<k>` taken. A name freed by a removal is not given
@@ -55,10 +61,16 @@ impl SketchPatch {
         self.params.entry(key).or_insert_with(|| json!({}))[name] = value;
     }
 
-    /// A line, arc or circle, as construction geometry if `construction`.
+    /// A line, arc or circle, as construction geometry if `construction`, placed on `active_layer`.
     pub fn add(&mut self, key: &str, name: &str, mut value: Value, construction: bool) {
         if construction {
             value["construction"] = json!(true);
+        }
+        if let Some(layer) = &self.active_layer
+            && matches!(key, "lines" | "arcs" | "circles" | "texts")
+            && value.get("layer").is_none()
+        {
+            value["layer"] = json!(layer);
         }
         self.set(key, name, value);
     }

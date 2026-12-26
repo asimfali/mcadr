@@ -22,7 +22,7 @@ fn rectangle(w: f64, h: f64, scale: f64) -> Sketch {
         ..Sketch::default()
     };
     for (n, f, t) in [("bottom", "a", "b"), ("right", "b", "c"), ("top", "c", "d"), ("left", "d", "a")] {
-        s.lines.insert(n.into(), Line { from: f.into(), to: t.into(), construction: false });
+        s.lines.insert(n.into(), Line { from: f.into(), to: t.into(), construction: false, layer: None });
     }
     s.constraints = vec![
         Constraint::Fix { point: "a".into(), at: None },
@@ -151,7 +151,7 @@ fn same_result_on_any_thread_count() {
         r.lines = r
             .lines
             .into_iter()
-            .map(|(n, l)| (format!("{n}{k}"), Line { from: format!("{}{k}", l.from), to: format!("{}{k}", l.to), construction: false }))
+            .map(|(n, l)| (format!("{n}{k}"), Line { from: format!("{}{k}", l.from), to: format!("{}{k}", l.to), construction: false, layer: None }))
             .collect();
         s.points.extend(r.points);
         s.lines.extend(r.lines);
@@ -366,7 +366,7 @@ fn equal_radius_and_concentric() {
     assert!((r.measures["r"] - 4.5).abs() < 1e-12, "{:?}", r.measures);
     let bad = |c: &str, why: &str| {
         let mut t = s.clone();
-        t.circles.insert("other".into(), Circle { center: "o".into(), diameter: 3.0.into(), through: None, construction: false });
+        t.circles.insert("other".into(), Circle { center: "o".into(), diameter: 3.0.into(), through: None, construction: false, layer: None });
         t.constraints = serde_json::from_str(&format!("[{c}]")).unwrap();
         match solve(&t) {
             Err(SketchError::Invalid(m)) => assert!(m.contains(why), "{m}"),
@@ -607,4 +607,60 @@ fn solve_incremental_updates_only_touched_components() {
     s.points.insert("u".into(), Vec2::new(60.0, 70.0));
     let inc_empty = solve_incremental(&s, &BTreeSet::new(), &prev).unwrap();
     assert_eq!(inc_empty.points["u"], Vec2::new(60.0, 70.0));
+}
+
+#[test]
+fn sketch_layers_compat_helpers_and_contours() {
+    // Old JSON without `layers` or `layer` deserializes and re-serializes without those keys.
+    let legacy = sketch(r#"{"points": {"a": [0, 0], "b": [10, 0]}, "lines": {"l": {"from": "a", "to": "b"}}}"#);
+    assert!(legacy.layers.is_empty());
+    assert_eq!(legacy.effective_layer("l"), DEFAULT_LAYER);
+    assert!(legacy.is_visible_curve("l"));
+    assert!(!legacy.is_locked_curve("l"));
+    assert!(!legacy.is_construction_curve("l"));
+    let serialized = serde_json::to_string(&legacy).unwrap();
+    assert!(!serialized.contains("layers") && !serialized.contains("layer"), "{serialized}");
+
+    // Two closed squares on separate layers + one construction layer.
+    let s = sketch(
+        r#"{
+            "layers": {
+                "board": {"color": [30, 160, 80], "locked": true},
+                "substrate": {"color": [40, 120, 220]},
+                "guides": {"construction": true, "visible": false}
+            },
+            "points": {
+                "a": [0, 0], "b": [10, 0], "c": [10, 10], "d": [0, 10],
+                "e": [2, 2], "f": [8, 2], "g": [8, 8], "h": [2, 8]
+            },
+            "lines": {
+                "b1": {"from": "a", "to": "b", "layer": "board"},
+                "b2": {"from": "b", "to": "c", "layer": "board"},
+                "b3": {"from": "c", "to": "d", "layer": "board"},
+                "b4": {"from": "d", "to": "a", "layer": "board"},
+                "s1": {"from": "e", "to": "f", "layer": "substrate"},
+                "s2": {"from": "f", "to": "g", "layer": "substrate"},
+                "s3": {"from": "g", "to": "h", "layer": "substrate"},
+                "s4": {"from": "h", "to": "e", "layer": "substrate"},
+                "g1": {"from": "a", "to": "c", "layer": "guides"}
+            }
+        }"#,
+    );
+    assert!(s.is_locked_curve("b1") && s.is_visible_curve("b1") && !s.is_construction_curve("b1"));
+    assert!(!s.is_locked_curve("s1") && s.is_visible_curve("s1"));
+    assert!(s.is_construction_curve("g1") && !s.is_visible_curve("g1"));
+
+    // Contours without layer filter skip construction layer `guides` and find both squares.
+    let all = contours_by_layers(&s.lines, &s.arcs, &s.layers, None, &|p| p, &|_, c| !c);
+    assert_eq!(all.loops.len(), 2);
+
+    // Filtering by layer returns only that layer's loop (even if another layer shares points).
+    let board = contours_by_layers(&s.lines, &s.arcs, &s.layers, Some("board"), &|p| p, &|_, c| !c);
+    assert_eq!(board.loops.len(), 1);
+    assert_eq!(board.loops[0].len(), 4);
+    assert!(board.loops[0].iter().all(|st| st.curve.starts_with('b')));
+
+    let sub = contours_by_layers(&s.lines, &s.arcs, &s.layers, Some("substrate"), &|p| p, &|_, c| !c);
+    assert_eq!(sub.loops.len(), 1);
+    assert!(sub.loops[0].iter().all(|st| st.curve.starts_with('s')));
 }
