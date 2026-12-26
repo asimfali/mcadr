@@ -1,5 +1,6 @@
 //! Vector path extraction from PDF pages via `hayro-interpret`.
 
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use hayro_interpret::font::GlyphRun;
@@ -39,6 +40,8 @@ const POLY_ARC_MAX_RADIUS_CHORD_RATIO: f64 = 50.0;
 const POLY_ARC_MAX_CHORD_RATIO: f64 = 3.0;
 
 const COLLINEAR_TOL_RAD: f64 = 1e-4;
+const CHAIN_WELD_TOL_MM: f64 = 1e-3;
+const CHAIN_MAX_COORD_MM: f64 = 1e12;
 
 /// Underlay placement parameters matching `mcadr-view`'s `Underlay::pixel_to_world`.
 #[derive(Clone, Debug, PartialEq)]
@@ -396,62 +399,67 @@ impl VectorDevice {
         }
     }
 
-    fn emit_polyline_chain(&mut self, mut chain: PolyChain, stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>) {
-        if chain.in_crop.is_empty() {
-            return;
-        }
-        if chain.closed {
-            if chain.verts.len() >= POLY_CIRCLE_MIN_SEGS
-                && let Some(circle) = try_fit_polyline_circle(&chain.verts)
-            {
-                if chain.in_crop.iter().any(|&b| b) {
-                    self.items.push(PdfVectorItem { curve: circle, stroke_width_mm, stroke_rgb });
-                } else {
-                    self.skipped += chain.raw_counts.iter().sum::<usize>();
-                }
-                return;
-            }
-            rotate_closed_chain(&mut chain);
-        }
+    fn emit_polyline_chain(&mut self, chain: PolyChain, stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>) {
+        self.skipped += recognize_polyline_chain(chain, stroke_width_mm, stroke_rgb, &mut self.items);
+    }
+}
 
-        let chain = merge_collinear_chain(chain);
-        let seg_count = chain.in_crop.len();
-        if seg_count == 0 || chain.verts.len() != seg_count + 1 {
-            return;
-        }
-
-        let mut turns = vec![0.0f64; chain.verts.len()];
-        for k in 1..seg_count {
-            if let (Some(&a), Some(&b), Some(&c), Some(slot)) = (chain.verts.get(k - 1), chain.verts.get(k), chain.verts.get(k + 1), turns.get_mut(k))
-            {
-                *slot = turning_angle(a, b, c);
-            }
-        }
-
-        let mut i = 0;
-        while i < seg_count {
-            if let Some((end, arc)) = find_best_polyline_arc(&chain.verts, &turns, i) {
-                let any_in_crop = chain.in_crop.get(i..end).is_some_and(|s| s.iter().any(|&b| b));
-                if any_in_crop {
-                    self.items.push(PdfVectorItem { curve: arc, stroke_width_mm, stroke_rgb });
-                } else {
-                    self.skipped += chain.raw_counts.get(i..end).map_or(0, |s| s.iter().sum());
-                }
-                i = end;
-                continue;
-            }
-
-            let in_crop = chain.in_crop.get(i).copied().unwrap_or(false);
-            if in_crop {
-                if let (Some(&from), Some(&to)) = (chain.verts.get(i), chain.verts.get(i + 1)) {
-                    self.items.push(PdfVectorItem { curve: PdfCurve::Line { from, to }, stroke_width_mm, stroke_rgb });
-                }
+fn recognize_polyline_chain(mut chain: PolyChain, stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>, out: &mut Vec<PdfVectorItem>) -> usize {
+    let mut skipped = 0usize;
+    if chain.in_crop.is_empty() {
+        return skipped;
+    }
+    if chain.closed {
+        if chain.verts.len() >= POLY_CIRCLE_MIN_SEGS
+            && let Some(circle) = try_fit_polyline_circle(&chain.verts)
+        {
+            if chain.in_crop.iter().any(|&b| b) {
+                out.push(PdfVectorItem { curve: circle, stroke_width_mm, stroke_rgb });
             } else {
-                self.skipped += chain.raw_counts.get(i).copied().unwrap_or(0);
+                skipped += chain.raw_counts.iter().sum::<usize>();
             }
-            i += 1;
+            return skipped;
+        }
+        rotate_closed_chain(&mut chain);
+    }
+
+    let chain = merge_collinear_chain(chain);
+    let seg_count = chain.in_crop.len();
+    if seg_count == 0 || chain.verts.len() != seg_count + 1 {
+        return skipped;
+    }
+
+    let mut turns = vec![0.0f64; chain.verts.len()];
+    for k in 1..seg_count {
+        if let (Some(&a), Some(&b), Some(&c), Some(slot)) = (chain.verts.get(k - 1), chain.verts.get(k), chain.verts.get(k + 1), turns.get_mut(k)) {
+            *slot = turning_angle(a, b, c);
         }
     }
+
+    let mut i = 0;
+    while i < seg_count {
+        if let Some((end, arc)) = find_best_polyline_arc(&chain.verts, &turns, i) {
+            let any_in_crop = chain.in_crop.get(i..end).is_some_and(|s| s.iter().any(|&b| b));
+            if any_in_crop {
+                out.push(PdfVectorItem { curve: arc, stroke_width_mm, stroke_rgb });
+            } else {
+                skipped += chain.raw_counts.get(i..end).map_or(0, |s| s.iter().sum());
+            }
+            i = end;
+            continue;
+        }
+
+        let in_crop = chain.in_crop.get(i).copied().unwrap_or(false);
+        if in_crop {
+            if let (Some(&from), Some(&to)) = (chain.verts.get(i), chain.verts.get(i + 1)) {
+                out.push(PdfVectorItem { curve: PdfCurve::Line { from, to }, stroke_width_mm, stroke_rgb });
+            }
+        } else {
+            skipped += chain.raw_counts.get(i).copied().unwrap_or(0);
+        }
+        i += 1;
+    }
+    skipped
 }
 
 impl<'a> Device<'a> for VectorDevice {
@@ -531,14 +539,229 @@ pub fn extract_pdf_vectors(bytes: &[u8], options: &PdfImportOptions) -> Result<P
 
     interpret_page(page, &mut context, &mut device);
 
-    Ok(PdfVectors {
-        page: options.page,
-        page_count,
-        page_size_pt: [pw, ph],
-        items: device.items,
-        raster_images: device.raster_images,
-        skipped: device.skipped,
-    })
+    let items = chain_and_recognize_lines(device.items);
+
+    Ok(PdfVectors { page: options.page, page_count, page_size_pt: [pw, ph], items, raster_images: device.raster_images, skipped: device.skipped })
+}
+
+type StyleKey = (i64, Option<[u8; 3]>);
+
+struct ChainEdge {
+    orig_idx: usize,
+    u: usize,
+    v: usize,
+}
+
+impl ChainEdge {
+    fn other(&self, vid: usize) -> usize {
+        if self.u == vid { self.v } else { self.u }
+    }
+}
+
+fn line_style_key(item: &PdfVectorItem) -> StyleKey {
+    (libm::round(item.stroke_width_mm * 100.0) as i64, item.stroke_rgb)
+}
+
+fn coord_in_chain_bounds(p: Vec2) -> bool {
+    p.x.is_finite() && p.y.is_finite() && libm::fabs(p.x) <= CHAIN_MAX_COORD_MM && libm::fabs(p.y) <= CHAIN_MAX_COORD_MM
+}
+
+fn weld_chain_vertex(p: Vec2, verts: &mut Vec<Vec2>, grid: &mut BTreeMap<(i64, i64), Vec<usize>>) -> usize {
+    let cx = libm::floor(p.x / CHAIN_WELD_TOL_MM) as i64;
+    let cy = libm::floor(p.y / CHAIN_WELD_TOL_MM) as i64;
+    let mut best: Option<(f64, usize)> = None;
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            let Some(bucket) = grid.get(&(cx + dx, cy + dy)) else { continue };
+            for &vid in bucket {
+                let Some(&vp) = verts.get(vid) else { continue };
+                let d = dist(vp, p);
+                if d <= CHAIN_WELD_TOL_MM {
+                    let is_better = match best {
+                        None => true,
+                        Some((best_d, best_id)) => d < best_d || (d == best_d && vid < best_id),
+                    };
+                    if is_better {
+                        best = Some((d, vid));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, vid)) = best {
+        return vid;
+    }
+    let vid = verts.len();
+    verts.push(p);
+    grid.entry((cx, cy)).or_default().push(vid);
+    vid
+}
+
+fn commit_chained_polyline(
+    chain_verts: Vec<Vec2>,
+    chain_orig: &[usize],
+    closed: bool,
+    items: &[PdfVectorItem],
+    consumed: &mut [bool],
+    replacements: &mut BTreeMap<usize, Vec<PdfVectorItem>>,
+) {
+    let seg_count = chain_orig.len();
+    let Some(&anchor) = chain_orig.iter().min() else { return };
+    let Some(style_item) = items.get(anchor) else { return };
+    for &idx in chain_orig {
+        if let Some(flag) = consumed.get_mut(idx) {
+            *flag = true;
+        }
+    }
+    let chain = PolyChain { verts: chain_verts, in_crop: vec![true; seg_count], raw_counts: vec![1; seg_count], closed };
+    let mut emitted = Vec::new();
+    let _ = recognize_polyline_chain(chain, style_item.stroke_width_mm, style_item.stroke_rgb, &mut emitted);
+    replacements.entry(anchor).or_default().extend(emitted);
+}
+
+/// Post-pass that chains separate 2-point `PdfCurve::Line` items sharing style and endpoints
+/// (e.g. round-capped strokes exported by `mcadr-drawing`) and runs circle/arc recognition on them.
+fn chain_and_recognize_lines(items: Vec<PdfVectorItem>) -> Vec<PdfVectorItem> {
+    let mut groups: BTreeMap<StyleKey, Vec<usize>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if matches!(item.curve, PdfCurve::Line { .. }) {
+            groups.entry(line_style_key(item)).or_default().push(idx);
+        }
+    }
+    if !groups.values().any(|g| g.len() >= 2) {
+        return items;
+    }
+
+    let mut consumed = vec![false; items.len()];
+    let mut replacements: BTreeMap<usize, Vec<PdfVectorItem>> = BTreeMap::new();
+
+    for group_indices in groups.values() {
+        if group_indices.len() < 2 {
+            continue;
+        }
+
+        let mut verts: Vec<Vec2> = Vec::new();
+        let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+        let mut edges: Vec<ChainEdge> = Vec::new();
+        let mut adj: Vec<Vec<usize>> = Vec::new();
+
+        for &orig_idx in group_indices {
+            let Some(item) = items.get(orig_idx) else { continue };
+            let PdfCurve::Line { from, to } = item.curve else { continue };
+            if !coord_in_chain_bounds(from) || !coord_in_chain_bounds(to) {
+                continue;
+            }
+            let u = weld_chain_vertex(from, &mut verts, &mut grid);
+            let v = weld_chain_vertex(to, &mut verts, &mut grid);
+            if u == v {
+                continue;
+            }
+            if adj.len() < verts.len() {
+                adj.resize_with(verts.len(), Vec::new);
+            }
+            let edge_idx = edges.len();
+            edges.push(ChainEdge { orig_idx, u, v });
+            if let Some(list) = adj.get_mut(u) {
+                list.push(edge_idx);
+            }
+            if let Some(list) = adj.get_mut(v) {
+                list.push(edge_idx);
+            }
+        }
+
+        if edges.len() < 2 {
+            continue;
+        }
+
+        let mut used = vec![false; edges.len()];
+
+        // Pass 1: open chains starting and ending at vertices with degree != 2.
+        for start_v in 0..adj.len() {
+            let deg = adj.get(start_v).map_or(0, Vec::len);
+            if deg == 0 || deg == 2 {
+                continue;
+            }
+            for pos in 0..deg {
+                let Some(&first_e) = adj.get(start_v).and_then(|l| l.get(pos)) else { continue };
+                if used.get(first_e).copied().unwrap_or(true) {
+                    continue;
+                }
+                let (Some(first_edge), Some(&start_pt)) = (edges.get(first_e), verts.get(start_v)) else { continue };
+                if let Some(flag) = used.get_mut(first_e) {
+                    *flag = true;
+                }
+                let mut curr_v = first_edge.other(start_v);
+                let Some(&second_pt) = verts.get(curr_v) else { continue };
+                let mut chain_verts = vec![start_pt, second_pt];
+                let mut chain_orig = vec![first_edge.orig_idx];
+
+                while adj.get(curr_v).is_some_and(|l| l.len() == 2) {
+                    let next_e = adj.get(curr_v).and_then(|l| l.iter().copied().find(|&e| !used.get(e).copied().unwrap_or(true)));
+                    let Some(next_e) = next_e else { break };
+                    let Some(edge) = edges.get(next_e) else { break };
+                    if let Some(flag) = used.get_mut(next_e) {
+                        *flag = true;
+                    }
+                    curr_v = edge.other(curr_v);
+                    let Some(&next_pt) = verts.get(curr_v) else { break };
+                    chain_orig.push(edge.orig_idx);
+                    chain_verts.push(next_pt);
+                }
+
+                if chain_orig.len() >= 2 {
+                    commit_chained_polyline(chain_verts, &chain_orig, false, &items, &mut consumed, &mut replacements);
+                }
+            }
+        }
+
+        // Pass 2: remaining unused edges belong to closed degree-2 loops.
+        for first_e in 0..edges.len() {
+            if used.get(first_e).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(first_edge) = edges.get(first_e) else { continue };
+            let start_v = first_edge.u;
+            let Some(&start_pt) = verts.get(start_v) else { continue };
+            if let Some(flag) = used.get_mut(first_e) {
+                *flag = true;
+            }
+            let mut curr_v = first_edge.v;
+            let mut chain_verts = vec![start_pt];
+            let mut chain_orig = vec![first_edge.orig_idx];
+            let mut closed = false;
+
+            loop {
+                if curr_v == start_v {
+                    closed = true;
+                    break;
+                }
+                let Some(&curr_pt) = verts.get(curr_v) else { break };
+                chain_verts.push(curr_pt);
+                let next_e = adj.get(curr_v).and_then(|l| l.iter().copied().find(|&e| !used.get(e).copied().unwrap_or(true)));
+                let Some(next_e) = next_e else { break };
+                let Some(edge) = edges.get(next_e) else { break };
+                if let Some(flag) = used.get_mut(next_e) {
+                    *flag = true;
+                }
+                chain_orig.push(edge.orig_idx);
+                curr_v = edge.other(curr_v);
+            }
+
+            if (closed && chain_orig.len() >= 3) || (!closed && chain_orig.len() >= 2) {
+                commit_chained_polyline(chain_verts, &chain_orig, closed, &items, &mut consumed, &mut replacements);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        if let Some(emitted) = replacements.remove(&idx) {
+            out.extend(emitted);
+        } else if !consumed.get(idx).copied().unwrap_or(false) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 fn stroke_width_in_mm(line_width: f32, transform: Affine) -> f64 {
@@ -1540,5 +1763,70 @@ mod tests {
         assert_eq!(v_line.items.len(), 1, "{:?}", v_line.items);
         let PdfCurve::Line { from, to } = v_line.items[0].curve else { panic!("expected line") };
         assert!((from.x - 10.0).abs() < 0.01 && (to.x - 60.0).abs() < 0.01);
+    }
+
+    fn separate_strokes_pdf_cmd(segs_mm: &[(f64, f64, f64, f64)]) -> String {
+        let mut s = String::new();
+        for &(x0, y0, x1, y1) in segs_mm {
+            s.push_str(&format!("{:.4} {:.4} m {:.4} {:.4} l S\n", x0 / PT_TO_MM, y0 / PT_TO_MM, x1 / PT_TO_MM, y1 / PT_TO_MM));
+        }
+        s
+    }
+
+    #[test]
+    fn chains_separate_round_cap_strokes_into_circle_and_arc() {
+        // 32-segment closed circle emitted as 32 separate `m l S` strokes, shuffled and with alternating direction.
+        let (cx, cy, r) = (35.0, 45.0, 10.0);
+        let n_circle = 32usize;
+        let mut circle_segs: Vec<(f64, f64, f64, f64)> = (0..n_circle)
+            .map(|i| {
+                let a0 = 2.0 * PI * (i as f64) / (n_circle as f64);
+                let a1 = 2.0 * PI * ((i + 1) as f64) / (n_circle as f64);
+                let (x0, y0) = (cx + r * libm::cos(a0), cy + r * libm::sin(a0));
+                let (x1, y1) = (cx + r * libm::cos(a1), cy + r * libm::sin(a1));
+                if i % 2 == 0 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
+            })
+            .collect();
+        circle_segs.rotate_left(7);
+
+        // 12-segment open 90-degree fillet arc emitted as 12 separate `m l S` strokes (reversed order).
+        let (acx, acy, ar) = (70.0, 30.0, 6.0);
+        let n_arc = 12usize;
+        let mut arc_segs: Vec<(f64, f64, f64, f64)> = (0..n_arc)
+            .map(|i| {
+                let a0 = (PI * 0.5) * (i as f64) / (n_arc as f64);
+                let a1 = (PI * 0.5) * ((i + 1) as f64) / (n_arc as f64);
+                let (x0, y0) = (acx + ar * libm::cos(a0), acy + ar * libm::sin(a0));
+                let (x1, y1) = (acx + ar * libm::cos(a1), acy + ar * libm::sin(a1));
+                if i % 3 == 0 { (x1, y1, x0, y0) } else { (x0, y0, x1, y1) }
+            })
+            .collect();
+        arc_segs.reverse();
+
+        // Separate style: non-circular Bezier must remain intact.
+        let content = format!(
+            "0.5 w 0 0 0 RG\n{}\
+             0.5 w 0 0 0 RG\n{}\
+             0.25 w 1 0 0 RG\n10 10 m 20 80 80 -30 120 20 c S\n",
+            separate_strokes_pdf_cmd(&circle_segs),
+            separate_strokes_pdf_cmd(&arc_segs),
+        );
+        let pdf = build_pdf(283.4646, 283.4646, &content, None);
+        let v = extract_pdf_vectors(&pdf, &PdfImportOptions::default()).unwrap();
+
+        assert_eq!(v.items.len(), 3, "{:?}", v.items);
+
+        let PdfCurve::Circle { center, radius } = v.items[0].curve else { panic!("expected circle: {:?}", v.items[0].curve) };
+        assert!((center.x - cx).abs() < 0.02 && (center.y - cy).abs() < 0.02, "{center:?}");
+        assert!((radius - r).abs() < 0.02, "{radius}");
+
+        let PdfCurve::Arc { center, from, to } = v.items[1].curve else { panic!("expected arc: {:?}", v.items[1].curve) };
+        assert!((center.x - acx).abs() < 0.02 && (center.y - acy).abs() < 0.02, "{center:?}");
+        assert!((dist(from, center) - ar).abs() < 0.02 && (dist(to, center) - ar).abs() < 0.02);
+        let cross = (from.x - center.x) * (to.y - center.y) - (from.y - center.y) * (to.x - center.x);
+        assert!(cross > 0.0, "arc must be CCW, cross={cross}");
+
+        assert!(matches!(v.items[2].curve, PdfCurve::Bezier { .. }));
+        assert_eq!(v.items[2].stroke_rgb, Some([255, 0, 0]));
     }
 }
