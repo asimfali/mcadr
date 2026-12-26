@@ -2063,6 +2063,7 @@ struct Viewer {
     ui_text_color: Option<[u8; 3]>,
     icon_scale: f32,
     default_view_mm: f64,
+    underlay_round_step_mm: f64,
     /// The sketch grid: step, snap and whether its mode is on (F5).
     grid: crate::settings::PartGrid,
     /// Named DXF nesting profiles and the active profile name.
@@ -3335,6 +3336,7 @@ impl Viewer {
             ui_text_color,
             icon_scale,
             default_view_mm,
+            underlay_round_step_mm,
             side_width,
             part_grid,
             nesting,
@@ -3438,6 +3440,7 @@ impl Viewer {
             ui_text_color,
             icon_scale,
             default_view_mm,
+            underlay_round_step_mm,
             grid: part_grid,
             nesting,
             side_width,
@@ -9657,6 +9660,7 @@ impl Viewer {
                                 "name": sk.feature,
                                 "path": resolved.display().to_string(),
                                 "use_underlay": true,
+                                "round_step_mm": self.underlay_round_step_mm,
                             });
                             if sk.active_layer != mcadr_sketch::DEFAULT_LAYER {
                                 params["layer"] = json!(sk.active_layer);
@@ -9705,6 +9709,24 @@ impl Viewer {
                     }
                     // Managed centerline tracing tied to the active sketch layer.
                     ui.separator();
+                    sk.underlay.round_step_mm = self.underlay_round_step_mm;
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-underlay-round-step", "Rounding, mm")).on_hover_text(self.i18n.t(
+                            "sketch-underlay-round-step-hint",
+                            "Snap step for imported diameters in mm (0 = off, 0.01–0.1 mechanical, 1–10 architectural)",
+                        ));
+                        let mut step = self.underlay_round_step_mm;
+                        let r = ui.add(crate::number::drag(&mut step).speed(0.01).range(0.0..=1000.0).max_decimals(3));
+                        if r.changed() {
+                            self.underlay_round_step_mm = step;
+                            sk.underlay.round_step_mm = step;
+                        }
+                        if (r.drag_stopped() || r.lost_focus())
+                            && let Some(path) = self.settings.as_deref()
+                        {
+                            let _ = crate::settings::save_underlay_round_step(path, self.underlay_round_step_mm);
+                        }
+                    });
                     sk.underlay_sync_mask();
                     let active_layer = sk.active_layer.clone();
                     let mut trace_cfg = sk.underlay.mask_settings.clone();
@@ -18251,6 +18273,7 @@ mod tests {
             ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
+            underlay_round_step_mm: crate::settings::DEFAULT_UNDERLAY_ROUND_STEP_MM,
             grid: crate::settings::PartGrid::default(),
             nesting: crate::settings::NestSettings::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,

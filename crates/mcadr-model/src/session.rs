@@ -266,7 +266,8 @@ const COMMANDS: &[Command] = &[
                 },
                 "min_stroke_mm": {"type": ["number", "null"], "minimum": 0},
                 "max_stroke_mm": {"type": ["number", "null"], "minimum": 0},
-                "group_by_style": {"type": "boolean"}
+                "group_by_style": {"type": "boolean"},
+                "round_step_mm": {"type": ["number", "null"], "minimum": 0}
             }, "required": ["name", "path"]})
         },
         run: |s, p| {
@@ -277,10 +278,11 @@ const COMMANDS: &[Command] = &[
             let min_stroke_mm = parse_optional_f64(p, "min_stroke_mm")?;
             let max_stroke_mm = parse_optional_f64(p, "max_stroke_mm")?;
             let group_by_style = parse_optional_bool(p, "group_by_style")?.unwrap_or(false);
+            let round_step_mm = parse_optional_f64(p, "round_step_mm")?;
             s.import_sketch_pdf(
                 text(p, "name")?,
                 &PathBuf::from(text(p, "path")?),
-                PdfImportParams { page, layer, use_underlay, crop, min_stroke_mm, max_stroke_mm, group_by_style },
+                PdfImportParams { page, layer, use_underlay, crop, min_stroke_mm, max_stroke_mm, group_by_style, round_step_mm },
             )
         },
     },
@@ -307,6 +309,7 @@ const COMMANDS: &[Command] = &[
                 "color_tol": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
                 "luma_threshold": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
                 "fit_tol_mm": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                "round_step_mm": {"type": ["number", "null"], "minimum": 0},
                 "region": {
                     "oneOf": [
                         {"type": "string", "enum": ["full"]},
@@ -334,6 +337,7 @@ const COMMANDS: &[Command] = &[
                 color_tol: parse_optional_u8(p, "color_tol")?,
                 luma_threshold: parse_optional_u8(p, "luma_threshold")?,
                 fit_tol_mm: parse_optional_f64(p, "fit_tol_mm")?,
+                round_step_mm: parse_optional_f64(p, "round_step_mm")?,
                 region: parse_trace_region(p)?,
             };
             s.trace_underlay(text(p, "name")?, params)
@@ -2070,6 +2074,7 @@ struct PdfImportParams<'a> {
     min_stroke_mm: Option<f64>,
     max_stroke_mm: Option<f64>,
     group_by_style: bool,
+    round_step_mm: Option<f64>,
 }
 
 struct SketchPdfPatch {
@@ -2104,6 +2109,7 @@ struct TraceUnderlayParams<'a> {
     color_tol: Option<u8>,
     luma_threshold: Option<u8>,
     fit_tol_mm: Option<f64>,
+    round_step_mm: Option<f64>,
     region: mcadr_ops::TraceRegion,
 }
 
@@ -2274,11 +2280,16 @@ fn pdf_style_layer_name(stroke_width_mm: f64, stroke_rgb: Option<[u8; 3]>) -> St
     }
 }
 
-/// Rounds an imported circle diameter to 0.01 mm when within 0.002 mm (eliminating PDF f32 and
-/// pixel-grid quantization artifacts such as `6.000241` -> `6.0`), else to 0.001 mm.
-fn round_imported_diameter(d: f64) -> f64 {
-    let hundredth = libm::round(d * 100.0) / 100.0;
-    if libm::fabs(d - hundredth) <= 0.002 && hundredth > 0.0 { hundredth } else { (libm::round(d * 1000.0) / 1000.0).max(0.001) }
+/// Default rounding step in mm for imported PDF/traced circle diameters when not specified.
+const DEFAULT_IMPORT_ROUND_STEP_MM: f64 = 0.01;
+
+/// Rounds an imported circle diameter to `step` mm (`step <= 0` disables rounding).
+fn round_imported_diameter(d: f64, step: f64) -> f64 {
+    if !step.is_finite() || step <= 0.0 {
+        return d;
+    }
+    let snapped = libm::round(d / step) * step;
+    (libm::round(snapped * 1e6) / 1e6).max(step.min(0.001))
 }
 
 fn emit_imported_curves(
@@ -2286,6 +2297,7 @@ fn emit_imported_curves(
     positions: &[Vec2],
     curves: Vec<ImportedVectorCurve>,
     prefixes: &CurvePrefixes,
+    round_step_mm: f64,
 ) -> (usize, usize, usize, usize, usize) {
     let mut point_names: Vec<Option<String>> = vec![None; positions.len()];
     let (mut lines, mut arcs, mut circles, mut beziers) = (0usize, 0usize, 0usize, 0usize);
@@ -2317,7 +2329,7 @@ fn emit_imported_curves(
             ImportedVectorCurve::Circle { center, diameter, layer } => {
                 let center = imported_point(patch, &mut point_names, positions, center, prefixes.point);
                 let name = patch.fresh(prefixes.circle);
-                let mut v = json!({"center": center, "diameter": round_imported_diameter(diameter)});
+                let mut v = json!({"center": center, "diameter": round_imported_diameter(diameter, round_step_mm)});
                 if let Some(l) = layer {
                     v["layer"] = json!(l);
                 }
@@ -2343,7 +2355,13 @@ fn emit_imported_curves(
     (points, lines, arcs, circles, beziers)
 }
 
-fn sketch_patch_from_pdf(feature: &Value, vectors: &mcadr_ops::PdfVectors, target_layer: Option<&str>, group_by_style: bool) -> SketchPdfPatch {
+fn sketch_patch_from_pdf(
+    feature: &Value,
+    vectors: &mcadr_ops::PdfVectors,
+    target_layer: Option<&str>,
+    group_by_style: bool,
+    round_step_mm: f64,
+) -> SketchPdfPatch {
     let fixed_layer = target_layer.filter(|l| !l.is_empty() && *l != mcadr_sketch::DEFAULT_LAYER).map(String::from);
     let mut positions: Vec<Vec2> = Vec::new();
     let mut curves: Vec<ImportedVectorCurve> = Vec::new();
@@ -2424,12 +2442,12 @@ fn sketch_patch_from_pdf(feature: &Value, vectors: &mcadr_ops::PdfVectors, targe
         }
     }
 
-    let (points, lines, arcs, circles, beziers) = emit_imported_curves(&mut patch, &positions, curves, &PDF_PREFIXES);
+    let (points, lines, arcs, circles, beziers) = emit_imported_curves(&mut patch, &positions, curves, &PDF_PREFIXES, round_step_mm);
     let params = patch.done().unwrap_or_default();
     SketchPdfPatch { params, points, lines, arcs, circles, beziers, skipped, layers: created_layers }
 }
 
-fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, target_layer: &str) -> SketchTracePatch {
+fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, target_layer: &str, round_step_mm: f64) -> SketchTracePatch {
     let fixed_layer = (target_layer != mcadr_sketch::DEFAULT_LAYER).then(|| target_layer.to_string());
     let mut positions: Vec<Vec2> = Vec::new();
     let mut curves: Vec<ImportedVectorCurve> = Vec::new();
@@ -2485,7 +2503,7 @@ fn sketch_patch_from_trace(feature: &Value, traced: &mcadr_ops::TraceResult, tar
         patch.set("layers", l, json!({}));
     }
 
-    let (points, lines, arcs, circles, beziers) = emit_imported_curves(&mut patch, &positions, curves, &TRACE_PREFIXES);
+    let (points, lines, arcs, circles, beziers) = emit_imported_curves(&mut patch, &positions, curves, &TRACE_PREFIXES, round_step_mm);
     let params = patch.done().unwrap_or_default();
     SketchTracePatch { params, points, lines, arcs, circles, beziers, skipped }
 }
@@ -2751,8 +2769,9 @@ impl Session {
             return Err(format!("`{}` (page {}): no vector paths found", path.display(), vectors.page));
         }
         let feature = serde_json::to_value(&self.graph.nodes()[ix as usize].op).map_err(|e| e.to_string())?;
+        let round_step = p.round_step_mm.unwrap_or(DEFAULT_IMPORT_ROUND_STEP_MM);
         let SketchPdfPatch { mut params, points, lines, arcs, circles, beziers, skipped, layers } =
-            sketch_patch_from_pdf(&feature, &vectors, p.layer, p.group_by_style);
+            sketch_patch_from_pdf(&feature, &vectors, p.layer, p.group_by_style, round_step);
         if lines + arcs + circles + beziers == 0 {
             return Err(format!("`{}` (page {}): no usable vector geometry (degenerate curves only)", path.display(), vectors.page));
         }
@@ -2844,7 +2863,9 @@ impl Session {
             return Err("no matching strokes found to trace".into());
         }
         let feature = serde_json::to_value(&self.graph.nodes()[ix as usize].op).map_err(|e| e.to_string())?;
-        let SketchTracePatch { mut params, points, lines, arcs, circles, beziers, skipped } = sketch_patch_from_trace(&feature, &traced, layer);
+        let round_step = p.round_step_mm.unwrap_or(DEFAULT_IMPORT_ROUND_STEP_MM);
+        let SketchTracePatch { mut params, points, lines, arcs, circles, beziers, skipped } =
+            sketch_patch_from_trace(&feature, &traced, layer, round_step);
         if lines + arcs + circles + beziers == 0 {
             return Err("no usable traced geometry (degenerate curves only)".into());
         }

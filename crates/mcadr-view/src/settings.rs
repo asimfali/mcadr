@@ -92,6 +92,9 @@ pub(crate) const UI_TEXT_COLOR_PROBLEM: &str = "`ui`: `text_color` is #RRGGBB or
 pub(crate) const ICON_SCALE_PROBLEM: &str = "`ui`: `icon_scale` from 0.5 to 3 (1 stands)";
 pub const DEFAULT_VIEW_MM: f64 = 100.0;
 pub(crate) const DEFAULT_VIEW_PROBLEM: &str = "`ui`: `default_view_mm` from 1 to 1000000 (100 stands)";
+/// Default rounding step in mm for PDF vector import and underlay tracing (`0` = no rounding).
+pub const DEFAULT_UNDERLAY_ROUND_STEP_MM: f64 = 0.1;
+pub(crate) const UNDERLAY_ROUND_STEP_PROBLEM: &str = "`ui`: `underlay_round_step_mm` from 0 to 1000 (0.1 stands)";
 pub const DEFAULT_SIDE_WIDTH: f32 = 360.0;
 pub const MIN_SIDE_WIDTH: f32 = 180.0;
 pub const MAX_SIDE_WIDTH: f32 = 800.0;
@@ -231,6 +234,8 @@ pub struct Settings {
     pub icon_scale: f32,
     /// Default empty-document / sketch view span in millimetres.
     pub default_view_mm: f64,
+    /// Rounding step in mm for imported PDF / traced underlay dimensions (`0` disables rounding).
+    pub underlay_round_step_mm: f64,
     /// The side bar's width in pixels, dragged by the engineer.
     pub side_width: f32,
     /// The sketch grid: step, snap and whether its mode is on.
@@ -264,6 +269,7 @@ impl Default for Settings {
             ui_text_color: None,
             icon_scale: 1.0,
             default_view_mm: DEFAULT_VIEW_MM,
+            underlay_round_step_mm: DEFAULT_UNDERLAY_ROUND_STEP_MM,
             side_width: DEFAULT_SIDE_WIDTH,
             part_grid: PartGrid::default(),
             nesting: NestSettings::default(),
@@ -410,6 +416,14 @@ pub(crate) fn parse(text: &str) -> Settings {
             match view_val.as_f64().filter(|v| v.is_finite() && (1.0..=1_000_000.0).contains(v)) {
                 Some(v) => settings.default_view_mm = v,
                 None => settings.problems.push(DEFAULT_VIEW_PROBLEM.into()),
+            }
+        }
+        if let Some(round_val) = ui_sec.get("underlay_round_step_mm")
+            && !round_val.is_null()
+        {
+            match round_val.as_f64().filter(|v| v.is_finite() && (0.0..=1000.0).contains(v)) {
+                Some(v) => settings.underlay_round_step_mm = v,
+                None => settings.problems.push(UNDERLAY_ROUND_STEP_PROBLEM.into()),
             }
         }
         if let Some(width_val) = ui_sec.get("side_width")
@@ -694,6 +708,10 @@ pub(crate) fn save_text_color(path: &std::path::Path, color: Option<[u8; 3]>) ->
 /// Writes only `ui.white_sheet_in_dark`, keeping the section's other keys.
 pub(crate) fn save_white_sheet_in_dark(path: &std::path::Path, white: bool) -> Result<(), String> {
     save_ui_key(path, "white_sheet_in_dark", Json::Bool(white))
+}
+
+pub(crate) fn save_underlay_round_step(path: &std::path::Path, step_mm: f64) -> Result<(), String> {
+    save_ui_key(path, "underlay_round_step_mm", json!(step_mm))
 }
 
 /// The `ui` section as the file writes it.

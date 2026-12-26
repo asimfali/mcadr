@@ -965,6 +965,8 @@ pub struct UnderlayState {
     pub last_sampled_color: Option<[u8; 3]>,
     /// When `Shift` is held during crop mode, disables dark-pixel edge snapping (free integer px).
     pub crop_free: bool,
+    /// Rounding step in mm passed to `import_sketch_pdf` and `trace_underlay` (`0` = no rounding).
+    pub round_step_mm: f64,
     /// Draft values while a numeric field is dragged or typed; committed on release/blur.
     pub draft_width: Option<f64>,
     pub draft_rotation: Option<f64>,
@@ -994,6 +996,7 @@ impl Default for UnderlayState {
             mask_settings: mcadr_ops::TraceSettings::default(),
             last_sampled_color: None,
             crop_free: false,
+            round_step_mm: crate::settings::DEFAULT_UNDERLAY_ROUND_STEP_MM,
             draft_width: None,
             draft_rotation: None,
             draft_opacity: None,
@@ -1687,6 +1690,7 @@ impl SketchEdit {
             "color_tol": s.color_tol,
             "luma_threshold": s.luma_threshold,
             "fit_tol_mm": s.fit_tol_mm,
+            "round_step_mm": self.underlay.round_step_mm,
             "region": region,
         });
         if layer == mcadr_sketch::DEFAULT_LAYER {
