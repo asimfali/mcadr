@@ -1785,13 +1785,37 @@ impl DrawingSettings {
                 |ui, v| {
                     let arrow = i18n.t("drawing-settings-leader-ending-arrow", "Arrow");
                     let dot = i18n.t("drawing-settings-mark-dot", "Dot");
+                    let none = i18n.t("drawing-settings-leader-ending-none", "None");
                     let selected = match v {
                         LeaderEnding::Arrow => arrow,
                         LeaderEnding::Dot => dot,
+                        LeaderEnding::None => none,
                     };
                     egui::ComboBox::from_id_salt("leader-ending").selected_text(selected).show_ui(ui, |ui| {
                         ui.selectable_value(v, LeaderEnding::Arrow, arrow);
                         ui.selectable_value(v, LeaderEnding::Dot, dot);
+                        ui.selectable_value(v, LeaderEnding::None, none);
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "bend_ending",
+                i18n.t("drawing-settings-leader-bend-ending", "Bend callout ending"),
+                |l| &mut l.bend_ending,
+                |ui, v| {
+                    let none = i18n.t("drawing-settings-leader-ending-none", "None");
+                    let dot = i18n.t("drawing-settings-mark-dot", "Dot");
+                    let arrow = i18n.t("drawing-settings-leader-ending-arrow", "Arrow");
+                    let selected = match v {
+                        LeaderEnding::None => none,
+                        LeaderEnding::Dot => dot,
+                        LeaderEnding::Arrow => arrow,
+                    };
+                    egui::ComboBox::from_id_salt("leader-bend-ending").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, LeaderEnding::None, none);
+                        ui.selectable_value(v, LeaderEnding::Dot, dot);
+                        ui.selectable_value(v, LeaderEnding::Arrow, arrow);
                     });
                 },
             );

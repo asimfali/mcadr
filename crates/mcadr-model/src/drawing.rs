@@ -8222,7 +8222,7 @@ fn place_flat_bend_order_marks(
     if groups.is_empty() {
         return;
     }
-    let leaders = template.leaders;
+    let leaders = mcadr_drawing::sheet::LeaderStyle { ending: template.leaders.bend_ending, ..template.leaders };
     let dim_line_width = template.resolved_layer(DrawingElement::DimensionLine).width_mm;
     let text_gap = leaders.text_gap(style.height_mm);
     let left_over = leaders.shelf_overrun_left(style.height_mm);
@@ -13904,8 +13904,8 @@ mod tests {
         assert!(labels.contains(&"861,07"), "{labels:?}");
         assert!(page.sheet.texts.iter().any(|text| text.text == "861,07" && text.style.bold));
         assert!(page.sheet.texts.iter().filter(|text| text.text.starts_with("1:")).all(|text| !text.style.bold));
-        // 4 arrows for the two overall dimensions + 3 bend order callout arrows (5 physical bends grouped into 3 collinear steps).
-        assert_eq!(page.strokes.iter().filter(|stroke| matches!(stroke.geometry, Geometry::Triangle { .. })).count(), 7);
+        // 4 arrows for the two overall dimensions (bend order callouts default to `LeaderEnding::None`).
+        assert_eq!(page.strokes.iter().filter(|stroke| matches!(stroke.geometry, Geometry::Triangle { .. })).count(), 4);
         assert!(labels.contains(&"1") && labels.contains(&"2") && labels.contains(&"3"), "{labels:?}");
         let plotted_bends: Vec<_> =
             page.strokes.iter().zip(&page.sources).filter(|(stroke, id)| !stroke.dash_mm.is_empty() && id.is_some()).collect();

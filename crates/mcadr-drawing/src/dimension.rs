@@ -1109,6 +1109,9 @@ impl SharedRadiusLine {
                         });
                         line_segment(strokes, tip, knee, width_mm);
                     }
+                    LeaderEnding::None => {
+                        line_segment(strokes, tip, knee, width_mm);
+                    }
                 }
             }
         }
@@ -1424,6 +1427,7 @@ pub fn callout_with_leaders(
                     round_caps: true,
                 });
             }
+            LeaderEnding::None => {}
         }
     }
     let mut layout = leader_shelf(start, placement, text, style, leaders, width_mm, text_style, face, strokes);
@@ -4114,6 +4118,7 @@ mod tests {
             min_shelf_length_mm: 20.0,
             ending: LeaderEnding::Dot,
             dot_diameter_mm: Some(1.4),
+            ..LeaderStyle::default()
         };
         let shared = SharedRadiusLine { tips: vec![[0.0, 0.0]], placement: [15.0, 10.0], nominal_mm: 5.0 };
         let mut strokes = Vec::new();
