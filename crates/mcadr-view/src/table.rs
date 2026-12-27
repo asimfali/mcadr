@@ -160,9 +160,20 @@ impl Editor {
             t
         });
         let table = {
-            let base = shaped.as_ref().unwrap_or(table);
-            let (lay, width) = (layout(base), self.width(ui));
+            let avail_mm = (f64::from(ui.available_width()) / f64::from(self.scale) - 2.0).max(0.0);
+            let width = self.width(ui);
             let width = width.as_ref();
+            {
+                let base = shaped.as_ref().unwrap_or(table);
+                if let Some(expanded) = auto_expand_columns(base, &self.widths, avail_mm, width) {
+                    let target = shaped.get_or_insert_with(|| table.clone());
+                    for (c, w) in expanded {
+                        target.set_width(c, w);
+                    }
+                }
+            }
+            let base = shaped.as_ref().unwrap_or(table);
+            let lay = layout(base);
             let wide = (0..base.columns().len())
                 .any(|c| lay.cell(0, c).is_some_and(|cell| mcadr_table::two_lines(base.cell(0, c), cell, mcadr_table::TEXT, width).is_some()));
             if wide {
@@ -693,6 +704,54 @@ fn capture_prompt(table: &Table, map: &[usize], at: Option<((usize, usize), &str
 
 /// Whether the text laid out for cell `at` runs past the cell's right edge: it is drawn cut
 /// (D377).
+/// Auto-expands columns whose text overflows their default width into unused horizontal viewport
+/// space (`avail_mm`). Respects user-dragged `manual_widths` and never exceeds `avail_mm`.
+fn auto_expand_columns(
+    table: &Table,
+    manual_widths: &BTreeMap<usize, f64>,
+    avail_mm: f64,
+    width: &dyn Fn(&str, f64) -> f64,
+) -> Option<Vec<(usize, f64)>> {
+    let cols = table.columns();
+    let total: f64 = cols.iter().sum();
+    let extra = avail_mm - total;
+    if extra <= 0.5 {
+        return None;
+    }
+    let lay = layout(table);
+    let rows = table.rows().len();
+    let mut deficits = vec![0.0_f64; cols.len()];
+    for (c, deficit) in deficits.iter_mut().enumerate() {
+        if manual_widths.contains_key(&c) {
+            continue;
+        }
+        let mut max_overflow = 0.0_f64;
+        for r in 0..rows {
+            let text = table.cell(r, c);
+            if text.is_empty() {
+                continue;
+            }
+            let Some(cell) = lay.cell(r, c) else { continue };
+            let ps = pieces(text);
+            let line = place(&ps, cell, mcadr_table::TEXT, width);
+            let overflow = line.boxes.iter().map(|b| (b.rect.x + b.rect.w) - (cell.x + cell.w)).fold(0.0_f64, f64::max);
+            if overflow > max_overflow {
+                max_overflow = overflow;
+            }
+        }
+        if max_overflow > 0.0 {
+            *deficit = max_overflow + 2.0;
+        }
+    }
+    let total_deficit: f64 = deficits.iter().sum();
+    if total_deficit <= 0.0 {
+        return None;
+    }
+    let ratio = (extra / total_deficit).min(1.0);
+    let updates: Vec<(usize, f64)> = deficits.into_iter().enumerate().filter(|&(_, d)| d > 0.0).map(|(c, d)| (c, cols[c] + d * ratio)).collect();
+    (!updates.is_empty()).then_some(updates)
+}
+
 fn cut_off(table: &Table, lay: &mcadr_table::Layout, laid: &[(Vec<Piece>, Line)], at: (usize, usize)) -> bool {
     let (Some(cell), Some((_, line))) = (lay.cell(at.0, at.1), laid.get(at.0 * table.columns().len() + at.1)) else {
         return false;
