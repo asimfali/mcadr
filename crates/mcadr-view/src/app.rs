@@ -8105,13 +8105,19 @@ impl Viewer {
     }
 
     /// Takes the models every document's worker sent: each is applied to its own document, and
-    /// what the window shows follows the active one.
-    fn receive(&mut self) {
+    /// what the window shows follows the active one. Returns `true` when any document's flat
+    /// pattern settings or bend order changed so open drawings refresh automatically.
+    fn receive(&mut self) -> bool {
+        let mut flats_changed = false;
         for i in 0..self.docs.len() {
             while let Ok(m) = self.docs[i].models.try_recv() {
+                if !m.opened && !m.closed && self.docs[i].model.as_ref().is_some_and(|old| old.inspect["flats"] != m.inspect["flats"]) {
+                    flats_changed = true;
+                }
                 self.took(i, m);
             }
         }
+        flats_changed
     }
 
     /// Applies model `m` sent by the worker of document `i`.
@@ -18127,7 +18133,12 @@ impl Viewer {
         if self.shown == 2 {
             self.maximized = ui.input(|i| i.viewport().maximized.unwrap_or(self.maximized));
         }
-        self.receive();
+        if self.receive() && !self.drawings.is_empty() {
+            for i in 0..self.drawings.len() {
+                let sources = OpenModels::capture(&self.docs, self.active);
+                self.drawings[i].refresh(ui.ctx(), &self.i18n, sources);
+            }
+        }
         self.sync_dark(ui.ctx());
         self.sync_grid();
         self.spots.clear();
