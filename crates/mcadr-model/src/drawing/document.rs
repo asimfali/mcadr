@@ -742,10 +742,11 @@ impl DrawingDocument {
         let sheet = self.file.sheets.get(index).ok_or("unknown drawing sheet")?;
         let implicit_defaults = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).is_none();
         let default_entries = || {
+            let scale = sheet.get("scale").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
             vec![
-                serde_json::json!({"direction": "front"}),
-                serde_json::json!({"direction": "top", "parent": "front"}),
-                serde_json::json!({"direction": "left", "parent": "front"}),
+                serde_json::json!({"direction": "front", "origin": [40.0, 120.0], "scale": scale}),
+                serde_json::json!({"direction": "top", "parent": "front", "origin": [40.0, 40.0], "scale": scale}),
+                serde_json::json!({"direction": "left", "parent": "front", "origin": [120.0, 120.0], "scale": scale}),
             ]
         };
         let entries_owned: Vec<Value> = if implicit_defaults {
