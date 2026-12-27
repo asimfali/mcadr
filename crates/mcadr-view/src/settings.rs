@@ -153,6 +153,50 @@ pub(crate) const GRID_STEP_PROBLEM: &str = "`part_grid`: `step_mm` from 0.001 to
 pub(crate) const GRID_SNAP_PROBLEM: &str = "`part_grid`: `snap` is true or false (true stands)";
 pub(crate) const GRID_ENABLED_PROBLEM: &str = "`part_grid`: `enabled` is true or false (false stands)";
 pub(crate) const PART_GRID_PROBLEM: &str = "`part_grid`: expected an object (the defaults stand)";
+pub const FLAT_DISPLAY: &str = "flat_display";
+pub(crate) const FLAT_DISPLAY_PROBLEM: &str = "`flat_display`: expected an object (the defaults stand)";
+pub(crate) const FLAT_BEND_UP_PROBLEM: &str = "`flat_display`: `bend_up` is dash_double_dot, dashed, dash_dot or solid (dash_double_dot stands)";
+pub(crate) const FLAT_BEND_DOWN_PROBLEM: &str = "`flat_display`: `bend_down` is dash_double_dot, dashed, dash_dot or solid (dashed stands)";
+
+/// Line style used to draw bend axis lines in the flat pattern preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatBendLineStyle {
+    DashDoubleDot,
+    Dashed,
+    DashDot,
+    Solid,
+}
+
+/// Display settings for the flat pattern preview, kept in `settings.json`'s `flat_display` section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FlatDisplaySettings {
+    #[serde(default = "FlatDisplaySettings::default_bend_up")]
+    pub bend_up: FlatBendLineStyle,
+    #[serde(default = "FlatDisplaySettings::default_bend_down")]
+    pub bend_down: FlatBendLineStyle,
+}
+
+impl FlatDisplaySettings {
+    fn default_bend_up() -> FlatBendLineStyle {
+        FlatBendLineStyle::DashDoubleDot
+    }
+
+    fn default_bend_down() -> FlatBendLineStyle {
+        FlatBendLineStyle::Dashed
+    }
+}
+
+impl Default for FlatDisplaySettings {
+    fn default() -> Self {
+        Self { bend_up: Self::default_bend_up(), bend_down: Self::default_bend_down() }
+    }
+}
+
+/// The `flat_display` section as the file writes it.
+pub(crate) fn flat_display_json(d: &FlatDisplaySettings) -> Json {
+    serde_json::to_value(d).unwrap_or_default()
+}
 pub const DEFAULT_NEST_PROFILE_NAME: &str = "1250x2500";
 const NESTING: &str = "nesting";
 
@@ -286,6 +330,8 @@ pub struct Settings {
     pub side_width: f32,
     /// The sketch grid: step, snap and whether its mode is on.
     pub part_grid: PartGrid,
+    /// Display settings for the flat pattern preview.
+    pub flat_display: FlatDisplaySettings,
     /// Named DXF nesting profiles and the active profile name.
     pub nesting: NestSettings,
     /// Personal drawing colors by element. Missing entries follow each sheet's standard.
@@ -318,6 +364,7 @@ impl Default for Settings {
             rounding: RoundingSettings::default(),
             side_width: DEFAULT_SIDE_WIDTH,
             part_grid: PartGrid::default(),
+            flat_display: FlatDisplaySettings::default(),
             nesting: NestSettings::default(),
             screen_colors: BTreeMap::new(),
             drawing_white_sheet_in_dark: false,
@@ -359,6 +406,7 @@ pub(crate) fn parse(text: &str) -> Settings {
                 "fillet_presets",
                 "chamfer_presets",
                 "part_grid",
+                FLAT_DISPLAY,
                 ROUNDING,
                 NESTING,
             ]
@@ -532,6 +580,24 @@ pub(crate) fn parse(text: &str) -> Settings {
             }
         } else {
             settings.problems.push(PART_GRID_PROBLEM.into());
+        }
+    }
+    if let Some(flat) = sections.get(FLAT_DISPLAY) {
+        if let Some(object) = flat.as_object() {
+            if let Some(up) = object.get("bend_up").filter(|v| !v.is_null()) {
+                match serde_json::from_value::<FlatBendLineStyle>(up.clone()) {
+                    Ok(style) => settings.flat_display.bend_up = style,
+                    Err(_) => settings.problems.push(FLAT_BEND_UP_PROBLEM.into()),
+                }
+            }
+            if let Some(down) = object.get("bend_down").filter(|v| !v.is_null()) {
+                match serde_json::from_value::<FlatBendLineStyle>(down.clone()) {
+                    Ok(style) => settings.flat_display.bend_down = style,
+                    Err(_) => settings.problems.push(FLAT_BEND_DOWN_PROBLEM.into()),
+                }
+            }
+        } else {
+            settings.problems.push(FLAT_DISPLAY_PROBLEM.into());
         }
     }
     if let Some(nesting) = sections.get(NESTING) {
@@ -1386,6 +1452,32 @@ mod tests {
         assert_eq!(bad.nesting.active, DEFAULT_NEST_PROFILE_NAME);
         assert!(!bad.problems.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flat_display_is_parsed_validated_and_saved() {
+        let def = parse("{}");
+        assert!(def.problems.is_empty(), "{:?}", def.problems);
+        assert_eq!(def.flat_display, FlatDisplaySettings { bend_up: FlatBendLineStyle::DashDoubleDot, bend_down: FlatBendLineStyle::Dashed });
+
+        let custom = parse(r#"{"flat_display":{"bend_up":"dash_dot","bend_down":"solid"}}"#);
+        assert!(custom.problems.is_empty(), "{:?}", custom.problems);
+        assert_eq!(custom.flat_display, FlatDisplaySettings { bend_up: FlatBendLineStyle::DashDot, bend_down: FlatBendLineStyle::Solid });
+
+        let partial = parse(r#"{"flat_display":{"bend_up":"solid"}}"#);
+        assert!(partial.problems.is_empty(), "{:?}", partial.problems);
+        assert_eq!(partial.flat_display, FlatDisplaySettings { bend_up: FlatBendLineStyle::Solid, bend_down: FlatBendLineStyle::Dashed });
+
+        let bad_fields = parse(r#"{"flat_display":{"bend_up":"dotted","bend_down":123}}"#);
+        assert_eq!(bad_fields.flat_display, FlatDisplaySettings::default());
+        assert_eq!(bad_fields.problems.len(), 2, "{:?}", bad_fields.problems);
+
+        let not_object = parse(r#"{"flat_display":[]}"#);
+        assert_eq!(not_object.flat_display, FlatDisplaySettings::default());
+        assert!(not_object.problems.contains(&FLAT_DISPLAY_PROBLEM.to_string()), "{:?}", not_object.problems);
+
+        let serialized = flat_display_json(&custom.flat_display);
+        assert_eq!(serialized, json!({"bend_up": "dash_dot", "bend_down": "solid"}));
     }
 
     #[test]

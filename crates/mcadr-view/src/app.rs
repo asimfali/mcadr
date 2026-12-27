@@ -2075,6 +2075,8 @@ struct Viewer {
     rounding: crate::settings::RoundingSettings,
     /// The sketch grid: step, snap and whether its mode is on (F5).
     grid: crate::settings::PartGrid,
+    /// Display settings for the flat pattern preview.
+    flat_display: crate::settings::FlatDisplaySettings,
     /// Named DXF nesting profiles and the active profile name.
     nesting: crate::settings::NestSettings,
     /// The side bar's width in pixels (`ui.side_width`).
@@ -3348,6 +3350,7 @@ impl Viewer {
             rounding,
             side_width,
             part_grid,
+            flat_display,
             nesting,
             screen_colors,
             drawing_white_sheet_in_dark,
@@ -3451,6 +3454,7 @@ impl Viewer {
             default_view_mm,
             rounding,
             grid: part_grid,
+            flat_display,
             nesting,
             side_width,
             side_width_dragging: false,
@@ -12166,6 +12170,7 @@ impl Viewer {
                             chamfer_presets,
                             nesting,
                             &mut self.rounding,
+                            &mut self.flat_display,
                             path,
                         );
                     } else {
@@ -12421,6 +12426,7 @@ impl Viewer {
                 self.drawing_white_sheet_in_dark,
             ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
+            crate::settings::FLAT_DISPLAY => crate::settings::flat_display_json(&self.flat_display),
             "nesting" => crate::settings::nesting_json(&self.nesting),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
@@ -18006,7 +18012,7 @@ impl Viewer {
                             _ => false,
                         })
                 };
-                if let Some(id) = d.flat.show(ui, f, active) {
+                if let Some(id) = d.flat.show(ui, f, self.flat_display, active) {
                     if d.flat.picking_align_edge {
                         d.flat.draft.align_edge = Some(format!("{id:?}"));
                         d.flat.picking_align_edge = false;
@@ -18519,6 +18525,7 @@ mod tests {
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
             rounding: crate::settings::RoundingSettings::default(),
             grid: crate::settings::PartGrid::default(),
+            flat_display: crate::settings::FlatDisplaySettings::default(),
             nesting: crate::settings::NestSettings::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
             side_width_dragging: false,

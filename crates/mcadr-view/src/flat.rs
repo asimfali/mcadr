@@ -55,7 +55,13 @@ pub(crate) const PAPER: egui::Color32 = egui::Color32::from_rgb(250, 250, 248);
 impl FlatView {
     /// Draws `flat` filling `ui`, and takes the mouse: a right or middle drag moves it, the wheel
     /// zooms about the cursor, a double click fits it.
-    pub fn show(&mut self, ui: &mut egui::Ui, flat: &Flat, selected: impl Fn(TopoId) -> bool) -> Option<TopoId> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        flat: &Flat,
+        bend_styles: crate::settings::FlatDisplaySettings,
+        selected: impl Fn(TopoId) -> bool,
+    ) -> Option<TopoId> {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if self.fitted != Some(flat.hash) || r.double_clicked() {
             self.canvas.fit(flat.size.into(), rect);
@@ -79,7 +85,7 @@ impl FlatView {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let pointer = r.clicked().then(|| r.interact_pointer_pos()).flatten();
-        let pick = paint(&painter, flat, screen, (palette.flat_ink, palette.flat_bend, palette.selected), pointer, &selected);
+        let pick = paint(&painter, flat, screen, (palette.flat_ink, palette.flat_bend, palette.selected), bend_styles, pointer, &selected);
         if self.show_bend_numbers && !flat.bend_centers.is_empty() {
             paint_bend_numbers(&painter, flat, &screen, &palette, &selected);
         }
@@ -160,6 +166,7 @@ fn paint(
     flat: &Flat,
     screen: impl Fn([f64; 2]) -> egui::Pos2,
     (ink, bend, selected_color): (egui::Color32, egui::Color32, egui::Color32),
+    bend_styles: crate::settings::FlatDisplaySettings,
     pointer: Option<egui::Pos2>,
     selected: impl Fn(TopoId) -> bool,
 ) -> Option<TopoId> {
@@ -202,15 +209,28 @@ fn paint(
                 let colour = if is_selected { selected_color } else { bend.gamma_multiply(0.45) };
                 crate::draw::dashed(painter, &points, egui::Stroke::new(0.8, colour), 6.0, 4.0);
             }
-            LineStyle::BendUp => {
-                // GOST dash-double-dot for bend-up axis.
+            LineStyle::BendUp | LineStyle::BendDown => {
                 let colour = if is_selected { selected_color } else { bend };
-                crate::draw::dashed_pattern(painter, &points, egui::Stroke::new(1.2, colour), &[12.0, 3.0, 1.5, 2.5, 1.5, 3.0]);
-            }
-            LineStyle::BendDown => {
-                // GOST dashed for bend-down axis.
-                let colour = if is_selected { selected_color } else { bend };
-                crate::draw::dashed(painter, &points, egui::Stroke::new(1.2, colour), 7.0, 4.0);
+                let stroke = egui::Stroke::new(1.2, colour);
+                let line_style = match style {
+                    LineStyle::BendUp => bend_styles.bend_up,
+                    LineStyle::BendDown => bend_styles.bend_down,
+                    _ => unreachable!(),
+                };
+                match line_style {
+                    crate::settings::FlatBendLineStyle::DashDoubleDot => {
+                        crate::draw::dashed_pattern(painter, &points, stroke, &[12.0, 3.0, 1.5, 2.5, 1.5, 3.0]);
+                    }
+                    crate::settings::FlatBendLineStyle::Dashed => {
+                        crate::draw::dashed(painter, &points, stroke, 7.0, 4.0);
+                    }
+                    crate::settings::FlatBendLineStyle::DashDot => {
+                        crate::draw::dashed_pattern(painter, &points, stroke, &[12.0, 3.0, 1.5, 3.0]);
+                    }
+                    crate::settings::FlatBendLineStyle::Solid => {
+                        painter.add(egui::Shape::line(points, stroke));
+                    }
+                }
             }
         }
     };
@@ -244,7 +264,15 @@ pub fn paint_under(painter: &egui::Painter, rect: egui::Rect, flat: &Flat, camer
         let (x, y) = camera.offset(q, h);
         rect.center() + egui::vec2(x as f32, y as f32)
     };
-    paint(painter, flat, screen, (palette.flat_ink.gamma_multiply(0.35), palette.flat_bend.gamma_multiply(0.6), palette.selected), None, |_| false);
+    paint(
+        painter,
+        flat,
+        screen,
+        (palette.flat_ink.gamma_multiply(0.35), palette.flat_bend.gamma_multiply(0.6), palette.selected),
+        crate::settings::FlatDisplaySettings::default(),
+        None,
+        |_| false,
+    );
 }
 
 #[cfg(test)]
@@ -273,7 +301,7 @@ mod tests {
             let mut view = FlatView::default();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    view.show(ui, &flat, |_| false);
+                    view.show(ui, &flat, crate::settings::FlatDisplaySettings::default(), |_| false);
                 });
             });
             output.textures_delta.clear();
@@ -307,7 +335,7 @@ mod tests {
             let mut view = FlatView { show_bend_numbers, ..Default::default() };
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    view.show(ui, &flat, |_| false);
+                    view.show(ui, &flat, crate::settings::FlatDisplaySettings::default(), |_| false);
                 });
             });
             output.textures_delta.clear();
