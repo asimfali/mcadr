@@ -76,7 +76,8 @@ pub struct Set {
     pub hidden: std::collections::BTreeSet<String>,
 }
 
-/// How a body is laid flat (D164): seen from its back side, at a K-factor.
+/// How a body is laid flat (D164): seen from its back side, at a K-factor, with optional named
+/// orientations (`По умолчанию` + saved orientations).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlatSettings {
@@ -84,6 +85,12 @@ pub struct FlatSettings {
     pub back: bool,
     #[serde(default = "half", skip_serializing_if = "is_half")]
     pub k_factor: Num,
+    /// Named orientations saved with this body's flat pattern.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub orientations: BTreeMap<String, mcadr_ops::FlatOrientation>,
+    /// Name of the active saved orientation (`None` = built-in default with `back` and auto-symmetry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_orientation: Option<String>,
 }
 
 fn half() -> Num {
@@ -96,7 +103,24 @@ fn is_half(n: &Num) -> bool {
 
 impl Default for FlatSettings {
     fn default() -> Self {
-        Self { back: false, k_factor: half() }
+        Self { back: false, k_factor: half(), orientations: BTreeMap::new(), active_orientation: None }
+    }
+}
+
+impl FlatSettings {
+    /// Resolve the active [`mcadr_ops::FlatOrientation`] and an optional diagnostic warning if the
+    /// active orientation name is missing.
+    pub fn resolved_orientation(&self) -> (mcadr_ops::FlatOrientation, Option<String>) {
+        if let Some(ref name) = self.active_orientation {
+            if let Some(o) = self.orientations.get(name) {
+                return (o.clone(), None);
+            }
+            return (
+                mcadr_ops::FlatOrientation { flip: self.back, ..Default::default() },
+                Some(format!("Orientation `{name}` not found; fell back to default")),
+            );
+        }
+        (mcadr_ops::FlatOrientation { flip: self.back, ..Default::default() }, None)
     }
 }
 

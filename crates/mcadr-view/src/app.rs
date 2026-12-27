@@ -17681,6 +17681,7 @@ impl Viewer {
     /// lines as guides.
     fn flat_pane(&mut self, ui: &mut egui::Ui) {
         let (mut set_back, mut export, mut sketch) = (None, false, false);
+        let mut flat_cmd: Option<serde_json::Value> = None;
         let mut switched_to_nest = false;
         ui.horizontal(|ui| {
             let nest_mode = &mut self.docs[self.active].flat_nest_mode;
@@ -17730,10 +17731,33 @@ impl Viewer {
             }
             let chosen = d.flat.chosen.clone().filter(|c| m.flats.iter().any(|(n, _)| n == c)).unwrap_or_else(|| m.flats[0].0.clone());
             let by_hand = m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == chosen.as_str() && f["op"] == "unfold");
-            let back = m.inspect["flats"][&chosen]["back"].as_bool().unwrap_or(false);
+            let flat_settings = &m.inspect["flats"][&chosen];
+            let back = flat_settings["back"].as_bool().unwrap_or(false);
+            let active_ori = flat_settings["active_orientation"].as_str().map(str::to_string);
+            let saved_orientations: Vec<(String, mcadr_ops::FlatOrientation)> = flat_settings["orientations"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| serde_json::from_value::<mcadr_ops::FlatOrientation>(v.clone()).ok().map(|o| (k.clone(), o)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sync_key = (chosen.clone(), active_ori.clone());
+            if d.flat.draft_synced.as_ref() != Some(&sync_key) {
+                d.flat.draft_synced = Some(sync_key);
+                if let Some(ref name) = active_ori
+                    && let Some((_, ori)) = saved_orientations.iter().find(|(n, _)| n == name)
+                {
+                    d.flat.draft_name = name.clone();
+                    d.flat.draft = ori.clone();
+                } else {
+                    d.flat.draft_name = format!("{} 1", self.i18n.t("flat-orientation", "Orientation"));
+                    d.flat.draft = mcadr_ops::FlatOrientation { flip: back, ..Default::default() };
+                }
+            }
             let flat = m.flats.iter().find(|(n, _)| *n == chosen).and_then(|(_, flat)| flat.as_ref().ok());
             let sketching = d.sketch.is_some();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if m.flats.len() > 1 {
                     egui::ComboBox::from_id_salt("mcadr_flat_chosen").selected_text(chosen.as_str()).show_ui(ui, |ui| {
                         for (n, _) in &m.flats {
@@ -17753,6 +17777,30 @@ impl Viewer {
                         set_back = Some(on);
                     }
                 }
+                // Named orientation picker ("Default" + saved orientations).
+                let default_label = self.i18n.t("flat-ori-default", "Default");
+                let selected_ori_label = active_ori.as_deref().unwrap_or(default_label);
+                egui::ComboBox::from_id_salt("mcadr_flat_orientation").selected_text(selected_ori_label).show_ui(ui, |ui| {
+                    if ui.selectable_label(active_ori.is_none(), default_label).clicked() && active_ori.is_some() {
+                        flat_cmd = Some(json!({"feature": chosen, "active_orientation": null}));
+                    }
+                    for (name, _) in &saved_orientations {
+                        if ui.selectable_label(active_ori.as_deref() == Some(name.as_str()), name.as_str()).clicked()
+                            && active_ori.as_deref() != Some(name.as_str())
+                        {
+                            flat_cmd = Some(json!({"feature": chosen, "active_orientation": name}));
+                        }
+                    }
+                });
+                let ori_btn = ui
+                    .selectable_label(d.flat.orientation_open, self.i18n.t("flat-ori-btn", "Orientation…"))
+                    .on_hover_text(self.i18n.t("flat-ori-hint", "Align edge, rotate, flip side and save named flat orientations"));
+                if ori_btn.clicked() {
+                    d.flat.orientation_open = !d.flat.orientation_open;
+                    if !d.flat.orientation_open {
+                        d.flat.picking_align_edge = false;
+                    }
+                }
                 if let Some(flat) = flat {
                     let hint = if flat.bend_curves.is_empty() {
                         self.i18n.t("flat-dxf-hint", "The blank for the turret press: DXF R2000, lines, arcs and circles, no bend lines")
@@ -17769,6 +17817,59 @@ impl Viewer {
                     sketch = ui.add_enabled(!sketching, egui::Button::new(self.i18n.t("flat-sketch", "Sketch"))).on_hover_text(hint).clicked();
                 }
             });
+            if d.flat.orientation_open {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    let pick_label = if d.flat.picking_align_edge {
+                        self.i18n.t("flat-ori-picking", "Click edge on blank…")
+                    } else if d.flat.draft.align_edge.is_some() {
+                        self.i18n.t("flat-ori-edge-set", "Edge: selected")
+                    } else {
+                        self.i18n.t("flat-ori-pick-edge", "Pick edge")
+                    };
+                    if ui.selectable_label(d.flat.picking_align_edge, pick_label).clicked() {
+                        d.flat.picking_align_edge = !d.flat.picking_align_edge;
+                    }
+                    if d.flat.draft.align_edge.is_some()
+                        && ui.small_button("×").on_hover_text(self.i18n.t("flat-ori-clear-edge", "Clear alignment edge")).clicked()
+                    {
+                        d.flat.draft.align_edge = None;
+                    }
+                    let h_lbl = self.i18n.t("flat-ori-horiz", "Horizontal");
+                    let v_lbl = self.i18n.t("flat-ori-vert", "Vertical");
+                    ui.selectable_value(&mut d.flat.draft.align_axis, mcadr_ops::AlignAxis::Horizontal, h_lbl);
+                    ui.selectable_value(&mut d.flat.draft.align_axis, mcadr_ops::AlignAxis::Vertical, v_lbl);
+                    ui.label(self.i18n.t("flat-ori-angle", "Angle:"));
+                    ui.add(egui::DragValue::new(&mut d.flat.draft.rotation_deg).speed(1.0).range(-360.0..=360.0).suffix("°"));
+                    if ui.small_button("+90°").clicked() {
+                        d.flat.draft.rotation_deg = (d.flat.draft.rotation_deg + 90.0).rem_euclid(360.0);
+                    }
+                    ui.checkbox(&mut d.flat.draft.flip, self.i18n.t("flat-ori-flip", "Flip"));
+                    ui.checkbox(&mut d.flat.draft.auto_symmetry, self.i18n.t("flat-ori-sym", "Auto-symmetry"));
+                    ui.checkbox(&mut d.flat.show_symmetry_axes, self.i18n.t("flat-ori-show-sym", "Symmetry axes"));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(self.i18n.t("flat-ori-name", "Name:"));
+                    ui.add(egui::TextEdit::singleline(&mut d.flat.draft_name).desired_width(140.0));
+                    let can_save = !d.flat.draft_name.trim().is_empty();
+                    if ui.add_enabled(can_save, egui::Button::new(self.i18n.t("flat-ori-save", "Apply & save"))).clicked() {
+                        d.flat.picking_align_edge = false;
+                        flat_cmd = Some(json!({
+                            "feature": chosen,
+                            "save_orientation": {
+                                "name": d.flat.draft_name.trim(),
+                                "orientation": d.flat.draft,
+                                "activate": true,
+                            }
+                        }));
+                    }
+                    if let Some(ref cur) = active_ori
+                        && ui.button(self.i18n.t("flat-ori-delete", "Delete")).clicked()
+                    {
+                        flat_cmd = Some(json!({"feature": chosen, "delete_orientation": cur}));
+                    }
+                });
+            }
             (chosen, back)
         };
         if sketch {
@@ -17788,6 +17889,9 @@ impl Viewer {
         let Some(m) = &d.model else { return };
         match m.flats.iter().find(|(n, _)| *n == chosen).map(|(_, v)| v) {
             Some(Ok(f)) => {
+                if let Some(ref warn) = f.orientation_warning {
+                    ui.colored_label(ui.visuals().warn_fg_color, warn.as_str());
+                }
                 if !f.overlaps.is_empty() {
                     let places = f.overlaps.len().to_string();
                     let text = self.i18n.f(
@@ -17797,8 +17901,10 @@ impl Viewer {
                     );
                     ui.colored_label(ui.visuals().warn_fg_color, text);
                 }
+                let align_id = d.flat.draft.align_edge.as_deref().and_then(mcadr_brep::TopoId::parse);
                 let active = |id| {
-                    d.drawing_pick == Some(id)
+                    align_id == Some(id)
+                        || d.drawing_pick == Some(id)
                         || d.model_selection.iter().any(|value| match value {
                             ModelSelection::Element(name) => m.face_element(id) == Some(name),
                             ModelSelection::Body(name) => name == &chosen,
@@ -17807,8 +17913,13 @@ impl Viewer {
                         })
                 };
                 if let Some(id) = d.flat.show(ui, f, active) {
-                    d.drawing_pick = Some(id);
-                    d.model_selection = m.face_element(id).map(|name| ModelSelection::Element(name.to_owned())).into_iter().collect();
+                    if d.flat.picking_align_edge {
+                        d.flat.draft.align_edge = Some(format!("{id:?}"));
+                        d.flat.picking_align_edge = false;
+                    } else {
+                        d.drawing_pick = Some(id);
+                        d.model_selection = m.face_element(id).map(|name| ModelSelection::Element(name.to_owned())).into_iter().collect();
+                    }
                 }
             }
             Some(Err(e)) => {
@@ -17819,7 +17930,9 @@ impl Viewer {
             }
             None => {}
         }
-        if let Some(on) = set_back {
+        if let Some(cmd) = flat_cmd {
+            self.send(Request::Command("set_flat", cmd));
+        } else if let Some(on) = set_back {
             self.send(Request::Command("set_flat", json!({"feature": chosen, "back": on})));
         }
     }

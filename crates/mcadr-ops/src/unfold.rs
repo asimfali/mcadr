@@ -10,12 +10,12 @@
 //! another: it is still laid, and says where ([`Flat::overlaps`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt::Write;
 use std::ops::Range;
 
 use mcadr_brep::{Body, BrepError, Curve, Cylinder, Ix, Surface, TopoId};
-use mcadr_math::{Carrier, Sign, Vec2, Vec3, crossings, orient2d};
+use mcadr_math::{Carrier, Sign, SymPrimitive2, SymmetryAxis2, Vec2, Vec3, crossings, find_symmetry_axes, orient2d, preferred_symmetry_rotation};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +151,125 @@ impl FlatPiece {
             Self::Polyline(pts) => Self::Polyline(pts.iter().map(|&p| s(p)).collect()),
         }
     }
+
+    /// The same piece rotated CCW by `angle` radians about the origin (`libm::sincos`).
+    pub(crate) fn rotated(&self, angle: f64) -> Self {
+        let (s, c) = libm::sincos(angle);
+        let r = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y);
+        match self {
+            Self::Line(a, b) => Self::Line(r(*a), r(*b)),
+            Self::Arc { center, radius, start, end } => Self::Arc { center: r(*center), radius: *radius, start: *start + angle, end: *end + angle },
+            Self::Circle { center, radius } => Self::Circle { center: r(*center), radius: *radius },
+            Self::Spline { degree, control_points, knots } => {
+                Self::Spline { degree: *degree, control_points: control_points.iter().map(|&p| r(p)).collect(), knots: knots.clone() }
+            }
+            Self::Polyline(pts) => Self::Polyline(pts.iter().map(|&p| r(p)).collect()),
+        }
+    }
+}
+
+/// Classification of a bend on a sheet-metal part for rules, equipment and bend tables.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendKind {
+    Bend,
+    #[default]
+    Flange,
+    PathFlange,
+    Rolled,
+}
+
+/// Axis to align a selected edge along when orienting a flat pattern.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignAxis {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl AlignAxis {
+    fn is_horizontal(&self) -> bool {
+        matches!(self, Self::Horizontal)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Orientation of a flat pattern (Inventor-style: base face, flip side, alignment edge, rotation,
+/// and kernel-computed mirror symmetry alignment).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlatOrientation {
+    /// Optional base face reference (face name or `TopoId` hex). `None` uses the automatic side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_face: Option<String>,
+    /// Flip to the opposite side of the sheet (`Обратить`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip: bool,
+    /// Stable `TopoId` hex reference of an outline edge or bend line to align along `align_axis`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_edge: Option<String>,
+    /// Target axis for `align_edge`: horizontal (X) or vertical (Y).
+    #[serde(default, skip_serializing_if = "AlignAxis::is_horizontal")]
+    pub align_axis: AlignAxis,
+    /// Additional counterclockwise rotation in degrees.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rotation_deg: f64,
+    /// When `true` (default) and `align_edge` is `None`, automatically align the flat pattern
+    /// along a kernel-detected mirror symmetry axis (horizontal/vertical, deterministic).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_symmetry: bool,
+}
+
+impl Default for FlatOrientation {
+    fn default() -> Self {
+        Self { base_face: None, flip: false, align_edge: None, align_axis: AlignAxis::Horizontal, rotation_deg: 0.0, auto_symmetry: true }
+    }
+}
+
+impl FlatOrientation {
+    /// Deterministic content hash for memoization keys.
+    pub fn hash_into(&self, h: &mut blake3::Hasher) {
+        match &self.base_face {
+            Some(f) => {
+                h.update(&[1]);
+                h.update(&(f.len() as u64).to_le_bytes());
+                h.update(f.as_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        h.update(&[u8::from(self.flip)]);
+        match &self.align_edge {
+            Some(e) => {
+                h.update(&[1]);
+                h.update(&(e.len() as u64).to_le_bytes());
+                h.update(e.as_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        h.update(&[match self.align_axis {
+            AlignAxis::Horizontal => 0,
+            AlignAxis::Vertical => 1,
+        }]);
+        let rot = if self.rotation_deg == 0.0 { 0.0_f64 } else { self.rotation_deg };
+        h.update(&rot.to_bits().to_le_bytes());
+        h.update(&[u8::from(self.auto_symmetry)]);
+    }
 }
 
 /// Bend direction as seen from the side developed onto the drawing.
@@ -173,6 +292,22 @@ pub struct BendCenter {
     pub ends: [Vec2; 2],
     pub face: TopoId,
     pub direction: BendDirection,
+    /// Bend turn angle in degrees (e.g. `90.0` for a right-angle bend, `60.0` for a 60° turn).
+    pub angle_deg: f64,
+    /// Inner bend radius in mm.
+    pub inner_radius: f64,
+    /// Developed length of the bend line in mm.
+    pub length: f64,
+    /// Kind of bend for rules, equipment selection and bend tables.
+    pub kind: BendKind,
+}
+
+impl BendCenter {
+    /// Included angle between the flanges for the press-brake operator (`180° − turn angle`).
+    /// `180°` means unbent flat sheet; `90°` is a right angle; `0°` is a 180° hem.
+    pub fn inner_angle_deg(&self) -> f64 {
+        (180.0 - self.angle_deg).clamp(0.0, 180.0)
+    }
 }
 
 /// A flat blank: the value of an unfold feature.
@@ -222,6 +357,9 @@ pub struct Flat {
     pub planes: Vec<[Vec3; 4]>,
     /// The original planar faces of this side and the wall frame that lays each of them.
     plane_faces: Vec<(TopoId, usize)>,
+    /// Diagnostic warning when orientation fell back to default (e.g. lost base face or alignment
+    /// edge). Not in the hash.
+    pub orientation_warning: Option<String>,
 }
 
 /// A cut along a line of a sketch on sheet metal (D235): its ends in space, on the plane of normal
@@ -372,6 +510,7 @@ impl Flat {
             bend_centers: self.bend_centers,
             bend_curve_directions: self.bend_curve_directions,
             bend_curve_refs: self.bend_curve_refs,
+            orientation_warning: self.orientation_warning,
             ..Self::new(self.pieces, self.ids, self.size, self.bends, self.bend_ids, (self.outer, self.ends), self.home.zip(self.frame))
         }
         .with_bend_curves(self.bend_curves))
@@ -524,6 +663,7 @@ impl Flat {
             bend_centers: self.bend_centers.clone(),
             bend_curve_directions: self.bend_curve_directions.clone(),
             bend_curve_refs: self.bend_curve_refs.clone(),
+            orientation_warning: self.orientation_warning.clone(),
             ..Self::new(pieces, ids, self.size, self.bends.clone(), self.bend_ids.clone(), (range, ends), home)
         }
         .with_bend_curves(self.bend_curves.clone())
@@ -847,6 +987,88 @@ pub fn unfold(body: &Body, face: &str, k: f64) -> Result<Flat, BrepError> {
 pub fn unfold_side(body: &Body, back: bool, k: f64) -> Result<Flat, BrepError> {
     let sides = sheet_sides(body)?;
     unfold_face(body, sides[usize::from(back)], k)
+}
+
+/// Find the face on the opposite side of the sheet across from `face`, if available.
+fn opposite_sheet_face(body: &Body, face: Ix) -> Option<Ix> {
+    let surface = body.faces()[face as usize].surface;
+    if let Surface::Cylinder(_) = surface {
+        return opposite_cylinder(body, face as usize).map(|(ix, _)| ix);
+    }
+    let sides = sheet_sides(body).ok()?;
+    let side0 = side_of(body, sides[0]).ok()?;
+    let side1 = side_of(body, sides[1]).ok()?;
+    let (other_side, fallback) = if side0.contains(&face) {
+        (&side1, sides[1])
+    } else if side1.contains(&face) {
+        (&side0, sides[0])
+    } else {
+        return None;
+    };
+    if let Surface::Plane(p) = surface {
+        let p_n = unit(p.normal);
+        let p_pt = body.point(body.half_edges()[body.loop_half_edges(body.faces()[face as usize].first_loop).start as usize].origin);
+        let best = other_side
+            .iter()
+            .copied()
+            .filter_map(|cand| {
+                let Surface::Plane(q) = body.faces()[cand as usize].surface else { return None };
+                let q_n = unit(q.normal);
+                if p_n.dot(q_n) > -0.999 {
+                    return None;
+                }
+                let q_pt = body.point(body.half_edges()[body.loop_half_edges(body.faces()[cand as usize].first_loop).start as usize].origin);
+                let dist = (q_pt - p_pt).dot(p_n).abs();
+                Some((dist, cand))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, cand)) = best {
+            return Some(cand);
+        }
+    }
+    Some(fallback)
+}
+
+/// Unfold sheet `body` from an optional `base_face` and `flip` side, returning the flat blank and
+/// an optional diagnostic warning if `base_face` or its opposite face could not be resolved.
+pub fn unfold_base(body: &Body, base_face: Option<&str>, flip: bool, k: f64) -> Result<(Flat, Option<String>), BrepError> {
+    let mut warning: Option<String> = None;
+    let base = if let Some(face_ref) = base_face {
+        match find_face(body, face_ref) {
+            Ok((f, _)) => {
+                let target = if flip {
+                    opposite_sheet_face(body, f as Ix).unwrap_or_else(|| {
+                        warning = Some(format!("Opposite face for base `{face_ref}` not found; using default back side"));
+                        sheet_sides(body).map(|s| s[1]).unwrap_or(f as Ix)
+                    })
+                } else {
+                    f as Ix
+                };
+                unfold_face(body, target, k)?
+            }
+            Err(_) => {
+                warning = Some(format!("Base face `{face_ref}` not found; fell back to default side"));
+                unfold_side(body, flip, k)?
+            }
+        }
+    } else {
+        unfold_side(body, flip, k)?
+    };
+    Ok((base, warning))
+}
+
+/// The flat blank of sheet `body` oriented according to `orientation` (base face, flip side,
+/// alignment edge or kernel mirror symmetry, and extra rotation).
+pub fn unfold_oriented(body: &Body, orientation: &FlatOrientation, k: f64) -> Result<Flat, BrepError> {
+    let (base, warning) = unfold_base(body, orientation.base_face.as_deref(), orientation.flip, k)?;
+    let mut oriented = base.apply_orientation(orientation);
+    if let Some(w) = warning {
+        oriented.orientation_warning = match oriented.orientation_warning {
+            Some(prev) => Some(format!("{w}; {prev}")),
+            None => Some(w),
+        };
+    }
+    Ok(oriented)
 }
 
 /// The tree of strips of the side of the sheet that strip `root` is on: each strip off the one it
@@ -1186,7 +1408,12 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
             (Lay::Bend { o, u, v, span, neutral, .. }, Surface::Cylinder(c)) if nodes.len() > 1 => {
                 let a = 0.5 * span * neutral;
                 let from = Vec2::new(o.x + a * u.x, o.y + a * u.y);
-                Some((from, v, BendDirection::from_inner_side(!c.convex)))
+                let inner_radius = if !c.convex {
+                    c.radius
+                } else {
+                    opposite_cylinder(body, x as usize).map(|(_, other)| other.radius.min(c.radius)).unwrap_or(c.radius)
+                };
+                Some((from, v, BendDirection::from_inner_side(!c.convex), span.to_degrees(), inner_radius))
             }
             _ => None,
         };
@@ -1201,7 +1428,7 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
                     continue;
                 }
                 let p = piece(x, l, h)?;
-                if let Some((from, axis, _)) = center_axis
+                if let Some((from, axis, ..)) = center_axis
                     && lp == face.first_loop
                 {
                     extend_bend_center(&p, from, axis, &mut limits);
@@ -1221,10 +1448,18 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
                 None => holes.extend(pieces),
             }
         }
-        if let Some((from, axis, direction)) = center_axis
+        if let Some((from, axis, direction, angle_deg, inner_radius)) = center_axis
             && limits[0] < limits[1]
         {
-            bend_centers.push(BendCenter { ends: limits.map(|s| Vec2::new(from.x + axis.x * s, from.y + axis.y * s)), face: face.id, direction });
+            bend_centers.push(BendCenter {
+                ends: limits.map(|s| Vec2::new(from.x + axis.x * s, from.y + axis.y * s)),
+                face: face.id,
+                direction,
+                angle_deg,
+                inner_radius,
+                length: limits[1] - limits[0],
+                kind: BendKind::Flange,
+            });
         }
     }
     let mut outline: Vec<(FlatPiece, TopoId, [Vec2; 2])> = Vec::new();
@@ -1649,6 +1884,186 @@ impl Flat {
             hash,
             planes: Vec::new(),
             plane_faces: Vec::new(),
+            orientation_warning: None,
+        }
+    }
+
+    /// 2D primitives of this flat pattern (outer contour, holes, and bend lines tagged by
+    /// `BendDirection`) for kernel symmetry detection.
+    pub fn symmetry_primitives(&self) -> Vec<SymPrimitive2> {
+        let mut out = Vec::with_capacity(self.pieces.len() + self.bend_centers.len() + self.bend_curves.len());
+        let push_piece = |out: &mut Vec<SymPrimitive2>, piece: &FlatPiece, group: u8| match *piece {
+            FlatPiece::Line(a, b) => out.push(SymPrimitive2::Segment { a, b, group }),
+            FlatPiece::Arc { center, radius, start, end } => out.push(SymPrimitive2::Arc { center, radius, start, end, group }),
+            FlatPiece::Circle { center, radius } => out.push(SymPrimitive2::Circle { center, radius, group }),
+            FlatPiece::Polyline(ref pts) => {
+                for w in pts.windows(2) {
+                    out.push(SymPrimitive2::Segment { a: w[0], b: w[1], group });
+                }
+            }
+            FlatPiece::Spline { degree, ref control_points, .. } => {
+                let sampled = FlatPiece::sample_spline(degree, control_points, 16);
+                for w in sampled.windows(2) {
+                    out.push(SymPrimitive2::Segment { a: w[0], b: w[1], group });
+                }
+            }
+        };
+        for piece in &self.pieces {
+            push_piece(&mut out, piece, 0);
+        }
+        for bend in &self.bend_centers {
+            let group = match bend.direction {
+                BendDirection::Up => 1,
+                BendDirection::Down => 2,
+            };
+            out.push(SymPrimitive2::Segment { a: bend.ends[0], b: bend.ends[1], group });
+        }
+        for (i, curve) in self.bend_curves.iter().enumerate() {
+            let group = match self.bend_curve_directions.get(i).copied() {
+                Some(BendDirection::Up) => 1,
+                Some(BendDirection::Down) => 2,
+                None => 3,
+            };
+            push_piece(&mut out, curve, group);
+        }
+        out
+    }
+
+    /// Mirror symmetry axes of this flat pattern (contour, holes, and bend lines).
+    pub fn symmetry_axes(&self) -> Vec<SymmetryAxis2> {
+        find_symmetry_axes(&self.symmetry_primitives())
+    }
+
+    /// Find the segment endpoints of an outline edge or bend line identified by `TopoId` hex.
+    fn alignment_segment(&self, edge_ref: &str) -> Option<[Vec2; 2]> {
+        let target = TopoId::parse(edge_ref)?;
+        if let Some(pos) = self.ids.iter().position(|&id| id == target)
+            && let FlatPiece::Line(a, b) = self.pieces[pos]
+        {
+            return Some([a, b]);
+        }
+        if let Some(bend) = self.bend_centers.iter().find(|b| b.face == target) {
+            return Some(bend.ends);
+        }
+        if let Some(pos) = self.bend_ids.iter().position(|&id| id == target) {
+            return Some(self.bends[pos]);
+        }
+        if let Some(pos) = self.bend_curve_refs.iter().position(|&(id, _)| id == target)
+            && let FlatPiece::Line(a, b) = self.bend_curves[pos]
+        {
+            return Some([a, b]);
+        }
+        None
+    }
+
+    /// Apply 2D orientation (`align_edge`, `auto_symmetry`, `rotation_deg`) to this flat pattern,
+    /// returning a new normalized `Flat` with its lower-left corner at `(0, 0)` and updated
+    /// `frame`, `planes`, `size` and `hash`.
+    #[must_use]
+    pub fn apply_orientation(&self, orientation: &FlatOrientation) -> Self {
+        let mut warning: Option<String> = self.orientation_warning.clone();
+        let base_rot = if let Some(ref edge_ref) = orientation.align_edge {
+            if let Some([a, b]) = self.alignment_segment(edge_ref)
+                && libm::hypot(b.x - a.x, b.y - a.y) > 1e-9
+            {
+                let alpha = libm::atan2(b.y - a.y, b.x - a.x);
+                match orientation.align_axis {
+                    AlignAxis::Horizontal => -alpha,
+                    AlignAxis::Vertical => FRAC_PI_2 - alpha,
+                }
+            } else {
+                let msg = format!("Alignment edge `{edge_ref}` not found; fell back to default orientation");
+                warning = Some(match warning {
+                    Some(prev) => format!("{prev}; {msg}"),
+                    None => msg,
+                });
+                if orientation.auto_symmetry {
+                    let prims = self.symmetry_primitives();
+                    let axes = find_symmetry_axes(&prims);
+                    preferred_symmetry_rotation(&axes, &prims).unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            }
+        } else if orientation.auto_symmetry {
+            let prims = self.symmetry_primitives();
+            let axes = find_symmetry_axes(&prims);
+            preferred_symmetry_rotation(&axes, &prims).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+
+        let mut total_rot = (base_rot + orientation.rotation_deg.to_radians() + PI).rem_euclid(TAU) - PI;
+        if total_rot <= -PI {
+            total_rot += TAU;
+        }
+        if total_rot.abs() <= 1e-12 {
+            let mut out = self.clone();
+            out.orientation_warning = warning;
+            return out;
+        }
+
+        let (s, c) = libm::sincos(total_rot);
+        let rot_pt = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y);
+
+        let rot_pieces: Vec<FlatPiece> = self.pieces.iter().map(|p| p.rotated(total_rot)).collect();
+        let (lo, hi) = if self.outer.is_empty() {
+            bounds(rot_pieces.iter().flat_map(|p| p.key_points()))
+        } else {
+            bounds(rot_pieces[self.outer.clone()].iter().flat_map(|p| p.key_points()))
+        };
+        let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
+        let xform_pt = |p: Vec2| shift(rot_pt(p));
+
+        let pieces: Vec<FlatPiece> = rot_pieces.into_iter().map(|p| p.shifted(lo)).collect();
+        let ends: Vec<[Vec2; 2]> = self.ends.iter().map(|e| e.map(xform_pt)).collect();
+        let bends: Vec<[Vec2; 2]> = self.bends.iter().map(|b| b.map(xform_pt)).collect();
+        let bend_centers: Vec<BendCenter> = self.bend_centers.iter().map(|b| BendCenter { ends: b.ends.map(xform_pt), ..b.clone() }).collect();
+        let bend_curves: Vec<FlatPiece> = self.bend_curves.iter().map(|p| p.rotated(total_rot).shifted(lo)).collect();
+        let bend_curve_refs: Vec<(TopoId, [Vec2; 2])> = self.bend_curve_refs.iter().map(|&(id, e)| (id, e.map(xform_pt))).collect();
+        let overlaps: Vec<[Vec2; 2]> = self
+            .overlaps
+            .iter()
+            .map(|&[a, b]| {
+                let corners = [a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)].map(xform_pt);
+                let (olo, ohi) = bounds(corners.into_iter());
+                [olo, ohi]
+            })
+            .collect();
+
+        // Transform 3D wall frames so blank sketches remain exact in the rotated 2D coordinates:
+        // P = origin + (c*lo.x + s*lo.y)*X + (-s*lo.x + c*lo.y)*Y + x'*(c*X - s*Y) + y'*(s*X + c*Y)
+        let xform_frame = |[origin, x, y, z]: [Vec3; 4]| {
+            let new_origin = origin + x * (c * lo.x + s * lo.y) + y * (-s * lo.x + c * lo.y);
+            let new_x = x * c - y * s;
+            let new_y = x * s + y * c;
+            [new_origin, new_x, new_y, z]
+        };
+        let frame = self.frame.map(xform_frame);
+        let planes = self.planes.iter().copied().map(xform_frame).collect();
+        let size = Vec2::new(hi.x - lo.x, hi.y - lo.y);
+        let hash = flat_hash(&pieces, &bend_curves);
+
+        Self {
+            pieces,
+            ids: self.ids.clone(),
+            size,
+            bends,
+            bend_centers,
+            bend_curves,
+            bend_curve_directions: self.bend_curve_directions.clone(),
+            bend_curve_refs,
+            bend_ids: self.bend_ids.clone(),
+            outer: self.outer.clone(),
+            ends,
+            frame,
+            home: self.home,
+            k_factor: self.k_factor,
+            overlaps,
+            hash,
+            planes,
+            plane_faces: self.plane_faces.clone(),
+            orientation_warning: warning,
         }
     }
 
@@ -2441,5 +2856,54 @@ mod tests {
         assert!(res_eng.dxf.contains("  6\nContinuous\n370\n-3\n390\n13\n"));
         assert!(res_eng.dxf.contains("  8\nENGRAVE\n"));
         assert!(res_eng.pieces > res_arc.pieces, "engraving hatch should add hatch lines");
+    }
+
+    #[test]
+    fn flat_orientation_rotates_aligns_edge_and_falls_back_with_warning() {
+        use super::{AlignAxis, Flat, FlatOrientation, FlatPiece};
+        use mcadr_brep::TopoId;
+        use mcadr_math::{Vec2, Vec3};
+
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 40.0), Vec2::new(0.0, 40.0)];
+        let pieces: Vec<FlatPiece> = (0..4).map(|i| FlatPiece::Line(p[i], p[(i + 1) % 4])).collect();
+        let ids: Vec<TopoId> = (0..4).map(|i| TopoId::derive("test.edge").index(i as u64).finish()).collect();
+        let ends: Vec<[Vec2; 2]> = (0..4).map(|i| [p[i], p[(i + 1) % 4]]).collect();
+        let home_id = TopoId::derive("test.face").finish();
+        let frame = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let flat = Flat::new(pieces, ids.clone(), Vec2::new(100.0, 40.0), Vec::new(), Vec::new(), (0..4, ends), Some((home_id, frame)));
+
+        // 1. Rotate by 90 deg: width and height swap, frame remains consistent.
+        let rot90 = flat.apply_orientation(&FlatOrientation { rotation_deg: 90.0, auto_symmetry: false, ..Default::default() });
+        assert!((rot90.size.x - 40.0).abs() < 1e-6);
+        assert!((rot90.size.y - 100.0).abs() < 1e-6);
+        assert!(rot90.orientation_warning.is_none());
+        let [o, x, y, z] = rot90.frame.unwrap();
+        // Blank corner (0, 0) after +90 deg CCW rotation corresponds to original (100, 0) -> wait: (0, 40) rotates to (-40, 0) -> lo=(-40, 0), so (0,0) maps to original (0, 40)!
+        assert!((o - Vec3::new(0.0, 40.0, 0.0)).dot(o - Vec3::new(0.0, 40.0, 0.0)) < 1e-12, "origin: {o:?}");
+        assert!((x - Vec3::new(0.0, -1.0, 0.0)).dot(x - Vec3::new(0.0, -1.0, 0.0)) < 1e-12, "x: {x:?}");
+        assert!((y - Vec3::new(1.0, 0.0, 0.0)).dot(y - Vec3::new(1.0, 0.0, 0.0)) < 1e-12, "y: {y:?}");
+        assert!((z - Vec3::new(0.0, 0.0, 1.0)).dot(z - Vec3::new(0.0, 0.0, 1.0)) < 1e-12);
+
+        // 2. Tilted by 30 deg, then auto_symmetry snaps it back to landscape (100 x 40).
+        let tilted = flat.apply_orientation(&FlatOrientation { rotation_deg: 30.0, auto_symmetry: false, ..Default::default() });
+        assert!(tilted.size.x > 100.0 && tilted.size.y > 40.0);
+        let snapped = tilted.apply_orientation(&FlatOrientation { auto_symmetry: true, ..Default::default() });
+        assert!((snapped.size.x - 100.0).abs() < 1e-5, "snapped width: {}", snapped.size.x);
+        assert!((snapped.size.y - 40.0).abs() < 1e-5, "snapped height: {}", snapped.size.y);
+
+        // 3. Align short edge (ids[1]) horizontally: swaps dimensions to 40 x 100.
+        let aligned = flat.apply_orientation(&FlatOrientation {
+            align_edge: Some(format!("{:?}", ids[1])),
+            align_axis: AlignAxis::Horizontal,
+            ..Default::default()
+        });
+        assert!((aligned.size.x - 40.0).abs() < 1e-5);
+        assert!((aligned.size.y - 100.0).abs() < 1e-5);
+        assert!(aligned.orientation_warning.is_none());
+
+        // 4. Missing alignment edge records a diagnostic warning and falls back cleanly.
+        let missing = flat.apply_orientation(&FlatOrientation { align_edge: Some("0000000000000000000000000000dead".into()), ..Default::default() });
+        assert!(missing.orientation_warning.is_some());
+        assert!((missing.size.x - 100.0).abs() < 1e-5);
     }
 }
