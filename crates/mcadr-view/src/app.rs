@@ -304,6 +304,7 @@ struct Mark {
     menu: Option<Menu>,
     picking: Option<Purpose>,
     table: Option<crate::table::Source>,
+    settings: Option<(crate::table::SettingsSection, Option<part_settings::PartSettingsSection>)>,
     next_rule: Option<String>,
     material: Option<(Option<String>, String)>,
 }
@@ -6070,6 +6071,15 @@ impl Viewer {
 
     /// What of the window a lesson's step may ask about (`WINDOW` in `lessons`).
     fn lesson_window(&self) -> Json {
+        let table = self.docs[self.active].table.as_ref().map(|t| format!("{:?}", t.0).to_lowercase()).or_else(|| {
+            (self.settings_editor.is_some() && self.settings_tab == crate::table::SettingsSection::Part).then_some(()).and_then(|()| {
+                match self.part_settings.as_ref()?.section() {
+                    part_settings::PartSettingsSection::Materials => Some("materials".into()),
+                    part_settings::PartSettingsSection::SheetRules => Some("rules".into()),
+                    _ => None,
+                }
+            })
+        });
         json!({
             "model": self.docs[self.active].model.is_some(),
             "sketch": self.docs[self.active].sketch.is_some(),
@@ -6077,7 +6087,7 @@ impl Viewer {
             "picking": self.docs[self.active].picking.map(|p| format!("{p:?}").to_lowercase()),
             "form": self.docs[self.active].extrusion.is_some(),
             "sheet_rule": self.sheet_rule().is_some(),
-            "table": self.docs[self.active].table.as_ref().map(|t| format!("{:?}", t.0).to_lowercase()),
+            "table": table,
             "project": self.project.is_some(),
             "project_safe": self.project.as_ref().is_some_and(|p| !beside_program(p)),
             "own_materials": self.own_records.0,
@@ -6163,6 +6173,10 @@ impl Viewer {
             menu: self.docs[self.active].menu.clone(),
             picking: self.docs[self.active].picking,
             table: self.docs[self.active].table.as_ref().map(|t| t.0),
+            settings: self
+                .settings_editor
+                .is_some()
+                .then(|| (self.settings_tab, self.part_settings.as_ref().map(part_settings::PartSettings::section))),
             next_rule: self.docs[self.active].next_rule.clone(),
             material: self.docs[self.active].material.clone(),
         };
@@ -6194,6 +6208,23 @@ impl Viewer {
             self.docs[self.active].table = None;
             if let Some(source) = mark.table {
                 self.toggle_table(source);
+            }
+        }
+        match mark.settings {
+            Some((tab, part_sec)) => {
+                if self.settings_editor.is_none() {
+                    self.settings_editor = Some(Default::default());
+                }
+                self.settings_tab = tab;
+                if let Some(sec) = part_sec {
+                    self.ensure_part_settings().select_section(sec);
+                }
+            }
+            None => {
+                self.settings_editor = None;
+                self.settings_capture = None;
+                self.drawing_settings = None;
+                self.part_settings = None;
             }
         }
         self.docs[self.active].next_rule = mark.next_rule;
@@ -8190,6 +8221,9 @@ impl Viewer {
             self.reload_library_records();
             if let (Some((_, editor)), Some(why)) = (&mut self.docs[i].table, &m.error) {
                 editor.error = Some(why.clone());
+            }
+            if let (Some(ps), Some(why)) = (&mut self.part_settings, &m.error) {
+                ps.set_library_error(why.clone());
             }
         }
         if active && m.opened {
@@ -12074,6 +12108,59 @@ impl Viewer {
         self.settings_window_at(ctx, frame, path.as_deref());
     }
 
+    fn ensure_part_settings(&mut self) -> &mut part_settings::PartSettings {
+        self.part_settings.get_or_insert_with(|| {
+            part_settings::PartSettings::new(
+                &self.grid,
+                &self.fillet_presets,
+                &self.chamfer_presets,
+                &self.nesting,
+                &self.rounding,
+                &self.part_bending,
+            )
+        })
+    }
+
+    fn open_part_settings(&mut self, section: part_settings::PartSettingsSection) {
+        let already_open = self.settings_editor.is_some()
+            && self.settings_tab == crate::table::SettingsSection::Part
+            && self.part_settings.as_ref().is_some_and(|ps| ps.section() == section);
+        if already_open {
+            self.settings_editor = None;
+            self.settings_capture = None;
+            self.drawing_settings = None;
+            self.part_settings = None;
+            return;
+        }
+        self.reload_library_records();
+        if self.settings_editor.is_none() {
+            self.settings_editor = Some(Default::default());
+        }
+        self.settings_tab = crate::table::SettingsSection::Part;
+        self.settings_capture = None;
+        self.ensure_part_settings().select_section(section);
+    }
+
+    fn apply_library_request_direct(req: Request, project: Option<&Path>) -> Result<(), String> {
+        match req {
+            Request::Command("put_library", params) => {
+                let level = params["level"].as_str().ok_or_else(|| "missing library level".to_owned())?;
+                let was = params.get("was").and_then(Json::as_str);
+                let group = params.get("group").and_then(Json::as_str);
+                mcadr_model::library::put(level, &params["element"], was, group, project)?;
+                Ok(())
+            }
+            Request::Command("remove_library", params) => {
+                let level = params["level"].as_str().ok_or_else(|| "missing library level".to_owned())?;
+                let name = params["name"].as_str().ok_or_else(|| "missing library name".to_owned())?;
+                let group = params.get("group").and_then(Json::as_str);
+                mcadr_model::library::delete(level, name, group, project)?;
+                Ok(())
+            }
+            _ => Err("unsupported library request".to_owned()),
+        }
+    }
+
     /// [`Self::settings_window`], the settings file given: the window as the tests open it.
     fn settings_window_at(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>, path: Option<&Path>) {
         use crate::table::SettingsSection;
@@ -12089,11 +12176,20 @@ impl Viewer {
         } else {
             self.settings_capture = None;
         }
+        if section == SettingsSection::Part && self.part_settings.is_none() {
+            self.reload_library_records();
+        }
         let title = self.i18n.t("settings-title", "Settings…");
         let table = (!matches!(section, SettingsSection::Drawings | SettingsSection::Part))
             .then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
         let width = table.as_ref().map_or(780.0, |table| mcadr_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
+        let materials = &self.materials;
+        let rules = &self.rules;
+        let rule_material = &mut self.rule_material;
+        let new_material = &mut self.new_material;
+        let new_rule = &mut self.new_rule;
+        let table_zoom = self.table_zoom;
         let drawing_settings = &mut self.drawing_settings;
         let part_settings = &mut self.part_settings;
         let grid = &mut self.grid;
@@ -12204,6 +12300,7 @@ impl Viewer {
                             &mut self.rounding,
                             &mut self.flat_display,
                             &mut self.part_bending,
+                            part_settings::LibraryContext { materials, rules, rule_material, new_material, new_rule, table_zoom },
                             path,
                         );
                     } else {
@@ -12226,6 +12323,9 @@ impl Viewer {
         if let Some(section) = tab {
             self.settings_tab = section;
             self.settings_capture = None;
+            if section == SettingsSection::Part {
+                self.reload_library_records();
+            }
         }
         // A key cell taken by a double click waits for the key; the prompt shows meanwhile.
         if let Some((row, _)) = out.start_capture
@@ -12260,6 +12360,32 @@ impl Viewer {
         }
         if part_result.presets_changed {
             self.sync_preset_drafts();
+        }
+        if !part_result.library_requests.is_empty() {
+            let has_model = !self.drawing_active() && self.docs.get(self.active).is_some_and(|d| d.model.is_some());
+            if has_model {
+                for req in part_result.library_requests {
+                    self.send_to(self.active, req);
+                }
+            } else {
+                let project = self.current_project();
+                let mut last_error = None;
+                let mut changed = false;
+                for req in part_result.library_requests {
+                    if let Err(err) = Self::apply_library_request_direct(req, project.as_deref()) {
+                        last_error = Some(err);
+                    } else {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.reload_library();
+                    self.reload_library_records();
+                }
+                if let (Some(ps), Some(err)) = (&mut self.part_settings, last_error) {
+                    ps.set_library_error(err);
+                }
+            }
         }
         let acted = !out.edits.is_empty() || open || create;
         if acted {
@@ -12558,7 +12684,7 @@ impl Viewer {
                 egui::CentralPanel::default().show(ui, |ui| {
                     if source == Source::Rules {
                         if materials.is_empty() {
-                            ui.label(self.i18n.t("table-rules-no-material", "No materials yet: add one in the View menu, Materials"));
+                            ui.label(self.i18n.t("table-rules-no-material", "No materials yet: add one in Settings / Part / Materials"));
                             return;
                         }
                         let rows = (6.0 * ui.spacing().interact_size.y).min(ui.available_height() * 0.3);
@@ -16417,6 +16543,8 @@ impl Viewer {
                 | Act::NextTab
                 | Act::PreviousTab
                 | Act::Settings
+                | Act::MaterialTable
+                | Act::RuleTable
                 | Act::SideBar
                 | Act::SideBarRight
                 | Act::ResetLayout
@@ -16444,8 +16572,6 @@ impl Viewer {
             | Act::WorkPlane
             | Act::WorkAxis
             | Act::ParameterTable
-            | Act::MaterialTable
-            | Act::RuleTable
             | Act::ToolTable
             | Act::Rib
             | Act::Loft => self.docs[self.active].model.is_some(),
@@ -16592,8 +16718,16 @@ impl Viewer {
             Act::EdgeFinish => self.docs[self.active].edge_finish.is_some(),
             Act::ToolTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Tools),
             Act::Settings => self.settings_editor.is_some(),
-            Act::MaterialTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Materials),
-            Act::RuleTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Rules),
+            Act::MaterialTable => {
+                self.settings_editor.is_some()
+                    && self.settings_tab == crate::table::SettingsSection::Part
+                    && self.part_settings.as_ref().is_some_and(|ps| ps.section() == part_settings::PartSettingsSection::Materials)
+            }
+            Act::RuleTable => {
+                self.settings_editor.is_some()
+                    && self.settings_tab == crate::table::SettingsSection::Part
+                    && self.part_settings.as_ref().is_some_and(|ps| ps.section() == part_settings::PartSettingsSection::SheetRules)
+            }
             _ if TOOLS.contains(&act) => draft.is_some_and(|d| d.tool == tool(act)),
             _ => false,
         }
@@ -16812,10 +16946,15 @@ impl Viewer {
                 self.fillet_presets_editor = Some(crate::presets::Editor::of(&self.fillet_presets, &self.chamfer_presets));
             }
             Act::Settings => {
-                self.settings_editor = if self.settings_editor.is_some() { None } else { Some(Default::default()) };
+                if self.settings_editor.is_some() {
+                    self.settings_editor = None;
+                } else {
+                    self.reload_library_records();
+                    self.settings_editor = Some(Default::default());
+                }
             }
-            Act::MaterialTable => self.toggle_table(crate::table::Source::Materials),
-            Act::RuleTable => self.toggle_table(crate::table::Source::Rules),
+            Act::MaterialTable => self.open_part_settings(part_settings::PartSettingsSection::Materials),
+            Act::RuleTable => self.open_part_settings(part_settings::PartSettingsSection::SheetRules),
             Act::Rename => self.start_rename(),
             Act::CreateStamp => {
                 let tree = &self.docs[self.active].tree;
@@ -17769,6 +17908,7 @@ impl Viewer {
             if actions.open_settings {
                 self.settings_tab = crate::table::SettingsSection::Part;
                 if self.settings_editor.is_none() {
+                    self.reload_library_records();
                     self.settings_editor = Some(Default::default());
                 }
             }
@@ -18859,6 +18999,8 @@ mod tests {
                 // Here a table's window lies in the frame, over the menu; in the program it is a
                 // window of its own.
                 h.state_mut().docs[0].table = None;
+                h.state_mut().settings_editor = None;
+                h.state_mut().part_settings = None;
                 window_frame(&mut h);
                 let at = h.state().playing.as_ref().unwrap().step;
                 let steps = &h.state().lessons[lesson].lesson.as_ref().unwrap().steps;
@@ -26633,6 +26775,8 @@ mod tests {
         assert_eq!(h.state().settings_tab, SettingsSection::Part);
         assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
         assert!(h.query_all_by_label("Sketch grid").next().is_some(), "the part settings tree is shown");
+        assert!(h.query_by_label("Materials").is_some());
+        assert!(h.query_by_label("Sheet rules").is_some());
         assert!(h.query_by_label("Fillets & chamfers").is_some());
         assert!(h.query_by_label("DXF nesting").is_some());
         h.get_by_label("Hotkeys").click();
@@ -26653,6 +26797,74 @@ mod tests {
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Keys, "the tab outlives the window");
         assert!(h.query_by_label("Create file").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn material_and_rule_actions_open_part_settings() {
+        use crate::app::part_settings::PartSettingsSection;
+        use crate::table::SettingsSection;
+
+        let (mut v, inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("mcadr-part-settings-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        v.project = Some(dir.clone());
+        let path = dir.join("settings.json");
+
+        v.open_part_settings(PartSettingsSection::Materials);
+        assert!(v.settings_editor.is_some());
+        assert_eq!(v.settings_tab, SettingsSection::Part);
+        assert_eq!(v.part_settings.as_ref().map(part_settings::PartSettings::section), Some(PartSettingsSection::Materials));
+        assert!(v.checked(Act::MaterialTable));
+        assert!(!v.checked(Act::RuleTable));
+
+        v.open_part_settings(PartSettingsSection::SheetRules);
+        assert_eq!(v.part_settings.as_ref().map(part_settings::PartSettings::section), Some(PartSettingsSection::SheetRules));
+        assert!(v.checked(Act::RuleTable));
+        assert!(!v.checked(Act::MaterialTable));
+
+        // Toggling again on the same section closes the settings window.
+        v.open_part_settings(PartSettingsSection::SheetRules);
+        assert!(v.settings_editor.is_none());
+        assert!(!v.checked(Act::RuleTable));
+
+        // Without an open model, both actions stay available and direct library requests work.
+        v.docs[0].model = None;
+        assert!(v.available(Act::MaterialTable.action()));
+        assert!(v.available(Act::RuleTable.action()));
+        Viewer::apply_library_request_direct(
+            Request::Command("put_library", json!({"level": "material", "element": {"name": "TestSteel", "density": 7850}})),
+            Some(&dir),
+        )
+        .unwrap();
+        v.reload_library_records();
+        assert!(v.materials.iter().any(|m| m["name"] == "TestSteel"));
+        Viewer::apply_library_request_direct(Request::Command("remove_library", json!({"level": "material", "name": "TestSteel"})), Some(&dir))
+            .unwrap();
+        v.reload_library_records();
+        assert!(!v.materials.iter().any(|m| m["name"] == "TestSteel"));
+
+        // With an open model, editing Materials in Settings → Part sends put_library to the active tab.
+        let (mut v, inbox2) = viewer("parametric.json");
+        drop(inbox);
+        v.project = Some(dir.clone());
+        v.materials = vec![json!({"name": "Steel", "density": 7850})];
+        v.open_part_settings(PartSettingsSection::Materials);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        h.event(egui::Event::Text("Steel2".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        drop(h);
+        let sent: Vec<Request> = inbox2.try_iter().collect();
+        assert!(sent.iter().any(|r| matches!(r, Request::Command("put_library", _))), "expected put_library in {sent:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

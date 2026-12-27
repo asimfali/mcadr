@@ -918,7 +918,9 @@ pub fn remove_requests(inspect: &Json, rows: &[usize]) -> Vec<Request> {
 pub enum Source {
     #[default]
     Parameters,
+    #[allow(dead_code)] // kept for existing table_of tests while editors live in Settings → Part
     Materials,
+    #[allow(dead_code)] // kept for existing table_of tests while editors live in Settings → Part
     Rules,
     /// The punch press's tools (D250).
     Tools,

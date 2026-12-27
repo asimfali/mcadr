@@ -1538,6 +1538,7 @@ mod tests {
                 min_thickness_mm: Some(0.5),
                 max_thickness_mm: Some(6.0),
                 allowed_kinds: vec![BendKind::Bend, BendKind::Flange],
+                allowed_materials: vec!["Steel".into(), "Aluminum".into()],
             }],
             dies: vec![DieTool { code: "V12".into(), angle_deg: 88.0, radius_mm: 1.5, b_mm: 12.0 }],
             punches: vec![PunchTool { code: "P88".into(), angle_deg: 88.0, radius_mm: 1.0, length_mm: 835.0 }],
@@ -1545,7 +1546,7 @@ mod tests {
                 name: "Thin steel".into(),
                 condition: BendRuleCondition {
                     kind: Some(BendKind::Flange),
-                    material: Some("Steel".into()),
+                    materials: vec!["Steel".into(), "Aluminum".into()],
                     min_thickness_mm: Some(0.5),
                     max_thickness_mm: Some(2.0),
                     min_angle_deg: Some(60.0),

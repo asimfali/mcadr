@@ -4,12 +4,15 @@ use std::path::Path;
 
 use mcadr_bends::{BendKind, BendRule, BendRuleCondition, DieTool, Equipment, PartBendingConfig, PunchTool};
 use mcadr_nest::{FillMode, MultiSheet, NestProfile, RotationMode};
+use serde_json::{Value as Json, json};
 
+use crate::app::Request;
 use crate::i18n::I18n;
 use crate::presets::ChamferPreset;
 use crate::settings::{self, FlatBendLineStyle, FlatDisplaySettings, NestSettings, PartGrid, RoundingSettings};
+use crate::table::{MATERIALS, RULES};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(super) struct PartSettingsResult {
     pub grid_changed: bool,
     pub presets_changed: bool,
@@ -17,14 +20,26 @@ pub(super) struct PartSettingsResult {
     pub rounding_changed: bool,
     pub flat_display_changed: bool,
     pub part_bending_changed: bool,
+    pub library_requests: Vec<Request>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PartSettingsSection {
+pub(super) struct LibraryContext<'a> {
+    pub materials: &'a [Json],
+    pub rules: &'a [Json],
+    pub rule_material: &'a mut Option<String>,
+    pub new_material: &'a mut crate::table::Pending,
+    pub new_rule: &'a mut crate::table::Pending,
+    pub table_zoom: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PartSettingsSection {
     Grid,
     Rounding,
     FilletsChamfers,
     FlatPattern,
+    Materials,
+    SheetRules,
     BendingEquipment,
     BendingTooling,
     BendingRules,
@@ -42,6 +57,8 @@ impl PartSettingsSection {
             Self::Rounding => i18n.t("part-settings-sec-rounding", "Rounding"),
             Self::FilletsChamfers => i18n.t("part-settings-sec-presets", "Fillets & chamfers"),
             Self::FlatPattern => i18n.t("part-settings-sec-flat", "Flat pattern"),
+            Self::Materials => i18n.t("part-settings-materials", "Materials"),
+            Self::SheetRules => i18n.t("part-settings-sheet-rules", "Sheet rules"),
             Self::BendingEquipment => i18n.t("part-settings-sec-bending-equipment", "Equipment"),
             Self::BendingTooling => i18n.t("part-settings-sec-bending-tooling", "Tooling"),
             Self::BendingRules => i18n.t("part-settings-sec-bending-rules", "Rules"),
@@ -87,11 +104,13 @@ pub(super) struct PartSettings {
     profile_name: String,
     draft: NestProfile,
     bending_draft: PartBendingConfig,
+    materials_editor: crate::table::Editor,
+    rules_editor: crate::table::Editor,
     status: Option<Result<(), String>>,
 }
 
 impl PartSettings {
-    fn new(
+    pub(super) fn new(
         grid: &PartGrid,
         fillet_presets: &[f64],
         chamfer_presets: &[ChamferPreset],
@@ -109,7 +128,28 @@ impl PartSettings {
             profile_name: nesting.active.clone(),
             draft: nesting.active_profile(),
             bending_draft: part_bending.clone(),
+            materials_editor: Default::default(),
+            rules_editor: Default::default(),
             status: None,
+        }
+    }
+
+    pub(super) fn section(&self) -> PartSettingsSection {
+        self.section
+    }
+
+    pub(super) fn select_section(&mut self, section: PartSettingsSection) {
+        if self.section != section {
+            self.section = section;
+            self.status = None;
+        }
+    }
+
+    pub(super) fn set_library_error(&mut self, error: String) {
+        match self.section {
+            PartSettingsSection::Materials => self.materials_editor.error = Some(error),
+            PartSettingsSection::SheetRules => self.rules_editor.error = Some(error),
+            _ => {}
         }
     }
 
@@ -125,6 +165,7 @@ impl PartSettings {
         rounding: &mut RoundingSettings,
         flat_display: &mut FlatDisplaySettings,
         part_bending: &mut PartBendingConfig,
+        mut library: LibraryContext<'_>,
         settings_path: Option<&Path>,
     ) -> PartSettingsResult {
         let state = slot.get_or_insert_with(|| Self::new(grid, fillet_presets, chamfer_presets, nesting, rounding, part_bending));
@@ -135,6 +176,12 @@ impl PartSettings {
                 for sec in
                     [PartSettingsSection::Grid, PartSettingsSection::Rounding, PartSettingsSection::FilletsChamfers, PartSettingsSection::FlatPattern]
                 {
+                    if ui.selectable_value(&mut state.section, sec, sec.label(i18n)).clicked() {
+                        state.status = None;
+                    }
+                }
+                ui.separator();
+                for sec in [PartSettingsSection::Materials, PartSettingsSection::SheetRules] {
                     if ui.selectable_value(&mut state.section, sec, sec.label(i18n)).clicked() {
                         state.status = None;
                     }
@@ -196,9 +243,21 @@ impl PartSettings {
                             result.flat_display_changed = true;
                         }
                     }
-                    PartSettingsSection::BendingEquipment => state.show_bending_equipment(ui, i18n),
+                    PartSettingsSection::Materials => {
+                        result.library_requests = state.show_materials(ui, i18n, &mut library);
+                    }
+                    PartSettingsSection::SheetRules => {
+                        result.library_requests = state.show_sheet_rules(ui, i18n, &mut library);
+                    }
+                    PartSettingsSection::BendingEquipment => {
+                        let available = available_materials(library.materials);
+                        state.show_bending_equipment(ui, i18n, &available);
+                    }
                     PartSettingsSection::BendingTooling => state.show_bending_tooling(ui, i18n),
-                    PartSettingsSection::BendingRules => state.show_bending_rules(ui, i18n),
+                    PartSettingsSection::BendingRules => {
+                        let available = available_materials(library.materials);
+                        state.show_bending_rules(ui, i18n, &available);
+                    }
                     PartSettingsSection::NestSheet => state.show_nest_sheet(ui, i18n),
                     PartSettingsSection::NestBridges => state.show_nest_bridges(ui, i18n),
                     PartSettingsSection::NestRotationFill => state.show_nest_rotation_fill(ui, i18n),
@@ -274,6 +333,58 @@ impl PartSettings {
         }
     }
 
+    fn show_materials(&mut self, ui: &mut egui::Ui, i18n: &I18n, library: &mut LibraryContext<'_>) -> Vec<Request> {
+        ui.heading(PartSettingsSection::Materials.label(i18n));
+        ui.add_space(4.0);
+        let table = crate::table::records(&MATERIALS, library.materials, library.new_material, i18n);
+        let out = self.materials_editor.show(ui, &table, &crate::table::editable_records, library.table_zoom, i18n, &crate::table::Extra::default());
+        let (mut sent, error) = crate::table::record_requests(&MATERIALS, library.materials, &json!({}), library.new_material, &out.edits, i18n);
+        sent.extend(crate::table::remove_record_requests(&MATERIALS, library.materials, &out.delete));
+        if !out.edits.is_empty() {
+            self.materials_editor.error = error;
+        }
+        sent
+    }
+
+    fn show_sheet_rules(&mut self, ui: &mut egui::Ui, i18n: &I18n, library: &mut LibraryContext<'_>) -> Vec<Request> {
+        ui.heading(PartSettingsSection::SheetRules.label(i18n));
+        ui.add_space(4.0);
+        let materials: Vec<String> = library.materials.iter().filter_map(|e| e["name"].as_str().map(String::from)).collect();
+        if !library.rule_material.as_ref().is_some_and(|s| materials.contains(s)) {
+            *library.rule_material = materials.first().cloned();
+        }
+        if materials.is_empty() {
+            ui.label(i18n.t("table-rules-no-material", "No materials yet: add one in Settings / Part / Materials"));
+            return Vec::new();
+        }
+        let selected = library.rule_material.clone();
+        let rules: Vec<Json> = library.rules.iter().filter(|r| selected.as_ref().is_some_and(|s| r["material"] == *s)).cloned().collect();
+        let mut picked = None;
+        ui.horizontal_wrapped(|ui| {
+            for name in &materials {
+                if ui.selectable_label(selected.as_ref() == Some(name), name).clicked() {
+                    picked = Some(name.clone());
+                }
+            }
+        });
+        ui.separator();
+        let table = crate::table::records(&RULES, &rules, library.new_rule, i18n);
+        let out = self.rules_editor.show(ui, &table, &crate::table::editable_records, library.table_zoom, i18n, &crate::table::Extra::default());
+        if let Some(name) = picked.filter(|n| selected.as_ref() != Some(n)) {
+            *library.rule_material = Some(name);
+            library.new_rule.clear();
+        }
+        let (mut sent, error) = match &selected {
+            Some(material) => crate::table::record_requests(&RULES, &rules, &json!({"material": material}), library.new_rule, &out.edits, i18n),
+            None => Default::default(),
+        };
+        sent.extend(crate::table::remove_record_requests(&RULES, &rules, &out.delete));
+        if !out.edits.is_empty() {
+            self.rules_editor.error = error;
+        }
+        sent
+    }
+
     fn show_bending_bar(&mut self, ui: &mut egui::Ui, i18n: &I18n, part_bending: &mut PartBendingConfig, settings_path: Option<&Path>) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -288,7 +399,7 @@ impl PartSettings {
         changed
     }
 
-    fn show_bending_equipment(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+    fn show_bending_equipment(&mut self, ui: &mut egui::Ui, i18n: &I18n, available_materials: &[String]) {
         ui.heading(PartSettingsSection::BendingEquipment.label(i18n));
         ui.add_space(4.0);
 
@@ -338,6 +449,10 @@ impl PartSettings {
                         }
                     });
                     ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-allowed-materials", "Allowed materials"));
+                    show_materials_picker(ui, ("part-settings-bending-eq-materials", i), &mut eq.allowed_materials, available_materials, i18n);
+                    ui.end_row();
                 });
                 ui.weak(i18n.t("part-settings-bending-kinds-hint", "Leave unchecked to allow all bend kinds"));
             });
@@ -357,6 +472,7 @@ impl PartSettings {
                 min_thickness_mm: None,
                 max_thickness_mm: None,
                 allowed_kinds: Vec::new(),
+                allowed_materials: Vec::new(),
             });
         }
     }
@@ -428,7 +544,7 @@ impl PartSettings {
         }
     }
 
-    fn show_bending_rules(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+    fn show_bending_rules(&mut self, ui: &mut egui::Ui, i18n: &I18n, available_materials: &[String]) {
         ui.heading(PartSettingsSection::BendingRules.label(i18n));
         ui.add_space(4.0);
 
@@ -472,8 +588,8 @@ impl PartSettings {
                             ui.selectable_value(&mut rule.condition.kind, Some(kind), bend_kind_label(i18n, kind));
                         }
                     });
-                    ui.label(i18n.t("part-settings-bending-rule-material", "Material"));
-                    edit_opt_text(ui, &mut rule.condition.material, 140.0);
+                    ui.label(i18n.t("part-settings-bending-materials", "Materials"));
+                    show_materials_picker(ui, ("part-settings-bending-rule-materials", i), &mut rule.condition.materials, available_materials, i18n);
                     ui.end_row();
 
                     ui.label(i18n.t("part-settings-bending-min-thickness", "Min thickness, mm"));
@@ -1195,6 +1311,14 @@ impl PartSettings {
     }
 }
 
+fn available_materials(materials: &[Json]) -> Vec<String> {
+    let mut list: Vec<String> =
+        materials.iter().filter_map(|e| e["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)).collect();
+    list.sort_by_key(|m| (m.to_lowercase(), m.clone()));
+    list.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+    list
+}
+
 fn bend_kind_order(kind: BendKind) -> u8 {
     match kind {
         BendKind::Bend => 0,
@@ -1230,6 +1354,42 @@ fn edit_opt_text(ui: &mut egui::Ui, value: &mut Option<String>, width: f32) {
     if ui.add(egui::TextEdit::singleline(&mut text).desired_width(width)).changed() {
         *value = if text.trim().is_empty() { None } else { Some(text) };
     }
+}
+
+fn show_materials_picker(ui: &mut egui::Ui, id_salt: impl egui::AsIdSalt, selected: &mut Vec<String>, available: &[String], i18n: &I18n) {
+    ui.horizontal_wrapped(|ui| {
+        if selected.is_empty() {
+            ui.weak(i18n.t("part-settings-bending-materials-any", "Any"));
+        }
+        let mut remove_idx = None;
+        for (idx, mat) in selected.iter().enumerate() {
+            if ui.small_button(format!("{mat} ×")).clicked() {
+                remove_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = remove_idx {
+            selected.remove(idx);
+        }
+
+        if available.is_empty() {
+            ui.weak(i18n.t("part-settings-bending-materials-empty", "No materials in library"));
+            return;
+        }
+
+        let remaining: Vec<&String> =
+            available.iter().filter(|cand| !selected.iter().any(|sel| sel.trim().to_lowercase() == cand.trim().to_lowercase())).collect();
+        ui.add_enabled_ui(!remaining.is_empty(), |ui| {
+            egui::ComboBox::from_id_salt(id_salt).selected_text(i18n.t("part-settings-bending-materials-add", "+ Material")).show_ui(ui, |ui| {
+                for mat in remaining {
+                    if ui.selectable_label(false, mat).clicked() {
+                        selected.push(mat.clone());
+                        selected.sort_by_key(|m| (m.trim().to_lowercase(), m.clone()));
+                        selected.dedup_by(|a, b| a.trim().to_lowercase() == b.trim().to_lowercase());
+                    }
+                }
+            });
+        });
+    });
 }
 
 fn edit_opt_combo(ui: &mut egui::Ui, id_salt: impl egui::AsIdSalt, value: &mut Option<String>, options: &[String], none_label: &str) {

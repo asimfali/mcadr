@@ -26,6 +26,9 @@ pub struct Equipment {
     /// Allowed bend kinds for this machine. Empty means all bend kinds are allowed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_kinds: Vec<BendKind>,
+    /// Allowed sheet materials (trimmed, case-insensitive). Empty means all materials are allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_materials: Vec<String>,
 }
 
 /// Press-brake die entry in the catalog.
@@ -57,8 +60,9 @@ pub struct PunchTool {
 pub struct BendRuleCondition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<BendKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub material: Option<String>,
+    /// Allowed sheet materials (trimmed, case-insensitive). Empty means any material.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materials: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_thickness_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,10 +89,11 @@ impl BendRuleCondition {
         {
             return false;
         }
-        if let Some(expected_mat) = self.material.as_deref() {
-            let expected = expected_mat.trim().to_lowercase();
-            let actual = sheet.material.as_deref().map(|m| m.trim().to_lowercase());
-            if actual.as_deref() != Some(expected.as_str()) {
+        if !self.materials.is_empty() {
+            let Some(actual) = sheet.material.as_deref().filter(|m| !m.trim().is_empty()) else {
+                return false;
+            };
+            if !material_matches(&self.materials, actual) {
                 return false;
             }
         }
@@ -188,6 +193,7 @@ impl PartBendingConfig {
             check_opt_positive(&mut errors, &format!("equipment[{i}].min_thickness_mm"), eq.min_thickness_mm);
             check_opt_positive(&mut errors, &format!("equipment[{i}].max_thickness_mm"), eq.max_thickness_mm);
             check_min_le_max(&mut errors, &format!("equipment[{i}]"), "thickness_mm", eq.min_thickness_mm, eq.max_thickness_mm);
+            check_non_empty_list(&mut errors, &format!("equipment[{i}].allowed_materials"), &eq.allowed_materials);
         }
 
         for (i, die) in self.dies.iter().enumerate() {
@@ -241,6 +247,7 @@ impl PartBendingConfig {
             check_opt_positive(&mut errors, &format!("{label}.length_mm"), rule.length_mm);
 
             let c = &rule.condition;
+            check_non_empty_list(&mut errors, &format!("{label}.condition.materials"), &c.materials);
             check_opt_positive(&mut errors, &format!("{label}.condition.min_thickness_mm"), c.min_thickness_mm);
             check_opt_positive(&mut errors, &format!("{label}.condition.max_thickness_mm"), c.max_thickness_mm);
             check_min_le_max(&mut errors, &format!("{label}.condition"), "thickness_mm", c.min_thickness_mm, c.max_thickness_mm);
@@ -313,6 +320,22 @@ fn check_min_le_max(errors: &mut Vec<String>, prefix: &str, name: &str, min: Opt
     {
         errors.push(format!("{prefix}: min_{name} ({lo}) must be <= max_{name} ({hi})"));
     }
+}
+
+fn check_non_empty_list(errors: &mut Vec<String>, field: &str, items: &[String]) {
+    for (idx, item) in items.iter().enumerate() {
+        if item.trim().is_empty() {
+            errors.push(format!("{field}[{idx}]: must not be empty"));
+        }
+    }
+}
+
+fn material_matches(allowed: &[String], actual: &str) -> bool {
+    let target = actual.trim().to_lowercase();
+    allowed.iter().any(|entry| {
+        let norm = entry.trim().to_lowercase();
+        !norm.is_empty() && norm == target
+    })
 }
 
 /// Manual metadata overrides for a single bend or node.
@@ -743,6 +766,19 @@ fn check_equipment_constraints(diagnostics: &mut Vec<String>, eq: &Equipment, ki
     if !eq.allowed_kinds.is_empty() && !eq.allowed_kinds.contains(&kind) {
         diagnostics.push(format!("equipment `{code}`: bend kind `{kind:?}` is not allowed"));
     }
+    if !eq.allowed_materials.is_empty() {
+        match sheet.material.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            None => {
+                let allowed: Vec<&str> = eq.allowed_materials.iter().map(|m| m.trim()).collect();
+                diagnostics.push(format!("equipment `{code}`: sheet material is unknown (allowed: {})", allowed.join(", ")));
+            }
+            Some(actual) => {
+                if !material_matches(&eq.allowed_materials, actual) {
+                    diagnostics.push(format!("equipment `{code}`: material `{actual}` is not allowed"));
+                }
+            }
+        }
+    }
 }
 
 fn clean_opt(s: Option<&str>) -> Option<String> {
@@ -806,6 +842,7 @@ mod tests {
                     min_thickness_mm: Some(0.5),
                     max_thickness_mm: Some(3.0),
                     allowed_kinds: vec![BendKind::Bend, BendKind::Flange],
+                    allowed_materials: vec!["Ст3".into(), "08пс".into()],
                 },
                 Equipment {
                     code: "PB2".into(),
@@ -814,6 +851,7 @@ mod tests {
                     min_thickness_mm: Some(2.0),
                     max_thickness_mm: Some(12.0),
                     allowed_kinds: Vec::new(),
+                    allowed_materials: Vec::new(),
                 },
             ],
             dies: vec![
@@ -829,7 +867,7 @@ mod tests {
                     name: "thin_steel".into(),
                     condition: BendRuleCondition {
                         kind: Some(BendKind::Flange),
-                        material: Some("Ст3".into()),
+                        materials: vec!["Ст3".into(), "08пс".into()],
                         min_thickness_mm: Some(0.5),
                         max_thickness_mm: Some(2.0),
                         min_angle_deg: Some(85.0),
@@ -874,6 +912,7 @@ mod tests {
                     min_thickness_mm: Some(4.0),
                     max_thickness_mm: Some(2.0),
                     allowed_kinds: Vec::new(),
+                    allowed_materials: vec!["  ".into()],
                 },
                 Equipment {
                     code: "E1".into(),
@@ -882,6 +921,7 @@ mod tests {
                     min_thickness_mm: None,
                     max_thickness_mm: None,
                     allowed_kinds: Vec::new(),
+                    allowed_materials: Vec::new(),
                 },
                 Equipment {
                     code: "E1".into(),
@@ -890,6 +930,7 @@ mod tests {
                     min_thickness_mm: None,
                     max_thickness_mm: None,
                     allowed_kinds: Vec::new(),
+                    allowed_materials: Vec::new(),
                 },
             ],
             dies: vec![
@@ -900,6 +941,7 @@ mod tests {
             rules: vec![BendRule {
                 name: "bad_rule".into(),
                 condition: BendRuleCondition {
+                    materials: vec!["Ст3".into(), "".into()],
                     min_angle_deg: Some(120.0),
                     max_angle_deg: Some(60.0),
                     min_length_mm: Some(0.0),
@@ -917,6 +959,7 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("equipment[0]: code must not be empty")));
         assert!(errs.iter().any(|e| e.contains("equipment[0].max_length_mm")));
         assert!(errs.iter().any(|e| e.contains("min_thickness_mm (4) must be <= max_thickness_mm (2)")));
+        assert!(errs.iter().any(|e| e.contains("equipment[0].allowed_materials[0]: must not be empty")));
         assert!(errs.iter().any(|e| e.contains("equipment[2]: duplicate code `E1`")));
         assert!(errs.iter().any(|e| e.contains("dies[0].angle_deg")));
         assert!(errs.iter().any(|e| e.contains("dies[0].radius_mm")));
@@ -931,6 +974,7 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("bad_rule).length_mm")));
         assert!(errs.iter().any(|e| e.contains("min_angle_deg (120) must be <= max_angle_deg (60)")));
         assert!(errs.iter().any(|e| e.contains("min_length_mm")));
+        assert!(errs.iter().any(|e| e.contains("bad_rule).condition.materials[1]: must not be empty")));
     }
 
     #[test]
@@ -1026,8 +1070,43 @@ mod tests {
         assert!(diags.iter().any(|d| d.contains("exceeds max_length_mm")));
         assert!(diags.iter().any(|d| d.contains("exceeds max_thickness_mm")));
         assert!(diags.iter().any(|d| d.contains("is not allowed")));
+        assert!(diags.iter().any(|d| d.contains("equipment `PB1`: material `AISI 304` is not allowed")));
         assert!(diags.iter().any(|d| d.contains("unknown die `NO_DIE`")));
         assert!(diags.iter().any(|d| d.contains("unknown punch `NO_PUNCH`")));
+
+        // Unknown / empty sheet material on equipment with allowed_materials restriction.
+        let g_unknown = sample_group(1, 11, BendKind::Bend, 90.0, 1.5, 500.0);
+        let mut ov_unknown = BTreeMap::new();
+        ov_unknown.insert(format!("{:?}", g_unknown.faces[0]), BendMetadataOverride { equipment: Some("PB1".into()), ..Default::default() });
+        let res_none = resolve_bend_groups(std::slice::from_ref(&g_unknown), &cfg, &SheetContext::default(), &ov_unknown, &[]);
+        assert!(res_none[0].diagnostics.iter().any(|d| d.contains("equipment `PB1`: sheet material is unknown (allowed: Ст3, 08пс)")));
+        let res_blank =
+            resolve_bend_groups(&[g_unknown], &cfg, &SheetContext { material: Some("   ".into()), thickness_mm: Some(1.5) }, &ov_unknown, &[]);
+        assert!(res_blank[0].diagnostics.iter().any(|d| d.contains("equipment `PB1`: sheet material is unknown (allowed: Ст3, 08пс)")));
+    }
+
+    #[test]
+    fn multiple_materials_match_trimmed_case_insensitive_on_rules_and_equipment() {
+        let cond = BendRuleCondition { materials: vec![" Ст3 ".into(), "08пс".into()], ..Default::default() };
+        assert!(cond.matches(BendKind::Bend, 90.0, 1.0, 100.0, &SheetContext { material: Some("ст3".into()), thickness_mm: None }));
+        assert!(cond.matches(BendKind::Bend, 90.0, 1.0, 100.0, &SheetContext { material: Some(" 08ПС ".into()), thickness_mm: None }));
+        assert!(!cond.matches(BendKind::Bend, 90.0, 1.0, 100.0, &SheetContext { material: Some("AISI 304".into()), thickness_mm: None }));
+        assert!(!cond.matches(BendKind::Bend, 90.0, 1.0, 100.0, &SheetContext::default()));
+        assert!(!cond.matches(BendKind::Bend, 90.0, 1.0, 100.0, &SheetContext { material: Some("  ".into()), thickness_mm: None }));
+
+        // Empty list matches any material, including unknown.
+        let any_cond = BendRuleCondition::default();
+        assert!(any_cond.matches(BendKind::Bend, 90.0, 1.0, 100.0, &SheetContext::default()));
+        assert!(any_cond.matches(BendKind::Bend, 90.0, 1.0, 100.0, &SheetContext { material: Some("Copper".into()), thickness_mm: None }));
+
+        // Equipment allows any listed material (trimmed, case-insensitive).
+        let cfg = sample_config();
+        let g = sample_group(1, 20, BendKind::Flange, 90.0, 1.5, 500.0);
+        let sheet_second = SheetContext { material: Some(" 08ПС ".into()), thickness_mm: Some(1.5) };
+        let res = resolve_bend_groups(&[g], &cfg, &sheet_second, &BTreeMap::new(), &[]);
+        assert_eq!(res[0].matched_rule.as_deref(), Some("thin_steel"));
+        assert_eq!(res[0].equipment.as_deref(), Some("PB1"));
+        assert!(res[0].diagnostics.is_empty(), "{:?}", res[0].diagnostics);
     }
 
     #[test]

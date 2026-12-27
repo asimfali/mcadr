@@ -402,6 +402,7 @@ mod tests {
                 min_thickness_mm: Some(0.5),
                 max_thickness_mm: Some(6.0),
                 allowed_kinds: Vec::new(),
+                allowed_materials: Vec::new(),
             }],
             dies: vec![DieTool { code: "D12".into(), angle_deg: 88.0, radius_mm: 1.5, b_mm: 12.0 }],
             punches: vec![PunchTool { code: "P1".into(), angle_deg: 88.0, radius_mm: 1.0, length_mm: 200.0 }],
