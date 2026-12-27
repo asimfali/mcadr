@@ -94,6 +94,12 @@ pub struct FlatSettings {
     /// Manual 1-based bend sequence overrides keyed by bend face `TopoId` hex.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bend_orders: BTreeMap<String, u32>,
+    /// Manual bending metadata overrides keyed by bend face `TopoId` hex.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bend_overrides: BTreeMap<String, mcadr_bends::BendMetadataOverride>,
+    /// Part-level bending rules evaluated before the active catalog's rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<mcadr_bends::BendRule>,
 }
 
 fn half() -> Num {
@@ -106,11 +112,24 @@ fn is_half(n: &Num) -> bool {
 
 impl Default for FlatSettings {
     fn default() -> Self {
-        Self { back: false, k_factor: half(), orientations: BTreeMap::new(), active_orientation: None, bend_orders: BTreeMap::new() }
+        Self {
+            back: false,
+            k_factor: half(),
+            orientations: BTreeMap::new(),
+            active_orientation: None,
+            bend_orders: BTreeMap::new(),
+            bend_overrides: BTreeMap::new(),
+            rules: Vec::new(),
+        }
     }
 }
 
 impl FlatSettings {
+    /// Returns `true` when every field equals its default value.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Resolve the active [`mcadr_ops::FlatOrientation`] and an optional diagnostic warning if the
     /// active orientation name is missing.
     pub fn resolved_orientation(&self) -> (mcadr_ops::FlatOrientation, Option<String>) {

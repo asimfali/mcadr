@@ -2299,6 +2299,7 @@ impl DrawingSettings {
                     columns_mm: vec![30.0, 50.0, 30.0],
                     rows_mm: vec![8.0, 8.0, 8.0],
                     header_rows: 1,
+                    auto_merge: false,
                     thin_h: Vec::new(),
                     thin_v: Vec::new(),
                     cells: Vec::new(),
@@ -2489,8 +2490,15 @@ fn edit_limit<T: Copy>(ui: &mut egui::Ui, value: &mut Option<T>, initial: T, i18
 
 fn show_pagination_example(ui: &mut egui::Ui, template: &StandardTemplate, i18n: &I18n) {
     let spec = SheetSpec { format: template.default_format.clone(), orientation: None, title_block: None, gap_mm: None, properties: BTreeMap::new() };
-    let sample =
-        TableTemplate { columns_mm: vec![30.], rows_mm: vec![8.; 61], header_rows: 1, thin_h: Vec::new(), thin_v: Vec::new(), cells: Vec::new() };
+    let sample = TableTemplate {
+        columns_mm: vec![30.],
+        rows_mm: vec![8.; 61],
+        header_rows: 1,
+        auto_merge: false,
+        thin_h: Vec::new(),
+        thin_v: Vec::new(),
+        cells: Vec::new(),
+    };
     ui.weak(i18n.t("drawing-settings-pagination-auto", "Auto uses the available height above the title block."));
     ui.horizontal_wrapped(|ui| {
         ui.label(&template.default_format);
@@ -2936,7 +2944,15 @@ fn placeholder_template() -> StandardTemplate {
     let mut title_blocks = BTreeMap::new();
     title_blocks.insert(
         "form1".to_string(),
-        TableTemplate { columns_mm: vec![185.0], rows_mm: vec![55.0], header_rows: 0, thin_h: Vec::new(), thin_v: Vec::new(), cells: Vec::new() },
+        TableTemplate {
+            columns_mm: vec![185.0],
+            rows_mm: vec![55.0],
+            header_rows: 0,
+            auto_merge: false,
+            thin_h: Vec::new(),
+            thin_v: Vec::new(),
+            cells: Vec::new(),
+        },
     );
     StandardTemplate {
         name: String::new(),

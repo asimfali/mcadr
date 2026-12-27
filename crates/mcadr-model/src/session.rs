@@ -58,6 +58,8 @@ pub struct Session {
     flat_memo: FlatMemo,
     /// Body drawing projections reused across previews and edits (В1.5 §5, D452).
     drawing_cache: RefCell<crate::drawing::ProjectionCache>,
+    /// Active bending equipment/tooling catalog and default rules.
+    bending_config: mcadr_bends::PartBendingConfig,
 }
 
 /// A moment of a session to come back to.
@@ -96,6 +98,7 @@ impl Default for Session {
             redo: Vec::new(),
             flat_memo: BTreeMap::new(),
             drawing_cache: RefCell::new(crate::drawing::ProjectionCache::default()),
+            bending_config: mcadr_bends::PartBendingConfig::default(),
         }
     }
 }
@@ -357,8 +360,15 @@ const COMMANDS: &[Command] = &[
             let path = PathBuf::from(text(p, "path")?);
             let flag = |name: &str| p.get(name).map(|value| value.as_bool().ok_or_else(|| format!("expected boolean `{name}`"))).transpose();
             let options = crate::drawing::PdfOverrides { monochrome: flag("monochrome")?, thin_lines: flag("thin_lines")? };
-            let pages =
-                crate::drawing::write_pdf_rows_with_options(std::iter::once(Ok((&s.graph, &s.last))), s.project().as_deref(), &path, options)?;
+            let pages = crate::drawing::write_pdf_with_bending(
+                &s.graph,
+                &s.last,
+                s.project().as_deref(),
+                &path,
+                options,
+                &s.bending_config,
+                Some((&s.doc, s.active.as_deref())),
+            )?;
             Ok(json!({"written": path.display().to_string(), "pages": pages}))
         },
     },
@@ -1532,7 +1542,8 @@ const COMMANDS: &[Command] = &[
         name: "set_flat",
         description: "How body `feature` is laid flat: `back` (true: seen from the other side), `k_factor` (a number or a formula; 0.5 \
                       by default; a part's sheet rule with a `k_factor` overrides it; cuts on bends take the same), plus optional named \
-                      orientations (`active_orientation`, `save_orientation`: {name, orientation}, `delete_orientation`). Saved with the model.",
+                      orientations (`active_orientation`, `save_orientation`: {name, orientation}, `delete_orientation`), manual \
+                      `bend_orders`, per-bend `bend_overrides`, and part-level bending `rules`. Saved with the model.",
         params: || {
             json!({
                 "type": "object",
@@ -1554,6 +1565,14 @@ const COMMANDS: &[Command] = &[
                     "bend_orders": {
                         "type": ["object", "null"],
                         "additionalProperties": {"type": "integer", "minimum": 1}
+                    },
+                    "bend_overrides": {
+                        "type": ["object", "null"],
+                        "additionalProperties": schemars::schema_for!(mcadr_bends::BendMetadataOverride)
+                    },
+                    "rules": {
+                        "type": ["array", "null"],
+                        "items": schemars::schema_for!(mcadr_bends::BendRule)
                     }
                 },
                 "required": ["feature"]
@@ -1632,7 +1651,31 @@ const COMMANDS: &[Command] = &[
                     set.bend_orders = parsed;
                 }
             }
-            if set == crate::levels::FlatSettings::default() {
+            if let Some(overrides) = p.get("bend_overrides") {
+                if overrides.is_null() {
+                    set.bend_overrides.clear();
+                } else {
+                    let map = overrides.as_object().ok_or("`bend_overrides` must be an object or null")?;
+                    let mut parsed = BTreeMap::new();
+                    for (face_id, val) in map {
+                        let ov: mcadr_bends::BendMetadataOverride =
+                            serde_json::from_value(val.clone()).map_err(|e| format!("`bend_overrides.{face_id}`: {e}"))?;
+                        if !ov.is_empty() {
+                            parsed.insert(face_id.clone(), ov);
+                        }
+                    }
+                    set.bend_overrides = parsed;
+                }
+            }
+            if let Some(rules) = p.get("rules") {
+                if rules.is_null() {
+                    set.rules.clear();
+                } else {
+                    let parsed: Vec<mcadr_bends::BendRule> = serde_json::from_value(rules.clone()).map_err(|e| format!("`rules`: {e}"))?;
+                    set.rules = parsed;
+                }
+            }
+            if set.is_default() {
                 s.doc.flats.remove(feature);
             } else {
                 s.doc.flats.insert(feature.to_string(), set);
@@ -3387,13 +3430,30 @@ impl Session {
         self.drawing_cache.borrow().section_counts()
     }
 
+    /// Active bending equipment/tooling catalog and default rules.
+    pub fn bending_config(&self) -> &mcadr_bends::PartBendingConfig {
+        &self.bending_config
+    }
+
+    /// Replaces the active bending equipment/tooling catalog and default rules.
+    pub fn set_bending_config(&mut self, config: mcadr_bends::PartBendingConfig) {
+        self.bending_config = config;
+    }
+
     /// Drawing sheets and their fonts for a preview of the current document level.
     pub fn drawing_pages(&self) -> Result<(Vec<crate::drawing::DrawingPage>, mcadr_drawing::font::FontStore), String> {
         let project = self.project();
         let (mut pages, fonts) = {
             let mut cache = self.drawing_cache.borrow_mut();
             cache.reset_counts();
-            crate::drawing::document_pages_with_cache(&self.graph, &self.last, project.as_deref(), &mut cache)?
+            crate::drawing::document_pages_with_bending(
+                &self.graph,
+                &self.last,
+                project.as_deref(),
+                &self.bending_config,
+                Some((&self.doc, self.active.as_deref())),
+                &mut cache,
+            )?
         };
         if !pages.is_empty() {
             let lib = library::load("drawing", project.as_deref());
@@ -3551,6 +3611,7 @@ impl Session {
     }
 
     fn flats_report(&mut self) -> Value {
+        let proj_props = crate::drawing::project_properties(self.project().as_deref()).unwrap_or_default();
         let list: Vec<Value> = self
             .flats()
             .into_iter()
@@ -3574,24 +3635,46 @@ impl Session {
                         v["pieces"] = json!({"lines": lines, "arcs": arcs, "circles": circles});
                         v["bend_lines"] = json!(f.bends.len() + f.bend_curves.len());
                         v["symmetry_axes"] = json!(f.symmetry_axes().len());
-                        let bends: Vec<Value> = f
-                            .bend_groups()
+                        let resolved = resolve_flat_bends(
+                            Some(&self.doc),
+                            self.active.as_deref(),
+                            self.project().as_deref(),
+                            &self.graph,
+                            &self.last,
+                            self.find(&name).ok(),
+                            &f,
+                            &set,
+                            &self.bending_config,
+                            &proj_props,
+                        );
+                        let bends: Vec<Value> = resolved
+                            .bends
                             .into_iter()
-                            .map(|g| {
-                                let faces: Vec<String> = g.faces.iter().map(|id| format!("{id:?}")).collect();
+                            .map(|b| {
+                                let faces: Vec<String> = b.faces.iter().map(|id| format!("{id:?}")).collect();
                                 json!({
-                                    "order": g.order,
-                                    "direction": g.direction,
-                                    "angle_deg": g.angle_deg,
-                                    "inner_angle_deg": g.inner_angle_deg(),
-                                    "inner_radius": g.inner_radius,
-                                    "length": g.total_length,
-                                    "kind": g.kind,
+                                    "order": b.order,
+                                    "direction": b.direction,
+                                    "angle_deg": b.angle_deg,
+                                    "inner_angle_deg": b.inner_angle_deg,
+                                    "inner_radius": b.inner_radius,
+                                    "length": b.bend_length,
+                                    "kind": b.kind,
                                     "faces": faces,
+                                    "equipment": b.equipment,
+                                    "die": b.die,
+                                    "punch": b.punch,
+                                    "tool_length_mm": b.tool_length_mm,
+                                    "note": b.note,
+                                    "matched_rule": b.matched_rule,
+                                    "diagnostics": b.diagnostics,
                                 })
                             })
                             .collect();
                         v["bends"] = json!(bends);
+                        if !resolved.diagnostics.is_empty() {
+                            v["bend_diagnostics"] = json!(resolved.diagnostics);
+                        }
                         if let Some(ref warn) = f.orientation_warning {
                             v["orientation_warning"] = json!(warn);
                         }
@@ -4865,6 +4948,189 @@ fn line_cuts_of(
 }
 
 pub(crate) type FlatMemo = BTreeMap<[u8; 32], Arc<Result<Flat, String>>>;
+
+/// Result of resolving a flat pattern's bend groups with metadata overrides and rules.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedFlatBends {
+    pub bends: Vec<mcadr_bends::ResolvedBend>,
+    pub diagnostics: Vec<String>,
+}
+
+/// Collects sheet context (`material`, `thickness_mm`) for a body or unfold feature in `graph`.
+pub fn sheet_context_for_feature(
+    doc: Option<&crate::levels::Doc>,
+    active: Option<&str>,
+    project: Option<&Path>,
+    graph: &Graph,
+    ix: Option<NodeIx>,
+    doc_props: &BTreeMap<String, String>,
+) -> mcadr_bends::SheetContext {
+    let values = parameter_values(graph.parameters());
+    let lookup = |name: &str| values.get(name).cloned().unwrap_or_else(|| Err(ExprError::Unknown(name.into())));
+    let mut thickness_mm: Option<f64> = None;
+    let mut material: Option<String> = None;
+    let mut root_name: Option<&str> = None;
+
+    if let Some(start_ix) = ix {
+        let body_ix = match &graph.nodes()[start_ix as usize].op {
+            Op::Unfold { .. } => graph.nodes()[start_ix as usize].inputs.first().copied().unwrap_or(start_ix),
+            _ => start_ix,
+        };
+        let chain: Vec<NodeIx> = crate::levels::body_chain(graph, body_ix).collect();
+        if let Some(&last) = chain.last() {
+            root_name = Some(graph.nodes()[last as usize].name.as_str());
+        }
+        for n_ix in chain {
+            let node = &graph.nodes()[n_ix as usize];
+            if material.is_none()
+                && let Some(mat) = node.metadata.get("material").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                material = Some(mat.to_string());
+            }
+            if thickness_mm.is_none() {
+                let thk_expr = match &node.op {
+                    Op::Sheet { thickness, .. } | Op::Plate { thickness, .. } | Op::Loft { thickness, .. } | Op::Rolled { thickness, .. } => {
+                        thickness.as_ref()
+                    }
+                    _ => None,
+                };
+                if let Some(expr) = thk_expr
+                    && let Ok(t) = expr.resolve(&lookup)
+                    && t.is_finite()
+                    && t > 0.0
+                {
+                    thickness_mm = Some(t);
+                }
+            }
+        }
+    }
+
+    if let (Some(doc), Some(name)) = (doc, root_name)
+        && let Some(rule_name) = doc.rule(name, active)
+    {
+        let rules = library::load("rule", project);
+        if let Some(rule) = rules.get(&rule_name) {
+            if material.is_none()
+                && let Some(mat) = rule.element["material"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                material = Some(mat.to_string());
+            }
+            if thickness_mm.is_none()
+                && let Some(t) = rule.element["thickness"].as_f64()
+                && t.is_finite()
+                && t > 0.0
+            {
+                thickness_mm = Some(t);
+            }
+        }
+    }
+
+    if material.is_none()
+        && let Some(mat) = doc_props.get("material").map(String::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        material = Some(mat.to_string());
+    }
+
+    mcadr_bends::SheetContext { material, thickness_mm }
+}
+
+/// Collects feature-level `bend.*` metadata overrides from `graph` and merges per-bend overrides
+/// from `settings` on top (per-bend wins field-by-field).
+fn collect_bend_overrides(
+    graph: &Graph,
+    evaluation: &Evaluation,
+    ix: Option<NodeIx>,
+    groups: &[mcadr_ops::BendGroup],
+    settings: &crate::levels::FlatSettings,
+) -> (BTreeMap<String, mcadr_bends::BendMetadataOverride>, Vec<String>) {
+    let mut diagnostics = Vec::new();
+    let mut combined: BTreeMap<String, mcadr_bends::BendMetadataOverride> = BTreeMap::new();
+
+    let group_faces: BTreeSet<TopoId> = groups.iter().flat_map(|g| g.faces.iter().copied()).collect();
+    if let Some(start_ix) = ix {
+        let body_ix = match &graph.nodes()[start_ix as usize].op {
+            Op::Unfold { .. } => graph.nodes()[start_ix as usize].inputs.first().copied().unwrap_or(start_ix),
+            _ => start_ix,
+        };
+        let mut chain: Vec<NodeIx> = crate::levels::body_chain(graph, body_ix).collect();
+        chain.reverse(); // Earliest to latest so later features override earlier ones if needed.
+        for n_ix in chain {
+            let node = &graph.nodes()[n_ix as usize];
+            let is_bend_feature = matches!(node.op, Op::Bend { .. } | Op::Flange { .. } | Op::Rolled { .. });
+            let has_bend_meta = node.metadata.keys().any(|k| k.starts_with("bend."));
+            if !is_bend_feature && !has_bend_meta {
+                continue;
+            }
+            let (meta_ov, meta_diags) = mcadr_bends::BendMetadataOverride::from_node_metadata(&node.metadata);
+            for d in meta_diags {
+                diagnostics.push(format!("feature `{}`: {d}", node.name));
+            }
+            if meta_ov.is_empty() {
+                continue;
+            }
+            let Some(after_body) = evaluation.results.get(n_ix as usize).and_then(|r| r.as_ref().ok()).and_then(|v| v.body()) else {
+                continue;
+            };
+            let before_faces: BTreeSet<TopoId> = node
+                .inputs
+                .first()
+                .and_then(|&prev| evaluation.results.get(prev as usize))
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|v| v.body())
+                .map(|b| b.faces().iter().map(|f| f.id).collect())
+                .unwrap_or_default();
+            for face in after_body.faces() {
+                if !before_faces.contains(&face.id) && group_faces.contains(&face.id) {
+                    let key = format!("{:?}", face.id);
+                    let merged = match combined.get(&key) {
+                        Some(existing) => meta_ov.merge_over(existing),
+                        None => meta_ov.clone(),
+                    };
+                    combined.insert(key, merged);
+                }
+            }
+        }
+    }
+
+    // `settings.bend_orders` beats feature-level `bend.order`, and `settings.bend_overrides` beats both.
+    for (key, &order) in &settings.bend_orders {
+        if order >= 1 {
+            let entry = combined.entry(key.clone()).or_default();
+            entry.order = Some(order);
+        }
+    }
+    for (key, ov) in &settings.bend_overrides {
+        let merged = match combined.get(key) {
+            Some(base) => ov.merge_over(base),
+            None => ov.clone(),
+        };
+        combined.insert(key.clone(), merged);
+    }
+
+    (combined, diagnostics)
+}
+
+/// Resolves a flat pattern's bend groups using graph metadata overrides, per-bend `FlatSettings`,
+/// sheet context (`material`, `thickness_mm`), and the active [`mcadr_bends::PartBendingConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_flat_bends(
+    doc: Option<&crate::levels::Doc>,
+    active: Option<&str>,
+    project: Option<&Path>,
+    graph: &Graph,
+    evaluation: &Evaluation,
+    ix: Option<NodeIx>,
+    flat: &Flat,
+    settings: &crate::levels::FlatSettings,
+    config: &mcadr_bends::PartBendingConfig,
+    doc_props: &BTreeMap<String, String>,
+) -> ResolvedFlatBends {
+    let groups = flat.bend_groups();
+    let sheet = sheet_context_for_feature(doc, active, project, graph, ix, doc_props);
+    let (overrides, diagnostics) = collect_bend_overrides(graph, evaluation, ix, &groups, settings);
+    let bends = mcadr_bends::resolve_bend_groups(&groups, config, &sheet, &overrides, &settings.rules);
+    ResolvedFlatBends { bends, diagnostics }
+}
 
 /// The blank of feature `ix` of `graph`: an `unfold` feature's, or a sheet or plate body's laid
 /// flat as its settings say (D164), with the cuts on its blank only (D226) made first, in the

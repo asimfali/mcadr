@@ -28,7 +28,10 @@ mod session;
 pub mod workspace;
 
 pub use patch::SketchPatch;
-pub use session::{Checkpoint, FormingSketch, Session, patch_sketch, sheet_extent, sheet_width, sketch_inputs, visit_names};
+pub use session::{
+    Checkpoint, FormingSketch, ResolvedFlatBends, Session, patch_sketch, resolve_flat_bends, sheet_context_for_feature, sheet_extent, sheet_width,
+    sketch_inputs, visit_names,
+};
 
 use mcadr_graph::{Graph, GraphError, NodeIx, Op};
 use serde::{Deserialize, Serialize};

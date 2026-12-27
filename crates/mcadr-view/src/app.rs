@@ -205,6 +205,7 @@ pub(crate) enum Request {
     Command(&'static str, Json),
     Drawing(bool),
     RefreshDrawing,
+    SetBendingConfig(mcadr_bends::PartBendingConfig),
     /// The sketch feature edited in the window, if any: its context comes with every model.
     Editing(Option<String>),
     /// The sketch is local to the named forming component.
@@ -848,6 +849,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     let mut mark = None;
     let mut show_drawing = false;
     let mut drawing_cache = crate::drawing::Cache::default();
+    let mut bending_config = mcadr_bends::PartBendingConfig::default();
     while let Ok(first) = requests.recv() {
         let mut pending = vec![first];
         pending.extend(requests.try_iter());
@@ -914,6 +916,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     latest.clear();
                     previewing = None;
                     session = Session::default();
+                    session.set_bending_config(bending_config.clone());
                     (opened, closed) = (false, true);
                 }
                 Request::Command("create_stamp", params) => {
@@ -968,6 +971,11 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     drawing_cache = crate::drawing::Cache::default();
                 }
                 Request::RefreshDrawing => drawing_cache = crate::drawing::Cache::default(),
+                Request::SetBendingConfig(config) => {
+                    bending_config = config.clone();
+                    session.set_bending_config(config);
+                    drawing_cache = crate::drawing::Cache::default();
+                }
                 Request::Editing(name) => {
                     editing = name;
                     forming_edit = None;
@@ -2079,6 +2087,8 @@ struct Viewer {
     flat_display: crate::settings::FlatDisplaySettings,
     /// Named DXF nesting profiles and the active profile name.
     nesting: crate::settings::NestSettings,
+    /// Bending equipment, tooling catalog, and default rules.
+    part_bending: mcadr_bends::PartBendingConfig,
     /// The side bar's width in pixels (`ui.side_width`).
     side_width: f32,
     /// The side bar's edge is being dragged; its width is written once the button is let go.
@@ -3063,7 +3073,14 @@ fn mode_name<'a>(i18n: &'a crate::i18n::I18n, mode: &'a str) -> &'a str {
 impl Document {
     /// A document on its own thread: its session's channels, its worker, and the model at `path`
     /// asked for once the thread runs.
-    fn spawn(path: Option<&Path>, project: Option<PathBuf>, perspective: bool, ctx: &egui::Context, dark: Arc<AtomicBool>) -> Self {
+    fn spawn(
+        path: Option<&Path>,
+        project: Option<PathBuf>,
+        perspective: bool,
+        bending_config: mcadr_bends::PartBendingConfig,
+        ctx: &egui::Context,
+        dark: Arc<AtomicBool>,
+    ) -> Self {
         let (requests, inbox) = channel();
         let (outbox, models) = channel();
         let ctx = ctx.clone();
@@ -3136,6 +3153,9 @@ impl Document {
             sketch_rect: egui::Rect::ZERO,
             blank_fitted: false,
         };
+        if !bending_config.is_empty() {
+            let _ = doc.requests.send(Request::SetBendingConfig(bending_config));
+        }
         if let Some(p) = path {
             let _ = doc.requests.send(Request::Open { path: p.to_path_buf(), project });
         }
@@ -3352,6 +3372,7 @@ impl Viewer {
             part_grid,
             flat_display,
             nesting,
+            part_bending,
             screen_colors,
             drawing_white_sheet_in_dark,
             tab_colors,
@@ -3362,7 +3383,7 @@ impl Viewer {
         crate::palette::apply_contrast(&ctx);
         crate::palette::apply_text_color(&ctx, ui_text_color);
         let scene_dark = Arc::new(AtomicBool::new(ctx.theme() == egui::Theme::Dark));
-        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx, scene_dark.clone());
+        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, part_bending.clone(), &ctx, scene_dark.clone());
         if path.is_none() {
             doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(default_view_mm) };
         }
@@ -3456,6 +3477,7 @@ impl Viewer {
             grid: part_grid,
             flat_display,
             nesting,
+            part_bending,
             side_width,
             side_width_dragging: false,
             screen_colors,
@@ -3957,6 +3979,7 @@ impl Viewer {
         }
         let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_bending_config(self.part_bending.clone(), ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
             if self.drawings.is_empty() {
@@ -4314,6 +4337,7 @@ impl Viewer {
         self.invalidate_link_for(&path);
         let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_bending_config(self.part_bending.clone(), ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
         }
@@ -5570,7 +5594,7 @@ impl Viewer {
 
     /// A new empty tab, activated: its own thread and channels.
     fn new_tab(&mut self, ctx: &egui::Context) {
-        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, ctx, self.scene_dark.clone());
+        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, self.part_bending.clone(), ctx, self.scene_dark.clone());
         doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(self.default_view_mm) };
         let index = self.push_model_tab(doc);
         self.activate(index);
@@ -12179,6 +12203,7 @@ impl Viewer {
                             nesting,
                             &mut self.rounding,
                             &mut self.flat_display,
+                            &mut self.part_bending,
                             path,
                         );
                     } else {
@@ -12208,8 +12233,11 @@ impl Viewer {
         {
             self.settings_capture = Some(row);
         }
-        if drawing_saved || part_result.flat_display_changed {
+        if drawing_saved || part_result.flat_display_changed || part_result.part_bending_changed {
             for index in 0..self.docs.len() {
+                if part_result.part_bending_changed {
+                    self.send_to(index, Request::SetBendingConfig(self.part_bending.clone()));
+                }
                 self.send_to(index, Request::RefreshDrawing);
             }
         }
@@ -12218,6 +12246,13 @@ impl Viewer {
             for i in 0..self.drawings.len() {
                 let sources = OpenModels::capture(&self.docs, self.active);
                 self.drawings[i].set_flat_display(flat_display, ctx.clone(), sources);
+            }
+        }
+        if part_result.part_bending_changed {
+            let part_bending = self.part_bending.clone();
+            for i in 0..self.drawings.len() {
+                let sources = OpenModels::capture(&self.docs, self.active);
+                self.drawings[i].set_bending_config(part_bending.clone(), ctx.clone(), sources);
             }
         }
         if part_result.grid_changed {
@@ -12443,6 +12478,7 @@ impl Viewer {
             "part_grid" => crate::settings::part_grid_json(&self.grid),
             crate::settings::FLAT_DISPLAY => crate::settings::flat_display_json(&self.flat_display),
             "nesting" => crate::settings::nesting_json(&self.nesting),
+            crate::settings::PART_BENDING => crate::settings::part_bending_json(&self.part_bending),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
             _ => unreachable!("a section the window does not write"),
@@ -18547,6 +18583,7 @@ mod tests {
             grid: crate::settings::PartGrid::default(),
             flat_display: crate::settings::FlatDisplaySettings::default(),
             nesting: crate::settings::NestSettings::default(),
+            part_bending: mcadr_bends::PartBendingConfig::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
             side_width_dragging: false,
             screen_colors: BTreeMap::new(),
@@ -29476,7 +29513,7 @@ mod tests {
         let ctx = h.ctx.clone();
         {
             let v = h.state_mut();
-            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, &ctx, v.scene_dark.clone());
+            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, v.part_bending.clone(), &ctx, v.scene_dark.clone());
             v.set_path(Some(model.to_path_buf()));
         }
         step_until(&mut h, "model loads", |v| !v.docs[0].busy && v.docs[0].model.is_some());

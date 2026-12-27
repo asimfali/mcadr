@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use mcadr_bends::{BendKind, BendRule, BendRuleCondition, DieTool, Equipment, PartBendingConfig, PunchTool};
 use mcadr_nest::{FillMode, MultiSheet, NestProfile, RotationMode};
 
 use crate::i18n::I18n;
@@ -15,6 +16,7 @@ pub(super) struct PartSettingsResult {
     pub nesting_changed: bool,
     pub rounding_changed: bool,
     pub flat_display_changed: bool,
+    pub part_bending_changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,9 @@ enum PartSettingsSection {
     Rounding,
     FilletsChamfers,
     FlatPattern,
+    BendingEquipment,
+    BendingTooling,
+    BendingRules,
     NestSheet,
     NestBridges,
     NestRotationFill,
@@ -37,6 +42,9 @@ impl PartSettingsSection {
             Self::Rounding => i18n.t("part-settings-sec-rounding", "Rounding"),
             Self::FilletsChamfers => i18n.t("part-settings-sec-presets", "Fillets & chamfers"),
             Self::FlatPattern => i18n.t("part-settings-sec-flat", "Flat pattern"),
+            Self::BendingEquipment => i18n.t("part-settings-sec-bending-equipment", "Equipment"),
+            Self::BendingTooling => i18n.t("part-settings-sec-bending-tooling", "Tooling"),
+            Self::BendingRules => i18n.t("part-settings-sec-bending-rules", "Rules"),
             Self::NestSheet => i18n.t("part-settings-sec-nest-sheet", "Sheet & clearances"),
             Self::NestBridges => i18n.t("part-settings-sec-nest-bridges", "Bridges"),
             Self::NestRotationFill => i18n.t("part-settings-sec-nest-rotation", "Rotation & fill"),
@@ -45,10 +53,17 @@ impl PartSettingsSection {
         }
     }
 
+    fn is_bending(self) -> bool {
+        matches!(self, Self::BendingEquipment | Self::BendingTooling | Self::BendingRules)
+    }
+
     fn is_nesting(self) -> bool {
         matches!(self, Self::NestSheet | Self::NestBridges | Self::NestRotationFill | Self::NestCassette | Self::NestDxf)
     }
 }
+
+const BENDING_SECTIONS: &[PartSettingsSection] =
+    &[PartSettingsSection::BendingEquipment, PartSettingsSection::BendingTooling, PartSettingsSection::BendingRules];
 
 const NESTING_SECTIONS: &[PartSettingsSection] = &[
     PartSettingsSection::NestSheet,
@@ -57,6 +72,8 @@ const NESTING_SECTIONS: &[PartSettingsSection] = &[
     PartSettingsSection::NestCassette,
     PartSettingsSection::NestDxf,
 ];
+
+const ALL_BEND_KINDS: [BendKind; 4] = [BendKind::Bend, BendKind::Flange, BendKind::PathFlange, BendKind::Rolled];
 
 const SHEET_PRESETS: &[(f64, f64, &str)] = &[(1000.0, 2000.0, "1000×2000"), (1250.0, 2500.0, "1250×2500"), (1500.0, 3000.0, "1500×3000")];
 
@@ -69,11 +86,19 @@ pub(super) struct PartSettings {
     rounding_step: String,
     profile_name: String,
     draft: NestProfile,
+    bending_draft: PartBendingConfig,
     status: Option<Result<(), String>>,
 }
 
 impl PartSettings {
-    fn new(grid: &PartGrid, fillet_presets: &[f64], chamfer_presets: &[ChamferPreset], nesting: &NestSettings, rounding: &RoundingSettings) -> Self {
+    fn new(
+        grid: &PartGrid,
+        fillet_presets: &[f64],
+        chamfer_presets: &[ChamferPreset],
+        nesting: &NestSettings,
+        rounding: &RoundingSettings,
+        part_bending: &PartBendingConfig,
+    ) -> Self {
         Self {
             section: PartSettingsSection::Grid,
             grid_step: settings::point(grid.step_mm),
@@ -83,6 +108,7 @@ impl PartSettings {
             rounding_step: settings::point(rounding.active_step_mm()),
             profile_name: nesting.active.clone(),
             draft: nesting.active_profile(),
+            bending_draft: part_bending.clone(),
             status: None,
         }
     }
@@ -98,9 +124,10 @@ impl PartSettings {
         nesting: &mut NestSettings,
         rounding: &mut RoundingSettings,
         flat_display: &mut FlatDisplaySettings,
+        part_bending: &mut PartBendingConfig,
         settings_path: Option<&Path>,
     ) -> PartSettingsResult {
-        let state = slot.get_or_insert_with(|| Self::new(grid, fillet_presets, chamfer_presets, nesting, rounding));
+        let state = slot.get_or_insert_with(|| Self::new(grid, fillet_presets, chamfer_presets, nesting, rounding, part_bending));
         let mut result = PartSettingsResult::default();
 
         egui::Panel::left("part-settings-tree").resizable(true).default_size(195.0).min_size(150.0).show(ui, |ui| {
@@ -112,6 +139,15 @@ impl PartSettings {
                         state.status = None;
                     }
                 }
+                ui.separator();
+                let bending_header = i18n.t("part-settings-tree-bending", "Bending");
+                egui::CollapsingHeader::new(bending_header).id_salt("part-settings-tree-bending").default_open(true).show(ui, |ui| {
+                    for &sec in BENDING_SECTIONS {
+                        if ui.selectable_value(&mut state.section, sec, sec.label(i18n)).clicked() {
+                            state.status = None;
+                        }
+                    }
+                });
                 ui.separator();
                 let header = i18n.t("part-settings-tree-nesting", "DXF nesting");
                 egui::CollapsingHeader::new(header).id_salt("part-settings-tree-nesting").default_open(true).show(ui, |ui| {
@@ -126,6 +162,12 @@ impl PartSettings {
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("part-settings-content").auto_shrink([false, false]).show(ui, |ui| {
+                if state.section.is_bending() {
+                    if state.show_bending_bar(ui, i18n, part_bending, settings_path) {
+                        result.part_bending_changed = true;
+                    }
+                    ui.separator();
+                }
                 if state.section.is_nesting() {
                     if state.show_nesting_bar(ui, i18n, nesting, settings_path) {
                         result.nesting_changed = true;
@@ -154,6 +196,9 @@ impl PartSettings {
                             result.flat_display_changed = true;
                         }
                     }
+                    PartSettingsSection::BendingEquipment => state.show_bending_equipment(ui, i18n),
+                    PartSettingsSection::BendingTooling => state.show_bending_tooling(ui, i18n),
+                    PartSettingsSection::BendingRules => state.show_bending_rules(ui, i18n),
                     PartSettingsSection::NestSheet => state.show_nest_sheet(ui, i18n),
                     PartSettingsSection::NestBridges => state.show_nest_bridges(ui, i18n),
                     PartSettingsSection::NestRotationFill => state.show_nest_rotation_fill(ui, i18n),
@@ -204,6 +249,342 @@ impl PartSettings {
             return Err(i18n.t("presets-no-file", "The settings file is not found").to_owned());
         };
         settings::save(path, &[(settings::FLAT_DISPLAY.into(), settings::flat_display_json(flat_display))])
+    }
+
+    fn persist_part_bending(&mut self, part_bending: &mut PartBendingConfig, settings_path: Option<&Path>, i18n: &I18n) -> bool {
+        let errors = self.bending_draft.validate();
+        if !errors.is_empty() {
+            self.status = Some(Err(errors.join("\n")));
+            return false;
+        }
+        let Some(path) = settings_path else {
+            self.status = Some(Err(i18n.t("presets-no-file", "The settings file is not found").to_owned()));
+            return false;
+        };
+        match settings::save_part_bending(path, &self.bending_draft) {
+            Ok(()) => {
+                *part_bending = self.bending_draft.clone();
+                self.status = Some(Ok(()));
+                true
+            }
+            Err(err) => {
+                self.status = Some(Err(err));
+                false
+            }
+        }
+    }
+
+    fn show_bending_bar(&mut self, ui: &mut egui::Ui, i18n: &I18n, part_bending: &mut PartBendingConfig, settings_path: Option<&Path>) -> bool {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(i18n.t("part-settings-save", "Save")).clicked() {
+                changed = self.persist_part_bending(part_bending, settings_path, i18n);
+            }
+            if ui.button(i18n.t("part-settings-bending-revert", "Revert")).clicked() {
+                self.bending_draft = part_bending.clone();
+                self.status = None;
+            }
+        });
+        changed
+    }
+
+    fn show_bending_equipment(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        ui.heading(PartSettingsSection::BendingEquipment.label(i18n));
+        ui.add_space(4.0);
+
+        let mut remove_idx = None;
+        for (i, eq) in self.bending_draft.equipment.iter_mut().enumerate() {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("#{}", i + 1));
+                    if ui.button(i18n.t("part-settings-bending-delete", "Delete")).clicked() {
+                        remove_idx = Some(i);
+                    }
+                });
+                egui::Grid::new(("part-settings-bending-eq", i)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    ui.label(i18n.t("part-settings-bending-code", "Code"));
+                    ui.add(egui::TextEdit::singleline(&mut eq.code).desired_width(140.0));
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-name", "Name"));
+                    ui.add(egui::TextEdit::singleline(&mut eq.name).desired_width(220.0));
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-max-length", "Max length, mm"));
+                    edit_opt_f64(ui, &mut eq.max_length_mm, 2500.0, 10.0, 0.1..=100_000.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-min-thickness", "Min thickness, mm"));
+                    edit_opt_f64(ui, &mut eq.min_thickness_mm, 0.5, 0.1, 0.01..=1000.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-max-thickness", "Max thickness, mm"));
+                    edit_opt_f64(ui, &mut eq.max_thickness_mm, 6.0, 0.1, 0.01..=1000.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-allowed-kinds", "Allowed bend kinds"));
+                    ui.horizontal_wrapped(|ui| {
+                        for kind in ALL_BEND_KINDS {
+                            let mut enabled = eq.allowed_kinds.contains(&kind);
+                            if ui.checkbox(&mut enabled, bend_kind_label(i18n, kind)).changed() {
+                                if enabled {
+                                    eq.allowed_kinds.push(kind);
+                                    eq.allowed_kinds.sort_by_key(|k| bend_kind_order(*k));
+                                    eq.allowed_kinds.dedup();
+                                } else {
+                                    eq.allowed_kinds.retain(|k| *k != kind);
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.weak(i18n.t("part-settings-bending-kinds-hint", "Leave unchecked to allow all bend kinds"));
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some(idx) = remove_idx {
+            self.bending_draft.equipment.remove(idx);
+        }
+
+        if ui.button(i18n.t("part-settings-bending-add-equipment", "Add equipment")).clicked() {
+            let code = unique_code(self.bending_draft.equipment.iter().map(|e| e.code.as_str()), "PB");
+            self.bending_draft.equipment.push(Equipment {
+                code,
+                name: String::new(),
+                max_length_mm: None,
+                min_thickness_mm: None,
+                max_thickness_mm: None,
+                allowed_kinds: Vec::new(),
+            });
+        }
+    }
+
+    fn show_bending_tooling(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        ui.heading(PartSettingsSection::BendingTooling.label(i18n));
+        ui.add_space(4.0);
+
+        ui.label(egui::RichText::new(i18n.t("part-settings-bending-dies", "Dies")).strong());
+        let mut remove_die = None;
+        egui::Grid::new("part-settings-bending-dies").num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
+            ui.strong(i18n.t("part-settings-bending-code", "Code"));
+            ui.strong(i18n.t("part-settings-bending-angle", "Angle, deg"));
+            ui.strong(i18n.t("part-settings-bending-radius", "R, mm"));
+            ui.strong(i18n.t("part-settings-bending-die-b", "B, mm"));
+            ui.label("");
+            ui.end_row();
+
+            for (i, die) in self.bending_draft.dies.iter_mut().enumerate() {
+                ui.add(egui::TextEdit::singleline(&mut die.code).desired_width(110.0));
+                ui.add(crate::number::drag(&mut die.angle_deg).speed(0.5).range(0.1..=180.0));
+                ui.add(crate::number::drag(&mut die.radius_mm).speed(0.1).range(0.0..=1000.0));
+                ui.add(crate::number::drag(&mut die.b_mm).speed(0.5).range(0.1..=1000.0));
+                if ui.button(i18n.t("part-settings-bending-delete", "Delete")).clicked() {
+                    remove_die = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(idx) = remove_die {
+            self.bending_draft.dies.remove(idx);
+        }
+        if ui.button(i18n.t("part-settings-bending-add-die", "Add die")).clicked() {
+            let code = unique_code(self.bending_draft.dies.iter().map(|d| d.code.as_str()), "V");
+            self.bending_draft.dies.push(DieTool { code, angle_deg: 88.0, radius_mm: 1.0, b_mm: 12.0 });
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        ui.label(egui::RichText::new(i18n.t("part-settings-bending-punches", "Punches")).strong());
+        let mut remove_punch = None;
+        egui::Grid::new("part-settings-bending-punches").num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
+            ui.strong(i18n.t("part-settings-bending-code", "Code"));
+            ui.strong(i18n.t("part-settings-bending-angle", "Angle, deg"));
+            ui.strong(i18n.t("part-settings-bending-radius", "R, mm"));
+            ui.strong(i18n.t("part-settings-bending-length", "L, mm"));
+            ui.label("");
+            ui.end_row();
+
+            for (i, punch) in self.bending_draft.punches.iter_mut().enumerate() {
+                ui.add(egui::TextEdit::singleline(&mut punch.code).desired_width(110.0));
+                ui.add(crate::number::drag(&mut punch.angle_deg).speed(0.5).range(0.1..=180.0));
+                ui.add(crate::number::drag(&mut punch.radius_mm).speed(0.1).range(0.0..=1000.0));
+                ui.add(crate::number::drag(&mut punch.length_mm).speed(5.0).range(0.1..=100_000.0));
+                if ui.button(i18n.t("part-settings-bending-delete", "Delete")).clicked() {
+                    remove_punch = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(idx) = remove_punch {
+            self.bending_draft.punches.remove(idx);
+        }
+        if ui.button(i18n.t("part-settings-bending-add-punch", "Add punch")).clicked() {
+            let code = unique_code(self.bending_draft.punches.iter().map(|p| p.code.as_str()), "P");
+            self.bending_draft.punches.push(PunchTool { code, angle_deg: 88.0, radius_mm: 1.0, length_mm: 835.0 });
+        }
+    }
+
+    fn show_bending_rules(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        ui.heading(PartSettingsSection::BendingRules.label(i18n));
+        ui.add_space(4.0);
+
+        let eq_codes: Vec<String> = self.bending_draft.equipment.iter().map(|e| e.code.clone()).collect();
+        let die_codes: Vec<String> = self.bending_draft.dies.iter().map(|d| d.code.clone()).collect();
+        let punch_codes: Vec<String> = self.bending_draft.punches.iter().map(|p| p.code.clone()).collect();
+        let rules_len = self.bending_draft.rules.len();
+
+        enum RuleAction {
+            MoveUp(usize),
+            MoveDown(usize),
+            Delete(usize),
+        }
+        let mut action = None;
+
+        for (i, rule) in self.bending_draft.rules.iter_mut().enumerate() {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("#{}", i + 1));
+                    ui.label(i18n.t("part-settings-bending-name", "Name"));
+                    ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(180.0));
+                    if ui.add_enabled(i > 0, egui::Button::new(i18n.t("part-settings-bending-move-up", "Up"))).clicked() {
+                        action = Some(RuleAction::MoveUp(i));
+                    }
+                    if ui.add_enabled(i + 1 < rules_len, egui::Button::new(i18n.t("part-settings-bending-move-down", "Down"))).clicked() {
+                        action = Some(RuleAction::MoveDown(i));
+                    }
+                    if ui.button(i18n.t("part-settings-bending-delete", "Delete")).clicked() {
+                        action = Some(RuleAction::Delete(i));
+                    }
+                });
+
+                ui.add_space(2.0);
+                egui::Grid::new(("part-settings-bending-rule-cond", i)).num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(i18n.t("part-settings-bending-rule-kind", "Bend kind"));
+                    let selected_kind =
+                        rule.condition.kind.map_or_else(|| i18n.t("part-settings-bending-kind-any", "Any"), |k| bend_kind_label(i18n, k));
+                    egui::ComboBox::from_id_salt(("part-settings-bending-rule-kind", i)).selected_text(selected_kind).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut rule.condition.kind, None, i18n.t("part-settings-bending-kind-any", "Any"));
+                        for kind in ALL_BEND_KINDS {
+                            ui.selectable_value(&mut rule.condition.kind, Some(kind), bend_kind_label(i18n, kind));
+                        }
+                    });
+                    ui.label(i18n.t("part-settings-bending-rule-material", "Material"));
+                    edit_opt_text(ui, &mut rule.condition.material, 140.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-min-thickness", "Min thickness, mm"));
+                    edit_opt_f64(ui, &mut rule.condition.min_thickness_mm, 0.5, 0.1, 0.01..=1000.0);
+                    ui.label(i18n.t("part-settings-bending-max-thickness", "Max thickness, mm"));
+                    edit_opt_f64(ui, &mut rule.condition.max_thickness_mm, 3.0, 0.1, 0.01..=1000.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-min-angle", "Min angle, deg"));
+                    edit_opt_f64(ui, &mut rule.condition.min_angle_deg, 60.0, 1.0, 0.0..=180.0);
+                    ui.label(i18n.t("part-settings-bending-max-angle", "Max angle, deg"));
+                    edit_opt_f64(ui, &mut rule.condition.max_angle_deg, 120.0, 1.0, 0.0..=180.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-min-radius", "Min R, mm"));
+                    edit_opt_f64(ui, &mut rule.condition.min_radius_mm, 0.5, 0.1, 0.0..=1000.0);
+                    ui.label(i18n.t("part-settings-bending-max-radius", "Max R, mm"));
+                    edit_opt_f64(ui, &mut rule.condition.max_radius_mm, 5.0, 0.1, 0.0..=1000.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-min-length", "Min length, mm"));
+                    edit_opt_f64(ui, &mut rule.condition.min_length_mm, 10.0, 5.0, 0.1..=100_000.0);
+                    ui.label(i18n.t("part-settings-bending-max-length", "Max length, mm"));
+                    edit_opt_f64(ui, &mut rule.condition.max_length_mm, 2000.0, 5.0, 0.1..=100_000.0);
+                    ui.end_row();
+                });
+
+                ui.add_space(2.0);
+                egui::Grid::new(("part-settings-bending-rule-target", i)).num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(i18n.t("part-settings-bending-rule-equipment", "Equipment"));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut rule.equipment).desired_width(90.0));
+                        egui::ComboBox::from_id_salt(("part-settings-bending-rule-eq", i))
+                            .selected_text(if rule.equipment.is_empty() { "-" } else { rule.equipment.as_str() })
+                            .width(90.0)
+                            .show_ui(ui, |ui| {
+                                for code in &eq_codes {
+                                    ui.selectable_value(&mut rule.equipment, code.clone(), code);
+                                }
+                            });
+                    });
+
+                    ui.label(i18n.t("part-settings-bending-length", "L, mm"));
+                    edit_opt_f64(ui, &mut rule.length_mm, 100.0, 5.0, 0.1..=100_000.0);
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-rule-die", "Die"));
+                    edit_opt_combo(
+                        ui,
+                        ("part-settings-bending-rule-die", i),
+                        &mut rule.die,
+                        &die_codes,
+                        i18n.t("part-settings-bending-none", "None"),
+                    );
+
+                    ui.label(i18n.t("part-settings-bending-rule-punch", "Punch"));
+                    edit_opt_combo(
+                        ui,
+                        ("part-settings-bending-rule-punch", i),
+                        &mut rule.punch,
+                        &punch_codes,
+                        i18n.t("part-settings-bending-none", "None"),
+                    );
+                    ui.end_row();
+
+                    ui.label(i18n.t("part-settings-bending-rule-note", "Note"));
+                    edit_opt_text(ui, &mut rule.note, 220.0);
+                    ui.label("");
+                    ui.label("");
+                    ui.end_row();
+                });
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some(act) = action {
+            match act {
+                RuleAction::MoveUp(idx) if idx > 0 => self.bending_draft.rules.swap(idx - 1, idx),
+                RuleAction::MoveDown(idx) if idx + 1 < self.bending_draft.rules.len() => self.bending_draft.rules.swap(idx, idx + 1),
+                RuleAction::Delete(idx) => {
+                    self.bending_draft.rules.remove(idx);
+                }
+                _ => {}
+            }
+        }
+
+        if ui.button(i18n.t("part-settings-bending-add-rule", "Add rule")).clicked() {
+            let equipment = self.bending_draft.equipment.first().map(|e| e.code.clone()).unwrap_or_default();
+            self.bending_draft.rules.push(BendRule {
+                name: String::new(),
+                condition: BendRuleCondition::default(),
+                equipment,
+                die: None,
+                punch: None,
+                length_mm: None,
+                note: None,
+            });
+        }
+
+        let errors = self.bending_draft.validate();
+        if !errors.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(i18n.t("part-settings-bending-validation-errors", "Validation errors"))
+                    .color(ui.visuals().error_fg_color)
+                    .strong(),
+            );
+            for err in errors {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            }
+        }
     }
 
     fn show_flat_display(&mut self, ui: &mut egui::Ui, i18n: &I18n, flat_display: &mut FlatDisplaySettings, settings_path: Option<&Path>) -> bool {
@@ -811,6 +1192,65 @@ impl PartSettings {
             ui.add(egui::TextEdit::singleline(&mut dxf.layers.marker).desired_width(160.0));
             ui.end_row();
         });
+    }
+}
+
+fn bend_kind_order(kind: BendKind) -> u8 {
+    match kind {
+        BendKind::Bend => 0,
+        BendKind::Flange => 1,
+        BendKind::PathFlange => 2,
+        BendKind::Rolled => 3,
+    }
+}
+
+fn bend_kind_label(i18n: &I18n, kind: BendKind) -> &str {
+    match kind {
+        BendKind::Bend => i18n.t("part-settings-bending-kind-bend", "Bend"),
+        BendKind::Flange => i18n.t("part-settings-bending-kind-flange", "Flange"),
+        BendKind::PathFlange => i18n.t("part-settings-bending-kind-path-flange", "Path flange"),
+        BendKind::Rolled => i18n.t("part-settings-bending-kind-rolled", "Rolled"),
+    }
+}
+
+fn edit_opt_f64(ui: &mut egui::Ui, value: &mut Option<f64>, default: f64, speed: f64, range: std::ops::RangeInclusive<f64>) {
+    ui.horizontal(|ui| {
+        let mut enabled = value.is_some();
+        if ui.checkbox(&mut enabled, "").changed() {
+            *value = enabled.then_some(default);
+        }
+        if let Some(v) = value {
+            ui.add(crate::number::drag(v).speed(speed).range(range));
+        }
+    });
+}
+
+fn edit_opt_text(ui: &mut egui::Ui, value: &mut Option<String>, width: f32) {
+    let mut text = value.clone().unwrap_or_default();
+    if ui.add(egui::TextEdit::singleline(&mut text).desired_width(width)).changed() {
+        *value = if text.trim().is_empty() { None } else { Some(text) };
+    }
+}
+
+fn edit_opt_combo(ui: &mut egui::Ui, id_salt: impl egui::AsIdSalt, value: &mut Option<String>, options: &[String], none_label: &str) {
+    let selected = value.as_deref().unwrap_or(none_label);
+    egui::ComboBox::from_id_salt(id_salt).selected_text(selected).show_ui(ui, |ui| {
+        ui.selectable_value(value, None, none_label);
+        for code in options {
+            ui.selectable_value(value, Some(code.clone()), code);
+        }
+    });
+}
+
+fn unique_code<'a>(existing: impl Iterator<Item = &'a str>, prefix: &str) -> String {
+    let used: std::collections::BTreeSet<&str> = existing.map(str::trim).collect();
+    let mut index = 1usize;
+    loop {
+        let candidate = format!("{prefix}{index}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+        index += 1;
     }
 }
 

@@ -25,6 +25,27 @@ pub struct LinkedTable {
 pub struct TableRow {
     pub key: String,
     pub values: Vec<String>,
+    pub fields: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ExternalFlat<'a> {
+    pub graph: &'a Graph,
+    pub evaluation: &'a Evaluation,
+    pub output: mcadr_graph::NodeIx,
+    pub flat: &'a mcadr_ops::Flat,
+    pub doc: Option<&'a crate::levels::Doc>,
+    pub level: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct BendTableContext<'a> {
+    pub doc: Option<&'a crate::levels::Doc>,
+    pub active: Option<&'a str>,
+    pub project: Option<&'a Path>,
+    pub doc_props: Option<&'a BTreeMap<String, String>>,
+    pub bending_config: Option<&'a mcadr_bends::PartBendingConfig>,
+    pub external_flat: Option<ExternalFlat<'a>>,
 }
 
 impl TableSource {
@@ -39,7 +60,11 @@ impl TableSource {
             return values
                 .iter()
                 .map(|(name, value)| {
-                    Ok(TableRow { key: name.clone(), values: vec![name.clone(), value.as_ref().map_err(|e| e.to_string())?.to_string()] })
+                    Ok(TableRow {
+                        key: name.clone(),
+                        values: vec![name.clone(), value.as_ref().map_err(|e| e.to_string())?.to_string()],
+                        fields: BTreeMap::new(),
+                    })
                 })
                 .collect();
         }
@@ -57,6 +82,7 @@ impl TableSource {
                     rows.push(TableRow {
                         key: node.name.clone(),
                         values: vec![label(), angle.to_string(), radius.map(|r| r.to_string()).unwrap_or_default()],
+                        fields: BTreeMap::new(),
                     });
                 }
                 (Self::Holes, Op::Extrude { mode: mcadr_ops::Mode::Cut, .. }) => {
@@ -75,6 +101,7 @@ impl TableSource {
                         rows.push(TableRow {
                             key: serde_json::json!([node.name, name]).to_string(),
                             values: vec![label(), name.clone(), diameter.to_string(), center.x.to_string(), center.y.to_string()],
+                            fields: BTreeMap::new(),
                         });
                     }
                 }
@@ -83,6 +110,120 @@ impl TableSource {
         }
         Ok(rows)
     }
+
+    pub(super) fn rows_with_context(
+        self,
+        graph: &Graph,
+        evaluation: &Evaluation,
+        values: &BTreeMap<String, Result<f64, ExprError>>,
+        ctx: &BendTableContext<'_>,
+    ) -> Result<Vec<TableRow>, String> {
+        if self != Self::Bends {
+            return self.rows(graph, evaluation, values);
+        }
+        let default_config = mcadr_bends::PartBendingConfig::default();
+        let default_props = BTreeMap::new();
+        let config = ctx.bending_config.unwrap_or(&default_config);
+        let doc_props = ctx.doc_props.unwrap_or(&default_props);
+        let default_settings = crate::levels::FlatSettings::default();
+
+        // 1. Prefer an explicitly linked external flat (standalone drawing sheet referencing a model).
+        if let Some(ext) = ctx.external_flat {
+            let fname = &ext.graph.nodes()[ext.output as usize].name;
+            let settings = ext.doc.and_then(|d| d.flats.get(fname)).unwrap_or(&default_settings);
+            let resolved = crate::session::resolve_flat_bends(
+                ext.doc,
+                ext.level,
+                ctx.project,
+                ext.graph,
+                ext.evaluation,
+                Some(ext.output),
+                ext.flat,
+                settings,
+                config,
+                doc_props,
+            );
+            return Ok(resolved_bends_to_rows(resolved.bends));
+        }
+
+        // 2. Otherwise check for an enabled `Op::Unfold` feature in the model graph.
+        let lookup = |name: &str| values.get(name).cloned().unwrap_or_else(|| Err(ExprError::Unknown(name.into())));
+        for (ix, node) in graph.nodes().iter().enumerate() {
+            if matches!(node.op, Op::Unfold { .. })
+                && node.enabled.resolve(&lookup).unwrap_or(0.0) != 0.0
+                && let Some(Ok(val)) = evaluation.results.get(ix)
+                && let Feature::Flat(flat) = val.as_ref()
+            {
+                let settings = ctx.doc.and_then(|d| d.flats.get(&node.name)).unwrap_or(&default_settings);
+                let resolved = crate::session::resolve_flat_bends(
+                    ctx.doc,
+                    ctx.active,
+                    ctx.project,
+                    graph,
+                    evaluation,
+                    Some(ix as mcadr_graph::NodeIx),
+                    flat,
+                    settings,
+                    config,
+                    doc_props,
+                );
+                return Ok(resolved_bends_to_rows(resolved.bends));
+            }
+        }
+
+        // 3. Otherwise try unfolding a sheet/plate/loft/rolled final body in the model graph.
+        for ix in evaluation.finals(graph).into_iter().rev() {
+            let node = &graph.nodes()[ix as usize];
+            if !crate::levels::body_chain(graph, ix)
+                .any(|n| matches!(graph.nodes()[n as usize].op, Op::Sheet { .. } | Op::Plate { .. } | Op::Loft { .. } | Op::Rolled { .. }))
+            {
+                continue;
+            }
+            let flat_opt = if let Some(doc) = ctx.doc {
+                crate::session::flat_of_in_graph(doc, ctx.active, ctx.project, graph, evaluation, ix, None).ok()
+            } else {
+                evaluation
+                    .results
+                    .get(ix as usize)
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|v| v.body())
+                    .and_then(|body| mcadr_ops::unfold_side(body, false, 0.5).ok().map(Arc::new))
+            };
+            if let Some(flat) = flat_opt {
+                let settings = ctx.doc.and_then(|d| d.flats.get(&node.name)).unwrap_or(&default_settings);
+                let resolved = crate::session::resolve_flat_bends(
+                    ctx.doc,
+                    ctx.active,
+                    ctx.project,
+                    graph,
+                    evaluation,
+                    Some(ix),
+                    &flat,
+                    settings,
+                    config,
+                    doc_props,
+                );
+                if !resolved.bends.is_empty() {
+                    return Ok(resolved_bends_to_rows(resolved.bends));
+                }
+            }
+        }
+
+        // 4. Graceful fallback to graph `Op::Bend`/`Op::Flange` iteration when no flat can be unfolded.
+        self.rows(graph, evaluation, values)
+    }
+}
+
+fn resolved_bends_to_rows(bends: Vec<mcadr_bends::ResolvedBend>) -> Vec<TableRow> {
+    bends
+        .into_iter()
+        .map(|b| {
+            let key = b.faces.first().map(|f| format!("bend-{f:?}")).unwrap_or_else(|| format!("bend-{}", b.order));
+            let values = b.macros_row_values();
+            let fields = b.table_fields();
+            TableRow { key, values, fields }
+        })
+        .collect()
 }
 
 impl LinkedTable {
@@ -110,7 +251,9 @@ impl LinkedTable {
             }
         }
         let mut cells: Vec<_> = (0..cols).map(|col| CellTemplate::empty(h, col)).collect();
+        let mut templates_text: Vec<String> = vec![String::new(); cols];
         for cell in t.cells.iter().filter(|c| c.row == h) {
+            templates_text[cell.col] = cell.text.clone();
             cells[cell.col] = cell.clone();
             cells[cell.col].rich = None;
             cells[cell.col].text.clear();
@@ -121,13 +264,27 @@ impl LinkedTable {
             let row = rows.get(i);
             let edits = row.and_then(|r| self.overrides.get(&r.key));
             for mut cell in cells.iter().cloned() {
+                let tpl = &templates_text[cell.col];
                 cell.row = h + i;
-                cell.text = edits.and_then(|m| m.get(&cell.col)).or_else(|| row.and_then(|r| r.values.get(cell.col))).cloned().unwrap_or_default();
+                cell.text = if let Some(override_text) = edits.and_then(|m| m.get(&cell.col)) {
+                    override_text.clone()
+                } else if let Some(r) = row {
+                    if !r.fields.is_empty() && tpl.contains('{') && tpl.contains('}') {
+                        substitute_placeholders(tpl, &r.fields)
+                    } else {
+                        r.values.get(cell.col).cloned().unwrap_or_default()
+                    }
+                } else {
+                    String::new()
+                };
                 filled.cells.push(cell);
             }
             for rule in t.thin_h.iter().filter(|r| r.row == h + 1) {
                 filled.thin_h.push(mcadr_drawing::sheet::ThinHorizontal { row: h + i + 1, ..*rule });
             }
+        }
+        if filled.auto_merge {
+            filled.merge_adjacent_cells();
         }
         Ok(filled)
     }
@@ -232,6 +389,214 @@ mod tests {
         assert_eq!(session.drawing_pages().unwrap().0.len(), pages.len());
         session.execute("set_sheet_table", &json!({"sheet":"data","table":null})).unwrap();
         assert_eq!(session.drawing_pages().unwrap().0.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn sample_bending_config() -> mcadr_bends::PartBendingConfig {
+        use mcadr_bends::{BendRule, BendRuleCondition, DieTool, Equipment, PartBendingConfig, PunchTool};
+        PartBendingConfig {
+            equipment: vec![Equipment {
+                code: "H-12".into(),
+                name: "Hammer H-12".into(),
+                max_length_mm: Some(2000.0),
+                min_thickness_mm: Some(0.5),
+                max_thickness_mm: Some(6.0),
+                allowed_kinds: Vec::new(),
+            }],
+            dies: vec![DieTool { code: "D12".into(), angle_deg: 88.0, radius_mm: 1.5, b_mm: 12.0 }],
+            punches: vec![PunchTool { code: "P1".into(), angle_deg: 88.0, radius_mm: 1.0, length_mm: 200.0 }],
+            rules: vec![BendRule {
+                name: "default_press".into(),
+                condition: BendRuleCondition { min_angle_deg: Some(0.0), max_angle_deg: Some(179.0), ..Default::default() },
+                equipment: "H-12".into(),
+                die: Some("D12".into()),
+                punch: Some("P1".into()),
+                length_mm: None,
+                note: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn bend_table_macros_template_merges_overrides_and_exports_pdf() {
+        let dir = std::env::temp_dir().join(format!("mcadr-bend-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sheet_v_tabs.json");
+        let pdf = dir.join("bends.pdf");
+
+        let mut model: Value = serde_json::from_str(include_str!("../../../../tests/models/sheet_v_tabs.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "bend_sheet",
+            "op": "drawing_sheet",
+            "standard": "ESKD",
+            "format": "A4",
+            "orientation": "landscape",
+            "metadata": {
+                (TABLE_KEY): {
+                    "source": "bends",
+                    "template": mcadr_drawing::sheet::default_bend_table_template()
+                }
+            }
+        }));
+        std::fs::write(&path, model.to_string()).unwrap();
+
+        let mut session = crate::Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.set_bending_config(sample_bending_config());
+
+        // Inspect flats report to get face key of bend 1 and verify enriched fields.
+        let report = session.execute("flats", &json!({})).unwrap();
+        let flat_entry = report["flats"].as_array().unwrap().iter().find(|f| f["feature"] == "blank").unwrap();
+        let bends = flat_entry["bends"].as_array().unwrap();
+        assert_eq!(bends.len(), 3);
+        assert_eq!(bends[0]["equipment"], json!("H-12"));
+        assert_eq!(bends[0]["die"]["code"], json!("D12"));
+        assert_eq!(bends[0]["punch"]["code"], json!("P1"));
+        assert_eq!(bends[0]["tool_length_mm"], json!(200.0));
+        assert!(bends[0]["note"].is_null());
+        assert_eq!(bends[0]["matched_rule"], json!("default_press"));
+
+        // Override bend 1's note and equipment via `set_flat` (`bend_overrides`).
+        let first_face = bends[0]["faces"][0].as_str().unwrap().to_string();
+        let updated = session
+            .execute(
+                "set_flat",
+                &json!({
+                    "feature": "blank",
+                    "bend_overrides": {
+                        (first_face): {
+                            "note": "спецгиб",
+                            "equipment": "P-9"
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        let updated_bends = updated["flats"].as_array().unwrap().iter().find(|f| f["feature"] == "blank").unwrap()["bends"].as_array().unwrap();
+        assert_eq!(updated_bends[0]["equipment"], json!("P-9"));
+        assert_eq!(updated_bends[0]["note"], json!("спецгиб"));
+
+        // Save and reopen to verify `bend_overrides` persistence.
+        session.execute("save", &json!({})).unwrap();
+        let mut reopened = crate::Session::default();
+        reopened.execute("open", &json!({"path": path})).unwrap();
+        reopened.set_bending_config(sample_bending_config());
+
+        let (pages, _) = reopened.drawing_pages().unwrap();
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        for header in ["№ сгиба", "Направление", "Код оборудования", "Матрица", "Пуансон", "Примеч."]
+        {
+            assert!(texts.contains(&header), "missing header `{header}` in {texts:?}");
+        }
+        assert!(texts.contains(&"P-9"), "expected override equipment in {texts:?}");
+        assert!(texts.contains(&"спецгиб"), "expected override note in {texts:?}");
+        assert!(texts.contains(&"H-12"), "expected rule equipment in {texts:?}");
+        assert!(texts.contains(&"-"), "expected `-` fallback in {texts:?}");
+        assert_eq!(page.table_rows.len(), 3);
+        assert!(page.linked_table.as_ref().unwrap().template.auto_merge);
+        // `auto_merge` must merge repeated identical cells (e.g. `H-12`, `D12` attributes, `-`) across rows 2 & 3.
+        let filled = page.linked_table.as_ref().unwrap().fill(&page.table_rows).unwrap();
+        let body_merges = filled.cells.iter().filter(|c| c.row >= filled.header_rows && (c.row_span > 1 || c.col_span > 1)).count();
+        assert!(body_merges > 0, "expected auto_merge to merge adjacent identical body cells");
+
+        // Export PDF and confirm valid output.
+        let exported = reopened.execute("export_pdf", &json!({"path": pdf})).unwrap();
+        assert_eq!(exported["pages"], 1);
+        let bytes = std::fs::read(&pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF"));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bend_table_custom_reordered_template_uses_semantic_fields() {
+        let mut model: Value = serde_json::from_str(include_str!("../../../../tests/models/sheet_v_tabs.json")).unwrap();
+        let make_cell = |row: usize, col: usize, text: &str| {
+            json!({
+                "row": row, "col": col, "row_span": 1, "col_span": 1,
+                "text": text, "align": "center", "height_mm": 2.5
+            })
+        };
+        let custom_template = json!({
+            "columns_mm": [20.0, 30.0, 20.0, 40.0],
+            "rows_mm": [6.0, 6.0],
+            "header_rows": 1,
+            "auto_merge": false,
+            "thin_h": [{"row": 2, "col_start": 0, "col_end": 4}],
+            "cells": [
+                make_cell(0, 0, "№"),
+                make_cell(0, 1, "Станок"),
+                make_cell(0, 2, "Угол"),
+                make_cell(0, 3, "Примечание"),
+                make_cell(1, 0, "{order}"),
+                make_cell(1, 1, "{equipment}"),
+                make_cell(1, 2, "{angle}"),
+                make_cell(1, 3, "{note}")
+            ]
+        });
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "custom_bends",
+            "op": "drawing_sheet",
+            "standard": "ESKD",
+            "format": "A4",
+            "metadata": {
+                (TABLE_KEY): {
+                    "source": "bends",
+                    "template": custom_template
+                }
+            }
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let cfg = sample_bending_config();
+        let pages = layout_graph_sheets_with_bending(&graph, &eval, None, &BTreeMap::new(), &fonts, &cfg, None).unwrap();
+        assert_eq!(pages.len(), 1);
+        let texts: Vec<&str> = pages[0].sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        for header in ["№", "Станок", "Угол", "Примечание"] {
+            assert!(texts.contains(&header), "missing custom header `{header}` in {texts:?}");
+        }
+        assert!(texts.contains(&"H-12"), "expected equipment from semantic field in {texts:?}");
+        assert!(texts.contains(&"-"), "expected `-` fallback for empty note in {texts:?}");
+        let linked = pages[0].linked_table.as_ref().unwrap();
+        let filled = linked.fill(&pages[0].table_rows).unwrap();
+        // Verify exact custom column order on body row 1 (`row == 1`).
+        let row1: Vec<&str> = (0..4).map(|c| filled.cells.iter().find(|cell| cell.row == 1 && cell.col == c).unwrap().text.as_str()).collect();
+        assert_eq!(row1[0], "1");
+        assert_eq!(row1[1], "H-12");
+        assert_eq!(row1[3], "-");
+        // No merged cells since `auto_merge: false`.
+        assert!(filled.cells.iter().all(|c| c.row_span == 1 && c.col_span == 1));
+    }
+
+    #[test]
+    fn bend_table_part_rules_and_metadata_override_priority() {
+        let mut model: Value = serde_json::from_str(include_str!("../../../../tests/models/sheet_v_tabs.json")).unwrap();
+        // Feature-level `bend.note` on the flange node acts as base metadata override.
+        if let Some(node) = model["features"].as_array_mut().unwrap().iter_mut().find(|f| f["op"] == "flange" || f["op"] == "bend") {
+            node["metadata"] = json!({"bend.note": "from_feature_meta"});
+        }
+        let dir = std::env::temp_dir().join(format!("mcadr-bend-prio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.json");
+        std::fs::write(&path, model.to_string()).unwrap();
+
+        let mut session = crate::Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.set_bending_config(sample_bending_config());
+
+        // Set a part-level rule that overrides the catalog rule's equipment and note.
+        let part_rule = json!([{
+            "name": "part_override_rule",
+            "equipment": "H-12",
+            "note": "from_part_rule"
+        }]);
+        let r = session.execute("set_flat", &json!({"feature": "blank", "rules": part_rule})).unwrap();
+        let bends = r["flats"].as_array().unwrap().iter().find(|f| f["feature"] == "blank").unwrap()["bends"].as_array().unwrap();
+        assert_eq!(bends[0]["matched_rule"], json!("part_override_rule"));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2016,6 +2016,7 @@ struct FlatEntry {
     model: ModelKey,
     output: u32,
     flat: std::sync::Arc<mcadr_ops::Flat>,
+    doc: std::sync::Arc<crate::levels::Doc>,
     origin: Option<[f64; 2]>,
     scale: Option<f64>,
 }
@@ -2032,9 +2033,14 @@ pub(super) struct Models {
     sketch_graphs: BTreeMap<ModelKey, Result<Graph, String>>,
     linked_sketches: BTreeMap<(ModelKey, mcadr_brep::TopoId), Result<usize, String>>,
     pub(super) flat_bend_line_types: Option<(String, String)>,
+    pub(super) bending_config: mcadr_bends::PartBendingConfig,
 }
 
 impl Models {
+    pub(super) fn with_bending_config(bending_config: mcadr_bends::PartBendingConfig) -> Self {
+        Self { bending_config, ..Self::default() }
+    }
+
     pub(super) fn flat_bend_line_types(&self) -> Option<(&str, &str)> {
         self.flat_bend_line_types.as_ref().map(|(u, d)| (u.as_str(), d.as_str()))
     }
@@ -2048,8 +2054,11 @@ struct Group {
 
 pub(super) struct ResolvedFlat<'a> {
     pub(super) graph: &'a Graph,
+    pub(super) evaluation: &'a Evaluation,
     pub(super) output: u32,
     pub(super) flat: &'a mcadr_ops::Flat,
+    pub(super) doc: &'a crate::levels::Doc,
+    pub(super) level: Option<&'a str>,
     pub(super) origin: Option<[f64; 2]>,
     pub(super) scale: Option<f64>,
 }
@@ -2064,9 +2073,22 @@ impl Models {
 
     pub(super) fn flat(&self, name: &str) -> Option<ResolvedFlat<'_>> {
         self.flats.get(name).map(|entry| {
-            let (graph, _) = &self.loaded[&entry.model];
-            ResolvedFlat { graph, output: entry.output, flat: &entry.flat, origin: entry.origin, scale: entry.scale }
+            let (graph, evaluation) = &self.loaded[&entry.model];
+            ResolvedFlat {
+                graph,
+                evaluation,
+                output: entry.output,
+                flat: &entry.flat,
+                doc: &entry.doc,
+                level: entry.model.1.as_deref(),
+                origin: entry.origin,
+                scale: entry.scale,
+            }
         })
+    }
+
+    pub(super) fn any_flat(&self) -> Option<ResolvedFlat<'_>> {
+        self.flats.keys().next().and_then(|name| self.flat(name))
     }
 
     /// Resolve one linked sketch by evaluating only its dependency ancestry in the model graph.
@@ -2256,6 +2278,7 @@ pub struct DrawingPreview {
     evaluator: Evaluator,
     cache: super::ProjectionCache,
     flat_bend_line_types: Option<(String, String)>,
+    bending_config: mcadr_bends::PartBendingConfig,
 }
 
 pub struct PreviewResult {
@@ -2279,6 +2302,12 @@ impl DrawingPreview {
     /// `"dashed"`) from the engineer's Part → Flat pattern settings.
     pub fn set_flat_bend_line_types(&mut self, up: &str, down: &str) {
         self.flat_bend_line_types = Some((up.to_owned(), down.to_owned()));
+    }
+
+    /// Replaces the active bending equipment/tooling catalog and default rules used by bend tables
+    /// and flat-pattern bend callouts during preview layout.
+    pub fn set_bending_config(&mut self, config: mcadr_bends::PartBendingConfig) {
+        self.bending_config = config;
     }
 
     /// Replace a moved model in all explicit views as one edit. Keep the
@@ -2366,10 +2395,11 @@ impl DrawingPreview {
         let mut issues = Issues::default();
         let (graph, mut models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut issues), lookup)?;
         models.flat_bend_line_types = self.flat_bend_line_types.clone();
+        models.bending_config = self.bending_config.clone();
         let evaluation = self.evaluator.evaluate(&graph);
         self.cache.computed = 0;
         self.cache.reused = 0;
-        let pages = super::layout_sources(&graph, &evaluation, project.as_deref(), &BTreeMap::new(), &fonts, &models, &mut self.cache)?;
+        let pages = super::layout_sources(&graph, &evaluation, project.as_deref(), &BTreeMap::new(), &fonts, &models, None, &mut self.cache)?;
         Ok(PreviewResult {
             fonts,
             pages,
@@ -2407,7 +2437,7 @@ impl Models {
         id: mcadr_brep::TopoId,
         evaluator: &Evaluator,
         lookup: &Lookup<'_>,
-    ) -> Result<(u32, std::sync::Arc<mcadr_ops::Flat>), String> {
+    ) -> Result<(u32, std::sync::Arc<mcadr_ops::Flat>, std::sync::Arc<crate::levels::Doc>), String> {
         let project = crate::workspace::project_root(&model.0);
         let doc = load_model_doc(&model.0, lookup)?;
         let (graph, evaluation) = match self.loaded.entry(model.clone()) {
@@ -2432,7 +2462,7 @@ impl Models {
         }
         let flat = crate::session::flat_of_in_graph(&doc, model.1.as_deref(), project.as_deref(), graph, evaluation, output as u32, None)
             .map_err(|e| format!("{}: {e}", model.0.display()))?;
-        Ok((output as u32, flat))
+        Ok((output as u32, flat, std::sync::Arc::new(doc.into_owned())))
     }
 
     pub(super) fn has_sheet(&self, name: &str) -> bool {
@@ -2551,8 +2581,8 @@ fn resolve_sheet_flat(
     check_path(drawing, &flat.source.document).and_then(|()| flat.validate()).map_err(|e| format!("sheets[{index}]: flat view: {e}"))?;
     let key = (drawing.with_file_name(&flat.source.document), flat.source.level.clone());
     match flat.source.check_pdf(level).and_then(|()| models.resolve_flat(&key, flat.source.output.0, evaluator, lookup)) {
-        Ok((output, computed)) => {
-            models.flats.insert(name.to_owned(), FlatEntry { model: key, output, flat: computed, origin: flat.origin, scale: flat.scale });
+        Ok((output, computed, doc)) => {
+            models.flats.insert(name.to_owned(), FlatEntry { model: key, output, flat: computed, doc, origin: flat.origin, scale: flat.scale });
         }
         Err(reason) => {
             if let Some(errors) = issues.as_deref_mut() {
@@ -2869,6 +2899,7 @@ mod tests {
                 &BTreeMap::new(),
                 &fonts,
                 &models,
+                None,
                 &mut super::super::ProjectionCache::default(),
             )
             .unwrap();

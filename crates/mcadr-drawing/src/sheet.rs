@@ -170,6 +170,10 @@ fn default_span() -> usize {
     1
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }
@@ -369,6 +373,8 @@ pub struct TableTemplate {
     pub rows_mm: Vec<f64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub header_rows: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_merge: bool,
     #[serde(default)]
     pub thin_h: Vec<ThinHorizontal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -385,6 +391,220 @@ impl TableTemplate {
     pub fn total_height_mm(&self) -> f64 {
         self.rows_mm.iter().copied().sum()
     }
+
+    /// Merge adjacent identical non-empty cell texts into rectangular spans separately within
+    /// the header (`0..header_rows`) and body (`header_rows..rows_mm.len()`) regions.
+    ///
+    /// Empty/whitespace-only cells and rich-text cells are not merged with neighbors, and spans
+    /// never cross the header/body boundary. Pre-existing multi-cell spans are preserved intact.
+    pub fn merge_adjacent_cells(&mut self) {
+        let rows = self.rows_mm.len();
+        let cols = self.columns_mm.len();
+        if rows == 0 || cols == 0 || self.cells.is_empty() {
+            return;
+        }
+        let header_rows = self.header_rows.min(rows);
+        let mut grid: Vec<Option<CellTemplate>> = vec![None; rows * cols];
+        let mut claimed = vec![false; rows * cols];
+        let mut merged = Vec::with_capacity(self.cells.len());
+
+        // Keep pre-existing multi-cell spans intact (without crossing the header/body boundary)
+        // and place 1×1 cells into the grid for deterministic merging.
+        for cell in self.cells.drain(..) {
+            if cell.row >= rows || cell.col >= cols || cell.row_span == 0 || cell.col_span == 0 {
+                merged.push(cell);
+                continue;
+            }
+            let r_end = (cell.row + cell.row_span).min(rows);
+            let c_end = (cell.col + cell.col_span).min(cols);
+            if cell.row_span > 1 || cell.col_span > 1 {
+                let mut overlap = false;
+                for r in cell.row..r_end {
+                    for c in cell.col..c_end {
+                        if claimed[r * cols + c] {
+                            overlap = true;
+                        }
+                    }
+                }
+                if !overlap {
+                    for r in cell.row..r_end {
+                        for c in cell.col..c_end {
+                            claimed[r * cols + c] = true;
+                            grid[r * cols + c] = None;
+                        }
+                    }
+                }
+                merged.push(cell);
+                continue;
+            }
+            let idx = cell.row * cols + cell.col;
+            if !claimed[idx] {
+                grid[idx] = Some(cell);
+            }
+        }
+
+        for (r_start, r_end) in [(0, header_rows), (header_rows, rows)] {
+            for r in r_start..r_end {
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if claimed[idx] {
+                        continue;
+                    }
+                    let Some(mut cell) = grid[idx].take() else { continue };
+                    if cell.rich.is_some() || cell.text.trim().is_empty() {
+                        claimed[idx] = true;
+                        cell.row = r;
+                        cell.col = c;
+                        cell.row_span = 1;
+                        cell.col_span = 1;
+                        merged.push(cell);
+                        continue;
+                    }
+                    let mut w = 1usize;
+                    while c + w < cols {
+                        let next = r * cols + (c + w);
+                        if claimed[next] {
+                            break;
+                        }
+                        match grid[next].as_ref() {
+                            Some(other) if other.rich.is_none() && other.text == cell.text => w += 1,
+                            _ => break,
+                        }
+                    }
+                    let mut h = 1usize;
+                    while r + h < r_end {
+                        let row_matches = (c..c + w).all(|cc| {
+                            let next = (r + h) * cols + cc;
+                            if claimed[next] {
+                                return false;
+                            }
+                            matches!(grid[next].as_ref(), Some(other) if other.rich.is_none() && other.text == cell.text)
+                        });
+                        if row_matches {
+                            h += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for rr in r..r + h {
+                        for cc in c..c + w {
+                            let slot = rr * cols + cc;
+                            claimed[slot] = true;
+                            grid[slot] = None;
+                        }
+                    }
+                    cell.row = r;
+                    cell.col = c;
+                    cell.row_span = h;
+                    cell.col_span = w;
+                    merged.push(cell);
+                }
+            }
+        }
+
+        merged.sort_unstable_by_key(|c| (c.row, c.col));
+        self.cells = merged;
+    }
+}
+
+/// Default Macros-compatible bend table template (12 columns totaling 185 mm, 3 header rows of
+/// 6 mm merged via [`TableTemplate::merge_adjacent_cells`], and 1 body template row of 6 mm with
+/// semantic placeholders).
+pub fn default_bend_table_template() -> TableTemplate {
+    let header_grid: [[&str; 12]; 3] = [
+        [
+            "№ сгиба",
+            "Направление",
+            "Угол сгиба, °",
+            "R сгиба, мм",
+            "Код оборудования",
+            "Инструмент",
+            "Инструмент",
+            "Инструмент",
+            "Инструмент",
+            "Инструмент",
+            "Инструмент",
+            "Примеч.",
+        ],
+        [
+            "№ сгиба",
+            "Направление",
+            "Угол сгиба, °",
+            "R сгиба, мм",
+            "Код оборудования",
+            "Матрица",
+            "Матрица",
+            "Матрица",
+            "Пуансон",
+            "Пуансон",
+            "L, мм",
+            "Примеч.",
+        ],
+        [
+            "№ сгиба",
+            "Направление",
+            "Угол сгиба, °",
+            "R сгиба, мм",
+            "Код оборудования",
+            "Угол, °",
+            "R, мм",
+            "B, мм",
+            "Угол, °",
+            "R, мм",
+            "L, мм",
+            "Примеч.",
+        ],
+    ];
+    let fields: [&str; 12] = [
+        "{order}",
+        "{direction}",
+        "{angle}",
+        "{radius}",
+        "{equipment}",
+        "{die_angle}",
+        "{die_radius}",
+        "{die_b}",
+        "{punch_angle}",
+        "{punch_radius}",
+        "{length}",
+        "{note}",
+    ];
+    let make_cell = |row: usize, col: usize, text: &str| CellTemplate {
+        row,
+        col,
+        row_span: 1,
+        col_span: 1,
+        text: text.to_string(),
+        rich: None,
+        borders: None,
+        height_mm: Some(2.5),
+        slant: Some(Slant::Slanted),
+        bold: None,
+        width_factor: None,
+        min_width_factor: None,
+        align: Align::Center,
+        angle_deg: 0.0,
+    };
+    let mut cells = Vec::with_capacity(48);
+    for (r, row) in header_grid.iter().enumerate() {
+        for (c, &text) in row.iter().enumerate() {
+            cells.push(make_cell(r, c, text));
+        }
+    }
+    for (c, &field) in fields.iter().enumerate() {
+        cells.push(make_cell(3, c, field));
+    }
+    let mut table = TableTemplate {
+        columns_mm: vec![14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 15.0, 25.0],
+        rows_mm: vec![6.0, 6.0, 6.0, 6.0],
+        header_rows: 3,
+        auto_merge: true,
+        thin_h: vec![ThinHorizontal { row: 4, col_start: 0, col_end: 12 }],
+        thin_v: Vec::new(),
+        cells,
+    };
+    table.merge_adjacent_cells();
+    table
 }
 
 /// An additional stamp placed relative to the sheet frame (e.g. left filing margin or rotated
@@ -2155,7 +2375,7 @@ fn slice_table_page(table: &TableTemplate, include_header: bool, body_start: usi
         }
     }
 
-    TableTemplate { columns_mm: table.columns_mm.clone(), rows_mm, header_rows, thin_h, thin_v, cells: Vec::new() }
+    TableTemplate { columns_mm: table.columns_mm.clone(), rows_mm, header_rows, auto_merge: table.auto_merge, thin_h, thin_v, cells: Vec::new() }
 }
 
 /// Exact mapping from table-local coordinates `(tx, ty_down)` to sheet coordinates `(sx, sy_up)`
@@ -2823,6 +3043,7 @@ mod tests {
             columns_mm: vec![20.0, 20.0],
             rows_mm: vec![10.0, 10.0],
             header_rows: 0,
+            auto_merge: false,
             thin_h: Vec::new(),
             thin_v: Vec::new(),
             cells: vec![
@@ -3006,6 +3227,7 @@ mod tests {
             columns_mm: vec![20.0, 80.0],
             rows_mm,
             header_rows: 2,
+            auto_merge: false,
             thin_h: vec![ThinHorizontal { row: 1, col_start: 1, col_end: 2 }],
             thin_v: Vec::new(),
             cells,
@@ -3060,6 +3282,7 @@ mod tests {
             columns_mm: vec![8.0, 50.0],
             rows_mm: vec![25.0],
             header_rows: 1,
+            auto_merge: false,
             thin_h: Vec::new(),
             thin_v: Vec::new(),
             cells: vec![
@@ -3191,5 +3414,193 @@ mod tests {
         let mut missing_target = base;
         missing_target.layer_assignments.dimension_text = "Несуществующий".into();
         assert!(missing_target.validate().is_err());
+    }
+
+    #[test]
+    fn default_bend_table_template_matches_macros_header_and_bends_json() {
+        let tpl = default_bend_table_template();
+        validate_table("bends", &tpl).unwrap();
+        assert_eq!(tpl.columns_mm.len(), 12);
+        assert_eq!(tpl.total_width_mm(), 185.0);
+        assert_eq!(tpl.rows_mm, vec![6.0, 6.0, 6.0, 6.0]);
+        assert_eq!(tpl.header_rows, 3);
+        assert!(tpl.auto_merge);
+
+        let find_cell = |row: usize, col: usize| tpl.cells.iter().find(|c| c.row == row && c.col == col).unwrap();
+        let assert_cell = |row: usize, col: usize, rspan: usize, cspan: usize, text: &str| {
+            let c = find_cell(row, col);
+            assert_eq!((c.row_span, c.col_span, c.text.as_str()), (rspan, cspan, text));
+            assert_eq!(c.height_mm, Some(2.5));
+            assert_eq!(c.slant, Some(Slant::Slanted));
+            assert_eq!(c.align, Align::Center);
+        };
+
+        assert_cell(0, 0, 3, 1, "№ сгиба");
+        assert_cell(0, 1, 3, 1, "Направление");
+        assert_cell(0, 2, 3, 1, "Угол сгиба, °");
+        assert_cell(0, 3, 3, 1, "R сгиба, мм");
+        assert_cell(0, 4, 3, 1, "Код оборудования");
+        assert_cell(0, 5, 1, 6, "Инструмент");
+        assert_cell(0, 11, 3, 1, "Примеч.");
+        assert_cell(1, 5, 1, 3, "Матрица");
+        assert_cell(1, 8, 1, 2, "Пуансон");
+        assert_cell(1, 10, 2, 1, "L, мм");
+        assert_cell(2, 5, 1, 1, "Угол, °");
+        assert_cell(2, 6, 1, 1, "R, мм");
+        assert_cell(2, 7, 1, 1, "B, мм");
+        assert_cell(2, 8, 1, 1, "Угол, °");
+        assert_cell(2, 9, 1, 1, "R, мм");
+
+        let fields = [
+            "{order}",
+            "{direction}",
+            "{angle}",
+            "{radius}",
+            "{equipment}",
+            "{die_angle}",
+            "{die_radius}",
+            "{die_b}",
+            "{punch_angle}",
+            "{punch_radius}",
+            "{length}",
+            "{note}",
+        ];
+        for (col, field) in fields.iter().enumerate() {
+            assert_cell(3, col, 1, 1, field);
+        }
+
+        // Total cell count: 15 merged header cells + 12 body template cells.
+        assert_eq!(tpl.cells.len(), 27);
+
+        let raw: serde_json::Value = serde_json::from_str(include_str!("../../../library/table/bends.json")).unwrap();
+        assert_eq!(raw["source"], "bends");
+        let loaded: TableTemplate = serde_json::from_value(raw["table"].clone()).unwrap();
+        validate_table("bends.json", &loaded).unwrap();
+        assert_eq!(loaded, tpl);
+    }
+
+    #[test]
+    fn merge_adjacent_cells_merges_body_values_respects_header_boundary_and_empty_cells() {
+        let mut tpl = default_bend_table_template();
+        let make_body = |row: usize, col: usize, text: &str, align: Align| CellTemplate {
+            row,
+            col,
+            row_span: 1,
+            col_span: 1,
+            text: text.to_string(),
+            rich: None,
+            borders: None,
+            height_mm: Some(2.5),
+            slant: Some(Slant::Slanted),
+            bold: None,
+            width_factor: None,
+            min_width_factor: None,
+            align,
+            angle_deg: 0.0,
+        };
+        tpl.rows_mm = vec![6.0; 6];
+        tpl.cells.retain(|c| c.row < tpl.header_rows);
+        // Header cell (2, 5) has "Угол, °" — putting the same text in body row 3 col 5 must NOT merge across boundary.
+        let body_rows = [
+            ["1", "Вниз", "90", "2", "E1", "Угол, °", "-", "-", "-", "-", "800", ""],
+            ["2", "Вниз", "90", "2", "E1", "-", "-", "-", "-", "-", "800", ""],
+            ["3", "Вниз", "45", "2", "E2", "-", "-", "-", "-", "-", "800", "   "],
+        ];
+        for (i, values) in body_rows.iter().enumerate() {
+            for (c, &text) in values.iter().enumerate() {
+                let align = if i == 0 && c == 1 { Align::Left } else { Align::Center };
+                tpl.cells.push(make_body(3 + i, c, text, align));
+            }
+        }
+        tpl.merge_adjacent_cells();
+        validate_table("merged_bends", &tpl).unwrap();
+
+        let cell = |r: usize, c: usize| tpl.cells.iter().find(|x| x.row == r && x.col == c).unwrap();
+        // Header cell (2, 5) stays 1x1 and body (3, 5) stays 1x1 (no cross-boundary merge).
+        assert_eq!((cell(2, 5).row_span, cell(2, 5).col_span, cell(2, 5).text.as_str()), (1, 1, "Угол, °"));
+        assert_eq!((cell(3, 5).row_span, cell(3, 5).col_span, cell(3, 5).text.as_str()), (1, 1, "Угол, °"));
+        // Vertical merges in body, preserving top-left cell style.
+        let dir = cell(3, 1);
+        assert_eq!((dir.row_span, dir.col_span, dir.text.as_str(), dir.align), (3, 1, "Вниз", Align::Left));
+        assert_eq!((cell(3, 10).row_span, cell(3, 10).col_span, cell(3, 10).text.as_str()), (3, 1, "800"));
+        assert_eq!((cell(3, 3).row_span, cell(3, 3).col_span, cell(3, 3).text.as_str()), (3, 1, "2"));
+        assert_eq!((cell(3, 2).row_span, cell(3, 2).col_span, cell(3, 2).text.as_str()), (2, 1, "90"));
+        // Row 3 cols 6..10 ("-") merge horizontally first (col 5 is "Угол, °"), then expand down all 3 rows into 3x4;
+        // remaining "-" cells in rows 4..6 col 5 merge vertically into 2x1.
+        assert_eq!((cell(3, 6).row_span, cell(3, 6).col_span, cell(3, 6).text.as_str()), (3, 4, "-"));
+        assert_eq!((cell(4, 5).row_span, cell(4, 5).col_span, cell(4, 5).text.as_str()), (2, 1, "-"));
+        // Empty and whitespace-only cells remain unmerged 1x1.
+        assert_eq!((cell(3, 11).row_span, cell(3, 11).col_span), (1, 1));
+        assert_eq!((cell(4, 11).row_span, cell(4, 11).col_span), (1, 1));
+        assert_eq!((cell(5, 11).row_span, cell(5, 11).col_span), (1, 1));
+
+        // Idempotency: running merge_adjacent_cells again produces identical output.
+        let snapshot = tpl.clone();
+        tpl.merge_adjacent_cells();
+        assert_eq!(tpl, snapshot);
+    }
+
+    #[test]
+    fn merged_bend_table_paginates_and_renders_cleanly() {
+        let std_tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let mut tpl = default_bend_table_template();
+        tpl.rows_mm = vec![6.0; 3 + 45];
+        tpl.cells.retain(|c| c.row < tpl.header_rows);
+        for i in 0..45 {
+            let row = 3 + i;
+            let group = i / 3;
+            let values = [
+                format!("{}", i + 1),
+                if group % 2 == 0 { "Вниз" } else { "Вверх" }.into(),
+                format!("{}", 60 + (group % 4) * 15),
+                format!("{}", 1 + group % 3),
+                format!("P{}", group % 3 + 1),
+                if group % 2 == 0 { "-" } else { "88" }.into(),
+                if group % 2 == 0 { "-" } else { "1" }.into(),
+                if group % 2 == 0 { "-" } else { "12" }.into(),
+                if group % 2 == 0 { "-" } else { "86" }.into(),
+                if group % 2 == 0 { "-" } else { "1" }.into(),
+                format!("{}", 500 + group * 50),
+                if i % 5 == 0 { format!("Упор={i}") } else { String::new() },
+            ];
+            for (c, text) in values.into_iter().enumerate() {
+                tpl.cells.push(CellTemplate {
+                    row,
+                    col: c,
+                    row_span: 1,
+                    col_span: 1,
+                    text,
+                    rich: None,
+                    borders: None,
+                    height_mm: Some(2.5),
+                    slant: Some(Slant::Slanted),
+                    bold: None,
+                    width_factor: None,
+                    min_width_factor: None,
+                    align: Align::Center,
+                    angle_deg: 0.0,
+                });
+            }
+        }
+        tpl.merge_adjacent_cells();
+        validate_table("bends_merged", &tpl).unwrap();
+
+        let spec = SheetSpec { format: "A4".into(), orientation: None, title_block: Some("form1".into()), gap_mm: None, properties: BTreeMap::new() };
+        let pages = layout_table_pages(&std_tpl, &spec, &tpl).unwrap();
+        assert!(pages.len() >= 2);
+        assert_eq!(pages.iter().map(|p| p.rows_mm.len() - p.header_rows).sum::<usize>(), 45);
+        for page in &pages {
+            assert_eq!(page.header_rows, 3);
+            assert!(page.auto_merge);
+            assert!(page.cells.iter().any(|c| c.row == 0 && c.col == 5 && c.text == "Инструмент" && c.col_span == 6));
+        }
+
+        let mut sheet = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        append_table(&mut sheet, &std_tpl, &spec, &pages[0], &BTreeMap::new(), &fonts).unwrap();
+        assert!(sheet.texts.iter().any(|t| t.text == "Инструмент"));
+        assert!(sheet.texts.iter().any(|t| t.text == "Матрица"));
+        assert!(sheet.texts.iter().any(|t| t.text == "Пуансон"));
+        assert!(sheet.texts.iter().any(|t| t.text == "L, мм"));
     }
 }
