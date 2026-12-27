@@ -4030,8 +4030,8 @@ mod hole_pattern_tests {
         let q3 = Vec2::new((mid.x + base.ends[1].x) * 0.5, (mid.y + base.ends[1].y) * 0.5);
         let bend_id = base.face;
         flat.bend_centers = vec![
-            BendCenter { ends: [base.ends[0], q1], direction: base.direction, face: bend_id },
-            BendCenter { ends: [q3, base.ends[1]], direction: base.direction, face: bend_id },
+            BendCenter { ends: [base.ends[0], q1], face: bend_id, ..base.clone() },
+            BendCenter { ends: [q3, base.ends[1]], face: bend_id, ..base.clone() },
         ];
         let template = load_standard("ESKD", None).expect("built-in ESKD");
         let style = TextStyle::gost(3.5);

@@ -1780,6 +1780,7 @@ dependencies = [
  "blake3",
  "flate2",
  "libm",
+ "mcadr-math",
  "mcadr-table",
  "pdf-writer",
  "schemars",

@@ -1531,11 +1531,29 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "set_flat",
         description: "How body `feature` is laid flat: `back` (true: seen from the other side), `k_factor` (a number or a formula; 0.5 \
-                      by default; a part's sheet rule with a `k_factor` overrides it; cuts on bends take the same). Saved with the model, for the \
-                      feature wherever it is inherited.",
+                      by default; a part's sheet rule with a `k_factor` overrides it; cuts on bends take the same), plus optional named \
+                      orientations (`active_orientation`, `save_orientation`: {name, orientation}, `delete_orientation`). Saved with the model.",
         params: || {
-            json!({"type": "object", "properties": {"feature": {"type": "string"}, "back": {"type": "boolean"},
-                   "k_factor": {"type": ["number", "string"]}}, "required": ["feature"]})
+            json!({
+                "type": "object",
+                "properties": {
+                    "feature": {"type": "string"},
+                    "back": {"type": "boolean"},
+                    "k_factor": {"type": ["number", "string"]},
+                    "active_orientation": {"type": ["string", "null"]},
+                    "save_orientation": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "orientation": {"type": "object"},
+                            "activate": {"type": "boolean"}
+                        },
+                        "required": ["name", "orientation"]
+                    },
+                    "delete_orientation": {"type": "string"}
+                },
+                "required": ["feature"]
+            })
         },
         run: |s, p| {
             let feature = text(p, "feature")?;
@@ -1544,10 +1562,54 @@ const COMMANDS: &[Command] = &[
             }
             let mut set = s.doc.flats.get(feature).cloned().unwrap_or_default();
             if let Some(b) = p.get("back") {
-                set.back = b.as_bool().ok_or("`back` must be true or false")?;
+                let back = b.as_bool().ok_or("`back` must be true or false")?;
+                set.back = back;
+                if let Some(ref active_name) = set.active_orientation
+                    && let Some(o) = set.orientations.get_mut(active_name)
+                {
+                    o.flip = back;
+                }
             }
             if let Some(k) = p.get("k_factor") {
                 set.k_factor = serde_json::from_value(k.clone()).map_err(|e| format!("k_factor: {e}"))?;
+            }
+            if let Some(save) = p.get("save_orientation") {
+                let name = save
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .ok_or("`save_orientation.name` must be a non-empty string")?;
+                let orientation: mcadr_ops::FlatOrientation =
+                    serde_json::from_value(save.get("orientation").cloned().ok_or("missing `save_orientation.orientation`")?)
+                        .map_err(|e| format!("save_orientation.orientation: {e}"))?;
+                let activate = save.get("activate").and_then(Value::as_bool).unwrap_or(true);
+                set.back = orientation.flip;
+                set.orientations.insert(name.to_string(), orientation);
+                if activate {
+                    set.active_orientation = Some(name.to_string());
+                }
+            }
+            if let Some(del) = p.get("delete_orientation") {
+                let name = del.as_str().ok_or("`delete_orientation` must be a string")?;
+                set.orientations.remove(name);
+                if set.active_orientation.as_deref() == Some(name) {
+                    set.active_orientation = None;
+                }
+            }
+            if let Some(active) = p.get("active_orientation") {
+                if active.is_null() {
+                    set.active_orientation = None;
+                } else {
+                    let name = active.as_str().ok_or("`active_orientation` must be a string or null")?;
+                    if !set.orientations.contains_key(name) {
+                        return Err(format!("no saved orientation named `{name}`"));
+                    }
+                    set.active_orientation = Some(name.to_string());
+                    if let Some(o) = set.orientations.get(name) {
+                        set.back = o.flip;
+                    }
+                }
             }
             if set == crate::levels::FlatSettings::default() {
                 s.doc.flats.remove(feature);
@@ -3476,7 +3538,13 @@ impl Session {
                 let values = parameter_values(self.graph.parameters());
                 let lookup = |n: &str| values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
                 let k = self.find(&name).ok().and_then(|ix| self.flat_k(ix, &name, &lookup).ok()).map_or_else(|| json!(set.k_factor), |k| json!(k));
-                let mut v = json!({"feature": name, "side": if set.back { "back" } else { "front" }, "k_factor": k});
+                let (resolved_ori, _) = set.resolved_orientation();
+                let mut v = json!({
+                    "feature": name,
+                    "side": if resolved_ori.flip { "back" } else { "front" },
+                    "k_factor": k,
+                    "active_orientation": set.active_orientation,
+                });
                 match flat {
                     Ok(f) => {
                         let [lines, arcs, circles] = f.counts();
@@ -3484,6 +3552,10 @@ impl Session {
                         v["height"] = json!(f.size.y);
                         v["pieces"] = json!({"lines": lines, "arcs": arcs, "circles": circles});
                         v["bend_lines"] = json!(f.bends.len() + f.bend_curves.len());
+                        v["symmetry_axes"] = json!(f.symmetry_axes().len());
+                        if let Some(ref warn) = f.orientation_warning {
+                            v["orientation_warning"] = json!(warn);
+                        }
                         if !f.overlaps.is_empty() {
                             let places: Vec<Value> = f.overlaps.iter().map(|[a, b]| json!([[a.x, a.y], [b.x, b.y]])).collect();
                             v["overlaps"] = json!(places);
@@ -4779,10 +4851,23 @@ pub(crate) fn flat_of_in_graph(
     }
     let closed = line_cuts_of(doc, active, project, graph, evaluation, ix)?;
     if let Some(f) = value.flat() {
-        return Ok(Arc::new(f.with_lines_closed(&closed)));
+        let base = f.with_lines_closed(&closed);
+        if let Some(settings) = doc.flats.get(name) {
+            let (orientation, missing_warn) = settings.resolved_orientation();
+            let mut oriented = base.apply_orientation(&orientation);
+            if let Some(w) = missing_warn {
+                oriented.orientation_warning = Some(match oriented.orientation_warning {
+                    Some(prev) => format!("{w}; {prev}"),
+                    None => w,
+                });
+            }
+            return Ok(Arc::new(oriented));
+        }
+        return Ok(Arc::new(base));
     }
     let body = value.blank().ok_or_else(|| format!("`{name}` is no body"))?;
     let settings = doc.flats.get(name).cloned().unwrap_or_default();
+    let (orientation, missing_warn) = settings.resolved_orientation();
     let values = parameter_values(graph.parameters());
     let lookup = |n: &str| values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
     let k = flat_k_in_graph(doc, active, project, graph, ix, name, &lookup)?;
@@ -4809,13 +4894,28 @@ pub(crate) fn flat_of_in_graph(
                 Err(e) => return Arc::new(Err(format!("`{cut_name}` on the blank: {e}"))),
             }
         }
-        let flat = if blank_only.is_empty() { value.unfold_sheet(settings.back, k) } else { mcadr_ops::unfold_side(&cut, settings.back, k) };
-        Arc::new(flat.and_then(|f| value.with_stamp_cuts(f.with_lines_closed(&closed))).map_err(|e| e.to_string()))
+        let flat = if blank_only.is_empty() {
+            value.unfold_sheet_base(orientation.base_face.as_deref(), orientation.flip, k)
+        } else {
+            mcadr_ops::unfold_base(&cut, orientation.base_face.as_deref(), orientation.flip, k)
+        };
+        let result = flat.and_then(|(f, base_warn)| {
+            let full = value.with_stamp_cuts(f.with_lines_closed(&closed))?;
+            let mut oriented = full.apply_orientation(&orientation);
+            for w in [missing_warn.as_ref(), base_warn.as_ref()].into_iter().flatten() {
+                oriented.orientation_warning = Some(match oriented.orientation_warning {
+                    Some(prev) => format!("{w}; {prev}"),
+                    None => w.clone(),
+                });
+            }
+            Ok(oriented)
+        });
+        Arc::new(result.map_err(|e| e.to_string()))
     };
     let made = if let Some(flat_memo) = memo {
         let mut h = blake3::Hasher::new();
         h.update(&value.hash());
-        h.update(&[u8::from(settings.back)]);
+        orientation.hash_into(&mut h);
         h.update(&k.to_bits().to_le_bytes());
         for l in &closed {
             for x in l.ends[0].to_array().into_iter().chain(l.ends[1].to_array()).chain(l.normal.to_array()).chain([l.kerf]) {

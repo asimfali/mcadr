@@ -2,18 +2,44 @@
 //! by the mouse as a sketch is.
 
 use mcadr_brep::TopoId;
-use mcadr_ops::{Flat, FlatPiece};
+use mcadr_ops::{Flat, FlatOrientation, FlatPiece};
 
 use crate::canvas::Canvas;
 
 /// What the pane looks at: the blank's point in the middle, pixels per millimetre, and the blank
 /// it was fitted to (fitted again when another is shown).
-#[derive(Default)]
 pub struct FlatView {
     canvas: Canvas,
     fitted: Option<[u8; 32]>,
     /// The flat shown, by its feature, when there are several.
     pub chosen: Option<String>,
+    /// Whether the orientation editor bar is expanded.
+    pub orientation_open: bool,
+    /// When true, clicking a straight edge or bend line on the blank captures it as `align_edge`.
+    pub picking_align_edge: bool,
+    /// Draw kernel-detected mirror symmetry axes on the blank preview.
+    pub show_symmetry_axes: bool,
+    /// Draft orientation being edited in the UI bar.
+    pub draft_name: String,
+    pub draft: FlatOrientation,
+    /// `(feature, active_orientation)` for which `draft` was last synced.
+    pub draft_synced: Option<(String, Option<String>)>,
+}
+
+impl Default for FlatView {
+    fn default() -> Self {
+        Self {
+            canvas: Canvas::default(),
+            fitted: None,
+            chosen: None,
+            orientation_open: false,
+            picking_align_edge: false,
+            show_symmetry_axes: true,
+            draft_name: String::new(),
+            draft: FlatOrientation::default(),
+            draft_synced: None,
+        }
+    }
 }
 
 const OVERLAP_LIGHT: egui::Color32 = egui::Color32::from_rgba_premultiplied(200, 40, 40, 110);
@@ -40,6 +66,12 @@ impl FlatView {
             let rect = egui::Rect::from_two_pos(screen([a.x, a.y]), screen([b.x, b.y])).expand(3.0);
             painter.rect_filled(rect, 0.0, overlap);
         }
+        if self.show_symmetry_axes {
+            paint_symmetry_axes(&painter, flat, &screen, palette.flat_bend.gamma_multiply(0.45));
+        }
+        if self.picking_align_edge {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
         let pointer = r.clicked().then(|| r.interact_pointer_pos()).flatten();
         let pick = paint(&painter, flat, screen, (palette.flat_ink, palette.flat_bend, palette.selected), pointer, selected);
         painter.text(
@@ -50,6 +82,22 @@ impl FlatView {
             palette.flat_ink,
         );
         pick
+    }
+}
+
+/// Draws kernel-detected mirror symmetry axes clipped to the blank bounding box.
+fn paint_symmetry_axes(painter: &egui::Painter, flat: &Flat, screen: &impl Fn([f64; 2]) -> egui::Pos2, color: egui::Color32) {
+    let axes = flat.symmetry_axes();
+    if axes.is_empty() {
+        return;
+    }
+    let margin = flat.size.x.max(flat.size.y) * 0.08 + 2.0;
+    let half_diag = libm::hypot(flat.size.x, flat.size.y) * 0.5 + margin;
+    let stroke = egui::Stroke::new(0.8, color);
+    for axis in axes {
+        let a = [axis.origin.x - axis.dir.x * half_diag, axis.origin.y - axis.dir.y * half_diag];
+        let b = [axis.origin.x + axis.dir.x * half_diag, axis.origin.y + axis.dir.y * half_diag];
+        crate::draw::dashed(painter, &[screen(a), screen(b)], stroke, 10.0, 5.0);
     }
 }
 
@@ -100,6 +148,9 @@ fn paint(
     };
     for (index, &[a, b]) in flat.bends.iter().enumerate() {
         path(vec![point(a), point(b)], flat.bend_ids.get(index).copied(), true);
+    }
+    for center in &flat.bend_centers {
+        path(vec![point(center.ends[0]), point(center.ends[1])], Some(center.face), true);
     }
     for (index, curve) in flat.bend_curves.iter().enumerate() {
         path(piece(curve), flat.bend_curve_id(index), true);

@@ -58,8 +58,9 @@ pub use sketch::{
     extrude_sketch, face_plane, open_curves, parallel, place, prepare_drag, profile_curves, profile_regions,
 };
 pub use unfold::{
-    BendCenter, BendDirection, DxfCurveMode, DxfText, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers,
-    dxf_from_layers_with_texts, dxf_from_pieces, sheet_sides, sketch_dxf, sketch_dxf_with, unfold, unfold_side,
+    AlignAxis, BendCenter, BendDirection, BendKind, DxfCurveMode, DxfText, Flat, FlatOrientation, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf,
+    SketchDxfOptions, dxf_from_layers, dxf_from_layers_with_texts, dxf_from_pieces, sheet_sides, sketch_dxf, sketch_dxf_with, unfold, unfold_base,
+    unfold_oriented, unfold_side,
 };
 
 /// Live source data resolved by the graph before evaluating a sheet pattern.
@@ -1154,6 +1155,14 @@ impl Value {
         match self {
             Self::PathFlange(f) => f.unfold(None, back, k),
             _ => unfold_side(self.blank().ok_or_else(|| BrepError::Sketch("unfold takes a sheet".into()))?, back, k),
+        }
+    }
+
+    /// Lay out a sheet from an optional base face and flip side, before 2D orientation.
+    pub fn unfold_sheet_base(&self, base_face: Option<&str>, back: bool, k: f64) -> Result<(Flat, Option<String>), BrepError> {
+        match self {
+            Self::PathFlange(f) => f.unfold(base_face, back, k).map(|flat| (flat, None)),
+            _ => unfold_base(self.blank().ok_or_else(|| BrepError::Sketch("unfold takes a sheet".into()))?, base_face, back, k),
         }
     }
 

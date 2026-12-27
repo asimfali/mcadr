@@ -647,3 +647,71 @@ fn a_kerf_in_the_rule_leaves_a_closed_cut_as_it_was() {
     assert_eq!(hash_of(&mut plain, "cut"), hash_of(&mut kerfed, "cut"));
     assert_eq!(pieces(&mut plain, "cut"), pieces(&mut kerfed, "cut"));
 }
+
+/// Named flat orientations (`set_flat`): rotate, flip (reversing `BendDirection`), align edge,
+/// persist across save/reopen, fall back with diagnostic warning on lost edge, and delete back to default.
+#[test]
+fn flat_named_orientations_flip_align_persist_and_warn_on_lost_edge() {
+    let mut s = l_sheet("flat_orientations");
+    let default_flat = s.flat_of("l").unwrap();
+    assert_eq!(default_flat.bend_centers.len(), 1);
+    let default_dir = default_flat.bend_centers[0].direction;
+    assert!((default_flat.bend_centers[0].angle_deg - 90.0).abs() < 1e-4);
+    assert!((default_flat.bend_centers[0].inner_angle_deg() - 90.0).abs() < 1e-4);
+    assert!(default_flat.bend_centers[0].length > 39.0);
+    let (w0, h0) = (default_flat.size.x, default_flat.size.y);
+
+    // Save a rotated + flipped named orientation and activate it.
+    let rep = run(
+        &mut s,
+        "set_flat",
+        json!({
+            "feature": "l",
+            "save_orientation": {
+                "name": "Повёрнутая",
+                "orientation": {"flip": true, "rotation_deg": 90.0, "auto_symmetry": true},
+                "activate": true
+            }
+        }),
+    );
+    let entry = rep["flats"].as_array().unwrap().iter().find(|f| f["feature"] == "l").unwrap();
+    assert_eq!(entry["active_orientation"], "Повёрнутая");
+    assert_eq!(entry["side"], "back");
+
+    let rotated = s.flat_of("l").unwrap();
+    assert!((rotated.size.x - h0).abs() < 1e-4, "expected width ~{h0}, got {}", rotated.size.x);
+    assert!((rotated.size.y - w0).abs() < 1e-4, "expected height ~{w0}, got {}", rotated.size.y);
+    assert_ne!(rotated.bend_centers[0].direction, default_dir, "flip must invert bend direction");
+
+    // Save and reopen: orientation and active_orientation persist.
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("flat_orientations/part/sheet.json");
+    run(&mut s, "save", json!({}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "open", json!({"path": path.display().to_string()}));
+    let reopened_flat = reopened.flat_of("l").unwrap();
+    assert_eq!(reopened_flat.hash, rotated.hash);
+    assert_eq!(reopened_flat.bend_centers[0].direction, rotated.bend_centers[0].direction);
+
+    // Lost alignment edge: falls back cleanly and reports `orientation_warning`.
+    let warn_rep = run(
+        &mut reopened,
+        "set_flat",
+        json!({
+            "feature": "l",
+            "save_orientation": {
+                "name": "Битая",
+                "orientation": {"align_edge": "0000000000000000000000000000beef"},
+                "activate": true
+            }
+        }),
+    );
+    let warn_entry = warn_rep["flats"].as_array().unwrap().iter().find(|f| f["feature"] == "l").unwrap();
+    assert!(warn_entry["orientation_warning"].as_str().is_some_and(|w| w.contains("not found")), "{warn_entry}");
+
+    // Delete active orientation -> reverts to built-in default.
+    run(&mut reopened, "set_flat", json!({"feature": "l", "delete_orientation": "Битая"}));
+    let back_to_default = reopened.flat_of("l").unwrap();
+    assert!(back_to_default.orientation_warning.is_none());
+    assert!((back_to_default.size.x - w0).abs() < 1e-4);
+    assert!((back_to_default.size.y - h0).abs() < 1e-4);
+}
