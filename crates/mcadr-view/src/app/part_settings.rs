@@ -208,7 +208,18 @@ impl PartSettings {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("part-settings-content").auto_shrink([false, false]).show(ui, |ui| {
+            match state.section {
+                PartSettingsSection::Materials => {
+                    result.library_requests = state.show_materials(ui, i18n, &mut library);
+                    return;
+                }
+                PartSettingsSection::SheetRules => {
+                    result.library_requests = state.show_sheet_rules(ui, i18n, &mut library);
+                    return;
+                }
+                _ => {}
+            }
+            egui::ScrollArea::both().id_salt("part-settings-content").auto_shrink([false, false]).show(ui, |ui| {
                 if state.section.is_bending() {
                     if state.show_bending_bar(ui, i18n, part_bending, settings_path) {
                         result.part_bending_changed = true;
@@ -243,12 +254,7 @@ impl PartSettings {
                             result.flat_display_changed = true;
                         }
                     }
-                    PartSettingsSection::Materials => {
-                        result.library_requests = state.show_materials(ui, i18n, &mut library);
-                    }
-                    PartSettingsSection::SheetRules => {
-                        result.library_requests = state.show_sheet_rules(ui, i18n, &mut library);
-                    }
+                    PartSettingsSection::Materials | PartSettingsSection::SheetRules => unreachable!(),
                     PartSettingsSection::BendingEquipment => {
                         let available = available_materials(library.materials);
                         state.show_bending_equipment(ui, i18n, &available);
