@@ -2111,6 +2111,7 @@ struct Viewer {
     side_width_dragging: bool,
     screen_colors: BTreeMap<String, [u8; 3]>,
     drawing_white_sheet_in_dark: bool,
+    reopen_last_files: bool,
     /// Personal tab background colours by document kind (`part`, `drawing`, `assembly`).
     tab_colors: BTreeMap<String, [u8; 3]>,
     /// The tab-colour controls changed since the last write; written once the pointer is released.
@@ -3388,6 +3389,7 @@ impl Viewer {
             part_bending,
             screen_colors,
             drawing_white_sheet_in_dark,
+            reopen_last_files,
             tab_colors,
             fillet_presets,
             chamfer_presets,
@@ -3495,6 +3497,7 @@ impl Viewer {
             side_width_dragging: false,
             screen_colors,
             drawing_white_sheet_in_dark,
+            reopen_last_files,
             tab_colors,
             tab_colors_dirty: false,
             tab_colors_error: None,
@@ -3524,10 +3527,63 @@ impl Viewer {
             v.set_path(Some(p));
         } else {
             v.reload_library();
+            if v.reopen_last_files
+                && let Some(sp) = v.settings.clone()
+            {
+                let session = crate::settings::load_last_session(&crate::settings::last_session_path(&sp));
+                let existing: Vec<PathBuf> = session.files.into_iter().filter(|p| p.is_file()).collect();
+                if !existing.is_empty() {
+                    let saved_settings = v.settings.take();
+                    for file in existing {
+                        v.open_path(&ctx, file);
+                    }
+                    if let Some(active_path) = session.active {
+                        if let Some(index) = v.drawing_index_by_path(&active_path) {
+                            v.activate_drawing(index);
+                        } else {
+                            let canonical = std::fs::canonicalize(&active_path).unwrap_or_else(|_| active_path.clone());
+                            if let Some(index) = v
+                                .docs
+                                .iter()
+                                .position(|d| d.path.as_ref().is_some_and(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical))
+                            {
+                                v.activate(index);
+                            }
+                        }
+                    }
+                    v.settings = saved_settings;
+                    v.save_last_session();
+                }
+            }
         }
         v.reload_library_records();
         v.reload_lessons();
         v
+    }
+
+    fn last_session(&self) -> crate::settings::LastSession {
+        let mut files = Vec::new();
+        let mut seen = BTreeSet::new();
+        for tab in &self.tab_order {
+            let path = match *tab {
+                TabRef::Model(i) => self.docs.get(i).and_then(|d| d.path.as_deref()),
+                TabRef::Drawing(i) => self.drawings.get(i).map(crate::drawing::Standalone::path),
+            };
+            if let Some(path) = path {
+                let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if seen.insert(key) {
+                    files.push(path.to_path_buf());
+                }
+            }
+        }
+        let active = self.title_path().map(Path::to_path_buf);
+        crate::settings::LastSession { files, active }
+    }
+
+    fn save_last_session(&self) {
+        let Some(settings_path) = &self.settings else { return };
+        let path = crate::settings::last_session_path(settings_path);
+        crate::settings::save_last_session(&path, &self.last_session());
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -3935,6 +3991,7 @@ impl Viewer {
         self.drawing_focus = true;
         crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
         self.focus_dock_pane(crate::dock::Pane::Drawing);
+        self.save_last_session();
         index
     }
 
@@ -3962,6 +4019,7 @@ impl Viewer {
         crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
         self.focus_dock_pane(crate::dock::Pane::Drawing);
         self.drawn = None;
+        self.save_last_session();
     }
 
     /// Applies the local-sketch close choice for drawing `index`: cancel keeps everything.
@@ -4163,6 +4221,7 @@ impl Viewer {
             self.discard_local_sketch_edit();
             self.drawing_focus = false;
             self.restore_drawing_dock();
+            self.save_last_session();
             return true;
         }
         if index < self.active_drawing {
@@ -4197,6 +4256,7 @@ impl Viewer {
             }
         }
         self.restore_drawing_dock();
+        self.save_last_session();
         true
     }
 
@@ -4219,6 +4279,7 @@ impl Viewer {
         self.invalidate_link_for(&old_path);
         self.invalidate_link_for(&target);
         self.drawn = None;
+        self.save_last_session();
         Ok(())
     }
 
@@ -4391,6 +4452,7 @@ impl Viewer {
             self.restore_drawing();
         }
         self.reload_library();
+        self.save_last_session();
     }
 
     /// Rebuilds the cached sketch text font directories and names when the document path or
@@ -5602,6 +5664,7 @@ impl Viewer {
             self.sync_sketch(i);
             self.reload_library();
             self.reload_library_records();
+            self.save_last_session();
         }
     }
 
@@ -5757,6 +5820,7 @@ impl Viewer {
         // The window shows another tab: a lesson on the closed one ends.
         self.playing = None;
         self.drawn = None;
+        self.save_last_session();
     }
 
     /// Applies the unsaved tabs dialog's choice: save every changed tab and leave once they are
@@ -12242,6 +12306,7 @@ impl Viewer {
                 (SettingsSection::Interface, 1, 6) => ["0.5", "1", "1.5", "2", "2.5", "3"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 7) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 8) => ["slanted", "upright"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Interface, 1, 10) => ["off", "on"].into_iter().map(str::to_string).collect(),
                 _ => Vec::new(),
             }
         };
@@ -12470,6 +12535,7 @@ impl Viewer {
             text_color: self.ui_text_color,
             icon_scale: self.icon_scale,
             default_view_mm: self.default_view_mm,
+            reopen_last_files: self.reopen_last_files,
             file,
         }
     }
@@ -12584,6 +12650,10 @@ impl Viewer {
                     }
                     touched.insert("ui");
                 }
+                Change::ReopenLastFiles(v) => {
+                    self.reopen_last_files = v;
+                    touched.insert("ui");
+                }
             }
         }
         let sections: Vec<(String, Json)> = touched.into_iter().map(|name| (name.to_string(), self.settings_section(name))).collect();
@@ -12614,6 +12684,7 @@ impl Viewer {
                 self.default_view_mm,
                 self.side_width,
                 self.drawing_white_sheet_in_dark,
+                self.reopen_last_files,
             ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
             crate::settings::FLAT_DISPLAY => crate::settings::flat_display_json(&self.flat_display),
@@ -18282,6 +18353,7 @@ impl eframe::App for Viewer {
         storage.set_string(DRAWING_DOCUMENTS, json!(self.drawing_documents).to_string());
         storage.set_string(RECENT_PROJECTS, json!(self.recent_projects).to_string());
         storage.set_string(PROJECT, json!(self.project).to_string());
+        self.save_last_session();
     }
 }
 
@@ -18742,6 +18814,7 @@ mod tests {
             side_width_dragging: false,
             screen_colors: BTreeMap::new(),
             drawing_white_sheet_in_dark: false,
+            reopen_last_files: false,
             tab_colors: BTreeMap::new(),
             tab_colors_dirty: false,
             tab_colors_error: None,
@@ -31943,5 +32016,47 @@ mod tests {
         h.key_press(egui::Key::Escape);
         h.run();
         assert!(!h.state().about_open);
+    }
+
+    #[test]
+    fn last_session_is_saved_and_optionally_reopened() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-last-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let session_path = crate::settings::last_session_path(&settings_path);
+        let model_a = reference_model("symmetric_plate.json");
+        let model_b = reference_model("parametric.json");
+
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.settings = Some(settings_path.clone());
+        let ctx = egui::Context::default();
+        v.docs[0].path = Some(model_a.clone());
+        v.open_path(&ctx, model_b.clone());
+        v.activate(0);
+        v.save_last_session();
+
+        let loaded = crate::settings::load_last_session(&session_path);
+        assert_eq!(loaded.files, vec![model_a.clone(), model_b.clone()]);
+        assert_eq!(loaded.active.as_ref(), Some(&model_a));
+
+        // With reopen_last_files = false, startup stays on the Start Screen.
+        let off = crate::settings::Settings { reopen_last_files: false, ..Default::default() };
+        let v_off = Viewer::with_settings(None, None, ctx.clone(), Some(settings_path.clone()), off);
+        assert!(v_off.docs[v_off.active].model.is_none());
+        assert!(v_off.docs[v_off.active].path.is_none());
+
+        // With reopen_last_files = true, startup reopens the saved files and activates the saved tab.
+        let on = crate::settings::Settings { reopen_last_files: true, ..Default::default() };
+        let v_on = Viewer::with_settings(None, None, ctx, Some(settings_path), on);
+        assert_eq!(v_on.docs.len(), 2);
+        assert_eq!(v_on.docs[0].path.as_ref(), Some(&model_a));
+        assert_eq!(v_on.docs[1].path.as_ref(), Some(&model_b));
+        assert_eq!(v_on.active, 0);
+
+        drop(v_on);
+        drop(v_off);
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

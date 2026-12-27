@@ -742,6 +742,7 @@ settings-ui-text-color = Цвет основного шрифта
 settings-text-color-pick = Цвет основного текста
 settings-text-color-theme = Как в теме
 settings-default-view-mm = Поле вида по умолчанию, мм
+settings-reopen-last-files = Открывать последние файлы при запуске
 view-rebuilding = Перестроение…
 settings-fillet-presets = Пресеты скруглений
 settings-chamfer-presets = Пресеты фасок

@@ -147,6 +147,7 @@ pub const MIN_SIDE_WIDTH: f32 = 180.0;
 pub const MAX_SIDE_WIDTH: f32 = 800.0;
 pub(crate) const SIDE_WIDTH_PROBLEM: &str = "`ui`: `side_width` from 180 to 800 (360 stands)";
 pub(crate) const WHITE_SHEET_IN_DARK_PROBLEM: &str = "`ui`: `white_sheet_in_dark` is true or false (false stands)";
+pub(crate) const REOPEN_LAST_FILES_PROBLEM: &str = "`ui`: `reopen_last_files` is true or false (false stands)";
 pub const DEFAULT_GRID_STEP_MM: f64 = 1.0;
 pub const MIN_GRID_STEP_MM: f64 = 0.001;
 pub const MAX_GRID_STEP_MM: f64 = 10_000.0;
@@ -365,6 +366,8 @@ pub struct Settings {
     pub screen_colors: BTreeMap<String, [u8; 3]>,
     /// Keep the drawing sheet white even when the UI uses the dark theme.
     pub drawing_white_sheet_in_dark: bool,
+    /// Reopen the files from the previous session when starting without a path argument.
+    pub reopen_last_files: bool,
     /// Personal tab background colors by document kind (`part`, `drawing`, `assembly`).
     pub tab_colors: BTreeMap<String, [u8; 3]>,
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
@@ -396,6 +399,7 @@ impl Default for Settings {
             part_bending: PartBendingConfig::default(),
             screen_colors: BTreeMap::new(),
             drawing_white_sheet_in_dark: false,
+            reopen_last_files: false,
             tab_colors: BTreeMap::new(),
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
@@ -556,6 +560,14 @@ pub(crate) fn parse(text: &str) -> Settings {
             match white_val.as_bool() {
                 Some(v) => settings.drawing_white_sheet_in_dark = v,
                 None => settings.problems.push(WHITE_SHEET_IN_DARK_PROBLEM.into()),
+            }
+        }
+        if let Some(reopen_val) = ui_sec.get("reopen_last_files")
+            && !reopen_val.is_null()
+        {
+            match reopen_val.as_bool() {
+                Some(v) => settings.reopen_last_files = v,
+                None => settings.problems.push(REOPEN_LAST_FILES_PROBLEM.into()),
             }
         }
     }
@@ -896,6 +908,7 @@ pub(crate) fn ui_json(
     default_view_mm: f64,
     side_width: f32,
     white_sheet_in_dark: bool,
+    reopen_last_files: bool,
 ) -> Json {
     json!({
         "font": font.unwrap_or("auto"),
@@ -906,7 +919,43 @@ pub(crate) fn ui_json(
         "default_view_mm": default_view_mm,
         "side_width": side_width,
         "white_sheet_in_dark": white_sheet_in_dark,
+        "reopen_last_files": reopen_last_files,
     })
+}
+
+/// Files that were open in the previous session, saved beside `settings.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LastSession {
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    #[serde(default)]
+    pub active: Option<PathBuf>,
+}
+
+/// Path to `last_session.json`, stored beside `settings.json`.
+pub fn last_session_path(settings_path: &std::path::Path) -> PathBuf {
+    match settings_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("last_session.json"),
+        _ => PathBuf::from("last_session.json"),
+    }
+}
+
+/// Reads the saved session from `path`, returning an empty session if missing or invalid.
+pub fn load_last_session(path: &std::path::Path) -> LastSession {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return LastSession::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Best-effort write of the saved session to `path`.
+pub fn save_last_session(path: &std::path::Path, session: &LastSession) {
+    let payload = if session.files.is_empty() {
+        json!({"files": [], "active": Json::Null})
+    } else {
+        serde_json::to_value(session).unwrap_or_else(|_| json!({"files": [], "active": Json::Null}))
+    };
+    let _ = write_json(path, &payload);
 }
 
 /// Opens the file at `path` in the system's own program for it: the settings file, as the
@@ -1239,7 +1288,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
-        let section = ui_json(Some("GOST2.304-81TypeB-Regular.ttf"), 16.0, Slant::Regular, Some([17, 34, 51]), 1.5, 500.0, 420.0, true);
+        let section = ui_json(Some("GOST2.304-81TypeB-Regular.ttf"), 16.0, Slant::Regular, Some([17, 34, 51]), 1.5, 500.0, 420.0, true, true);
         save(&path, &[("ui".into(), section)]).unwrap();
         let read = load(Some(&path));
         assert!(read.problems.is_empty(), "{:?}", read.problems);
@@ -1251,6 +1300,7 @@ mod tests {
         assert_eq!(read.default_view_mm, 500.0);
         assert_eq!(read.side_width, 420.0);
         assert!(read.drawing_white_sheet_in_dark);
+        assert!(read.reopen_last_files);
         assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");
         save_text_color(&path, None).unwrap();
         let read = load(Some(&path));
@@ -1276,6 +1326,39 @@ mod tests {
         assert_eq!(raw["ui"]["slant"], json!("upright"));
         assert_eq!(raw["ui"]["side_width"], json!(420.0));
         assert_eq!(raw["ui"]["white_sheet_in_dark"], json!(false));
+        assert_eq!(raw["ui"]["reopen_last_files"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_last_files_and_last_session_round_trip() {
+        assert!(!parse("{}").reopen_last_files);
+        assert!(parse(r#"{"ui":{"reopen_last_files":true}}"#).reopen_last_files);
+        let null = parse(r#"{"ui":{"reopen_last_files":null}}"#);
+        assert!(!null.reopen_last_files);
+        assert!(null.problems.is_empty(), "{:?}", null.problems);
+        let bad = parse(r#"{"ui":{"reopen_last_files":"yes"}}"#);
+        assert!(!bad.reopen_last_files);
+        assert!(bad.problems.contains(&REOPEN_LAST_FILES_PROBLEM.to_string()));
+
+        let dir = std::env::temp_dir().join(format!("mcadr-last-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings_path = dir.join("settings.json");
+        let session_path = last_session_path(&settings_path);
+        assert_eq!(session_path, dir.join("last_session.json"));
+        assert_eq!(load_last_session(&session_path), LastSession::default());
+
+        let session = LastSession { files: vec![dir.join("a.json"), dir.join("b.mdw")], active: Some(dir.join("b.mdw")) };
+        save_last_session(&session_path, &session);
+        assert_eq!(load_last_session(&session_path), session);
+
+        save_last_session(&session_path, &LastSession::default());
+        let raw: Json = serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        assert_eq!(raw, json!({"files": [], "active": null}));
+        assert_eq!(load_last_session(&session_path), LastSession::default());
+
+        std::fs::write(&session_path, "not json").unwrap();
+        assert_eq!(load_last_session(&session_path), LastSession::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
