@@ -24,7 +24,8 @@
 
 ## Проверки
 
-- `feat/part-bending-orientation`: `cargo test -p mcadr-math symmetry` (7/7), `cargo test -p mcadr-ops flat_orientation` (1/1), `cargo test -p mcadr-model --test integration flat_named_orientations` (1/1), `reference_models` (2/2), `mcadr-view flat_view` (1/1); далее `bash scripts/check.sh`.
+- `feat/part-bending-orientation`: `bash scripts/check.sh` — зелёный (fmt, clippy `-D warnings`, все тесты workspace, `determinism-check tests/models`, все эталонные хеши сохранены).
+- Windows-сборка (`win-build.sh`): ручная приёмка пройдена на `examples/flat_orientation_demo.json` и `examples/loft_circle_square_demo.json`.
 
 ## Не трогать
 

@@ -1,0 +1,82 @@
+{
+  "format": "mcadr/1",
+  "parameters": {
+    "width": 80,
+    "base": 120,
+    "flange": 45,
+    "t": 2,
+    "r": 2
+  },
+  "features": [
+    {
+      "name": "profile",
+      "op": "sketch",
+      "sketch": {
+        "points": {
+          "p0": [0, 45],
+          "p1": [0, 0],
+          "p2": [120, 0],
+          "p3": [120, 45]
+        },
+        "lines": {
+          "l1": {"from": "p0", "to": "p1"},
+          "l2": {"from": "p1", "to": "p2"},
+          "l3": {"from": "p2", "to": "p3"}
+        }
+      }
+    },
+    {
+      "name": "bracket",
+      "op": "sheet",
+      "inputs": ["profile"],
+      "thickness": "t",
+      "radius": "r",
+      "side": "left",
+      "z0": 0,
+      "z1": "width"
+    },
+    {
+      "name": "holes_sketch",
+      "op": "sketch",
+      "inputs": ["bracket"],
+      "flat": "front",
+      "k_factor": 0.44,
+      "sketch": {
+        "points": {
+          "c_left": [75, 22],
+          "c_right": [75, 58],
+          "c_mid": [128, 40]
+        },
+        "circles": {
+          "h_left": {"center": "c_left", "diameter": 10},
+          "h_right": {"center": "c_right", "diameter": 10},
+          "h_mid": {"center": "c_mid", "diameter": 16}
+        }
+      }
+    },
+    {
+      "name": "holes",
+      "op": "extrude",
+      "inputs": ["bracket", "holes_sketch"],
+      "mode": "cut",
+      "through": true
+    }
+  ],
+  "flats": {
+    "holes": {
+      "k_factor": 0.44,
+      "orientations": {
+        "Поворот 90°": {
+          "rotation_deg": 90.0
+        },
+        "Обратная сторона": {
+          "flip": true
+        },
+        "Под углом 30°": {
+          "rotation_deg": 30.0,
+          "auto_symmetry": false
+        }
+      }
+    }
+  }
+}

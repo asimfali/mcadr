@@ -1,0 +1,78 @@
+{
+  "format": "mcadr/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "plane": {
+        "normal": [0.0, -1.0, 0.0],
+        "origin": [0.0, 0.0, 0.0],
+        "x_axis": [1.0, 0.0, 0.0]
+      },
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "origin",
+            "diameter": 80.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {}
+      }
+    },
+    {
+      "base": "xz",
+      "name": "plane1",
+      "offset": -60.0,
+      "op": "plane"
+    },
+    {
+      "inputs": ["plane1"],
+      "name": "sketch2",
+      "op": "sketch",
+      "sketch": {
+        "points": {
+          "p1": [-50.0, -50.0],
+          "p2": [50.0, -50.0],
+          "p3": [50.0, 50.0],
+          "p4": [-50.0, 50.0]
+        },
+        "lines": {
+          "l1": {"from": "p1", "to": "p2"},
+          "l2": {"from": "p2", "to": "p3"},
+          "l3": {"from": "p3", "to": "p4"},
+          "l4": {"from": "p4", "to": "p1"}
+        },
+        "constraints": []
+      }
+    },
+    {
+      "name": "loft",
+      "op": "loft",
+      "inputs": ["sketch1", "sketch2"],
+      "thickness": 2,
+      "radius": 2,
+      "k_factor": 0.44,
+      "side": "left",
+      "tolerance": 0.7,
+      "gap": 1
+    }
+  ],
+  "flats": {
+    "loft": {
+      "k_factor": 0.44,
+      "orientations": {
+        "Без автосимметрии": {
+          "auto_symmetry": false
+        },
+        "Поворот 90°": {
+          "rotation_deg": 90.0
+        },
+        "Обратная сторона": {
+          "flip": true
+        }
+      }
+    }
+  }
+}
