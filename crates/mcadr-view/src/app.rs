@@ -17896,7 +17896,7 @@ impl Viewer {
                 let groups = flat.bend_groups();
                 let mut swap: Option<(usize, usize)> = None;
                 let mut edit_order: Option<(usize, u32)> = None;
-                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
                     egui::Grid::new("mcadr_flat_bend_order_grid").striped(true).show(ui, |ui| {
                         ui.strong("№");
                         ui.strong(self.i18n.t("flat-order-dir", "Direction"));

@@ -1629,6 +1629,39 @@ pub fn dashed(painter: &egui::Painter, pts: &[egui::Pos2], stroke: egui::Stroke,
     flush(&mut run);
 }
 
+/// `pts` (on screen) drawn with an alternating `[on, off, on, off, ...]` dash pattern (e.g. GOST
+/// dash-double-dot `[12.0, 3.0, 1.5, 2.5, 1.5, 3.0]`), clipped to the painter viewport.
+pub fn dashed_pattern(painter: &egui::Painter, pts: &[egui::Pos2], stroke: egui::Stroke, pattern: &[f32]) {
+    if pattern.len() < 2 {
+        return;
+    }
+    let period: f32 = pattern.iter().copied().sum();
+    if period <= 0.0 {
+        return;
+    }
+    let view = painter.clip_rect().expand(stroke.width + period);
+    for w in pts.windows(2) {
+        let Some((a, b)) = clip(w[0], w[1], view) else { continue };
+        let delta = b - a;
+        let len = delta.length();
+        if len <= 1e-4 {
+            continue;
+        }
+        let dir = delta / len;
+        let mut pos = 0.0_f32;
+        let mut idx = 0_usize;
+        while pos < len {
+            let seg = pattern[idx % pattern.len()];
+            let end = (pos + seg).min(len);
+            if idx.is_multiple_of(2) && end > pos {
+                painter.line_segment([a + dir * pos, a + dir * end], stroke);
+            }
+            pos = end;
+            idx += 1;
+        }
+    }
+}
+
 /// The part of segment `a`–`b` inside `r` (Liang–Barsky), its ends exactly `a` or `b` where they
 /// are inside; none of one with an end beyond the screen's numbers (infinite, NaN).
 fn clip(a: egui::Pos2, b: egui::Pos2, r: egui::Rect) -> Option<(egui::Pos2, egui::Pos2)> {

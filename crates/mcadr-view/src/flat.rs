@@ -176,9 +176,15 @@ fn paint(
         FlatPiece::Polyline(ref pts) => pts.iter().copied().map(point).collect(),
         FlatPiece::Spline { degree, ref control_points, .. } => FlatPiece::sample_spline(degree, control_points, 12).into_iter().map(point).collect(),
     };
+    enum LineStyle {
+        Outline,
+        TangentGuide,
+        BendUp,
+        BendDown,
+    }
     let mut pick = None;
     let mut distance = 36.0;
-    let mut path = |points: Vec<_>, source, guide| {
+    let mut path = |points: Vec<_>, source, style: LineStyle| {
         if let (Some(at), Some(id)) = (pointer, source) {
             let near = crate::drawing::path_distance_sq(at, &points);
             if near < distance {
@@ -186,30 +192,44 @@ fn paint(
                 distance = near;
             }
         }
-        let colour = if source.is_some_and(&selected) {
-            selected_color
-        } else if guide {
-            bend
-        } else {
-            ink
-        };
-        if guide {
-            crate::draw::dashed(painter, &points, egui::Stroke::new(1.0, colour), 7.0, 4.0);
-        } else {
-            painter.add(egui::Shape::line(points, egui::Stroke::new(1.2, colour)));
+        let is_selected = source.is_some_and(&selected);
+        match style {
+            LineStyle::Outline => {
+                let colour = if is_selected { selected_color } else { ink };
+                painter.add(egui::Shape::line(points, egui::Stroke::new(1.2, colour)));
+            }
+            LineStyle::TangentGuide => {
+                let colour = if is_selected { selected_color } else { bend.gamma_multiply(0.45) };
+                crate::draw::dashed(painter, &points, egui::Stroke::new(0.8, colour), 6.0, 4.0);
+            }
+            LineStyle::BendUp => {
+                // GOST dash-double-dot for bend-up axis.
+                let colour = if is_selected { selected_color } else { bend };
+                crate::draw::dashed_pattern(painter, &points, egui::Stroke::new(1.2, colour), &[12.0, 3.0, 1.5, 2.5, 1.5, 3.0]);
+            }
+            LineStyle::BendDown => {
+                // GOST dashed for bend-down axis.
+                let colour = if is_selected { selected_color } else { bend };
+                crate::draw::dashed(painter, &points, egui::Stroke::new(1.2, colour), 7.0, 4.0);
+            }
         }
     };
+    let bend_style = |dir: mcadr_ops::BendDirection| match dir {
+        mcadr_ops::BendDirection::Up => LineStyle::BendUp,
+        mcadr_ops::BendDirection::Down => LineStyle::BendDown,
+    };
     for (index, &[a, b]) in flat.bends.iter().enumerate() {
-        path(vec![point(a), point(b)], flat.bend_ids.get(index).copied(), true);
+        path(vec![point(a), point(b)], flat.bend_ids.get(index).copied(), LineStyle::TangentGuide);
     }
     for center in &flat.bend_centers {
-        path(vec![point(center.ends[0]), point(center.ends[1])], Some(center.face), true);
+        path(vec![point(center.ends[0]), point(center.ends[1])], Some(center.face), bend_style(center.direction));
     }
     for (index, curve) in flat.bend_curves.iter().enumerate() {
-        path(piece(curve), flat.bend_curve_id(index), true);
+        let style = flat.bend_curve_directions.get(index).copied().map_or(LineStyle::BendDown, bend_style);
+        path(piece(curve), flat.bend_curve_id(index), style);
     }
     for (index, curve) in flat.pieces.iter().enumerate() {
-        path(piece(curve), flat.ids.get(index).copied(), false);
+        path(piece(curve), flat.ids.get(index).copied(), LineStyle::Outline);
     }
     pick
 }

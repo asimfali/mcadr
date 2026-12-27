@@ -8282,29 +8282,21 @@ fn place_flat_bend_order_marks(
         if seg_len < 1.0 {
             continue;
         }
-        let along = [dx / seg_len, dy / seg_len];
-        let normal = [-along[1], along[0]];
         let tip = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
         let text = group.order.to_string();
         let label_w = face.measure_width_mm(&text, style.height_mm, style.width_factor);
         let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
 
-        // Prefer outward normal away from view center first.
-        let out_sign = if (tip[0] - view_center[0]) * normal[0] + (tip[1] - view_center[1]) * normal[1] >= 0.0 { 1.0 } else { -1.0 };
-        let n_out = [normal[0] * out_sign, normal[1] * out_sign];
-        let n_in = [-n_out[0], -n_out[1]];
-        let dirs = [
-            n_out,
-            n_in,
-            [(n_out[0] + along[0]) * INV_SQRT2, (n_out[1] + along[1]) * INV_SQRT2],
-            [(n_out[0] - along[0]) * INV_SQRT2, (n_out[1] - along[1]) * INV_SQRT2],
-            [(n_in[0] + along[0]) * INV_SQRT2, (n_in[1] + along[1]) * INV_SQRT2],
-            [(n_in[0] - along[0]) * INV_SQRT2, (n_in[1] - along[1]) * INV_SQRT2],
-            along,
-            [-along[0], -along[1]],
-        ];
+        // GOST leader legs always leave at 45 deg (never 0 or 90 deg), preferring outward from the view center.
+        let mut dirs = [[INV_SQRT2, INV_SQRT2], [-INV_SQRT2, INV_SQRT2], [INV_SQRT2, -INV_SQRT2], [-INV_SQRT2, -INV_SQRT2]];
+        let out_vec = [tip[0] - view_center[0], tip[1] - view_center[1]];
+        dirs.sort_by(|a, b| {
+            let da = a[0] * out_vec[0] + a[1] * out_vec[1];
+            let db = b[0] * out_vec[0] + b[1] * out_vec[1];
+            db.total_cmp(&da)
+        });
 
-        let mut best_placement = [tip[0] + n_out[0] * RADII[0], tip[1] + n_out[1] * RADII[0]];
+        let mut best_placement = [tip[0] + dirs[0][0] * RADII[0], tip[1] + dirs[0][1] * RADII[0]];
         let mut best_rect = [best_placement[0], best_placement[1], best_placement[0] + shelf_w, best_placement[1] + box_h];
         let mut best_score = f64::INFINITY;
 
