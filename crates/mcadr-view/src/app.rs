@@ -17742,6 +17742,10 @@ impl Viewer {
                         .collect()
                 })
                 .unwrap_or_default();
+            let bend_orders: BTreeMap<String, u32> = flat_settings["bend_orders"]
+                .as_object()
+                .map(|map| map.iter().filter_map(|(k, v)| v.as_u64().and_then(|n| u32::try_from(n).ok()).map(|n| (k.clone(), n))).collect())
+                .unwrap_or_default();
             let sync_key = (chosen.clone(), active_ori.clone());
             if d.flat.draft_synced.as_ref() != Some(&sync_key) {
                 d.flat.draft_synced = Some(sync_key);
@@ -17799,6 +17803,14 @@ impl Viewer {
                     d.flat.orientation_open = !d.flat.orientation_open;
                     if !d.flat.orientation_open {
                         d.flat.picking_align_edge = false;
+                    }
+                }
+                if flat.is_some_and(|f| !f.bend_centers.is_empty()) {
+                    let order_btn = ui
+                        .selectable_label(d.flat.order_open, self.i18n.t("flat-order-btn", "Bend order…"))
+                        .on_hover_text(self.i18n.t("flat-order-hint", "View and edit press-brake bend sequence numbers"));
+                    if order_btn.clicked() {
+                        d.flat.order_open = !d.flat.order_open;
                     }
                 }
                 if let Some(flat) = flat {
@@ -17869,6 +17881,88 @@ impl Viewer {
                         flat_cmd = Some(json!({"feature": chosen, "delete_orientation": cur}));
                     }
                 });
+            }
+            if d.flat.order_open
+                && let Some(flat) = flat
+                && !flat.bend_centers.is_empty()
+            {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut d.flat.show_bend_numbers, self.i18n.t("flat-order-show", "Bend numbers"));
+                    if ui.add_enabled(!bend_orders.is_empty(), egui::Button::new(self.i18n.t("flat-order-reset", "Auto"))).clicked() {
+                        flat_cmd = Some(json!({"feature": chosen, "bend_orders": null}));
+                    }
+                });
+                let groups = flat.bend_groups();
+                let mut swap: Option<(usize, usize)> = None;
+                let mut edit_order: Option<(usize, u32)> = None;
+                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                    egui::Grid::new("mcadr_flat_bend_order_grid").striped(true).show(ui, |ui| {
+                        ui.strong("№");
+                        ui.strong(self.i18n.t("flat-order-dir", "Direction"));
+                        ui.strong(self.i18n.t("flat-order-angle", "Angle"));
+                        ui.strong(self.i18n.t("flat-order-radius", "R"));
+                        ui.strong(self.i18n.t("flat-order-len", "L"));
+                        ui.strong(self.i18n.t("flat-order-move", "Move"));
+                        ui.end_row();
+                        for (i, group) in groups.iter().enumerate() {
+                            let mut ord = group.order;
+                            if ui.add(egui::DragValue::new(&mut ord).range(1..=999)).changed() {
+                                edit_order = Some((i, ord));
+                            }
+                            let dir_label = match group.direction {
+                                mcadr_ops::BendDirection::Up => self.i18n.t("flat-order-up", "Up"),
+                                mcadr_ops::BendDirection::Down => self.i18n.t("flat-order-down", "Down"),
+                            };
+                            let first_face = group.faces.first().copied();
+                            let is_sel = first_face.is_some_and(|id| d.drawing_pick == Some(id));
+                            if ui.selectable_label(is_sel, dir_label).clicked()
+                                && let Some(id) = first_face
+                            {
+                                d.drawing_pick = Some(id);
+                                d.model_selection = m.face_element(id).map(|name| ModelSelection::Element(name.to_owned())).into_iter().collect();
+                            }
+                            ui.label(format!("{:.1}°", group.inner_angle_deg()));
+                            ui.label(format!("{:.1}", group.inner_radius));
+                            let len_text = if group.indices.len() > 1 {
+                                format!("{:.1} (×{})", group.total_length, group.indices.len())
+                            } else {
+                                format!("{:.1}", group.total_length)
+                            };
+                            ui.label(len_text);
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(i > 0, egui::Button::new("^").small()).clicked() {
+                                    swap = Some((i, i - 1));
+                                }
+                                if ui.add_enabled(i + 1 < groups.len(), egui::Button::new("v").small()).clicked() {
+                                    swap = Some((i, i + 1));
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                if let Some((idx, new_ord)) = edit_order {
+                    let mut next_orders = BTreeMap::new();
+                    for (i, group) in groups.iter().enumerate() {
+                        let val = if i == idx { new_ord } else { group.order };
+                        for &id in &group.faces {
+                            next_orders.insert(format!("{id:?}"), val);
+                        }
+                    }
+                    flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));
+                } else if let Some((a, b)) = swap {
+                    let mut reordered: Vec<usize> = (0..groups.len()).collect();
+                    reordered.swap(a, b);
+                    let mut next_orders = BTreeMap::new();
+                    for (rank, &gi) in reordered.iter().enumerate() {
+                        let ord = (rank + 1) as u32;
+                        for &id in &groups[gi].faces {
+                            next_orders.insert(format!("{id:?}"), ord);
+                        }
+                    }
+                    flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));
+                }
             }
             (chosen, back)
         };

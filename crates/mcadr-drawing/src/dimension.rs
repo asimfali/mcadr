@@ -1389,7 +1389,7 @@ fn leader_shelf(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn callout_with_leaders(
+pub fn callout_with_leaders(
     tip: [f64; 2],
     placement: [f64; 2],
     text: String,
@@ -2172,6 +2172,11 @@ impl DimensionNumber {
     pub fn with_leaders(mut self, leaders: LeaderStyle) -> Self {
         self.rules.leaders = leaders;
         self
+    }
+
+    /// Consume the number and return its already-positioned [`PlacedText`] label.
+    pub fn into_label(self) -> PlacedText {
+        self.label
     }
 
     /// Keep the dimension line fixed. Move just the number, adding a shelf when needed.

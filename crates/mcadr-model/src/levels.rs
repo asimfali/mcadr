@@ -91,6 +91,9 @@ pub struct FlatSettings {
     /// Name of the active saved orientation (`None` = built-in default with `back` and auto-symmetry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_orientation: Option<String>,
+    /// Manual 1-based bend sequence overrides keyed by bend face `TopoId` hex.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bend_orders: BTreeMap<String, u32>,
 }
 
 fn half() -> Num {
@@ -103,7 +106,7 @@ fn is_half(n: &Num) -> bool {
 
 impl Default for FlatSettings {
     fn default() -> Self {
-        Self { back: false, k_factor: half(), orientations: BTreeMap::new(), active_orientation: None }
+        Self { back: false, k_factor: half(), orientations: BTreeMap::new(), active_orientation: None, bend_orders: BTreeMap::new() }
     }
 }
 

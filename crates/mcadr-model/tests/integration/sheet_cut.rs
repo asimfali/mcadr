@@ -715,3 +715,51 @@ fn flat_named_orientations_flip_align_persist_and_warn_on_lost_edge() {
     assert!((back_to_default.size.x - w0).abs() < 1e-4);
     assert!((back_to_default.size.y - h0).abs() < 1e-4);
 }
+
+/// Bend order (`set_flat` with `bend_orders`): automatic numbering, manual override persisted
+/// across save/reopen, reset to auto with `null`, and bend order callouts on flat drawing views.
+#[test]
+fn flat_bend_order_persists_and_draws_marks() {
+    let mut s = l_sheet("flat_bend_order");
+    let flat0 = s.flat_of("l").unwrap();
+    let groups0 = flat0.bend_groups();
+    assert_eq!(groups0.len(), 1);
+    assert_eq!(groups0[0].order, 1);
+    let bend_face = format!("{:?}", groups0[0].faces[0]);
+
+    // Override bend order to 3 via `set_flat`.
+    let rep = run(
+        &mut s,
+        "set_flat",
+        json!({
+            "feature": "l",
+            "bend_orders": { bend_face.clone(): 3 }
+        }),
+    );
+    let entry = rep["flats"].as_array().unwrap().iter().find(|f| f["feature"] == "l").unwrap();
+    assert_eq!(entry["bends"][0]["order"], 3);
+    assert_eq!(s.flat_of("l").unwrap().bend_centers[0].order, 3);
+
+    // Save and reopen: manual bend order persists.
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("flat_bend_order/part/sheet.json");
+    run(&mut s, "save", json!({}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "open", json!({"path": path.display().to_string()}));
+    assert_eq!(reopened.flat_of("l").unwrap().bend_centers[0].order, 3);
+
+    // Drawing flat view contains the bend order callout text "3".
+    let drawing_path = path.with_file_name("sheet.drawing.json");
+    let doc = mcadr_model::parse_doc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let flats = mcadr_model::drawing::ViewSource::flat_choices(&drawing_path, &path, &doc, None).unwrap();
+    let choice = &flats[0];
+    let mut drawing = mcadr_model::drawing::DrawingSession::new_empty(&drawing_path).unwrap();
+    drawing.set_sheet_flat(0, Some(mcadr_model::drawing::FlatView { source: choice.source.clone(), origin: None, scale: None })).unwrap();
+    let mut preview = mcadr_model::drawing::DrawingPreview::default();
+    let rendered = preview.render(drawing.doc()).unwrap();
+    let has_mark_3 = rendered.pages[0].sheet.texts.iter().any(|t| t.text == "3");
+    assert!(has_mark_3, "expected bend order mark '3' on flat drawing view");
+
+    // Reset bend_orders with null -> returns to automatic order 1.
+    run(&mut reopened, "set_flat", json!({"feature": "l", "bend_orders": null}));
+    assert_eq!(reopened.flat_of("l").unwrap().bend_centers[0].order, 1);
+}

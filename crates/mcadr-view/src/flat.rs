@@ -19,6 +19,10 @@ pub struct FlatView {
     pub picking_align_edge: bool,
     /// Draw kernel-detected mirror symmetry axes on the blank preview.
     pub show_symmetry_axes: bool,
+    /// Whether the bend order editor panel is expanded.
+    pub order_open: bool,
+    /// Draw numbered bend order badges on the blank preview.
+    pub show_bend_numbers: bool,
     /// Draft orientation being edited in the UI bar.
     pub draft_name: String,
     pub draft: FlatOrientation,
@@ -35,6 +39,8 @@ impl Default for FlatView {
             orientation_open: false,
             picking_align_edge: false,
             show_symmetry_axes: true,
+            order_open: false,
+            show_bend_numbers: true,
             draft_name: String::new(),
             draft: FlatOrientation::default(),
             draft_synced: None,
@@ -73,7 +79,10 @@ impl FlatView {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let pointer = r.clicked().then(|| r.interact_pointer_pos()).flatten();
-        let pick = paint(&painter, flat, screen, (palette.flat_ink, palette.flat_bend, palette.selected), pointer, selected);
+        let pick = paint(&painter, flat, screen, (palette.flat_ink, palette.flat_bend, palette.selected), pointer, &selected);
+        if self.show_bend_numbers && !flat.bend_centers.is_empty() {
+            paint_bend_numbers(&painter, flat, &screen, &palette, &selected);
+        }
         painter.text(
             rect.left_bottom() + egui::vec2(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
@@ -98,6 +107,50 @@ fn paint_symmetry_axes(painter: &egui::Painter, flat: &Flat, screen: &impl Fn([f
         let a = [axis.origin.x - axis.dir.x * half_diag, axis.origin.y - axis.dir.y * half_diag];
         let b = [axis.origin.x + axis.dir.x * half_diag, axis.origin.y + axis.dir.y * half_diag];
         crate::draw::dashed(painter, &[screen(a), screen(b)], stroke, 10.0, 5.0);
+    }
+}
+
+/// Draws compact numbered bend order badges next to each bend group's representative line.
+fn paint_bend_numbers(
+    painter: &egui::Painter,
+    flat: &Flat,
+    screen: &impl Fn([f64; 2]) -> egui::Pos2,
+    palette: &crate::palette::Palette,
+    selected: &impl Fn(TopoId) -> bool,
+) {
+    let groups = flat.bend_groups();
+    if groups.is_empty() {
+        return;
+    }
+    let font = egui::FontId::proportional(11.0);
+    let mut placed: Vec<egui::Rect> = Vec::with_capacity(groups.len());
+    for group in groups {
+        let a = screen([group.representative_ends[0].x, group.representative_ends[0].y]);
+        let b = screen([group.representative_ends[1].x, group.representative_ends[1].y]);
+        let mid = a.lerp(b, 0.5);
+        let dir = b - a;
+        let len = dir.length();
+        let perp = if len > 1e-3 { egui::vec2(-dir.y / len, dir.x / len) } else { egui::vec2(0.0, -1.0) };
+        let label = group.order.to_string();
+        let galley = painter.layout_no_wrap(label.clone(), font.clone(), egui::Color32::WHITE);
+        let pad = egui::vec2(4.0, 2.0);
+        let size = (galley.size() + pad * 2.0).max(egui::vec2(16.0, 16.0));
+        let mut center = mid + perp * 12.0;
+        let mut badge = egui::Rect::from_center_size(center, size);
+        // Deterministically nudge along the perpendicular direction if overlapping an existing badge.
+        for _ in 0..8 {
+            if !placed.iter().any(|r| r.intersects(badge)) {
+                break;
+            }
+            center += perp * (size.y + 3.0);
+            badge = egui::Rect::from_center_size(center, size);
+        }
+        placed.push(badge);
+        let is_selected = group.faces.iter().any(|&id| selected(id));
+        let accent = if is_selected { palette.selected } else { palette.flat_bend };
+        let text_color = if is_selected { palette.selected } else { palette.flat_ink };
+        painter.rect(badge, 4.0, palette.flat_paper, egui::Stroke::new(1.2, accent), egui::StrokeKind::Inside);
+        painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, font.clone(), text_color);
     }
 }
 
@@ -219,6 +272,42 @@ mod tests {
             assert!(saw_paper, "{theme:?}: expected flat paper background");
             assert!(saw_ink, "{theme:?}: expected flat outline ink");
             assert!(saw_bend, "{theme:?}: expected flat bend guide colour");
+        }
+    }
+
+    #[test]
+    fn flat_view_toggles_bend_order_badges() {
+        let flat = sample_flat();
+        assert!(!flat.bend_centers.is_empty(), "expected sample flat to have bend centers");
+        let expected_orders: Vec<String> = flat.bend_groups().into_iter().map(|g| g.order.to_string()).collect();
+        assert!(!expected_orders.is_empty());
+
+        let render_texts = |show_bend_numbers: bool| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut view = FlatView { show_bend_numbers, ..Default::default() };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    view.show(ui, &flat, |_| false);
+                });
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let shown = render_texts(true);
+        for ord in &expected_orders {
+            assert!(shown.iter().any(|t| t == ord), "expected bend order badge {ord:?} in {shown:?}");
+        }
+        let hidden = render_texts(false);
+        for ord in &expected_orders {
+            assert!(!hidden.iter().any(|t| t == ord), "did not expect bend order badge {ord:?} in {hidden:?}");
         }
     }
 }

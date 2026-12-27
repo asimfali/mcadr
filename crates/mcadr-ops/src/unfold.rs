@@ -300,11 +300,42 @@ pub struct BendCenter {
     pub length: f64,
     /// Kind of bend for rules, equipment selection and bend tables.
     pub kind: BendKind,
+    /// 1-based press-brake bend sequence number (shared by collinear/coincident bends).
+    pub order: u32,
 }
 
 impl BendCenter {
     /// Included angle between the flanges for the press-brake operator (`180° − turn angle`).
     /// `180°` means unbent flat sheet; `90°` is a right angle; `0°` is a 180° hem.
+    pub fn inner_angle_deg(&self) -> f64 {
+        (180.0 - self.angle_deg).clamp(0.0, 180.0)
+    }
+}
+
+/// A logical press-brake bend step grouping one or more collinear/coincident [`BendCenter`]
+/// segments that share a single bend order number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BendGroup {
+    /// 1-based press-brake sequence number.
+    pub order: u32,
+    /// Indices into [`Flat::bend_centers`] belonging to this group.
+    pub indices: Vec<usize>,
+    /// Stable `TopoId`s of the bend faces in this group (deduplicated, deterministic order).
+    pub faces: Vec<TopoId>,
+    pub direction: BendDirection,
+    pub angle_deg: f64,
+    pub inner_radius: f64,
+    /// Sum of developed lengths of all segments in the group (mm).
+    pub total_length: f64,
+    pub kind: BendKind,
+    /// Representative segment endpoints (longest segment in the group, for placing callouts).
+    pub representative_ends: [Vec2; 2],
+    /// Midpoint of the representative segment.
+    pub midpoint: Vec2,
+}
+
+impl BendGroup {
+    /// Included angle between the flanges for the press-brake operator (`180° − turn angle`).
     pub fn inner_angle_deg(&self) -> f64 {
         (180.0 - self.angle_deg).clamp(0.0, 180.0)
     }
@@ -1459,6 +1490,7 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
                 inner_radius,
                 length: limits[1] - limits[0],
                 kind: BendKind::Flange,
+                order: 0,
             });
         }
     }
@@ -1557,14 +1589,16 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
             planes.push(frame);
         }
     }
-    Ok(Flat {
+    let mut flat = Flat {
         k_factor: k,
         bend_centers,
         overlaps,
         planes,
         plane_faces,
         ..Flat::new(pieces, ids, Vec2::new(hi.x - lo.x, hi.y - lo.y), bends, bend_ids, (outer, ends), home)
-    })
+    };
+    flat.apply_bend_orders(&BTreeMap::new());
+    Ok(flat)
 }
 
 /// Extend the axial range with points where the developed outer rim meets the bend center.
@@ -2000,6 +2034,7 @@ impl Flat {
         if total_rot.abs() <= 1e-12 {
             let mut out = self.clone();
             out.orientation_warning = warning;
+            out.apply_bend_orders(&BTreeMap::new());
             return out;
         }
 
@@ -2044,7 +2079,7 @@ impl Flat {
         let size = Vec2::new(hi.x - lo.x, hi.y - lo.y);
         let hash = flat_hash(&pieces, &bend_curves);
 
-        Self {
+        let mut out = Self {
             pieces,
             ids: self.ids.clone(),
             size,
@@ -2064,7 +2099,111 @@ impl Flat {
             planes,
             plane_faces: self.plane_faces.clone(),
             orientation_warning: warning,
+        };
+        out.apply_bend_orders(&BTreeMap::new());
+        out
+    }
+
+    /// Assign 1-based press-brake bend sequence numbers to [`Self::bend_centers`].
+    ///
+    /// Collinear/coincident bends with matching direction, angle, inner radius and kind are grouped
+    /// under one shared order number (like `renameBendOrder` in Macros). Manual `overrides` (keyed
+    /// by bend face `TopoId` hex) take precedence and keep collinear segments grouped; remaining
+    /// bends receive deterministic automatic numbers filling the smallest unused positive integers.
+    pub fn apply_bend_orders(&mut self, overrides: &BTreeMap<String, u32>) {
+        let components = collinear_bend_components(&self.bend_centers, self.size);
+        if components.is_empty() {
+            return;
         }
+        let blank_center = Vec2::new(self.size.x * 0.5, self.size.y * 0.5);
+        let mut manual_orders: Vec<Option<u32>> = Vec::with_capacity(components.len());
+        let mut used: BTreeSet<u32> = BTreeSet::new();
+        for members in &components {
+            let explicit =
+                members.iter().filter_map(|&idx| overrides.get(&format!("{:?}", self.bend_centers[idx].face)).copied()).filter(|&n| n >= 1).min();
+            if let Some(n) = explicit {
+                used.insert(n);
+            }
+            manual_orders.push(explicit);
+        }
+        let mut auto_groups: Vec<(usize, BendGroupSortKey)> = components
+            .iter()
+            .enumerate()
+            .filter(|(gi, _)| manual_orders[*gi].is_none())
+            .map(|(gi, members)| (gi, default_group_sort_key(&self.bend_centers, members, blank_center)))
+            .collect();
+        auto_groups.sort_by_key(|&(_, key)| key);
+
+        let mut next_order = 1_u32;
+        for (gi, _) in auto_groups {
+            while used.contains(&next_order) {
+                next_order = next_order.saturating_add(1);
+            }
+            manual_orders[gi] = Some(next_order);
+            used.insert(next_order);
+            next_order = next_order.saturating_add(1);
+        }
+
+        for (gi, members) in components.into_iter().enumerate() {
+            let ord = manual_orders[gi].unwrap_or(1);
+            for idx in members {
+                self.bend_centers[idx].order = ord;
+            }
+        }
+    }
+
+    /// Logical bend steps of this flat pattern, grouping collinear/coincident [`Self::bend_centers`]
+    /// and sorted deterministically by `(order, default_sort_key)`.
+    pub fn bend_groups(&self) -> Vec<BendGroup> {
+        let components = collinear_bend_components(&self.bend_centers, self.size);
+        if components.is_empty() {
+            return Vec::new();
+        }
+        let blank_center = Vec2::new(self.size.x * 0.5, self.size.y * 0.5);
+        let mut keyed: Vec<((u32, BendGroupSortKey), BendGroup)> = components
+            .into_iter()
+            .map(|indices| {
+                let first = &self.bend_centers[indices[0]];
+                let order = indices.iter().map(|&i| self.bend_centers[i].order).filter(|&o| o >= 1).min().unwrap_or(1);
+                let mut faces: Vec<TopoId> = indices.iter().map(|&i| self.bend_centers[i].face).collect();
+                faces.sort();
+                faces.dedup();
+                let total_length = indices.iter().map(|&i| self.bend_centers[i].length).sum();
+                let rep_idx = indices
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| {
+                        self.bend_centers[a]
+                            .length
+                            .total_cmp(&self.bend_centers[b].length)
+                            .then_with(|| self.bend_centers[b].face.cmp(&self.bend_centers[a].face))
+                    })
+                    .unwrap_or(indices[0]);
+                let representative_ends = self.bend_centers[rep_idx].ends;
+                let midpoint = Vec2::new(
+                    0.5 * (representative_ends[0].x + representative_ends[1].x),
+                    0.5 * (representative_ends[0].y + representative_ends[1].y),
+                );
+                let sort_key = (order, default_group_sort_key(&self.bend_centers, &indices, blank_center));
+                (
+                    sort_key,
+                    BendGroup {
+                        order,
+                        indices,
+                        faces,
+                        direction: first.direction,
+                        angle_deg: first.angle_deg,
+                        inner_radius: first.inner_radius,
+                        total_length,
+                        kind: first.kind,
+                        representative_ends,
+                        midpoint,
+                    },
+                )
+            })
+            .collect();
+        keyed.sort_by_key(|(k, _)| *k);
+        keyed.into_iter().map(|(_, g)| g).collect()
     }
 
     /// Bend guides by stable ID with their exact endpoints, as in the flat sketch.
@@ -2693,6 +2832,106 @@ pub fn sketch_dxf_with(sketch: &mcadr_sketch::Sketch, opts: &SketchDxfOptions) -
     Ok(SketchDxf { dxf, pieces: pieces.len() + engrave.len(), splines, warnings })
 }
 
+/// Group collinear/coincident bend centerlines that have matching direction, kind, bend angle and
+/// inner radius (like `renameBendOrder` in Macros) using a deterministic Union-Find.
+fn collinear_bend_components(centers: &[BendCenter], size: Vec2) -> Vec<Vec<usize>> {
+    let n = centers.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let scale = size.x.max(size.y).max(1.0);
+    let dist_tol = (scale * 1e-5).max(1e-3);
+    const DIR_TOL: f64 = 1e-4;
+    const ANGLE_TOL: f64 = 0.05;
+    const RADIUS_TOL: f64 = 0.05;
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let unite = |parent: &mut [usize], a: usize, b: usize| {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    };
+
+    let unit_dir = |c: &BendCenter| -> Option<Vec2> {
+        let dx = c.ends[1].x - c.ends[0].x;
+        let dy = c.ends[1].y - c.ends[0].y;
+        let len = libm::hypot(dx, dy);
+        (len > 1e-9).then(|| Vec2::new(dx / len, dy / len))
+    };
+
+    for (i, a) in centers.iter().enumerate() {
+        let ua = unit_dir(a);
+        for (j, b) in centers.iter().enumerate().skip(i + 1) {
+            if a.direction != b.direction
+                || a.kind != b.kind
+                || (a.angle_deg - b.angle_deg).abs() > ANGLE_TOL
+                || (a.inner_radius - b.inner_radius).abs() > RADIUS_TOL
+            {
+                continue;
+            }
+            if a.face == b.face {
+                unite(&mut parent, i, j);
+                continue;
+            }
+            let (Some(u), Some(v)) = (ua, unit_dir(b)) else { continue };
+            if (u.x * v.y - u.y * v.x).abs() > DIR_TOL {
+                continue;
+            }
+            let d0 = ((b.ends[0].x - a.ends[0].x) * u.y - (b.ends[0].y - a.ends[0].y) * u.x).abs();
+            let d1 = ((b.ends[1].x - a.ends[0].x) * u.y - (b.ends[1].y - a.ends[0].y) * u.x).abs();
+            if d0 <= dist_tol && d1 <= dist_tol {
+                unite(&mut parent, i, j);
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    groups.into_values().collect()
+}
+
+type BendGroupSortKey = (i64, i64, i64, u8, TopoId);
+
+/// Deterministic default sort key for a collinear bend group: outer bends first (larger distance
+/// from the blank center, quantized to 0.1 mm), ties broken left-to-right, top-to-bottom,
+/// `BendDirection::Up` before `Down`, then smallest `TopoId`.
+fn default_group_sort_key(centers: &[BendCenter], members: &[usize], blank_center: Vec2) -> BendGroupSortKey {
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut count = 0.0;
+    let mut min_face = centers[members[0]].face;
+    for &idx in members {
+        let c = &centers[idx];
+        sx += 0.5 * (c.ends[0].x + c.ends[1].x);
+        sy += 0.5 * (c.ends[0].y + c.ends[1].y);
+        count += 1.0;
+        if c.face < min_face {
+            min_face = c.face;
+        }
+    }
+    let mid = Vec2::new(sx / count, sy / count);
+    let dist = libm::hypot(mid.x - blank_center.x, mid.y - blank_center.y);
+    let q = |v: f64| libm::round(v * 10.0) as i64;
+    let dir_rank = match centers[members[0]].direction {
+        BendDirection::Up => 0,
+        BendDirection::Down => 1,
+    };
+    (-q(dist), q(mid.x), -q(mid.y), dir_rank, min_face)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
@@ -2905,5 +3144,100 @@ mod tests {
         let missing = flat.apply_orientation(&FlatOrientation { align_edge: Some("0000000000000000000000000000dead".into()), ..Default::default() });
         assert!(missing.orientation_warning.is_some());
         assert!((missing.size.x - 100.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bend_order_groups_collinear_bends_and_applies_manual_overrides() {
+        use super::{BendCenter, BendDirection, BendKind, Flat, FlatPiece};
+        use mcadr_brep::TopoId;
+        use mcadr_math::Vec2;
+        use std::collections::BTreeMap;
+
+        let mk_id = |i: u64| TopoId::derive("test.bend").index(i).finish();
+        let mut flat = Flat::new(
+            vec![FlatPiece::Line(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0))],
+            vec![mk_id(99)],
+            Vec2::new(100.0, 60.0),
+            Vec::new(),
+            Vec::new(),
+            (0..1, vec![[Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)]]),
+            None,
+        );
+        // Two collinear bends at x=20 (split by a notch), one opposite-direction collinear bend at x=20,
+        // and one outer bend at x=90.
+        let f_col_a = mk_id(1);
+        let f_col_b = mk_id(2);
+        let f_opp = mk_id(3);
+        let f_outer = mk_id(4);
+        flat.bend_centers = vec![
+            BendCenter {
+                ends: [Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0)],
+                face: f_col_a,
+                direction: BendDirection::Up,
+                angle_deg: 90.0,
+                inner_radius: 1.0,
+                length: 20.0,
+                kind: BendKind::Flange,
+                order: 0,
+            },
+            BendCenter {
+                ends: [Vec2::new(20.0, 40.0), Vec2::new(20.0, 60.0)],
+                face: f_col_b,
+                direction: BendDirection::Up,
+                angle_deg: 90.0,
+                inner_radius: 1.0,
+                length: 20.0,
+                kind: BendKind::Flange,
+                order: 0,
+            },
+            BendCenter {
+                ends: [Vec2::new(20.0, 25.0), Vec2::new(20.0, 35.0)],
+                face: f_opp,
+                direction: BendDirection::Down,
+                angle_deg: 90.0,
+                inner_radius: 1.0,
+                length: 10.0,
+                kind: BendKind::Flange,
+                order: 0,
+            },
+            BendCenter {
+                ends: [Vec2::new(90.0, 0.0), Vec2::new(90.0, 60.0)],
+                face: f_outer,
+                direction: BendDirection::Up,
+                angle_deg: 90.0,
+                inner_radius: 1.0,
+                length: 60.0,
+                kind: BendKind::Flange,
+                order: 0,
+            },
+        ];
+
+        // 1. Default automatic order: collinear pair shares one number; outer bend (dist=40 from center x=50)
+        // comes before inner bends (dist=30).
+        flat.apply_bend_orders(&BTreeMap::new());
+        let groups = flat.bend_groups();
+        assert_eq!(groups.len(), 3, "collinear same-direction pair must merge into one group");
+        assert_eq!(groups[0].order, 1);
+        assert_eq!(groups[0].faces, vec![f_outer]);
+        assert_eq!(groups[1].order, 2);
+        assert_eq!(groups[1].indices.len(), 2);
+        assert!((groups[1].total_length - 40.0).abs() < 1e-9);
+        assert_eq!(flat.bend_centers[0].order, flat.bend_centers[1].order);
+        assert_eq!(groups[2].order, 3);
+        assert_eq!(groups[2].faces, vec![f_opp]);
+
+        // 2. Manual override on one member of a collinear pair applies to the whole pair;
+        // stale TopoIds are ignored; auto fills remaining free numbers.
+        let mut overrides = BTreeMap::new();
+        overrides.insert(format!("{f_col_a:?}"), 1);
+        overrides.insert(format!("{f_opp:?}"), 2);
+        overrides.insert("0000000000000000000000000000dead".into(), 99);
+        flat.apply_bend_orders(&overrides);
+        let groups = flat.bend_groups();
+        assert_eq!(groups.iter().map(|g| g.order).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(flat.bend_centers[0].order, 1);
+        assert_eq!(flat.bend_centers[1].order, 1);
+        assert_eq!(flat.bend_centers[2].order, 2);
+        assert_eq!(flat.bend_centers[3].order, 3);
     }
 }
