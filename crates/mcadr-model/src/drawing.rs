@@ -1352,7 +1352,7 @@ fn layout_sources(
                         return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
                     }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
-                    layout_flat(flat, area, None, None, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
+                    layout_flat(flat, area, None, None, template, fonts, &mut page, has_scale_cell, &mut sheet_scale, None)
                 }
                 (_, feature) => {
                     page.source_body = Some(Arc::clone(value));
@@ -1456,6 +1456,7 @@ fn layout_sources(
                 &mut page,
                 has_scale_cell,
                 &mut sheet_scale,
+                models.flat_bend_line_types(),
             )
             .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
@@ -8008,6 +8009,7 @@ fn layout_flat(
     page: &mut DrawingPage,
     has_scale_cell: bool,
     sheet_scale: &mut Option<String>,
+    bend_line_override: Option<(&str, &str)>,
 ) -> Result<(), String> {
     let DrawingPage { sheet, strokes, dimension_views, dimensions, .. } = page;
     // GOST 2.307-2011, 5.10 and 5.11: extension overrun and contour-to-dimension clearance.
@@ -8036,8 +8038,16 @@ fn layout_flat(
     let point = |p: Vec2| transform.paper(p.into());
     let style = view_text_style(template);
     let contour = template.resolved_layer(DrawingElement::Contour);
-    let bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
-    let bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
+    let mut bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
+    let mut bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
+    if let Some((up_type, down_type)) = bend_line_override {
+        if let Some(dash) = mcadr_drawing::sheet::line_type_dash_mm(up_type) {
+            bend_up.1.dash_mm = dash;
+        }
+        if let Some(dash) = mcadr_drawing::sheet::line_type_dash_mm(down_type) {
+            bend_down.1.dash_mm = dash;
+        }
+    }
     let flat_geometry = DimensionGeometry::flat(flat, transform.clone(), template, style.clone());
     let contour_start = dimensions.contours.len();
     let mut piece_strokes = Vec::new();
@@ -8074,12 +8084,7 @@ fn layout_flat(
     });
     dimensions.masked_lines.extend(circle_centerlines(&flat_geometry, holes, point, scale, None).map(|stroke| (stroke, None)));
     dimensions.contour_views.push((DimensionView::Flat, contour_start..dimensions.contours.len()));
-    let mut used = [false; 2];
-    let mut bend_layer = |direction| {
-        let index = usize::from(direction == BendDirection::Down);
-        used[index] = true;
-        if direction == BendDirection::Down { bend_down } else { bend_up }
-    };
+    let bend_layer = |direction| if direction == BendDirection::Down { bend_down } else { bend_up };
     for center in &flat.bend_centers {
         let (element, layer) = bend_layer(center.direction);
         dimensions.masked_lines.push((
@@ -8154,38 +8159,225 @@ fn layout_flat(
     if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
         label(flat_scale_label, x + w / 2.0, y - 2.0 * text_height);
     }
-    let legend_y = y - 4.0 * style.height_mm;
-    let sample_length = 18.0;
-    let gap = style.height_mm;
-    let same_bend_style = bend_up.1 == bend_down.1;
-    let legend_entries = if !used[0] && !used[1] {
-        Vec::new()
-    } else if same_bend_style {
-        vec![(if used[0] { bend_up } else { bend_down }, "Линия гиба")]
-    } else {
-        [used[0].then_some((bend_up, "Гиб вверх")), used[1].then_some((bend_down, "Гиб вниз"))].into_iter().flatten().collect()
-    };
-    if !legend_entries.is_empty() {
-        let legend: Vec<_> =
-            legend_entries.into_iter().map(|(layer, text)| (layer, text, face.measure_width_mm(text, style.height_mm, style.width_factor))).collect();
-        let legend_width = legend.iter().map(|(_, _, width)| sample_length + 2.0 * gap + width).sum::<f64>() - gap;
-        let mut left = x + (w - legend_width) / 2.0;
-        for ((element, layer), text, width) in legend {
-            let line_y = legend_y + style.height_mm / 2.0;
-            strokes.push(Stroke {
-                element,
-                geometry: Geometry::Line { from: [left, line_y], to: [left + sample_length, line_y] },
-                width_mm: layer.width_mm,
-                dash_mm: layer.dash_mm,
-                dash_phase_mm: 0.0,
-                round_caps: false,
-            });
-            label(text.to_owned(), left + sample_length + gap + width / 2.0, legend_y);
-            left += sample_length + 2.0 * gap + width;
-        }
-    }
+    place_flat_bend_order_marks(
+        flat,
+        &point,
+        area,
+        [x, y, w, h],
+        offset,
+        template,
+        &style,
+        face,
+        &dimensions.contours[contour_start..],
+        strokes,
+        &mut labels,
+    );
     sheet.append_texts(labels);
     Ok(())
+}
+
+/// Deterministic, collision-aware bend order callouts on a flat pattern drawing view (Stage 3).
+/// Places one leader callout per collinear [`mcadr_ops::BendGroup`] without adding contour strokes
+/// (so callouts never become dimension anchors).
+#[allow(clippy::too_many_arguments)]
+fn place_flat_bend_order_marks(
+    flat: &Flat,
+    point: &impl Fn(Vec2) -> [f64; 2],
+    area: SheetRect,
+    [vx, vy, vw, vh]: [f64; 4],
+    dim_offset: f64,
+    template: &StandardTemplate,
+    style: &TextStyle,
+    face: &mcadr_drawing::font::FontFace,
+    contour_strokes: &[(Stroke<'static>, Option<TopoId>)],
+    strokes: &mut Vec<Stroke<'static>>,
+    labels: &mut Vec<PlacedText>,
+) {
+    let groups = flat.bend_groups();
+    if groups.is_empty() {
+        return;
+    }
+    let leaders = mcadr_drawing::sheet::LeaderStyle { ending: template.leaders.bend_ending, ..template.leaders };
+    let dim_line_width = template.resolved_layer(DrawingElement::DimensionLine).width_mm;
+    let text_gap = leaders.text_gap(style.height_mm);
+    let left_over = leaders.shelf_overrun_left(style.height_mm);
+    let right_over = leaders.shelf_overrun_right(style.height_mm);
+    let box_h = style.height_mm + text_gap + 0.8;
+    let view_center = [vx + vw * 0.5, vy + vh * 0.5];
+
+    // Collect line segments (contours + bend centerlines) in paper coordinates for collision checks.
+    let mut obstacle_segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(contour_strokes.len() + flat.bend_centers.len());
+    for (s, _) in contour_strokes {
+        if let Geometry::Line { from, to } = s.geometry {
+            obstacle_segs.push((from, to));
+        }
+    }
+    for center in &flat.bend_centers {
+        obstacle_segs.push((point(center.ends[0]), point(center.ends[1])));
+    }
+
+    // Reserve approximate overall dimension bands (top horizontal & right vertical) as soft obstacles.
+    let dim_band_h = style.height_mm + 2.5;
+    let mut placed_boxes: Vec<[f64; 4]> = vec![
+        [vx, vy + vh + dim_offset - 1.0, vx + vw, vy + vh + dim_offset + dim_band_h],
+        [vx + vw + dim_offset - 1.0, vy, vx + vw + dim_offset + dim_band_h, vy + vh],
+    ];
+
+    let rects_overlap =
+        |a: [f64; 4], b: [f64; 4], pad: f64| -> bool { a[0] - pad < b[2] && a[2] + pad > b[0] && a[1] - pad < b[3] && a[3] + pad > b[1] };
+    let seg_hits_rect = |p0: [f64; 2], p1: [f64; 2], r: [f64; 4]| -> bool {
+        let min_x = p0[0].min(p1[0]);
+        let max_x = p0[0].max(p1[0]);
+        let min_y = p0[1].min(p1[1]);
+        let max_y = p0[1].max(p1[1]);
+        if max_x < r[0] || min_x > r[2] || max_y < r[1] || min_y > r[3] {
+            return false;
+        }
+        // Sample 5 points along the segment for a fast, deterministic intersection check.
+        for k in 0..=4 {
+            let t = f64::from(k) * 0.25;
+            let px = p0[0] + (p1[0] - p0[0]) * t;
+            let py = p0[1] + (p1[1] - p0[1]) * t;
+            if px >= r[0] && px <= r[2] && py >= r[1] && py <= r[3] {
+                return true;
+            }
+        }
+        false
+    };
+
+    const RADII: [f64; 5] = [5.0, 8.0, 11.5, 15.5, 20.0];
+    const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+    for group in &groups {
+        let p0 = point(group.representative_ends[0]);
+        let p1 = point(group.representative_ends[1]);
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let seg_len = libm::hypot(dx, dy);
+        if seg_len < 1.0 {
+            continue;
+        }
+        let tip = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
+        let text = group.order.to_string();
+        let label_w = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+        let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
+
+        // GOST leader legs always leave at 45 deg (never 0 or 90 deg), preferring outward from the view center.
+        let mut dirs = [[INV_SQRT2, INV_SQRT2], [-INV_SQRT2, INV_SQRT2], [INV_SQRT2, -INV_SQRT2], [-INV_SQRT2, -INV_SQRT2]];
+        let out_vec = [tip[0] - view_center[0], tip[1] - view_center[1]];
+        dirs.sort_by(|a, b| {
+            let da = a[0] * out_vec[0] + a[1] * out_vec[1];
+            let db = b[0] * out_vec[0] + b[1] * out_vec[1];
+            db.total_cmp(&da)
+        });
+
+        let mut best_placement = [tip[0] + dirs[0][0] * RADII[0], tip[1] + dirs[0][1] * RADII[0]];
+        let mut best_rect = [best_placement[0], best_placement[1], best_placement[0] + shelf_w, best_placement[1] + box_h];
+        let mut best_score = f64::INFINITY;
+
+        for &r in &RADII {
+            for &dir in &dirs {
+                let cand = [tip[0] + dir[0] * r, tip[1] + dir[1] * r];
+                let x0 = if cand[0] >= tip[0] { cand[0] } else { cand[0] - shelf_w };
+                let x1 = x0 + shelf_w;
+                let rect = [x0, cand[1] - 0.5, x1, cand[1] + box_h];
+
+                let mut score = r * 0.25;
+                if rect[0] < area.x + 1.0 || rect[2] > area.x + area.w - 1.0 || rect[1] < area.y + 1.0 || rect[3] > area.y + area.h - 1.0 {
+                    score += 1000.0;
+                }
+                for &pb in &placed_boxes {
+                    if rects_overlap(rect, pb, 1.0) {
+                        score += 200.0;
+                    }
+                }
+                for &(s0, s1) in &obstacle_segs {
+                    if seg_hits_rect(s0, s1, rect) {
+                        score += 25.0;
+                    }
+                }
+                if score < best_score {
+                    best_score = score;
+                    best_placement = cand;
+                    best_rect = rect;
+                }
+            }
+        }
+
+        let layout = mcadr_drawing::dimension::callout_with_leaders(
+            tip,
+            best_placement,
+            text,
+            template.dimensions,
+            leaders,
+            dim_line_width,
+            style,
+            face,
+            strokes,
+        );
+        labels.push(layout.number.into_label());
+        placed_boxes.push(best_rect);
+    }
+
+    // Mandatory `ЛС (N)` callout (Macros `addBends`), placed at 45 deg without collisions.
+    if let Some(first_group) = groups.first() {
+        let p0 = point(first_group.representative_ends[0]);
+        let p1 = point(first_group.representative_ends[1]);
+        let seg_len = libm::hypot(p1[0] - p0[0], p1[1] - p0[1]);
+        if seg_len >= 1.0 {
+            let tip = [p0[0] + (p1[0] - p0[0]) * 0.25, p0[1] + (p1[1] - p0[1]) * 0.25];
+            let text = format!("ЛС ({})", groups.len());
+            let label_w = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+            let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
+            let mut dirs = [[-INV_SQRT2, -INV_SQRT2], [INV_SQRT2, -INV_SQRT2], [-INV_SQRT2, INV_SQRT2], [INV_SQRT2, INV_SQRT2]];
+            let out_vec = [tip[0] - view_center[0], tip[1] - view_center[1]];
+            dirs.sort_by(|a, b| {
+                let da = a[0] * out_vec[0] + a[1] * out_vec[1];
+                let db = b[0] * out_vec[0] + b[1] * out_vec[1];
+                db.total_cmp(&da)
+            });
+            let mut best_placement = [tip[0] + dirs[0][0] * RADII[1], tip[1] + dirs[0][1] * RADII[1]];
+            let mut best_score = f64::INFINITY;
+            for &r in &RADII {
+                for &dir in &dirs {
+                    let cand = [tip[0] + dir[0] * r, tip[1] + dir[1] * r];
+                    let x0 = if cand[0] >= tip[0] { cand[0] } else { cand[0] - shelf_w };
+                    let x1 = x0 + shelf_w;
+                    let rect = [x0, cand[1] - 0.5, x1, cand[1] + box_h];
+                    let mut score = r * 0.25;
+                    if rect[0] < area.x + 1.0 || rect[2] > area.x + area.w - 1.0 || rect[1] < area.y + 1.0 || rect[3] > area.y + area.h - 1.0 {
+                        score += 1000.0;
+                    }
+                    for &pb in &placed_boxes {
+                        if rects_overlap(rect, pb, 1.0) {
+                            score += 200.0;
+                        }
+                    }
+                    for &(s0, s1) in &obstacle_segs {
+                        if seg_hits_rect(s0, s1, rect) {
+                            score += 25.0;
+                        }
+                    }
+                    if score < best_score {
+                        best_score = score;
+                        best_placement = cand;
+                    }
+                }
+            }
+            let layout = mcadr_drawing::dimension::callout_with_leaders(
+                tip,
+                best_placement,
+                text,
+                template.dimensions,
+                leaders,
+                dim_line_width,
+                style,
+                face,
+                strokes,
+            );
+            labels.push(layout.number.into_label());
+        }
+    }
 }
 
 // Only collapse a complete, contiguous run on one dimension line. Equal numbers
@@ -13747,11 +13939,14 @@ mod tests {
         assert!(labels.contains(&"861,07"), "{labels:?}");
         assert!(page.sheet.texts.iter().any(|text| text.text == "861,07" && text.style.bold));
         assert!(page.sheet.texts.iter().filter(|text| text.text.starts_with("1:")).all(|text| !text.style.bold));
+        // 4 arrows for the two overall dimensions (bend order callouts default to `LeaderEnding::None`).
         assert_eq!(page.strokes.iter().filter(|stroke| matches!(stroke.geometry, Geometry::Triangle { .. })).count(), 4);
+        assert!(labels.contains(&"1") && labels.contains(&"2") && labels.contains(&"3"), "{labels:?}");
         let plotted_bends: Vec<_> =
             page.strokes.iter().zip(&page.sources).filter(|(stroke, id)| !stroke.dash_mm.is_empty() && id.is_some()).collect();
         assert_eq!(plotted_bends.len(), 5, "one center per physical bend");
-        assert!(labels.contains(&"Линия гиба"), "{labels:?}");
+        assert!(labels.contains(&"ЛС (3)"), "{labels:?}");
+        assert!(!labels.contains(&"Линия гиба"), "{labels:?}");
         let eskd_bend_dash = mcadr_drawing::sheet::line_type_dash_mm("dash_double_dot").unwrap();
         assert!(plotted_bends.iter().all(|(stroke, _)| stroke.dash_mm == eskd_bend_dash));
 
@@ -13935,7 +14130,7 @@ mod tests {
         let page = &pages[0];
         let dash_double_dot = line_type_dash_mm("dash_double_dot").unwrap();
         let dashed = line_type_dash_mm("dashed").unwrap();
-        assert!(page.sheet.texts.iter().any(|text| text.text == "Линия гиба"));
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "Линия гиба"));
         assert!(!page.sheet.texts.iter().any(|text| text.text == "Гиб вверх" || text.text == "Гиб вниз"));
         let plotted = page.strokes.iter().zip(&page.sources).filter(|(stroke, source)| stroke.dash_mm == dash_double_dot && source.is_some()).count();
         assert_eq!(plotted, 8, "ESKD uses dash_double_dot for both bend directions");
@@ -13957,7 +14152,6 @@ mod tests {
         let stp_pages = layout_graph_sheets(&stp_graph, &stp_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
         let stp_page = &stp_pages[0];
         for (dash, legend) in [(dash_double_dot, "Гиб вверх"), (dashed, "Гиб вниз")] {
-            assert!(stp_page.sheet.texts.iter().any(|text| text.text == legend), "missing legend `{legend}`");
             let count = stp_page.strokes.iter().zip(&stp_page.sources).filter(|(stroke, source)| stroke.dash_mm == dash && source.is_some()).count();
             assert_eq!(count, 4, "one axis per bend in direction {legend}");
         }
@@ -13969,8 +14163,6 @@ mod tests {
         let up_eval = Evaluator::default().evaluate(&up_graph);
         let up_pages = layout_graph_sheets(&up_graph, &up_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
         let up_flat = &up_pages[1];
-        assert!(up_flat.sheet.texts.iter().any(|t| t.text == "Гиб вверх"));
-        assert!(!up_flat.sheet.texts.iter().any(|t| t.text == "Гиб вниз"));
         let up_bend_strokes: Vec<_> = up_flat.strokes.iter().zip(&up_flat.sources).filter(|(s, id)| !s.dash_mm.is_empty() && id.is_some()).collect();
         assert_eq!(up_bend_strokes.len(), 5);
         assert!(up_bend_strokes.iter().all(|(s, _)| s.dash_mm == dash_double_dot));
@@ -13999,8 +14191,6 @@ mod tests {
         let down_eval = Evaluator::default().evaluate(&down_graph);
         let down_pages = layout_graph_sheets(&down_graph, &down_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
         let down_flat = &down_pages[1];
-        assert!(down_flat.sheet.texts.iter().any(|t| t.text == "Гиб вниз"));
-        assert!(!down_flat.sheet.texts.iter().any(|t| t.text == "Гиб вверх"));
         let down_bend_strokes: Vec<_> =
             down_flat.strokes.iter().zip(&down_flat.sources).filter(|(s, id)| !s.dash_mm.is_empty() && id.is_some()).collect();
         assert_eq!(down_bend_strokes.len(), 5);

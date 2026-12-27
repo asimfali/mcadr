@@ -1550,7 +1550,11 @@ const COMMANDS: &[Command] = &[
                         },
                         "required": ["name", "orientation"]
                     },
-                    "delete_orientation": {"type": "string"}
+                    "delete_orientation": {"type": "string"},
+                    "bend_orders": {
+                        "type": ["object", "null"],
+                        "additionalProperties": {"type": "integer", "minimum": 1}
+                    }
                 },
                 "required": ["feature"]
             })
@@ -1609,6 +1613,23 @@ const COMMANDS: &[Command] = &[
                     if let Some(o) = set.orientations.get(name) {
                         set.back = o.flip;
                     }
+                }
+            }
+            if let Some(orders) = p.get("bend_orders") {
+                if orders.is_null() {
+                    set.bend_orders.clear();
+                } else {
+                    let map = orders.as_object().ok_or("`bend_orders` must be an object or null")?;
+                    let mut parsed = BTreeMap::new();
+                    for (face_id, val) in map {
+                        let n = val
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&v| v >= 1)
+                            .ok_or_else(|| format!("`bend_orders.{face_id}` must be an integer >= 1"))?;
+                        parsed.insert(face_id.clone(), n);
+                    }
+                    set.bend_orders = parsed;
                 }
             }
             if set == crate::levels::FlatSettings::default() {
@@ -3553,6 +3574,24 @@ impl Session {
                         v["pieces"] = json!({"lines": lines, "arcs": arcs, "circles": circles});
                         v["bend_lines"] = json!(f.bends.len() + f.bend_curves.len());
                         v["symmetry_axes"] = json!(f.symmetry_axes().len());
+                        let bends: Vec<Value> = f
+                            .bend_groups()
+                            .into_iter()
+                            .map(|g| {
+                                let faces: Vec<String> = g.faces.iter().map(|id| format!("{id:?}")).collect();
+                                json!({
+                                    "order": g.order,
+                                    "direction": g.direction,
+                                    "angle_deg": g.angle_deg,
+                                    "inner_angle_deg": g.inner_angle_deg(),
+                                    "inner_radius": g.inner_radius,
+                                    "length": g.total_length,
+                                    "kind": g.kind,
+                                    "faces": faces,
+                                })
+                            })
+                            .collect();
+                        v["bends"] = json!(bends);
                         if let Some(ref warn) = f.orientation_warning {
                             v["orientation_warning"] = json!(warn);
                         }
@@ -4855,6 +4894,7 @@ pub(crate) fn flat_of_in_graph(
         if let Some(settings) = doc.flats.get(name) {
             let (orientation, missing_warn) = settings.resolved_orientation();
             let mut oriented = base.apply_orientation(&orientation);
+            oriented.apply_bend_orders(&settings.bend_orders);
             if let Some(w) = missing_warn {
                 oriented.orientation_warning = Some(match oriented.orientation_warning {
                     Some(prev) => format!("{w}; {prev}"),
@@ -4902,6 +4942,7 @@ pub(crate) fn flat_of_in_graph(
         let result = flat.and_then(|(f, base_warn)| {
             let full = value.with_stamp_cuts(f.with_lines_closed(&closed))?;
             let mut oriented = full.apply_orientation(&orientation);
+            oriented.apply_bend_orders(&settings.bend_orders);
             for w in [missing_warn.as_ref(), base_warn.as_ref()].into_iter().flatten() {
                 oriented.orientation_warning = Some(match oriented.orientation_warning {
                     Some(prev) => format!("{w}; {prev}"),
@@ -4916,6 +4957,12 @@ pub(crate) fn flat_of_in_graph(
         let mut h = blake3::Hasher::new();
         h.update(&value.hash());
         orientation.hash_into(&mut h);
+        h.update(&(settings.bend_orders.len() as u64).to_le_bytes());
+        for (face_id, &ord) in &settings.bend_orders {
+            h.update(&(face_id.len() as u64).to_le_bytes());
+            h.update(face_id.as_bytes());
+            h.update(&ord.to_le_bytes());
+        }
         h.update(&k.to_bits().to_le_bytes());
         for l in &closed {
             for x in l.ends[0].to_array().into_iter().chain(l.ends[1].to_array()).chain(l.normal.to_array()).chain([l.kerf]) {

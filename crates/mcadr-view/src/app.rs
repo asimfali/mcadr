@@ -2075,6 +2075,8 @@ struct Viewer {
     rounding: crate::settings::RoundingSettings,
     /// The sketch grid: step, snap and whether its mode is on (F5).
     grid: crate::settings::PartGrid,
+    /// Display settings for the flat pattern preview.
+    flat_display: crate::settings::FlatDisplaySettings,
     /// Named DXF nesting profiles and the active profile name.
     nesting: crate::settings::NestSettings,
     /// The side bar's width in pixels (`ui.side_width`).
@@ -3348,6 +3350,7 @@ impl Viewer {
             rounding,
             side_width,
             part_grid,
+            flat_display,
             nesting,
             screen_colors,
             drawing_white_sheet_in_dark,
@@ -3451,6 +3454,7 @@ impl Viewer {
             default_view_mm,
             rounding,
             grid: part_grid,
+            flat_display,
             nesting,
             side_width,
             side_width_dragging: false,
@@ -3951,7 +3955,8 @@ impl Viewer {
             self.activate_drawing(index);
             return;
         }
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
             if self.drawings.is_empty() {
@@ -4307,7 +4312,8 @@ impl Viewer {
         };
         session.save()?;
         self.invalidate_link_for(&path);
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
         }
@@ -8099,13 +8105,19 @@ impl Viewer {
     }
 
     /// Takes the models every document's worker sent: each is applied to its own document, and
-    /// what the window shows follows the active one.
-    fn receive(&mut self) {
+    /// what the window shows follows the active one. Returns `true` when any document's flat
+    /// pattern settings or bend order changed so open drawings refresh automatically.
+    fn receive(&mut self) -> bool {
+        let mut flats_changed = false;
         for i in 0..self.docs.len() {
             while let Ok(m) = self.docs[i].models.try_recv() {
+                if !m.opened && !m.closed && self.docs[i].model.as_ref().is_some_and(|old| old.inspect["flats"] != m.inspect["flats"]) {
+                    flats_changed = true;
+                }
                 self.took(i, m);
             }
         }
+        flats_changed
     }
 
     /// Applies model `m` sent by the worker of document `i`.
@@ -12166,6 +12178,7 @@ impl Viewer {
                             chamfer_presets,
                             nesting,
                             &mut self.rounding,
+                            &mut self.flat_display,
                             path,
                         );
                     } else {
@@ -12195,9 +12208,16 @@ impl Viewer {
         {
             self.settings_capture = Some(row);
         }
-        if drawing_saved {
+        if drawing_saved || part_result.flat_display_changed {
             for index in 0..self.docs.len() {
                 self.send_to(index, Request::RefreshDrawing);
+            }
+        }
+        if part_result.flat_display_changed {
+            let flat_display = self.flat_display;
+            for i in 0..self.drawings.len() {
+                let sources = OpenModels::capture(&self.docs, self.active);
+                self.drawings[i].set_flat_display(flat_display, ctx.clone(), sources);
             }
         }
         if part_result.grid_changed {
@@ -12421,6 +12441,7 @@ impl Viewer {
                 self.drawing_white_sheet_in_dark,
             ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
+            crate::settings::FLAT_DISPLAY => crate::settings::flat_display_json(&self.flat_display),
             "nesting" => crate::settings::nesting_json(&self.nesting),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
@@ -17742,6 +17763,10 @@ impl Viewer {
                         .collect()
                 })
                 .unwrap_or_default();
+            let bend_orders: BTreeMap<String, u32> = flat_settings["bend_orders"]
+                .as_object()
+                .map(|map| map.iter().filter_map(|(k, v)| v.as_u64().and_then(|n| u32::try_from(n).ok()).map(|n| (k.clone(), n))).collect())
+                .unwrap_or_default();
             let sync_key = (chosen.clone(), active_ori.clone());
             if d.flat.draft_synced.as_ref() != Some(&sync_key) {
                 d.flat.draft_synced = Some(sync_key);
@@ -17799,6 +17824,14 @@ impl Viewer {
                     d.flat.orientation_open = !d.flat.orientation_open;
                     if !d.flat.orientation_open {
                         d.flat.picking_align_edge = false;
+                    }
+                }
+                if flat.is_some_and(|f| !f.bend_centers.is_empty()) {
+                    let order_btn = ui
+                        .selectable_label(d.flat.order_open, self.i18n.t("flat-order-btn", "Bend order…"))
+                        .on_hover_text(self.i18n.t("flat-order-hint", "View and edit press-brake bend sequence numbers"));
+                    if order_btn.clicked() {
+                        d.flat.order_open = !d.flat.order_open;
                     }
                 }
                 if let Some(flat) = flat {
@@ -17870,6 +17903,88 @@ impl Viewer {
                     }
                 });
             }
+            if d.flat.order_open
+                && let Some(flat) = flat
+                && !flat.bend_centers.is_empty()
+            {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut d.flat.show_bend_numbers, self.i18n.t("flat-order-show", "Bend numbers"));
+                    if ui.add_enabled(!bend_orders.is_empty(), egui::Button::new(self.i18n.t("flat-order-reset", "Auto"))).clicked() {
+                        flat_cmd = Some(json!({"feature": chosen, "bend_orders": null}));
+                    }
+                });
+                let groups = flat.bend_groups();
+                let mut swap: Option<(usize, usize)> = None;
+                let mut edit_order: Option<(usize, u32)> = None;
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::Grid::new("mcadr_flat_bend_order_grid").striped(true).show(ui, |ui| {
+                        ui.strong("№");
+                        ui.strong(self.i18n.t("flat-order-dir", "Direction"));
+                        ui.strong(self.i18n.t("flat-order-angle", "Angle"));
+                        ui.strong(self.i18n.t("flat-order-radius", "R"));
+                        ui.strong(self.i18n.t("flat-order-len", "L"));
+                        ui.strong(self.i18n.t("flat-order-move", "Move"));
+                        ui.end_row();
+                        for (i, group) in groups.iter().enumerate() {
+                            let mut ord = group.order;
+                            if ui.add(egui::DragValue::new(&mut ord).range(1..=999)).changed() {
+                                edit_order = Some((i, ord));
+                            }
+                            let dir_label = match group.direction {
+                                mcadr_ops::BendDirection::Up => self.i18n.t("flat-order-up", "Up"),
+                                mcadr_ops::BendDirection::Down => self.i18n.t("flat-order-down", "Down"),
+                            };
+                            let first_face = group.faces.first().copied();
+                            let is_sel = first_face.is_some_and(|id| d.drawing_pick == Some(id));
+                            if ui.selectable_label(is_sel, dir_label).clicked()
+                                && let Some(id) = first_face
+                            {
+                                d.drawing_pick = Some(id);
+                                d.model_selection = m.face_element(id).map(|name| ModelSelection::Element(name.to_owned())).into_iter().collect();
+                            }
+                            ui.label(format!("{:.1}°", group.inner_angle_deg()));
+                            ui.label(format!("{:.1}", group.inner_radius));
+                            let len_text = if group.indices.len() > 1 {
+                                format!("{:.1} (×{})", group.total_length, group.indices.len())
+                            } else {
+                                format!("{:.1}", group.total_length)
+                            };
+                            ui.label(len_text);
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(i > 0, egui::Button::new("^").small()).clicked() {
+                                    swap = Some((i, i - 1));
+                                }
+                                if ui.add_enabled(i + 1 < groups.len(), egui::Button::new("v").small()).clicked() {
+                                    swap = Some((i, i + 1));
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                if let Some((idx, new_ord)) = edit_order {
+                    let mut next_orders = BTreeMap::new();
+                    for (i, group) in groups.iter().enumerate() {
+                        let val = if i == idx { new_ord } else { group.order };
+                        for &id in &group.faces {
+                            next_orders.insert(format!("{id:?}"), val);
+                        }
+                    }
+                    flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));
+                } else if let Some((a, b)) = swap {
+                    let mut reordered: Vec<usize> = (0..groups.len()).collect();
+                    reordered.swap(a, b);
+                    let mut next_orders = BTreeMap::new();
+                    for (rank, &gi) in reordered.iter().enumerate() {
+                        let ord = (rank + 1) as u32;
+                        for &id in &groups[gi].faces {
+                            next_orders.insert(format!("{id:?}"), ord);
+                        }
+                    }
+                    flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));
+                }
+            }
             (chosen, back)
         };
         if sketch {
@@ -17912,7 +18027,7 @@ impl Viewer {
                             _ => false,
                         })
                 };
-                if let Some(id) = d.flat.show(ui, f, active) {
+                if let Some(id) = d.flat.show(ui, f, self.flat_display, active) {
                     if d.flat.picking_align_edge {
                         d.flat.draft.align_edge = Some(format!("{id:?}"));
                         d.flat.picking_align_edge = false;
@@ -18018,7 +18133,12 @@ impl Viewer {
         if self.shown == 2 {
             self.maximized = ui.input(|i| i.viewport().maximized.unwrap_or(self.maximized));
         }
-        self.receive();
+        if self.receive() && !self.drawings.is_empty() {
+            for i in 0..self.drawings.len() {
+                let sources = OpenModels::capture(&self.docs, self.active);
+                self.drawings[i].refresh(ui.ctx(), &self.i18n, sources);
+            }
+        }
         self.sync_dark(ui.ctx());
         self.sync_grid();
         self.spots.clear();
@@ -18425,6 +18545,7 @@ mod tests {
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
             rounding: crate::settings::RoundingSettings::default(),
             grid: crate::settings::PartGrid::default(),
+            flat_display: crate::settings::FlatDisplaySettings::default(),
             nesting: crate::settings::NestSettings::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
             side_width_dragging: false,

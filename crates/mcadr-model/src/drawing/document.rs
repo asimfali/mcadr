@@ -740,9 +740,22 @@ impl DrawingDocument {
     /// Remove a view, its linked descendants, and all dimensions attached to them.
     pub fn delete_view(&mut self, index: usize, view: DimensionView) -> Result<(), String> {
         let sheet = self.file.sheets.get(index).ok_or("unknown drawing sheet")?;
-        let entries = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?;
-        let mut views = Vec::with_capacity(entries.len());
-        for entry in entries {
+        let implicit_defaults = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).is_none();
+        let default_entries = || {
+            let scale = sheet.get("scale").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+            vec![
+                serde_json::json!({"direction": "front", "origin": [40.0, 120.0], "scale": scale}),
+                serde_json::json!({"direction": "top", "parent": "front", "origin": [40.0, 40.0], "scale": scale}),
+                serde_json::json!({"direction": "left", "parent": "front", "origin": [120.0, 120.0], "scale": scale}),
+            ]
+        };
+        let entries_owned: Vec<Value> = if implicit_defaults {
+            default_entries()
+        } else {
+            sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?.clone()
+        };
+        let mut views = Vec::with_capacity(entries_owned.len());
+        for entry in &entries_owned {
             let mut value = entry.clone();
             if let Some(object) = value.as_object_mut() {
                 object.remove("source");
@@ -754,17 +767,22 @@ impl DrawingDocument {
         let keys: BTreeSet<DimensionView> = branch.iter().map(DrawingView::key).collect();
         let keep: Vec<bool> = views.iter().map(|v| !keys.contains(&v.key())).collect();
         let target = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
-        let metadata = target.get_mut("metadata").and_then(Value::as_object_mut).ok_or("invalid sheet metadata")?;
-        if let Some(arr) = metadata.get_mut(VIEWS_KEY).and_then(Value::as_array_mut) {
-            let mut idx = 0;
-            arr.retain(|_| {
-                let retain = keep.get(idx).copied().unwrap_or(false);
-                idx += 1;
-                retain
-            });
-            if arr.is_empty() {
-                metadata.remove(VIEWS_KEY);
+        let metadata = target.entry("metadata").or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let metadata = metadata.as_object_mut().ok_or("invalid sheet metadata")?;
+        let mut retained = Vec::with_capacity(entries_owned.len());
+        for (idx, entry) in entries_owned.into_iter().enumerate() {
+            if keep.get(idx).copied().unwrap_or(false) {
+                retained.push(entry);
             }
+        }
+        // Keep an explicit empty array `[]` when the sheet had implicit default views (or a flat
+        // pattern) so default orthogonal views do not reappear; remove the key on standalone empty
+        // sheets so they remain valid empty sheets.
+        let keep_empty = implicit_defaults || metadata.contains_key(FLAT_KEY);
+        if retained.is_empty() && !keep_empty {
+            metadata.remove(VIEWS_KEY);
+        } else {
+            metadata.insert(VIEWS_KEY.to_owned(), Value::Array(retained));
         }
         if let Some(dims) = metadata.get_mut(super::dimensions::METADATA_KEY).and_then(Value::as_array_mut) {
             dims.retain(|entry| match serde_json::from_value::<super::DrawingAnnotation>(entry.clone()) {
@@ -2013,6 +2031,13 @@ pub(super) struct Models {
     pub(super) prepared: Vec<(mcadr_sketch::Sketch, mcadr_ops::Placed)>,
     sketch_graphs: BTreeMap<ModelKey, Result<Graph, String>>,
     linked_sketches: BTreeMap<(ModelKey, mcadr_brep::TopoId), Result<usize, String>>,
+    pub(super) flat_bend_line_types: Option<(String, String)>,
+}
+
+impl Models {
+    pub(super) fn flat_bend_line_types(&self) -> Option<(&str, &str)> {
+        self.flat_bend_line_types.as_ref().map(|(u, d)| (u.as_str(), d.as_str()))
+    }
 }
 
 struct Group {
@@ -2230,6 +2255,7 @@ impl Sources {
 pub struct DrawingPreview {
     evaluator: Evaluator,
     cache: super::ProjectionCache,
+    flat_bend_line_types: Option<(String, String)>,
 }
 
 pub struct PreviewResult {
@@ -2249,6 +2275,12 @@ struct Issues {
 }
 
 impl DrawingPreview {
+    /// Override flat-pattern bend-up and bend-down line types (e.g. `"dash_double_dot"`,
+    /// `"dashed"`) from the engineer's Part → Flat pattern settings.
+    pub fn set_flat_bend_line_types(&mut self, up: &str, down: &str) {
+        self.flat_bend_line_types = Some((up.to_owned(), down.to_owned()));
+    }
+
     /// Replace a moved model in all explicit views as one edit. Keep the
     /// original references if a configuration, support or annotation is lost.
     pub fn relink(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path) -> Result<PreviewResult, String> {
@@ -2332,7 +2364,8 @@ impl DrawingPreview {
         let project = crate::workspace::project_root(&doc.path);
         let fonts = super::FontStore::load_dirs(&crate::workspace::font_dirs(project.as_deref())?).map_err(|e| e.to_string())?;
         let mut issues = Issues::default();
-        let (graph, models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut issues), lookup)?;
+        let (graph, mut models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut issues), lookup)?;
+        models.flat_bend_line_types = self.flat_bend_line_types.clone();
         let evaluation = self.evaluator.evaluate(&graph);
         self.cache.computed = 0;
         self.cache.reused = 0;

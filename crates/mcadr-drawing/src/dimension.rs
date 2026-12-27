@@ -1109,6 +1109,9 @@ impl SharedRadiusLine {
                         });
                         line_segment(strokes, tip, knee, width_mm);
                     }
+                    LeaderEnding::None => {
+                        line_segment(strokes, tip, knee, width_mm);
+                    }
                 }
             }
         }
@@ -1389,7 +1392,7 @@ fn leader_shelf(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn callout_with_leaders(
+pub fn callout_with_leaders(
     tip: [f64; 2],
     placement: [f64; 2],
     text: String,
@@ -1424,6 +1427,7 @@ fn callout_with_leaders(
                     round_caps: true,
                 });
             }
+            LeaderEnding::None => {}
         }
     }
     let mut layout = leader_shelf(start, placement, text, style, leaders, width_mm, text_style, face, strokes);
@@ -2172,6 +2176,11 @@ impl DimensionNumber {
     pub fn with_leaders(mut self, leaders: LeaderStyle) -> Self {
         self.rules.leaders = leaders;
         self
+    }
+
+    /// Consume the number and return its already-positioned [`PlacedText`] label.
+    pub fn into_label(self) -> PlacedText {
+        self.label
     }
 
     /// Keep the dimension line fixed. Move just the number, adding a shelf when needed.
@@ -4109,6 +4118,7 @@ mod tests {
             min_shelf_length_mm: 20.0,
             ending: LeaderEnding::Dot,
             dot_diameter_mm: Some(1.4),
+            ..LeaderStyle::default()
         };
         let shared = SharedRadiusLine { tips: vec![[0.0, 0.0]], placement: [15.0, 10.0], nominal_mm: 5.0 };
         let mut strokes = Vec::new();

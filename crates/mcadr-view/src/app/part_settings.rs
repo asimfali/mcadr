@@ -6,7 +6,7 @@ use mcadr_nest::{FillMode, MultiSheet, NestProfile, RotationMode};
 
 use crate::i18n::I18n;
 use crate::presets::ChamferPreset;
-use crate::settings::{self, NestSettings, PartGrid, RoundingSettings};
+use crate::settings::{self, FlatBendLineStyle, FlatDisplaySettings, NestSettings, PartGrid, RoundingSettings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PartSettingsResult {
@@ -14,6 +14,7 @@ pub(super) struct PartSettingsResult {
     pub presets_changed: bool,
     pub nesting_changed: bool,
     pub rounding_changed: bool,
+    pub flat_display_changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,7 @@ enum PartSettingsSection {
     Grid,
     Rounding,
     FilletsChamfers,
+    FlatPattern,
     NestSheet,
     NestBridges,
     NestRotationFill,
@@ -34,6 +36,7 @@ impl PartSettingsSection {
             Self::Grid => i18n.t("part-settings-sec-grid", "Sketch grid"),
             Self::Rounding => i18n.t("part-settings-sec-rounding", "Rounding"),
             Self::FilletsChamfers => i18n.t("part-settings-sec-presets", "Fillets & chamfers"),
+            Self::FlatPattern => i18n.t("part-settings-sec-flat", "Flat pattern"),
             Self::NestSheet => i18n.t("part-settings-sec-nest-sheet", "Sheet & clearances"),
             Self::NestBridges => i18n.t("part-settings-sec-nest-bridges", "Bridges"),
             Self::NestRotationFill => i18n.t("part-settings-sec-nest-rotation", "Rotation & fill"),
@@ -94,6 +97,7 @@ impl PartSettings {
         chamfer_presets: &mut Vec<ChamferPreset>,
         nesting: &mut NestSettings,
         rounding: &mut RoundingSettings,
+        flat_display: &mut FlatDisplaySettings,
         settings_path: Option<&Path>,
     ) -> PartSettingsResult {
         let state = slot.get_or_insert_with(|| Self::new(grid, fillet_presets, chamfer_presets, nesting, rounding));
@@ -101,7 +105,9 @@ impl PartSettings {
 
         egui::Panel::left("part-settings-tree").resizable(true).default_size(195.0).min_size(150.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("part-settings-tree-scroll").show(ui, |ui| {
-                for sec in [PartSettingsSection::Grid, PartSettingsSection::Rounding, PartSettingsSection::FilletsChamfers] {
+                for sec in
+                    [PartSettingsSection::Grid, PartSettingsSection::Rounding, PartSettingsSection::FilletsChamfers, PartSettingsSection::FlatPattern]
+                {
                     if ui.selectable_value(&mut state.section, sec, sec.label(i18n)).clicked() {
                         state.status = None;
                     }
@@ -141,6 +147,11 @@ impl PartSettings {
                     PartSettingsSection::FilletsChamfers => {
                         if state.show_presets(ui, i18n, fillet_presets, chamfer_presets, settings_path) {
                             result.presets_changed = true;
+                        }
+                    }
+                    PartSettingsSection::FlatPattern => {
+                        if state.show_flat_display(ui, i18n, flat_display, settings_path) {
+                            result.flat_display_changed = true;
                         }
                     }
                     PartSettingsSection::NestSheet => state.show_nest_sheet(ui, i18n),
@@ -186,6 +197,54 @@ impl PartSettings {
             return Err(i18n.t("presets-no-file", "The settings file is not found").to_owned());
         };
         settings::save_rounding(path, rounding)
+    }
+
+    fn persist_flat_display(flat_display: &FlatDisplaySettings, settings_path: Option<&Path>, i18n: &I18n) -> Result<(), String> {
+        let Some(path) = settings_path else {
+            return Err(i18n.t("presets-no-file", "The settings file is not found").to_owned());
+        };
+        settings::save(path, &[(settings::FLAT_DISPLAY.into(), settings::flat_display_json(flat_display))])
+    }
+
+    fn show_flat_display(&mut self, ui: &mut egui::Ui, i18n: &I18n, flat_display: &mut FlatDisplaySettings, settings_path: Option<&Path>) -> bool {
+        let mut changed = false;
+        ui.heading(PartSettingsSection::FlatPattern.label(i18n));
+        ui.add_space(4.0);
+
+        let style_label = |style: FlatBendLineStyle| match style {
+            FlatBendLineStyle::DashDoubleDot => i18n.t("part-settings-line-dash-double-dot", "Dash double-dot"),
+            FlatBendLineStyle::Dashed => i18n.t("part-settings-line-dashed", "Dashed"),
+            FlatBendLineStyle::DashDot => i18n.t("part-settings-line-dash-dot", "Dash-dot"),
+            FlatBendLineStyle::Solid => i18n.t("part-settings-line-solid", "Solid"),
+        };
+        let styles = [FlatBendLineStyle::DashDoubleDot, FlatBendLineStyle::Dashed, FlatBendLineStyle::DashDot, FlatBendLineStyle::Solid];
+
+        egui::Grid::new("part-settings-flat-display").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label(i18n.t("part-settings-flat-bend-up", "Bend up line"));
+            egui::ComboBox::from_id_salt("part-settings-flat-bend-up-combo").selected_text(style_label(flat_display.bend_up)).show_ui(ui, |ui| {
+                for style in styles {
+                    if ui.selectable_value(&mut flat_display.bend_up, style, style_label(style)).changed() {
+                        changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label(i18n.t("part-settings-flat-bend-down", "Bend down line"));
+            egui::ComboBox::from_id_salt("part-settings-flat-bend-down-combo").selected_text(style_label(flat_display.bend_down)).show_ui(ui, |ui| {
+                for style in styles {
+                    if ui.selectable_value(&mut flat_display.bend_down, style, style_label(style)).changed() {
+                        changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+        });
+
+        if changed {
+            self.status = Some(Self::persist_flat_display(flat_display, settings_path, i18n));
+        }
+        changed
     }
 
     fn show_rounding(&mut self, ui: &mut egui::Ui, i18n: &I18n, rounding: &mut RoundingSettings, settings_path: Option<&Path>) -> bool {

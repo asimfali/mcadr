@@ -2,17 +2,17 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**Гибка деталей и ориентация развёртки (`feat/part-bending-orientation`, [план](status/part-bending.md), D512).**
-- Этап 4 (ориентация развёртки, симметрия в ядре и данные гибов) реализован:
-  - `mcadr-math::symmetry`: поиск осей зеркальной симметрии 2D (`SymPrimitive2`, `SymmetryAxis2`, `find_symmetry_axes`, `preferred_symmetry_rotation`) с детерминированным выбором горизонтальной/вертикальной оси; `mcadr-drawing` подключён к `mcadr-math`.
-  - `mcadr-ops::unfold`: `BendKind`, расширенный `BendCenter` (`angle_deg`, `inner_radius`, `length`, `kind`, `inner_angle_deg()`), `FlatOrientation` (`base_face`, `flip`, `align_edge`, `align_axis`, `rotation_deg`, `auto_symmetry`), `Flat::apply_orientation`, `unfold_base`, `unfold_oriented`, сохранение точности `frame`/`planes` и диагностика `orientation_warning`.
-  - `mcadr-model`: `FlatSettings` с `orientations` / `active_orientation`, команда `set_flat`, кеш `FlatMemo` и единое применение ориентации для просмотра, DXF и чертежа.
-  - `mcadr-view`: селектор именованных ориентаций («По умолчанию» + сохранённые), панель настройки (выбор ребра на развёртке, ось H/V, угол, `Обратить`, автосимметрия, показ осей симметрии и `bend_centers`), локализация `ru.ftl`.
+**Гибка деталей: порядок гибки и ориентация развёртки (`feat/part-bending-order`, [план](status/part-bending.md), D512–D513).**
+- Этап 4 (ориентация развёртки, симметрия в ядре и данные гибов) влит в `main` (#453).
+- Этап 3 (порядок гибки, группировка коллинеарных, правка и отметки) реализован:
+  - `mcadr-ops::unfold`: `BendCenter::order`, `BendGroup`, детерминированная группировка коллинеарных/совпадающих гибов (`collinear_bend_components`), автоматический порядок по умолчанию (внешние гибы первыми, разрыв ничьих по координатам и `TopoId`), применение ручных переопределений `Flat::apply_bend_orders` и отсортированные группы `Flat::bend_groups`.
+  - `mcadr-model` / `mcadr-drawing`: `FlatSettings::bend_orders` (по `TopoId` граней), `set_flat`, кеш `FlatMemo`, `bends` в `flats_report`; на виде развёртки чертежа — выноски номеров гибов и `ЛС (N)` под 45° без пересечений с настраиваемым `LeaderStyle::bend_ending` (`None` по умолчанию / `Dot` / `Arrow`), убрана автолегенда «Линия гиба», починен `delete_view` на неявных дефолтных видах, поддержана передача типов линий гибов из настроек детали (`DrawingPreview::set_flat_bend_line_types`).
+  - `mcadr-view`: бейджи номеров гибов (`flat.rs`), редактор порядка гибки (`app.rs`), автообновление открытых чертежей при смене порядка/ориентации развёртки, **Настройки → Деталь → Развёртка** (типы линий гибов Вверх/Вниз в `settings.json`, синхронизированы с чертежом), обновлённые шрифты `GOST2.304-81TypeB-*.ttf` (стрелки ГОСТ `U+2190..U+2193`, узкие пробелы `U+2009`/`U+202F`/`U+200A`), `ru.ftl`.
 
 ## Следующий шаг
 
 - **Гибка деталей ([план](status/part-bending.md)):**
-  - Завершить проверку `feat/part-bending-orientation` и перейти к Этапу 3 (порядок гибки: нумерация, группировка коллинеарных, правка и отметки) → Этапы 1–2 (справочник оборудования, общий справочник матриц/пуансонов, правила гибки, метаданные) → Этапы 5–6 (настраиваемая таблица гибки по Macros с объединением ячеек, отметки и `ЛС (N)`).
+  - Проверить и влить `feat/part-bending-order`, затем перейти к Этапам 1–2 (справочник оборудования, общий справочник матриц/пуансонов, правила гибки, метаданные) → Этапам 5–6 (настраиваемая таблица гибки по Macros с объединением ячеек, отметки и `ЛС (N)`).
 - **UI/UX и чертежи ([план](status/drawing-ui.md)):** завершить ручную проверку оставшихся видов/разрезов на `C:\Users\Simanov\datum-demo\part\views_demo.json`.
 - **Умный вид ([план](status/smart-view.md)):** этап 1 (оптимальные точки форматов и настройки поведения, клавиша `A`).
 - **CI ([план](status/ci.md)):** `--locked`/индекс в `lint`, кэш OCP, обёртка `windows-test-rustc` для Linux, A/B-медианы.
@@ -24,8 +24,8 @@
 
 ## Проверки
 
-- `feat/part-bending-orientation`: `bash scripts/check.sh` — зелёный (fmt, clippy `-D warnings`, все тесты workspace, `determinism-check tests/models`, все эталонные хеши сохранены).
-- Windows-сборка (`win-build.sh`): ручная приёмка пройдена на `examples/flat_orientation_demo.json` и `examples/loft_circle_square_demo.json`.
+- `feat/part-bending-order`: `ctx-cost`, `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, тесты `mcadr-brep`, `mcadr-ops`, `mcadr-drawing` (80/80), `mcadr-model` (186/186 `drawing::` + `flat_bend_order_persists_and_draws_marks`), `mcadr-sketch` (38/38), `mcadr-view` (892/892), `determinism-check tests/models` — зелёные. Ручная приёмка в Windows (`win-build.sh`) пройдена автором.
+- `feat/part-bending-orientation` (#453): влит в `main`.
 
 ## Не трогать
 

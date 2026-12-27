@@ -424,6 +424,7 @@ pub enum LeaderEnding {
     #[default]
     Arrow,
     Dot,
+    None,
 }
 
 /// Appearance of linear dimensions in sheet millimetres.
@@ -671,10 +672,17 @@ pub struct LeaderStyle {
     pub shelf_overrun_right_mm: Option<f64>,
     pub min_shelf_length_mm: f64,
     pub ending: LeaderEnding,
+    /// Ending shape for bend order callouts on flat pattern views (`None` by default).
+    #[serde(default = "LeaderStyle::default_bend_ending")]
+    pub bend_ending: LeaderEnding,
     pub dot_diameter_mm: Option<f64>,
 }
 
 impl LeaderStyle {
+    const fn default_bend_ending() -> LeaderEnding {
+        LeaderEnding::None
+    }
+
     pub fn text_gap(self, height: f64) -> f64 {
         self.text_gap_mm.unwrap_or_else(|| crate::dimension::text_gap_mm(height))
     }
@@ -708,6 +716,7 @@ impl Default for LeaderStyle {
             shelf_overrun_right_mm: None,
             min_shelf_length_mm: 0.0,
             ending: LeaderEnding::default(),
+            bend_ending: Self::default_bend_ending(),
             dot_diameter_mm: None,
         }
     }
