@@ -775,9 +775,15 @@ impl DrawingDocument {
                 retained.push(entry);
             }
         }
-        // Keep an explicit empty array `[]` when all projection views are deleted so implicit
-        // default views do not reappear (e.g. on a flat-pattern-only sheet).
-        metadata.insert(VIEWS_KEY.to_owned(), Value::Array(retained));
+        // Keep an explicit empty array `[]` when the sheet had implicit default views (or a flat
+        // pattern) so default orthogonal views do not reappear; remove the key on standalone empty
+        // sheets so they remain valid empty sheets.
+        let keep_empty = implicit_defaults || metadata.contains_key(FLAT_KEY);
+        if retained.is_empty() && !keep_empty {
+            metadata.remove(VIEWS_KEY);
+        } else {
+            metadata.insert(VIEWS_KEY.to_owned(), Value::Array(retained));
+        }
         if let Some(dims) = metadata.get_mut(super::dimensions::METADATA_KEY).and_then(Value::as_array_mut) {
             dims.retain(|entry| match serde_json::from_value::<super::DrawingAnnotation>(entry.clone()) {
                 Ok(ann) => !keys.contains(&ann.view()),
