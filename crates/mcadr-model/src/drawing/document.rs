@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY, ViewReference,
-    expected_section_side, load_standard, next_free_section_letter, resolve_standard, resolve_view_links, valid_section_letter,
+    BEND_TABLE_KEY, DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY,
+    ViewReference, expected_section_side, load_standard, next_free_section_letter, resolve_standard, resolve_view_links, valid_section_letter,
 };
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
@@ -246,6 +246,26 @@ fn set_sheet_flat(sheet: &mut Sheet, flat: Option<&FlatView>) -> Result<(), Stri
         }
         Some(flat) => {
             metadata.insert(FLAT_KEY.into(), serde_json::to_value(flat).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(())
+}
+
+fn sheet_bend_table(sheet: &Sheet) -> Option<bool> {
+    sheet.get("metadata").and_then(|metadata| metadata.get(BEND_TABLE_KEY)).and_then(Value::as_bool)
+}
+
+fn set_sheet_bend_table(sheet: &mut Sheet, show: Option<bool>) -> Result<(), String> {
+    if show.is_none() && !sheet.get("metadata").is_some_and(|metadata| metadata.get(BEND_TABLE_KEY).is_some()) {
+        return Ok(());
+    }
+    let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+    match show {
+        None => {
+            metadata.remove(BEND_TABLE_KEY);
+        }
+        Some(show) => {
+            metadata.insert(BEND_TABLE_KEY.into(), Value::Bool(show));
         }
     }
     Ok(())
@@ -2002,6 +2022,20 @@ impl DrawingSession {
     /// Set or clear the flat pattern (`Op::Unfold`) placed on sheet `index` as one history step.
     pub fn set_sheet_flat(&mut self, index: usize, flat: Option<FlatView>) -> Result<(), String> {
         self.edit(|doc| doc.set_sheet_flat(index, flat))
+    }
+
+    /// Explicit per-sheet bend table visibility override (`None` inherits `auto_insert_bend_table`).
+    pub fn sheet_bend_table(&self, sheet_index: usize) -> Option<bool> {
+        self.doc.file.sheets.get(sheet_index).and_then(sheet_bend_table)
+    }
+
+    /// Override whether the bend table is shown on sheet `sheet_index` (`None` restores default)
+    /// as one history step.
+    pub fn set_sheet_bend_table(&mut self, sheet_index: usize, show: Option<bool>) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            set_sheet_bend_table(target, show)
+        })
     }
 }
 
@@ -4400,6 +4434,130 @@ mod tests {
         let bytes_b = fs::read(&pdf_b).unwrap();
         assert!(bytes_a.starts_with(b"%PDF-"));
         assert_eq!(bytes_a, bytes_b, "PDF export for body-derived flat pattern must be deterministic");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_flat_sheet_auto_and_manual_bend_table_placement() {
+        let dir = temp_dir("flat-bend-table-auto");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_flange.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_flange.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let doc = crate::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+
+        let drawing_path = drawings.join("sheet_flange.drawing.json");
+        let choice = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        session.set_sheet_flat(0, Some(FlatView { source: choice.source, origin: None, scale: None })).unwrap();
+        assert_eq!(session.sheet_bend_table(0), None);
+
+        let std_tpl = session.doc().sheet_standard(0).unwrap();
+        let spec = mcadr_drawing::sheet::SheetSpec {
+            format: "A3".into(),
+            orientation: Some(Orientation::Landscape),
+            title_block: None,
+            gap_mm: None,
+            properties: BTreeMap::new(),
+        };
+
+        // 1. Default config (`auto_insert_bend_table == true`) inserts compact 3-column "Простой" table flush above title block.
+        let mut preview = DrawingPreview::default();
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        assert!(page.has_flat_view);
+        assert!(page.bend_table_shown);
+        assert_eq!(page.bend_table_override, None);
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        for header in ["№ сгиба", "Направление", "Угол сгиба, °"] {
+            assert!(texts.contains(&header), "missing simple header `{header}` in {texts:?}");
+        }
+        assert!(!texts.contains(&"Код оборудования"), "unexpected Macros header in simple table");
+        let tb = mcadr_drawing::sheet::title_block_rect(&std_tpl, &spec, page.sheet.frame).unwrap();
+        let tb_top = tb.y + tb.h;
+        let expected_h = (mcadr_bends::BendTableTemplate::simple_default().header_row_count() + 1) as f64 * 6.0;
+        let table_lines: Vec<_> = page
+            .sheet
+            .lines
+            .iter()
+            .filter(|l| {
+                l.from[1] >= tb_top - 1e-6
+                    && l.to[1] >= tb_top - 1e-6
+                    && l.from[1] <= tb_top + expected_h + 1e-6
+                    && l.to[1] <= tb_top + expected_h + 1e-6
+            })
+            .filter(|l| l.from[0] >= tb.x - 1e-6 && l.to[0] >= tb.x - 1e-6)
+            .collect();
+        let min_x = table_lines.iter().map(|l| l.from[0].min(l.to[0])).fold(f64::INFINITY, f64::min);
+        let max_x = table_lines.iter().map(|l| l.from[0].max(l.to[0])).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = table_lines.iter().map(|l| l.from[1].min(l.to[1])).fold(f64::INFINITY, f64::min);
+        assert!((min_y - tb_top).abs() < 1e-6, "bend table must sit flush above title block: {min_y} vs {tb_top}");
+        assert!((max_x - min_x - tb.w).abs() < 1e-6, "bend table must match title block width {}: got {}", tb.w, max_x - min_x);
+
+        // 2. Switching `active_table_template` to "Производство (Macros)" renders the 12-column Macros table.
+        let macros_cfg = mcadr_bends::PartBendingConfig { active_table_template: "Производство (Macros)".into(), ..Default::default() };
+        preview.set_bending_config(macros_cfg);
+        let rendered_macros = preview.render(session.doc()).unwrap();
+        let macros_page = &rendered_macros.pages[0];
+        assert!(macros_page.has_flat_view);
+        assert!(macros_page.bend_table_shown);
+        let macros_texts: Vec<&str> = macros_page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        for header in ["№ сгиба", "Направление", "Угол сгиба, °", "R сгиба, мм", "Код оборудования", "Инструмент", "Матрица", "Пуансон", "Примеч."]
+        {
+            assert!(macros_texts.contains(&header), "missing Macros header `{header}` in {macros_texts:?}");
+        }
+        let macros_h = (mcadr_bends::BendTableTemplate::macros_default().header_row_count() + 1) as f64 * 6.0;
+        let macros_top_line = macros_page
+            .sheet
+            .lines
+            .iter()
+            .filter(|l| (l.from[1] - l.to[1]).abs() < 1e-6 && l.from[0] >= tb.x - 1e-6 && l.to[0] >= tb.x - 1e-6)
+            .map(|l| l.from[1])
+            .filter(|&y| y >= tb_top - 1e-6 && y <= tb_top + macros_h + 1e-6)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!((macros_top_line - (tb_top + macros_h)).abs() < 1e-6, "Macros table height mismatch: {macros_top_line} vs {}", tb_top + macros_h);
+
+        // 3. `auto_insert_bend_table == false`: hidden by default, shown via `set_sheet_bend_table(0, Some(true))`.
+        let auto_off = mcadr_bends::PartBendingConfig { auto_insert_bend_table: false, ..Default::default() };
+        preview.set_bending_config(auto_off);
+        let off_page = &preview.render(session.doc()).unwrap().pages[0];
+        assert!(off_page.has_flat_view);
+        assert!(!off_page.bend_table_shown);
+        assert_eq!(off_page.bend_table_override, None);
+        assert!(!off_page.sheet.texts.iter().any(|t| t.text == "№ сгиба"));
+
+        session.set_sheet_bend_table(0, Some(true)).unwrap();
+        assert_eq!(session.sheet_bend_table(0), Some(true));
+        let forced_on = &preview.render(session.doc()).unwrap().pages[0];
+        assert!(forced_on.has_flat_view);
+        assert!(forced_on.bend_table_shown);
+        assert_eq!(forced_on.bend_table_override, Some(true));
+        assert!(forced_on.sheet.texts.iter().any(|t| t.text == "№ сгиба"));
+
+        // Undo reverts the override back to None.
+        session.undo().unwrap();
+        assert_eq!(session.sheet_bend_table(0), None);
+
+        // 4. `set_sheet_bend_table(0, Some(false))` hides it even when `auto_insert_bend_table == true`.
+        preview.set_bending_config(mcadr_bends::PartBendingConfig::default());
+        session.set_sheet_bend_table(0, Some(false)).unwrap();
+        assert_eq!(session.sheet_bend_table(0), Some(false));
+        let forced_off = &preview.render(session.doc()).unwrap().pages[0];
+        assert!(forced_off.has_flat_view);
+        assert!(!forced_off.bend_table_shown);
+        assert_eq!(forced_off.bend_table_override, Some(false));
+        assert!(!forced_off.sheet.texts.iter().any(|t| t.text == "№ сгиба"));
+
+        // Clearing override restores default visibility.
+        session.set_sheet_bend_table(0, None).unwrap();
+        assert_eq!(session.sheet_bend_table(0), None);
+        assert!(preview.render(session.doc()).unwrap().pages[0].bend_table_shown);
 
         fs::remove_dir_all(dir).unwrap();
     }

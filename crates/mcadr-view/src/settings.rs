@@ -1612,6 +1612,9 @@ mod tests {
         let def = parse("{}");
         assert!(def.problems.is_empty(), "{:?}", def.problems);
         assert!(def.part_bending.is_empty());
+        assert!(def.part_bending.auto_insert_bend_table);
+        assert!(def.part_bending.active_table_template.is_empty());
+        assert!(def.part_bending.table_templates.is_empty());
 
         let config = PartBendingConfig {
             equipment: vec![Equipment {
@@ -1645,6 +1648,9 @@ mod tests {
                 length_mm: Some(100.0),
                 note: Some("Standard setup".into()),
             }],
+            auto_insert_bend_table: false,
+            active_table_template: "Производство (Macros)".into(),
+            table_templates: mcadr_bends::BendTableTemplate::default_templates(),
         };
 
         let dir = std::env::temp_dir().join(format!("mcadr-part-bending-settings-{}", std::process::id()));
@@ -1657,6 +1663,9 @@ mod tests {
         let read = load(Some(&path));
         assert!(read.problems.is_empty(), "{:?}", read.problems);
         assert_eq!(read.part_bending, config);
+        assert!(!read.part_bending.auto_insert_bend_table);
+        assert_eq!(read.part_bending.active_table_template, "Производство (Macros)");
+        assert_eq!(read.part_bending.table_templates, mcadr_bends::BendTableTemplate::default_templates());
         assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");
         assert_eq!(read.ui_font_size, 16.0);
 

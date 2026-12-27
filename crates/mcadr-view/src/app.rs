@@ -8657,7 +8657,7 @@ impl Viewer {
                 if let Some(drawing) = self.drawings.get_mut(index) {
                     drawing.show_tree(ui, i18n);
                 }
-                let list: Vec<Section> = Container::Drawing.sections().iter().copied().filter(|s| *s != Section::DrawingDecoration).collect();
+                let list: Vec<Section> = Container::Drawing.sections().to_vec();
                 for (k, s) in list.iter().enumerate() {
                     if header(ui, s.title(&self.i18n), self.side_bar.is_open(*s), "") {
                         self.side_bar.toggle(*s);
@@ -8951,6 +8951,13 @@ impl Viewer {
                 let keys = &self.keys;
                 if let Some(drawing) = self.drawings.get_mut(index) {
                     drawing.dimensions_section(ui, i18n, keys);
+                }
+            }
+            Section::DrawingDecoration => {
+                let docs = &self.docs;
+                let i18n = &self.i18n;
+                if let Some(drawing) = self.drawings.get_mut(index) {
+                    drawing.decoration_section(ui, i18n, || OpenModels::capture(docs, active));
                 }
             }
             Section::DrawingDocument => {
@@ -27487,10 +27494,9 @@ mod tests {
         side.run();
         let folded = side_bar.folded.clone();
         assert!(side.query_by_label("sheet — ESKD A4").is_some(), "the drawing tree is in the side bar");
-        for title in ["SHEET", "VIEWS", "DIMENSIONS", "DOCUMENT"] {
+        for title in ["SHEET", "VIEWS", "DIMENSIONS", "DECORATION", "DOCUMENT"] {
             assert!(side.query_by_label(title).is_some(), "{title}");
         }
-        assert!(side.query_by_label("ОФОРМЛЕНИЕ").is_none());
         assert!(side.query_by_label("Add sheet").is_some());
         assert!(side.query_by_label("Remove sheet").is_some());
         assert!(side.query_by_label("PARTS").is_none());

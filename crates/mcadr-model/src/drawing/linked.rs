@@ -3,6 +3,7 @@ use mcadr_drawing::sheet::{CellTemplate, TableTemplate, validate_table};
 use serde::{Deserialize, Serialize};
 
 pub const TABLE_KEY: &str = "drawing.linked_table";
+pub const BEND_TABLE_KEY: &str = "drawing.bend_table";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -143,7 +144,7 @@ impl TableSource {
                 config,
                 doc_props,
             );
-            return Ok(resolved_bends_to_rows(resolved.bends));
+            return Ok(bend_rows_from_resolved(&resolved.bends));
         }
 
         // 2. Otherwise check for an enabled `Op::Unfold` feature in the model graph.
@@ -167,7 +168,7 @@ impl TableSource {
                     config,
                     doc_props,
                 );
-                return Ok(resolved_bends_to_rows(resolved.bends));
+                return Ok(bend_rows_from_resolved(&resolved.bends));
             }
         }
 
@@ -204,7 +205,7 @@ impl TableSource {
                     doc_props,
                 );
                 if !resolved.bends.is_empty() {
-                    return Ok(resolved_bends_to_rows(resolved.bends));
+                    return Ok(bend_rows_from_resolved(&resolved.bends));
                 }
             }
         }
@@ -214,9 +215,10 @@ impl TableSource {
     }
 }
 
-fn resolved_bends_to_rows(bends: Vec<mcadr_bends::ResolvedBend>) -> Vec<TableRow> {
-    bends
-        .into_iter()
+/// Converts resolved bends into linked table rows with semantic field placeholders.
+pub fn bend_rows_from_resolved(resolved: &[mcadr_bends::ResolvedBend]) -> Vec<TableRow> {
+    resolved
+        .iter()
         .map(|b| {
             let key = b.faces.first().map(|f| format!("bend-{f:?}")).unwrap_or_else(|| format!("bend-{}", b.order));
             let values = b.macros_row_values();
@@ -224,6 +226,41 @@ fn resolved_bends_to_rows(bends: Vec<mcadr_bends::ResolvedBend>) -> Vec<TableRow
             TableRow { key, values, fields }
         })
         .collect()
+}
+
+/// Converts a configurable [`mcadr_bends::BendTableTemplate`] into a drawing [`TableTemplate`]
+/// scaled to `target_width_mm`, with 6 mm header/data rows and merged header spans.
+pub fn bend_table_to_drawing_template(tpl: &mcadr_bends::BendTableTemplate, target_width_mm: f64) -> TableTemplate {
+    let columns_mm = tpl.scaled_widths_mm(target_width_mm);
+    let header_rows = tpl.header_row_count();
+    let rows_mm = vec![6.0; header_rows + 1];
+    let col_count = columns_mm.len();
+    let make_cell = |row: usize, col: usize, text: String| CellTemplate {
+        text,
+        height_mm: Some(2.5),
+        slant: Some(mcadr_drawing::font::Slant::Slanted),
+        align: Align::Center,
+        ..CellTemplate::empty(row, col)
+    };
+    let mut cells = Vec::with_capacity((header_rows + 1) * col_count);
+    for (c, col) in tpl.columns.iter().enumerate() {
+        for r in 0..header_rows {
+            let text = col.headers.get(r).or_else(|| col.headers.last()).cloned().unwrap_or_default();
+            cells.push(make_cell(r, c, text));
+        }
+        cells.push(make_cell(header_rows, c, format!("{{{}}}", col.field)));
+    }
+    let mut table = TableTemplate {
+        columns_mm,
+        rows_mm,
+        header_rows,
+        auto_merge: tpl.auto_merge,
+        thin_h: vec![mcadr_drawing::sheet::ThinHorizontal { row: header_rows + 1, col_start: 0, col_end: col_count }],
+        thin_v: Vec::new(),
+        cells,
+    };
+    table.merge_adjacent_cells();
+    table
 }
 
 impl LinkedTable {
@@ -415,6 +452,7 @@ mod tests {
                 length_mm: None,
                 note: None,
             }],
+            ..Default::default()
         }
     }
 

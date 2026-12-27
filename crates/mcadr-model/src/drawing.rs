@@ -48,10 +48,12 @@ use dimensions::{
     Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY,
     chain_ends, clip_segment_to_circle, stagger_sides,
 };
-pub use linked::TABLE_KEY;
-pub use linked::{LinkedTable, TableRow, TableSource};
+pub use linked::{BEND_TABLE_KEY, TABLE_KEY};
+pub use linked::{LinkedTable, TableRow, TableSource, bend_rows_from_resolved, bend_table_to_drawing_template};
 pub use mcadr_drawing::pdf::PdfOverrides;
-use mcadr_drawing::sheet::{TableTemplate, append_table, layout_table_pages, substitute_placeholders};
+use mcadr_drawing::sheet::{
+    TableTemplate, append_table, append_table_above_title_block, layout_table_pages, substitute_placeholders, title_block_width_mm,
+};
 pub(crate) use standard::changes as standard_changes;
 pub use standard::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 pub const STANDARD_KEY: &str = "drawing_standard";
@@ -205,6 +207,9 @@ pub struct DrawingPage {
     pub standard_tables: Arc<BTreeMap<String, TableTemplate>>,
     pub linked_table: Option<LinkedTable>,
     pub table_rows: Vec<TableRow>,
+    pub has_flat_view: bool,
+    pub bend_table_shown: bool,
+    pub bend_table_override: Option<bool>,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
     pub hatch: HatchStyle,
     /// Section designation style of the sheet standard, reused by draft previews on screen.
@@ -244,6 +249,7 @@ struct DimensionLayers {
     hatch: std::ops::Range<usize>,
     legend: std::ops::Range<usize>,
     tech_req_texts: std::ops::Range<usize>,
+    bend_table_texts: std::ops::Range<usize>,
     texts_at: usize,
     blocked: Vec<[f64; 2]>,
     reserved_rects: Vec<SheetRect>,
@@ -1332,6 +1338,9 @@ fn layout_sources(
             standard_tables: Arc::clone(standard_tables),
             linked_table,
             table_rows,
+            has_flat_view: false,
+            bend_table_shown: false,
+            bend_table_override: None,
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -1373,6 +1382,7 @@ fn layout_sources(
         let mut sheet_scale = explicit_scale.clone();
         let sheet_text_start = page.sheet.texts.len();
         let mut pending_bend_marks: Option<PendingFlatBendMarks> = None;
+        let mut flat_resolved_bends: Option<Vec<mcadr_bends::ResolvedBend>> = None;
         let mut placed = Vec::new();
         for (graph, evaluation, ix, views, model) in inputs {
             page.work_planes.clear();
@@ -1415,6 +1425,7 @@ fn layout_sources(
                     )
                     .map(|pending| {
                         pending_bend_marks = pending;
+                        flat_resolved_bends = Some(resolved.bends);
                     })
                 }
                 (_, feature) => {
@@ -1537,6 +1548,7 @@ fn layout_sources(
                 models.flat_bend_line_types(),
             )
             .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            flat_resolved_bends = Some(resolved.bends);
         }
         if has_scale_cell
             && explicit_scale.is_none()
@@ -1556,6 +1568,28 @@ fn layout_sources(
         }
         page.views = placed;
         page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
+        let mut bend_table_rect: Option<SheetRect> = None;
+        if let Some(ref resolved) = flat_resolved_bends
+            && !resolved.is_empty()
+        {
+            let override_val = node.metadata.get(BEND_TABLE_KEY).and_then(Value::as_bool);
+            page.has_flat_view = true;
+            page.bend_table_override = override_val;
+            let should_show = override_val.unwrap_or(models.bending_config.auto_insert_bend_table);
+            if should_show {
+                let target_w = title_block_width_mm(template, &spec, page.sheet.frame);
+                let tpl = bend_table_to_drawing_template(&models.bending_config.active_table_template_resolved(), target_w);
+                let linked_tpl = LinkedTable { template: tpl, source: TableSource::Bends, overrides: BTreeMap::new() };
+                if let Ok(filled) = linked_tpl.fill(&bend_rows_from_resolved(resolved)) {
+                    let table_text_start = page.sheet.texts.len();
+                    if let Ok(rect) = append_table_above_title_block(&mut page.sheet, template, &spec, &filled, &props, fonts) {
+                        page.bend_table_shown = true;
+                        page.dimensions.bend_table_texts = table_text_start..page.sheet.texts.len();
+                        bend_table_rect = Some(rect);
+                    }
+                }
+            }
+        }
         let area = page.view_area;
         for (index, dimension) in dimensions.iter().enumerate() {
             if let DrawingAnnotation::Radius(radius) = dimension {
@@ -1685,6 +1719,7 @@ fn layout_sources(
                 &page.dimensions,
                 &page.dimension_labels,
                 dim_strokes,
+                bend_table_rect,
                 &mut mark_strokes,
                 &mut mark_labels,
             );
@@ -8605,7 +8640,7 @@ fn view_has_ls_callout(view_texts: &[PlacedText], sheet_text_start: usize, dimen
     let dim_text_indices: BTreeSet<usize> = dimensions.hits.iter().map(|hit| hit.text).collect();
     view_texts.iter().enumerate().any(|(offset, placed)| {
         let abs = sheet_text_start + offset;
-        if dimensions.tech_req_texts.contains(&abs) || dim_text_indices.contains(&abs) {
+        if dimensions.tech_req_texts.contains(&abs) || dimensions.bend_table_texts.contains(&abs) || dim_text_indices.contains(&abs) {
             return false;
         }
         placed.text.trim_start().starts_with("ЛС")
@@ -8691,6 +8726,7 @@ fn place_flat_bend_order_marks(
     dimensions: &DimensionLayers,
     dimension_labels: &BTreeMap<usize, DimensionLabelMark>,
     dim_strokes: &[Stroke<'static>],
+    bend_table_rect: Option<SheetRect>,
     strokes: &mut Vec<Stroke<'static>>,
     labels: &mut Vec<PlacedText>,
 ) {
@@ -8730,6 +8766,9 @@ fn place_flat_bend_order_marks(
     }
     for placed in view_texts {
         placed_boxes.push(placed_text_rect(placed));
+    }
+    if let Some(r) = bend_table_rect {
+        placed_boxes.push([r.x, r.y, r.x + r.w, r.y + r.h]);
     }
     if dimension_labels.is_empty() {
         let dim_band_h = style.height_mm + 2.5;

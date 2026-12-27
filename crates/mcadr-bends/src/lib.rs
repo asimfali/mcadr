@@ -11,6 +11,126 @@ pub use mcadr_ops::{BendDirection, BendGroup, BendKind};
 /// Deterministic tolerance for numeric bound comparisons (angles, thicknesses, radii, lengths).
 pub const BOUND_TOL: f64 = 1e-6;
 
+/// Canonical semantic field keys supported in configurable bend table columns.
+pub const BEND_TABLE_FIELDS: &[&str] =
+    &["order", "direction", "angle", "radius", "equipment", "die_angle", "die_radius", "die_b", "punch_angle", "punch_radius", "length", "note"];
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Column definition inside a configurable [`BendTableTemplate`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BendTableColumn {
+    /// Semantic bend field key (one of [`BEND_TABLE_FIELDS`]).
+    pub field: String,
+    /// 1..=3 header lines, top-to-bottom. Repeated adjacent labels merge automatically when rendered.
+    pub headers: Vec<String>,
+    /// Nominal column width in millimeters (must be finite and > 0).
+    pub width_mm: f64,
+}
+
+/// Configurable bend table template for drawings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BendTableTemplate {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub auto_merge: bool,
+    #[serde(default = "default_true")]
+    pub fit_stamp_width: bool,
+    pub columns: Vec<BendTableColumn>,
+}
+
+impl BendTableTemplate {
+    /// Built-in compact 3-column template (185 mm total width).
+    pub fn simple_default() -> Self {
+        let col = |field: &str, header: &str, width_mm: f64| BendTableColumn { field: field.into(), headers: vec![header.into()], width_mm };
+        Self {
+            name: "Простой".into(),
+            auto_merge: true,
+            fit_stamp_width: true,
+            columns: vec![col("order", "№ сгиба", 55.0), col("direction", "Направление", 65.0), col("angle", "Угол сгиба, °", 65.0)],
+        }
+    }
+
+    /// Built-in 12-column production template matching Macros layout (185 mm total width).
+    pub fn macros_default() -> Self {
+        let col = |field: &str, headers: [&str; 3], width_mm: f64| BendTableColumn {
+            field: field.into(),
+            headers: headers.into_iter().map(String::from).collect(),
+            width_mm,
+        };
+        Self {
+            name: "Производство (Macros)".into(),
+            auto_merge: true,
+            fit_stamp_width: true,
+            columns: vec![
+                col("order", ["№ сгиба", "№ сгиба", "№ сгиба"], 14.0),
+                col("direction", ["Направление", "Направление", "Направление"], 15.0),
+                col("angle", ["Угол сгиба, °", "Угол сгиба, °", "Угол сгиба, °"], 14.0),
+                col("radius", ["R сгиба, мм", "R сгиба, мм", "R сгиба, мм"], 15.0),
+                col("equipment", ["Код оборудования", "Код оборудования", "Код оборудования"], 14.0),
+                col("die_angle", ["Инструмент", "Матрица", "Угол, °"], 15.0),
+                col("die_radius", ["Инструмент", "Матрица", "R, мм"], 14.0),
+                col("die_b", ["Инструмент", "Матрица", "B, мм"], 15.0),
+                col("punch_angle", ["Инструмент", "Пуансон", "Угол, °"], 14.0),
+                col("punch_radius", ["Инструмент", "Пуансон", "R, мм"], 15.0),
+                col("length", ["Инструмент", "L, мм", "L, мм"], 15.0),
+                col("note", ["Примеч.", "Примеч.", "Примеч."], 25.0),
+            ],
+        }
+    }
+
+    /// Returns the built-in default bend table templates.
+    pub fn default_templates() -> Vec<Self> {
+        vec![Self::simple_default(), Self::macros_default()]
+    }
+
+    /// Returns the number of header rows needed to render this template (at least 1).
+    pub fn header_row_count(&self) -> usize {
+        self.columns.iter().map(|c| c.headers.len()).max().unwrap_or(1).max(1)
+    }
+
+    /// Returns column widths in mm, optionally scaled proportionally to `target_width_mm`.
+    ///
+    /// When `fit_stamp_width` is enabled and inputs are valid, widths are scaled sequentially
+    /// and any tiny floating-point remainder is placed on the last column so the sum matches
+    /// `target_width_mm` deterministically.
+    pub fn scaled_widths_mm(&self, target_width_mm: f64) -> Vec<f64> {
+        let raw: Vec<f64> = self.columns.iter().map(|c| c.width_mm).collect();
+        if !self.fit_stamp_width || !target_width_mm.is_finite() || target_width_mm <= 0.0 || raw.is_empty() {
+            return raw;
+        }
+        if !raw.iter().all(|&w| w.is_finite() && w > 0.0) {
+            return raw;
+        }
+        let total = raw.iter().fold(0.0_f64, |acc, &w| acc + w);
+        if !total.is_finite() || total <= 0.0 {
+            return raw;
+        }
+        let scale = target_width_mm / total;
+        let last_idx = raw.len() - 1;
+        let mut out = Vec::with_capacity(raw.len());
+        let mut running_sum = 0.0_f64;
+        for (i, &w) in raw.iter().enumerate() {
+            if i == last_idx {
+                out.push((target_width_mm - running_sum).max(0.0));
+            } else {
+                let scaled = w * scale;
+                running_sum += scaled;
+                out.push(scaled);
+            }
+        }
+        out
+    }
+}
+
 /// Press-brake or bending machine entry in the catalog.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -176,7 +296,7 @@ pub struct BendRule {
 }
 
 /// Bending equipment, tooling catalog, and default rules for a part or project.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PartBendingConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -187,12 +307,56 @@ pub struct PartBendingConfig {
     pub punches: Vec<PunchTool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<BendRule>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_insert_bend_table: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_table_template: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_templates: Vec<BendTableTemplate>,
+}
+
+impl Default for PartBendingConfig {
+    fn default() -> Self {
+        Self {
+            equipment: Vec::new(),
+            dies: Vec::new(),
+            punches: Vec::new(),
+            rules: Vec::new(),
+            auto_insert_bend_table: true,
+            active_table_template: String::new(),
+            table_templates: Vec::new(),
+        }
+    }
 }
 
 impl PartBendingConfig {
-    /// Returns `true` when the catalog and rule list are all empty.
+    /// Returns `true` when all user-configured fields are at their defaults.
     pub fn is_empty(&self) -> bool {
-        self.equipment.is_empty() && self.dies.is_empty() && self.punches.is_empty() && self.rules.is_empty()
+        self.equipment.is_empty()
+            && self.dies.is_empty()
+            && self.punches.is_empty()
+            && self.rules.is_empty()
+            && self.auto_insert_bend_table
+            && self.active_table_template.is_empty()
+            && self.table_templates.is_empty()
+    }
+
+    /// Returns configured table templates, or [`BendTableTemplate::default_templates`] when empty.
+    pub fn effective_table_templates(&self) -> Vec<BendTableTemplate> {
+        if self.table_templates.is_empty() { BendTableTemplate::default_templates() } else { self.table_templates.clone() }
+    }
+
+    /// Resolves `active_table_template` against [`Self::effective_table_templates`], falling back
+    /// to the first available template.
+    pub fn active_table_template_resolved(&self) -> BendTableTemplate {
+        let templates = self.effective_table_templates();
+        let wanted = self.active_table_template.trim();
+        if !wanted.is_empty()
+            && let Some(found) = templates.iter().find(|t| t.name.trim() == wanted)
+        {
+            return found.clone();
+        }
+        templates.into_iter().next().unwrap_or_else(BendTableTemplate::simple_default)
     }
 
     /// Validates catalog entries and rules, returning a deterministic list of error messages.
@@ -283,6 +447,39 @@ impl PartBendingConfig {
             check_opt_positive(&mut errors, &format!("{label}.condition.min_length_mm"), c.min_length_mm);
             check_opt_positive(&mut errors, &format!("{label}.condition.max_length_mm"), c.max_length_mm);
             check_min_le_max(&mut errors, &format!("{label}.condition"), "length_mm", c.min_length_mm, c.max_length_mm);
+        }
+
+        let mut template_names = BTreeSet::new();
+        for (i, tpl) in self.table_templates.iter().enumerate() {
+            let name = tpl.name.trim();
+            if name.is_empty() {
+                errors.push(format!("table_templates[{i}]: name must not be empty"));
+            } else if !template_names.insert(name.to_string()) {
+                errors.push(format!("table_templates[{i}]: duplicate name `{name}`"));
+            }
+            if tpl.columns.is_empty() {
+                errors.push(format!("table_templates[{i}]: columns must not be empty"));
+            }
+            for (j, col) in tpl.columns.iter().enumerate() {
+                let field = col.field.trim();
+                if !BEND_TABLE_FIELDS.contains(&field) {
+                    errors.push(format!("table_templates[{i}].columns[{j}]: unknown field `{}`", col.field));
+                }
+                check_positive(&mut errors, &format!("table_templates[{i}].columns[{j}].width_mm"), col.width_mm);
+                if col.headers.is_empty() {
+                    errors.push(format!("table_templates[{i}].columns[{j}].headers: must not be empty"));
+                } else if col.headers.len() > 3 {
+                    errors.push(format!("table_templates[{i}].columns[{j}].headers: must have at most 3 rows, got {}", col.headers.len()));
+                }
+            }
+        }
+
+        let active = self.active_table_template.trim();
+        if !active.is_empty() {
+            let effective = self.effective_table_templates();
+            if !effective.iter().any(|t| t.name.trim() == active) {
+                errors.push(format!("active_table_template: unknown template `{active}`"));
+            }
         }
 
         errors
@@ -730,10 +927,7 @@ impl ResolvedBend {
     /// Returns the 12 default Macros columns in canonical order.
     pub fn macros_row_values(&self) -> Vec<String> {
         let fields = self.table_fields();
-        ["order", "direction", "angle", "radius", "equipment", "die_angle", "die_radius", "die_b", "punch_angle", "punch_radius", "length", "note"]
-            .into_iter()
-            .map(|k| fields.get(k).cloned().unwrap_or_else(|| "-".into()))
-            .collect()
+        BEND_TABLE_FIELDS.iter().map(|k| fields.get(*k).cloned().unwrap_or_else(|| "-".into())).collect()
     }
 }
 
@@ -910,6 +1104,7 @@ mod tests {
                     note: None,
                 },
             ],
+            ..Default::default()
         }
     }
 
@@ -973,6 +1168,7 @@ mod tests {
                 length_mm: Some(0.0),
                 note: None,
             }],
+            ..Default::default()
         };
 
         let errs = cfg.validate();
@@ -1206,5 +1402,174 @@ mod tests {
 
         let many: BendRuleCondition = serde_json::from_str(r#"{"materials":["Сталь","Алюминий"]}"#).unwrap();
         assert_eq!(many.materials, vec!["Сталь".to_string(), "Алюминий".to_string()]);
+    }
+
+    #[test]
+    fn default_bend_table_templates_have_expected_layout_and_widths() {
+        let simple = BendTableTemplate::simple_default();
+        assert_eq!(simple.name, "Простой");
+        assert!(simple.auto_merge);
+        assert!(simple.fit_stamp_width);
+        assert_eq!(simple.header_row_count(), 1);
+        assert_eq!(simple.columns.len(), 3);
+        let simple_sum: f64 = simple.columns.iter().map(|c| c.width_mm).sum();
+        assert!((simple_sum - 185.0).abs() < 1e-9);
+        assert!(simple.columns.iter().all(|c| BEND_TABLE_FIELDS.contains(&c.field.as_str())));
+
+        let macros = BendTableTemplate::macros_default();
+        assert_eq!(macros.name, "Производство (Macros)");
+        assert!(macros.auto_merge);
+        assert!(macros.fit_stamp_width);
+        assert_eq!(macros.header_row_count(), 3);
+        assert_eq!(macros.columns.len(), 12);
+        let expected_fields: Vec<&str> = BEND_TABLE_FIELDS.to_vec();
+        let actual_fields: Vec<&str> = macros.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(actual_fields, expected_fields);
+        let expected_widths = vec![14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 15.0, 25.0];
+        let actual_widths: Vec<f64> = macros.columns.iter().map(|c| c.width_mm).collect();
+        assert_eq!(actual_widths, expected_widths);
+        let macros_sum: f64 = actual_widths.iter().sum();
+        assert!((macros_sum - 185.0).abs() < 1e-9);
+        assert_eq!(macros.columns[5].headers, vec!["Инструмент", "Матрица", "Угол, °"]);
+        assert_eq!(macros.columns[10].headers, vec!["Инструмент", "L, мм", "L, мм"]);
+        assert_eq!(macros.columns[11].headers, vec!["Примеч.", "Примеч.", "Примеч."]);
+
+        let defaults = BendTableTemplate::default_templates();
+        assert_eq!(defaults, vec![simple, macros]);
+    }
+
+    #[test]
+    fn scaled_widths_respects_fit_stamp_width_and_preserves_sum() {
+        let simple = BendTableTemplate::simple_default();
+        let scaled = simple.scaled_widths_mm(370.0);
+        assert_eq!(scaled, vec![110.0, 130.0, 130.0]);
+
+        let odd = simple.scaled_widths_mm(100.0);
+        let sum: f64 = odd.iter().fold(0.0, |acc, &w| acc + w);
+        assert_eq!(sum, 100.0);
+        assert!((odd[0] - 55.0 * 100.0 / 185.0).abs() < 1e-12);
+        assert!((odd[1] - 65.0 * 100.0 / 185.0).abs() < 1e-12);
+        assert!((odd[2] - 65.0 * 100.0 / 185.0).abs() < 1e-12);
+
+        // Disabled fit_stamp_width or non-positive target returns raw widths.
+        let mut fixed = simple.clone();
+        fixed.fit_stamp_width = false;
+        assert_eq!(fixed.scaled_widths_mm(100.0), vec![55.0, 65.0, 65.0]);
+        assert_eq!(simple.scaled_widths_mm(0.0), vec![55.0, 65.0, 65.0]);
+        assert_eq!(simple.scaled_widths_mm(-5.0), vec![55.0, 65.0, 65.0]);
+        assert_eq!(simple.scaled_widths_mm(f64::NAN), vec![55.0, 65.0, 65.0]);
+
+        // Empty columns return empty vec.
+        let empty = BendTableTemplate { name: "Empty".into(), auto_merge: true, fit_stamp_width: true, columns: Vec::new() };
+        assert_eq!(empty.header_row_count(), 1);
+        assert!(empty.scaled_widths_mm(185.0).is_empty());
+    }
+
+    #[test]
+    fn active_table_template_resolution_and_defaults() {
+        let mut cfg = PartBendingConfig::default();
+        assert!(cfg.auto_insert_bend_table);
+        assert!(cfg.is_empty());
+        assert_eq!(cfg.effective_table_templates().len(), 2);
+        assert_eq!(cfg.active_table_template_resolved().name, "Простой");
+
+        cfg.active_table_template = " Производство (Macros) ".into();
+        assert!(!cfg.is_empty());
+        assert_eq!(cfg.validate(), Vec::<String>::new());
+        assert_eq!(cfg.active_table_template_resolved().name, "Производство (Macros)");
+
+        // Unknown name falls back to first template during resolution (and is flagged by validate).
+        cfg.active_table_template = "Неизвестный".into();
+        assert_eq!(cfg.active_table_template_resolved().name, "Простой");
+        assert!(cfg.validate().iter().any(|e| e.contains("active_table_template: unknown template `Неизвестный`")));
+
+        // auto_insert_bend_table = false marks config as non-empty.
+        let cfg_no_auto = PartBendingConfig { auto_insert_bend_table: false, ..Default::default() };
+        assert!(!cfg_no_auto.is_empty());
+
+        // Custom templates override defaults.
+        let custom = BendTableTemplate {
+            name: "Custom".into(),
+            auto_merge: false,
+            fit_stamp_width: false,
+            columns: vec![BendTableColumn { field: "order".into(), headers: vec!["№".into()], width_mm: 20.0 }],
+        };
+        let cfg_custom = PartBendingConfig { active_table_template: "Custom".into(), table_templates: vec![custom.clone()], ..Default::default() };
+        assert!(!cfg_custom.is_empty());
+        assert_eq!(cfg_custom.validate(), Vec::<String>::new());
+        assert_eq!(cfg_custom.effective_table_templates(), vec![custom.clone()]);
+        assert_eq!(cfg_custom.active_table_template_resolved(), custom);
+    }
+
+    #[test]
+    fn validate_catches_invalid_bend_table_templates() {
+        let cfg = PartBendingConfig {
+            active_table_template: "Missing".into(),
+            table_templates: vec![
+                BendTableTemplate { name: "  ".into(), auto_merge: true, fit_stamp_width: true, columns: Vec::new() },
+                BendTableTemplate {
+                    name: "Dup".into(),
+                    auto_merge: true,
+                    fit_stamp_width: true,
+                    columns: vec![
+                        BendTableColumn { field: "bogus".into(), headers: Vec::new(), width_mm: 0.0 },
+                        BendTableColumn { field: "order".into(), headers: vec!["1".into(), "2".into(), "3".into(), "4".into()], width_mm: f64::NAN },
+                    ],
+                },
+                BendTableTemplate {
+                    name: "Dup".into(),
+                    auto_merge: true,
+                    fit_stamp_width: true,
+                    columns: vec![BendTableColumn { field: "angle".into(), headers: vec!["Angle".into()], width_mm: -5.0 }],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let errs = cfg.validate();
+        assert!(errs.iter().any(|e| e.contains("table_templates[0]: name must not be empty")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[0]: columns must not be empty")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[1].columns[0]: unknown field `bogus`")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[1].columns[0].width_mm")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[1].columns[0].headers: must not be empty")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[1].columns[1].headers: must have at most 3 rows, got 4")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[1].columns[1].width_mm")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[2]: duplicate name `Dup`")));
+        assert!(errs.iter().any(|e| e.contains("table_templates[2].columns[0].width_mm")));
+        assert!(errs.iter().any(|e| e.contains("active_table_template: unknown template `Missing`")));
+    }
+
+    #[test]
+    fn bend_table_config_serde_roundtrip_and_legacy_compat() {
+        // Legacy JSON without new fields deserializes with defaults.
+        let legacy: PartBendingConfig = serde_json::from_str(r#"{"equipment":[],"dies":[],"punches":[],"rules":[]}"#).unwrap();
+        assert!(legacy.auto_insert_bend_table);
+        assert!(legacy.active_table_template.is_empty());
+        assert!(legacy.table_templates.is_empty());
+        assert!(legacy.is_empty());
+
+        // Default config omits new fields when serialized.
+        let default_json = serde_json::to_string(&PartBendingConfig::default()).unwrap();
+        assert_eq!(default_json, "{}");
+
+        // Full config round-trips cleanly.
+        let mut cfg = sample_config();
+        cfg.auto_insert_bend_table = false;
+        cfg.active_table_template = "Производство (Macros)".into();
+        cfg.table_templates = BendTableTemplate::default_templates();
+        assert_eq!(cfg.validate(), Vec::<String>::new());
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: PartBendingConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg, back);
+
+        // Template optional booleans default to true when omitted.
+        let tpl: BendTableTemplate = serde_json::from_str(r#"{"name":"T","columns":[{"field":"order","headers":["№"],"width_mm":20}]}"#).unwrap();
+        assert!(tpl.auto_merge);
+        assert!(tpl.fit_stamp_width);
+
+        // Unknown fields are rejected.
+        assert!(serde_json::from_str::<BendTableColumn>(r#"{"field":"order","headers":["№"],"width_mm":20,"extra":1}"#).is_err());
+        assert!(serde_json::from_str::<BendTableTemplate>(r#"{"name":"T","columns":[],"extra":1}"#).is_err());
     }
 }

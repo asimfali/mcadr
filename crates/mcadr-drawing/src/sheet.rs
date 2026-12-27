@@ -2239,6 +2239,37 @@ pub fn append_table(
     Ok(())
 }
 
+/// Place a table with its bottom edge flush against the top of the title block (or the bottom of
+/// `sheet.frame` when no title block is active) and its right edge flush against the right inner
+/// edge of `sheet.frame`. Returns the placed rectangle in sheet coordinates.
+pub fn append_table_above_title_block(
+    sheet: &mut SheetLayout,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    table: &TableTemplate,
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+) -> Result<SheetRect, SheetError> {
+    validate_table("table", table)?;
+    let tb = title_block_rect(template, spec, sheet.frame);
+    let table_w = table.total_width_mm();
+    let table_h = table.total_height_mm();
+    let y_bottom = tb.map_or(sheet.frame.y, |r| r.y + r.h);
+    let x_left = sheet.frame.x + sheet.frame.w - table_w;
+    if x_left < sheet.frame.x - 1e-6 || y_bottom + table_h > sheet.frame.y + sheet.frame.h + 1e-6 {
+        return Err(SheetError::InvalidTemplate("table exceeds available sheet area".into()));
+    }
+    let target = SheetRect { x: sheet.frame.x, y: y_bottom, w: sheet.frame.w, h: sheet.frame.h - (y_bottom - sheet.frame.y) };
+    let xform = BlockTransform::new(StampAnchor::FrameBottomRightInside, 0.0, target, table);
+    let effective_props = merge_properties(&[props, &spec.properties]);
+    let mut lines = Vec::new();
+    let mut texts = Vec::new();
+    place_table_block(template, table, xform, sheet.frame, &effective_props, fonts, &mut lines, &mut texts)?;
+    sheet.lines.extend(lines);
+    sheet.append_texts(texts);
+    Ok(SheetRect { x: x_left, y: y_bottom, w: table_w, h: table_h })
+}
+
 /// Splits `table` top-to-bottom across multiple sheets without breaking `row_span` groups.
 /// Repeats the top `table.header_rows` on continuation sheets when `rule.repeat_header` is true.
 pub fn paginate_table(
@@ -2433,6 +2464,24 @@ pub fn view_area(template: &StandardTemplate, spec: &SheetSpec, frame: SheetRect
     SheetRect { y: frame.y + bottom, h: frame.h - bottom - top, ..frame }
 }
 
+/// Returns the rectangle inside `frame` occupied by the active title block, or `None` if no
+/// title block is selected or found in `template`.
+pub fn title_block_rect(template: &StandardTemplate, spec: &SheetSpec, frame: SheetRect) -> Option<SheetRect> {
+    let tb_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
+    if tb_name.is_empty() {
+        return None;
+    }
+    let tb = template.title_blocks.get(tb_name)?;
+    let (w, h) = (tb.total_width_mm(), tb.total_height_mm());
+    Some(SheetRect { x: frame.x + frame.w - w, y: frame.y, w, h })
+}
+
+/// Returns the width of the active title block in millimetres, or `frame.w` when no title block
+/// is active.
+pub fn title_block_width_mm(template: &StandardTemplate, spec: &SheetSpec, frame: SheetRect) -> f64 {
+    title_block_rect(template, spec, frame).map_or(frame.w, |r| r.w)
+}
+
 /// Rectangles inside `frame` occupied by the title block and inside side stamps.
 pub fn reserved_rects(template: &StandardTemplate, spec: &SheetSpec, frame: SheetRect) -> Vec<SheetRect> {
     let mut rects = Vec::new();
@@ -2446,11 +2495,8 @@ pub fn reserved_rects(template: &StandardTemplate, spec: &SheetSpec, frame: Shee
         let xform = BlockTransform::new(anchor, rotation_deg, frame, table);
         SheetRect { x: xform.origin[0], y: xform.origin[1], w: bw, h: bh }
     };
-    let title = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
-    if !title.is_empty()
-        && let Some(tb) = template.title_blocks.get(title)
-    {
-        rects.push(block_rect(tb, StampAnchor::FrameBottomRightInside, 0.0));
+    if let Some(tb) = title_block_rect(template, spec, frame) {
+        rects.push(tb);
     }
     for stamp in &template.side_stamps {
         match stamp.anchor {
@@ -3602,5 +3648,72 @@ mod tests {
         assert!(sheet.texts.iter().any(|t| t.text == "Матрица"));
         assert!(sheet.texts.iter().any(|t| t.text == "Пуансон"));
         assert!(sheet.texts.iter().any(|t| t.text == "L, мм"));
+    }
+
+    #[test]
+    fn title_block_width_and_flush_table_above_title_block() {
+        let std_tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let spec_a4 =
+            SheetSpec { format: "A4".into(), orientation: None, title_block: Some("form1".into()), gap_mm: None, properties: BTreeMap::new() };
+        let mut sheet_a4 = layout_sheet(&std_tpl, &spec_a4, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let tb = title_block_rect(&std_tpl, &spec_a4, sheet_a4.frame).unwrap();
+        assert!((title_block_width_mm(&std_tpl, &spec_a4, sheet_a4.frame) - 185.0).abs() < 1e-6);
+        assert!((tb.w - 185.0).abs() < 1e-6);
+
+        let spec_no_tb = SheetSpec { title_block: Some(String::new()), ..spec_a4.clone() };
+        assert!(title_block_rect(&std_tpl, &spec_no_tb, sheet_a4.frame).is_none());
+        assert!((title_block_width_mm(&std_tpl, &spec_no_tb, sheet_a4.frame) - sheet_a4.frame.w).abs() < 1e-6);
+
+        let table = default_bend_table_template();
+        let before_lines = sheet_a4.lines.len();
+        let before_texts = sheet_a4.texts.len();
+        let before_hash = sheet_a4.hash;
+        let rect = append_table_above_title_block(&mut sheet_a4, &std_tpl, &spec_a4, &table, &BTreeMap::new(), &fonts).unwrap();
+
+        assert!((rect.y - (tb.y + tb.h)).abs() < 1e-6);
+        assert!((rect.x + rect.w - (sheet_a4.frame.x + sheet_a4.frame.w)).abs() < 1e-6);
+        assert!((rect.w - 185.0).abs() < 1e-6);
+        assert!((rect.h - table.total_height_mm()).abs() < 1e-6);
+        assert_ne!(sheet_a4.hash, before_hash);
+
+        let added_lines = &sheet_a4.lines[before_lines..];
+        let added_texts = &sheet_a4.texts[before_texts..];
+        assert!(!added_lines.is_empty());
+        assert!(added_texts.iter().any(|t| t.text == "Инструмент"));
+        assert!(added_texts.iter().any(|t| t.text == "L, мм"));
+
+        // Verify nothing emitted for the table overlaps the title block below y = tb.y + tb.h.
+        let y_floor = tb.y + tb.h - 1e-6;
+        for line in added_lines {
+            assert!(line.from[1] >= y_floor && line.to[1] >= y_floor, "table line overlaps title block: {line:?}");
+            assert!(line.from[1] <= rect.y + rect.h + 1e-6 && line.to[1] <= rect.y + rect.h + 1e-6);
+        }
+        for text in added_texts {
+            assert!(text.anchor[1] >= y_floor, "table text overlaps title block: {text:?}");
+            assert!(text.anchor[1] <= rect.y + rect.h + 1e-6);
+        }
+
+        // On A3 landscape the table sits flush against the right inner frame edge, not the left.
+        let spec_a3 = SheetSpec {
+            format: "A3".into(),
+            orientation: Some(Orientation::Landscape),
+            title_block: Some("form1".into()),
+            gap_mm: None,
+            properties: BTreeMap::new(),
+        };
+        let mut sheet_a3 = layout_sheet(&std_tpl, &spec_a3, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let tb_a3 = title_block_rect(&std_tpl, &spec_a3, sheet_a3.frame).unwrap();
+        let rect_a3 = append_table_above_title_block(&mut sheet_a3, &std_tpl, &spec_a3, &table, &BTreeMap::new(), &fonts).unwrap();
+        assert!((rect_a3.x + rect_a3.w - (sheet_a3.frame.x + sheet_a3.frame.w)).abs() < 1e-6);
+        assert!((rect_a3.x - tb_a3.x).abs() < 1e-6);
+        assert!(rect_a3.x > sheet_a3.frame.x);
+        assert!((rect_a3.y - (tb_a3.y + tb_a3.h)).abs() < 1e-6);
+
+        // Overflowing table is rejected.
+        let mut tall = table.clone();
+        tall.rows_mm = vec![60.0; 10];
+        let err = append_table_above_title_block(&mut sheet_a4, &std_tpl, &spec_a4, &tall, &BTreeMap::new(), &fonts).unwrap_err();
+        assert!(matches!(err, SheetError::InvalidTemplate(_)));
     }
 }
