@@ -403,6 +403,8 @@ pub(crate) struct Standalone {
     sketch_tool: sketch_view::SketchViewTool,
     /// Model projection cache shared by every preview of this document, including undo/redo.
     preview: Arc<Mutex<DrawingPreview>>,
+    /// Flat-pattern bend-up/bend-down line styles from Part settings (passed to the render thread).
+    flat_display: crate::settings::FlatDisplaySettings,
     pub(crate) isolation: Option<crate::app::Isolation>,
     /// A view to select once the rendered pages are ready: sheet name and root view.
     pending_link: Option<(String, DimensionView)>,
@@ -1301,6 +1303,7 @@ impl Standalone {
             fragment: None,
             sketch_tool: Default::default(),
             preview: Arc::new(Mutex::new(DrawingPreview::default())),
+            flat_display: crate::settings::FlatDisplaySettings::default(),
             isolation: None,
             pending_link: None,
             relinked: false,
@@ -1321,12 +1324,13 @@ impl Standalone {
         LoadedDrawing::from_result(doc, result)
     }
 
-    /// Apply flat-pattern bend-up/bend-down line styles from Part settings and trigger re-render.
+    /// Apply flat-pattern bend-up/bend-down line styles from Part settings and trigger re-render
+    /// without blocking the UI thread on the background preview mutex.
     pub fn set_flat_display(&mut self, display: crate::settings::FlatDisplaySettings, ctx: egui::Context, sources: OpenModels) {
-        {
-            let mut preview = self.preview.lock().unwrap_or_else(|error| error.into_inner());
-            preview.set_flat_bend_line_types(display.bend_up.as_line_type(), display.bend_down.as_line_type());
+        if self.flat_display == display {
+            return;
         }
+        self.flat_display = display;
         if self.session.is_some() {
             if self.pending.is_some() {
                 self.render_needed = true;
@@ -1346,11 +1350,13 @@ impl Standalone {
         let Some(session) = &self.session else { return };
         let doc = session.doc().clone();
         let preview = Arc::clone(&self.preview);
+        let flat_display = self.flat_display;
         let (tx, pending) = std::sync::mpsc::channel();
         self.pending = Some(pending);
         self.render_needed = false;
         std::thread::spawn(move || {
             let mut preview = preview.lock().unwrap_or_else(|error| error.into_inner());
+            preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
             let _ = tx.send(Self::render_doc(&mut preview, &doc, &sources));
             ctx.request_repaint();
         });
