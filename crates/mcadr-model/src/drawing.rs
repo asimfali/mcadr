@@ -1352,7 +1352,7 @@ fn layout_sources(
                         return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
                     }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
-                    layout_flat(flat, area, None, None, template, fonts, &mut page, has_scale_cell, &mut sheet_scale)
+                    layout_flat(flat, area, None, None, template, fonts, &mut page, has_scale_cell, &mut sheet_scale, None)
                 }
                 (_, feature) => {
                     page.source_body = Some(Arc::clone(value));
@@ -1456,6 +1456,7 @@ fn layout_sources(
                 &mut page,
                 has_scale_cell,
                 &mut sheet_scale,
+                models.flat_bend_line_types(),
             )
             .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
@@ -8008,6 +8009,7 @@ fn layout_flat(
     page: &mut DrawingPage,
     has_scale_cell: bool,
     sheet_scale: &mut Option<String>,
+    bend_line_override: Option<(&str, &str)>,
 ) -> Result<(), String> {
     let DrawingPage { sheet, strokes, dimension_views, dimensions, .. } = page;
     // GOST 2.307-2011, 5.10 and 5.11: extension overrun and contour-to-dimension clearance.
@@ -8036,8 +8038,16 @@ fn layout_flat(
     let point = |p: Vec2| transform.paper(p.into());
     let style = view_text_style(template);
     let contour = template.resolved_layer(DrawingElement::Contour);
-    let bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
-    let bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
+    let mut bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
+    let mut bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
+    if let Some((up_type, down_type)) = bend_line_override {
+        if let Some(dash) = mcadr_drawing::sheet::line_type_dash_mm(up_type) {
+            bend_up.1.dash_mm = dash;
+        }
+        if let Some(dash) = mcadr_drawing::sheet::line_type_dash_mm(down_type) {
+            bend_down.1.dash_mm = dash;
+        }
+    }
     let flat_geometry = DimensionGeometry::flat(flat, transform.clone(), template, style.clone());
     let contour_start = dimensions.contours.len();
     let mut piece_strokes = Vec::new();

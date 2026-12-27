@@ -3955,7 +3955,8 @@ impl Viewer {
             self.activate_drawing(index);
             return;
         }
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
             if self.drawings.is_empty() {
@@ -4311,7 +4312,8 @@ impl Viewer {
         };
         session.save()?;
         self.invalidate_link_for(&path);
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
         }
@@ -12200,9 +12202,16 @@ impl Viewer {
         {
             self.settings_capture = Some(row);
         }
-        if drawing_saved {
+        if drawing_saved || part_result.flat_display_changed {
             for index in 0..self.docs.len() {
                 self.send_to(index, Request::RefreshDrawing);
+            }
+        }
+        if part_result.flat_display_changed {
+            let flat_display = self.flat_display;
+            for i in 0..self.drawings.len() {
+                let sources = OpenModels::capture(&self.docs, self.active);
+                self.drawings[i].set_flat_display(flat_display, ctx.clone(), sources);
             }
         }
         if part_result.grid_changed {

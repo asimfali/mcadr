@@ -2025,6 +2025,13 @@ pub(super) struct Models {
     pub(super) prepared: Vec<(mcadr_sketch::Sketch, mcadr_ops::Placed)>,
     sketch_graphs: BTreeMap<ModelKey, Result<Graph, String>>,
     linked_sketches: BTreeMap<(ModelKey, mcadr_brep::TopoId), Result<usize, String>>,
+    pub(super) flat_bend_line_types: Option<(String, String)>,
+}
+
+impl Models {
+    pub(super) fn flat_bend_line_types(&self) -> Option<(&str, &str)> {
+        self.flat_bend_line_types.as_ref().map(|(u, d)| (u.as_str(), d.as_str()))
+    }
 }
 
 struct Group {
@@ -2242,6 +2249,7 @@ impl Sources {
 pub struct DrawingPreview {
     evaluator: Evaluator,
     cache: super::ProjectionCache,
+    flat_bend_line_types: Option<(String, String)>,
 }
 
 pub struct PreviewResult {
@@ -2261,6 +2269,12 @@ struct Issues {
 }
 
 impl DrawingPreview {
+    /// Override flat-pattern bend-up and bend-down line types (e.g. `"dash_double_dot"`,
+    /// `"dashed"`) from the engineer's Part → Flat pattern settings.
+    pub fn set_flat_bend_line_types(&mut self, up: &str, down: &str) {
+        self.flat_bend_line_types = Some((up.to_owned(), down.to_owned()));
+    }
+
     /// Replace a moved model in all explicit views as one edit. Keep the
     /// original references if a configuration, support or annotation is lost.
     pub fn relink(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path) -> Result<PreviewResult, String> {
@@ -2344,7 +2358,8 @@ impl DrawingPreview {
         let project = crate::workspace::project_root(&doc.path);
         let fonts = super::FontStore::load_dirs(&crate::workspace::font_dirs(project.as_deref())?).map_err(|e| e.to_string())?;
         let mut issues = Issues::default();
-        let (graph, models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut issues), lookup)?;
+        let (graph, mut models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut issues), lookup)?;
+        models.flat_bend_line_types = self.flat_bend_line_types.clone();
         let evaluation = self.evaluator.evaluate(&graph);
         self.cache.computed = 0;
         self.cache.reused = 0;

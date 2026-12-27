@@ -168,6 +168,18 @@ pub enum FlatBendLineStyle {
     Solid,
 }
 
+impl FlatBendLineStyle {
+    /// Built-in drawing line type key (`mcadr_drawing::sheet::line_type_dash_mm`).
+    pub const fn as_line_type(self) -> &'static str {
+        match self {
+            Self::DashDoubleDot => "dash_double_dot",
+            Self::Dashed => "dashed",
+            Self::DashDot => "dash_dot",
+            Self::Solid => "solid",
+        }
+    }
+}
+
 /// Display settings for the flat pattern preview, kept in `settings.json`'s `flat_display` section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FlatDisplaySettings {

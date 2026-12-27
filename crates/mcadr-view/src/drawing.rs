@@ -1321,6 +1321,21 @@ impl Standalone {
         LoadedDrawing::from_result(doc, result)
     }
 
+    /// Apply flat-pattern bend-up/bend-down line styles from Part settings and trigger re-render.
+    pub fn set_flat_display(&mut self, display: crate::settings::FlatDisplaySettings, ctx: egui::Context, sources: OpenModels) {
+        {
+            let mut preview = self.preview.lock().unwrap_or_else(|error| error.into_inner());
+            preview.set_flat_bend_line_types(display.bend_up.as_line_type(), display.bend_down.as_line_type());
+        }
+        if self.session.is_some() {
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx, sources);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         let doc = DrawingDocument::open(path)?;
