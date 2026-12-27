@@ -837,8 +837,15 @@ fn compute_nest_preview(
     Ok(out)
 }
 
-fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context, dark: Arc<AtomicBool>) {
+fn worker(
+    requests: Receiver<Request>,
+    models: Sender<Model>,
+    ctx: egui::Context,
+    dark: Arc<AtomicBool>,
+    mut bending_config: mcadr_bends::PartBendingConfig,
+) {
     let mut session = Session::default();
+    session.set_bending_config(bending_config.clone());
     let mut meshes = MeshCache::default();
     let mut editing: Option<String> = None;
     let mut forming_edit: Option<(String, String)> = None;
@@ -850,12 +857,13 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     let mut mark = None;
     let mut show_drawing = false;
     let mut drawing_cache = crate::drawing::Cache::default();
-    let mut bending_config = mcadr_bends::PartBendingConfig::default();
+    let mut has_model = false;
     while let Ok(first) = requests.recv() {
         let mut pending = vec![first];
         pending.extend(requests.try_iter());
         let mut snapshots = Vec::new();
         let mut nest_jobs = Vec::new();
+        let mut silent = 0usize;
         let count = pending.len();
         let mut latest: BTreeMap<String, Json> = BTreeMap::new();
         let (mut error, mut opened, mut closed) = (None, false, false);
@@ -918,6 +926,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     previewing = None;
                     session = Session::default();
                     session.set_bending_config(bending_config.clone());
+                    has_model = false;
                     (opened, closed) = (false, true);
                 }
                 Request::Command("create_stamp", params) => {
@@ -976,6 +985,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     bending_config = config.clone();
                     session.set_bending_config(config);
                     drawing_cache = crate::drawing::Cache::default();
+                    if !has_model {
+                        silent += 1;
+                    }
                 }
                 Request::Editing(name) => {
                     editing = name;
@@ -1026,7 +1038,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 Err(e) => error = Some(e),
             }
         }
-        let refresh = snapshots.len() + nest_jobs.len() != count;
+        let refresh = snapshots.len() + nest_jobs.len() + silent != count;
         for reply in snapshots {
             let _ = reply.send(session.document().clone());
         }
@@ -1037,6 +1049,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         }
         if !refresh {
             continue;
+        }
+        if !closed {
+            has_model = true;
         }
         let flats = session.flats();
         if opened || closed || records || wrote.is_some() {
@@ -3085,7 +3100,7 @@ impl Document {
         let (requests, inbox) = channel();
         let (outbox, models) = channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || worker(inbox, outbox, ctx, dark));
+        std::thread::spawn(move || worker(inbox, outbox, ctx, dark, bending_config));
         let geometry = Arc::new(Geometry::new(&Scene::default(), mcadr_math::Vec3::ZERO));
         let doc = Document {
             id: next_document_id(),
@@ -3154,9 +3169,6 @@ impl Document {
             sketch_rect: egui::Rect::ZERO,
             blank_fitted: false,
         };
-        if !bending_config.is_empty() {
-            let _ = doc.requests.send(Request::SetBendingConfig(bending_config));
-        }
         if let Some(p) = path {
             let _ = doc.requests.send(Request::Open { path: p.to_path_buf(), project });
         }
@@ -12338,7 +12350,9 @@ impl Viewer {
                 if part_result.part_bending_changed {
                     self.send_to(index, Request::SetBendingConfig(self.part_bending.clone()));
                 }
-                self.send_to(index, Request::RefreshDrawing);
+                if self.docs[index].model.is_some() {
+                    self.send_to(index, Request::RefreshDrawing);
+                }
             }
         }
         if part_result.flat_display_changed {
@@ -22570,7 +22584,9 @@ mod tests {
         tx.send(Request::Open { path, project: None }).unwrap();
         tx.send(Request::SetParameter("height".into(), json!(19))).unwrap();
         tx.send(Request::DrawingSource(reply.clone())).unwrap();
-        let thread = std::thread::spawn(move || worker(requests, models, egui::Context::default(), Arc::new(AtomicBool::new(false))));
+        let thread = std::thread::spawn(move || {
+            worker(requests, models, egui::Context::default(), Arc::new(AtomicBool::new(false)), mcadr_bends::PartBendingConfig::default())
+        });
         assert_eq!(snapshot.recv().unwrap().root.parameters()["height"], mcadr_math::expr::Num::Value(19.0));
         assert!(rx.recv().unwrap().error.is_none());
         tx.send(Request::DrawingSource(reply)).unwrap();
