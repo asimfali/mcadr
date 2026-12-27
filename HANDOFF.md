@@ -6,8 +6,8 @@
 - Этап 4 (ориентация развёртки, симметрия в ядре и данные гибов) влит в `main` (#453).
 - Этап 3 (порядок гибки, группировка коллинеарных, правка и отметки) реализован:
   - `mcadr-ops::unfold`: `BendCenter::order`, `BendGroup`, детерминированная группировка коллинеарных/совпадающих гибов (`collinear_bend_components`), автоматический порядок по умолчанию (внешние гибы первыми, разрыв ничьих по координатам и `TopoId`), применение ручных переопределений `Flat::apply_bend_orders` и отсортированные группы `Flat::bend_groups`.
-  - `mcadr-model`: `FlatSettings::bend_orders` (по стабильным `TopoId` граней гибов), поддержка `bend_orders` в `set_flat`, кеширование в `FlatMemo`, раздел `bends` в `flats_report`, детерминированные выноски номеров гибов без пересечений на виде развёртки чертежа (`layout_flat` → `place_flat_bend_order_marks`, `mcadr-drawing::dimension::callout_with_leaders`).
-  - `mcadr-view`: бейджи номеров гибов на предпросмотре развёртки (`flat.rs`), редактор порядка гибки в панели развёртки (`app.rs`: таблица групп, правка номера, перестановка `↑`/`↓`, «Авто», подсветка гиба), локализация `ru.ftl`.
+  - `mcadr-model` / `mcadr-drawing`: `FlatSettings::bend_orders` (по `TopoId` граней), `set_flat`, кеш `FlatMemo`, `bends` в `flats_report`; на виде развёртки чертежа — выноски номеров гибов и `ЛС (N)` под 45° без пересечений с настраиваемым `LeaderStyle::bend_ending` (`None` по умолчанию / `Dot` / `Arrow`), убрана автолегенда «Линия гиба», починен `delete_view` на неявных дефолтных видах, поддержана передача типов линий гибов из настроек детали (`DrawingPreview::set_flat_bend_line_types`).
+  - `mcadr-view`: бейджи номеров гибов (`flat.rs`), редактор порядка гибки (`app.rs`), автообновление открытых чертежей при смене порядка/ориентации развёртки, **Настройки → Деталь → Развёртка** (типы линий гибов Вверх/Вниз в `settings.json`, синхронизированы с чертежом), обновлённые шрифты `GOST2.304-81TypeB-*.ttf` (стрелки ГОСТ `U+2190..U+2193`, узкие пробелы `U+2009`/`U+202F`/`U+200A`), `ru.ftl`.
 
 ## Следующий шаг
 
@@ -24,7 +24,7 @@
 
 ## Проверки
 
-- `feat/part-bending-order`: `ctx-cost`, `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, тесты `mcadr-brep` (74/74), `mcadr-ops` (421/421 + `bend_order_groups_collinear_bends_and_applies_manual_overrides`), `mcadr-model` (217/217 + `flat_bend_order_persists_and_draws_marks`), `mcadr-sketch` (38/38), `mcadr-view` (891/891 + `flat_view_toggles_bend_order_badges` + `i18n::every_text_can_be_drawn`), `determinism-check tests/models` — все зелёные, эталонные хеши сохранены.
+- `feat/part-bending-order`: `ctx-cost`, `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, тесты `mcadr-brep`, `mcadr-ops`, `mcadr-drawing` (80/80), `mcadr-model` (186/186 `drawing::` + `flat_bend_order_persists_and_draws_marks`), `mcadr-sketch` (38/38), `mcadr-view` (892/892), `determinism-check tests/models` — зелёные. Ручная приёмка в Windows (`win-build.sh`) пройдена автором.
 - `feat/part-bending-orientation` (#453): влит в `main`.
 
 ## Не трогать
