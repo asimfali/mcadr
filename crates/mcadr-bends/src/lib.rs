@@ -61,7 +61,7 @@ pub struct BendRuleCondition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<BendKind>,
     /// Allowed sheet materials (trimmed, case-insensitive). Empty means any material.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "material", deserialize_with = "deserialize_materials")]
     pub materials: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_thickness_mm: Option<f64>,
@@ -79,6 +79,26 @@ pub struct BendRuleCondition {
     pub min_length_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_length_mm: Option<f64>,
+}
+
+fn deserialize_materials<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(s)) => {
+            let trimmed = s.trim();
+            Ok(if trimmed.is_empty() { Vec::new() } else { vec![trimmed.to_string()] })
+        }
+        Some(OneOrMany::Many(v)) => Ok(v),
+    }
 }
 
 impl BendRuleCondition {
@@ -1171,5 +1191,20 @@ mod tests {
         let res =
             resolve_bend_groups(&[g1.clone(), g2.clone(), g3.clone()], &PartBendingConfig::default(), &SheetContext::default(), &overrides, &[]);
         assert_eq!(res.iter().map(|b| (b.order, b.faces[0])).collect::<Vec<_>>(), vec![(1, g3.faces[0]), (2, g1.faces[0]), (2, g2.faces[0])]);
+    }
+
+    #[test]
+    fn legacy_single_material_field_deserializes_into_materials() {
+        let single: BendRuleCondition = serde_json::from_str(r#"{"material":"Сталь"}"#).unwrap();
+        assert_eq!(single.materials, vec!["Сталь".to_string()]);
+
+        let null_mat: BendRuleCondition = serde_json::from_str(r#"{"material":null}"#).unwrap();
+        assert!(null_mat.materials.is_empty());
+
+        let blank: BendRuleCondition = serde_json::from_str(r#"{"material":"  "}"#).unwrap();
+        assert!(blank.materials.is_empty());
+
+        let many: BendRuleCondition = serde_json::from_str(r#"{"materials":["Сталь","Алюминий"]}"#).unwrap();
+        assert_eq!(many.materials, vec!["Сталь".to_string(), "Алюминий".to_string()]);
     }
 }
