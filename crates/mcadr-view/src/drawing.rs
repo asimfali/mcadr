@@ -405,6 +405,8 @@ pub(crate) struct Standalone {
     preview: Arc<Mutex<DrawingPreview>>,
     /// Flat-pattern bend-up/bend-down line styles from Part settings (passed to the render thread).
     flat_display: crate::settings::FlatDisplaySettings,
+    /// Bending equipment/tooling catalog and rules from Part settings (passed to the render thread).
+    bending_config: mcadr_bends::PartBendingConfig,
     pub(crate) isolation: Option<crate::app::Isolation>,
     /// A view to select once the rendered pages are ready: sheet name and root view.
     pending_link: Option<(String, DimensionView)>,
@@ -1304,6 +1306,7 @@ impl Standalone {
             sketch_tool: Default::default(),
             preview: Arc::new(Mutex::new(DrawingPreview::default())),
             flat_display: crate::settings::FlatDisplaySettings::default(),
+            bending_config: mcadr_bends::PartBendingConfig::default(),
             isolation: None,
             pending_link: None,
             relinked: false,
@@ -1340,6 +1343,34 @@ impl Standalone {
         }
     }
 
+    /// Apply bending equipment/tooling catalog and rules from Part settings and trigger re-render
+    /// without blocking the UI thread on the background preview mutex.
+    pub fn set_bending_config(&mut self, config: mcadr_bends::PartBendingConfig, ctx: egui::Context, sources: OpenModels) {
+        if self.bending_config == config {
+            return;
+        }
+        self.bending_config = config;
+        if self.session.is_some() {
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx, sources);
+            }
+        }
+    }
+
+    /// Override whether the bend table is shown on a sheet (`None` inherits
+    /// `auto_insert_bend_table`) and trigger a re-render.
+    pub fn set_sheet_bend_table(&mut self, sheet_index: usize, show: Option<bool>, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_bend_table(sheet_index, show)).is_ok() {
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx, sources);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         let doc = DrawingDocument::open(path)?;
@@ -1351,12 +1382,14 @@ impl Standalone {
         let doc = session.doc().clone();
         let preview = Arc::clone(&self.preview);
         let flat_display = self.flat_display;
+        let bending_config = self.bending_config.clone();
         let (tx, pending) = std::sync::mpsc::channel();
         self.pending = Some(pending);
         self.render_needed = false;
         std::thread::spawn(move || {
             let mut preview = preview.lock().unwrap_or_else(|error| error.into_inner());
             preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
+            preview.set_bending_config(bending_config);
             let _ = tx.send(Self::render_doc(&mut preview, &doc, &sources));
             ctx.request_repaint();
         });
@@ -2080,6 +2113,36 @@ impl Standalone {
         self.view_tools_panel(ui, lang, &mut pick, &mut sources);
         self.section_panel(ui, lang, &mut sources);
         self.auxiliary_local_edit_panel(ui, lang);
+    }
+
+    /// The "Decoration" section: per-sheet tables and decorations.
+    pub(crate) fn decoration_section(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, mut sources: impl FnMut() -> OpenModels) {
+        let selected = self.selected_sheet();
+        let selected_name = self.doc().and_then(|doc| doc.sheets().get(selected)).and_then(|sheet| sheet["name"].as_str());
+        let page = self.pages().iter().find(|p| selected_name == Some(p.name.as_str())).or_else(|| self.pages().get(selected));
+        let has_flat_view = page.is_some_and(|p| p.has_flat_view);
+        let bend_table_shown = page.is_some_and(|p| p.bend_table_shown);
+        let mut toggle_bend_table = None;
+
+        ui.group(|ui| {
+            ui.strong(lang.t("drawing-tables-group", "Tables"));
+            ui.horizontal_wrapped(|ui| {
+                let label = lang.t("drawing-bend-table", "Bend table");
+                let response = ui.add_enabled(has_flat_view, egui::Button::selectable(bend_table_shown, label));
+                let response = if !has_flat_view {
+                    response.on_disabled_hover_text(lang.t("drawing-bend-table-no-flat", "The sheet has no flat pattern view"))
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    toggle_bend_table = Some(!bend_table_shown);
+                }
+            });
+        });
+
+        if let Some(show) = toggle_bend_table {
+            self.set_sheet_bend_table(selected, Some(show), ui.ctx().clone(), sources());
+        }
     }
 
     /// The "Dimensions" section: dimension tools and the active tool's parameters.

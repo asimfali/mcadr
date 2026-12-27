@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use mcadr_bends::PartBendingConfig;
 use mcadr_drawing::font::Slant;
 use mcadr_drawing::sheet::{LayerAssignments, format_hex_color, parse_hex_color};
 use mcadr_nest::{NestProfile, SheetProfile};
@@ -146,6 +147,7 @@ pub const MIN_SIDE_WIDTH: f32 = 180.0;
 pub const MAX_SIDE_WIDTH: f32 = 800.0;
 pub(crate) const SIDE_WIDTH_PROBLEM: &str = "`ui`: `side_width` from 180 to 800 (360 stands)";
 pub(crate) const WHITE_SHEET_IN_DARK_PROBLEM: &str = "`ui`: `white_sheet_in_dark` is true or false (false stands)";
+pub(crate) const REOPEN_LAST_FILES_PROBLEM: &str = "`ui`: `reopen_last_files` is true or false (false stands)";
 pub const DEFAULT_GRID_STEP_MM: f64 = 1.0;
 pub const MIN_GRID_STEP_MM: f64 = 0.001;
 pub const MAX_GRID_STEP_MM: f64 = 10_000.0;
@@ -266,6 +268,18 @@ pub(crate) fn save_nesting(path: &std::path::Path, nesting: &NestSettings) -> Re
     save(path, &[(NESTING.to_string(), nesting_json(nesting))])
 }
 
+pub const PART_BENDING: &str = "part_bending";
+
+/// The `part_bending` section as the file writes it.
+pub(crate) fn part_bending_json(config: &PartBendingConfig) -> Json {
+    serde_json::to_value(config).unwrap_or_else(|_| json!({}))
+}
+
+/// Saves the `part_bending` section into `path`, leaving all other sections intact.
+pub(crate) fn save_part_bending(path: &std::path::Path, config: &PartBendingConfig) -> Result<(), String> {
+    save(path, &[(PART_BENDING.to_string(), part_bending_json(config))])
+}
+
 /// The sketch grid's settings: its step in millimetres, whether the cursor snaps to it, and
 /// whether the grid mode is on (F5). Kept in `settings.json`'s `part_grid` section.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -346,10 +360,14 @@ pub struct Settings {
     pub flat_display: FlatDisplaySettings,
     /// Named DXF nesting profiles and the active profile name.
     pub nesting: NestSettings,
+    /// Bending equipment, tooling catalog, and default rules.
+    pub part_bending: PartBendingConfig,
     /// Personal drawing colors by element. Missing entries follow each sheet's standard.
     pub screen_colors: BTreeMap<String, [u8; 3]>,
     /// Keep the drawing sheet white even when the UI uses the dark theme.
     pub drawing_white_sheet_in_dark: bool,
+    /// Reopen the files from the previous session when starting without a path argument.
+    pub reopen_last_files: bool,
     /// Personal tab background colors by document kind (`part`, `drawing`, `assembly`).
     pub tab_colors: BTreeMap<String, [u8; 3]>,
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
@@ -378,8 +396,10 @@ impl Default for Settings {
             part_grid: PartGrid::default(),
             flat_display: FlatDisplaySettings::default(),
             nesting: NestSettings::default(),
+            part_bending: PartBendingConfig::default(),
             screen_colors: BTreeMap::new(),
             drawing_white_sheet_in_dark: false,
+            reopen_last_files: false,
             tab_colors: BTreeMap::new(),
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
@@ -421,6 +441,7 @@ pub(crate) fn parse(text: &str) -> Settings {
                 FLAT_DISPLAY,
                 ROUNDING,
                 NESTING,
+                PART_BENDING,
             ]
             .contains(&k.as_str())
         })
@@ -539,6 +560,14 @@ pub(crate) fn parse(text: &str) -> Settings {
             match white_val.as_bool() {
                 Some(v) => settings.drawing_white_sheet_in_dark = v,
                 None => settings.problems.push(WHITE_SHEET_IN_DARK_PROBLEM.into()),
+            }
+        }
+        if let Some(reopen_val) = ui_sec.get("reopen_last_files")
+            && !reopen_val.is_null()
+        {
+            match reopen_val.as_bool() {
+                Some(v) => settings.reopen_last_files = v,
+                None => settings.problems.push(REOPEN_LAST_FILES_PROBLEM.into()),
             }
         }
     }
@@ -670,6 +699,19 @@ pub(crate) fn parse(text: &str) -> Settings {
             }
         } else {
             settings.problems.push("`nesting`: expected an object (the defaults stand)".into());
+        }
+    }
+    if let Some(value) = sections.get(PART_BENDING) {
+        match serde_json::from_value::<PartBendingConfig>(value.clone()) {
+            Ok(config) => {
+                for err in config.validate() {
+                    settings.problems.push(format!("`{PART_BENDING}`: {err}"));
+                }
+                settings.part_bending = config;
+            }
+            Err(err) => {
+                settings.problems.push(format!("`{PART_BENDING}`: {err}"));
+            }
         }
     }
     // The fillet tool's presets (D283): positive numbers; what is not one is said, what is, stays.
@@ -866,6 +908,7 @@ pub(crate) fn ui_json(
     default_view_mm: f64,
     side_width: f32,
     white_sheet_in_dark: bool,
+    reopen_last_files: bool,
 ) -> Json {
     json!({
         "font": font.unwrap_or("auto"),
@@ -876,7 +919,43 @@ pub(crate) fn ui_json(
         "default_view_mm": default_view_mm,
         "side_width": side_width,
         "white_sheet_in_dark": white_sheet_in_dark,
+        "reopen_last_files": reopen_last_files,
     })
+}
+
+/// Files that were open in the previous session, saved beside `settings.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LastSession {
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    #[serde(default)]
+    pub active: Option<PathBuf>,
+}
+
+/// Path to `last_session.json`, stored beside `settings.json`.
+pub fn last_session_path(settings_path: &std::path::Path) -> PathBuf {
+    match settings_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("last_session.json"),
+        _ => PathBuf::from("last_session.json"),
+    }
+}
+
+/// Reads the saved session from `path`, returning an empty session if missing or invalid.
+pub fn load_last_session(path: &std::path::Path) -> LastSession {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return LastSession::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Best-effort write of the saved session to `path`.
+pub fn save_last_session(path: &std::path::Path, session: &LastSession) {
+    let payload = if session.files.is_empty() {
+        json!({"files": [], "active": Json::Null})
+    } else {
+        serde_json::to_value(session).unwrap_or_else(|_| json!({"files": [], "active": Json::Null}))
+    };
+    let _ = write_json(path, &payload);
 }
 
 /// Opens the file at `path` in the system's own program for it: the settings file, as the
@@ -1209,7 +1288,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
-        let section = ui_json(Some("GOST2.304-81TypeB-Regular.ttf"), 16.0, Slant::Regular, Some([17, 34, 51]), 1.5, 500.0, 420.0, true);
+        let section = ui_json(Some("GOST2.304-81TypeB-Regular.ttf"), 16.0, Slant::Regular, Some([17, 34, 51]), 1.5, 500.0, 420.0, true, true);
         save(&path, &[("ui".into(), section)]).unwrap();
         let read = load(Some(&path));
         assert!(read.problems.is_empty(), "{:?}", read.problems);
@@ -1221,6 +1300,7 @@ mod tests {
         assert_eq!(read.default_view_mm, 500.0);
         assert_eq!(read.side_width, 420.0);
         assert!(read.drawing_white_sheet_in_dark);
+        assert!(read.reopen_last_files);
         assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");
         save_text_color(&path, None).unwrap();
         let read = load(Some(&path));
@@ -1246,6 +1326,39 @@ mod tests {
         assert_eq!(raw["ui"]["slant"], json!("upright"));
         assert_eq!(raw["ui"]["side_width"], json!(420.0));
         assert_eq!(raw["ui"]["white_sheet_in_dark"], json!(false));
+        assert_eq!(raw["ui"]["reopen_last_files"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_last_files_and_last_session_round_trip() {
+        assert!(!parse("{}").reopen_last_files);
+        assert!(parse(r#"{"ui":{"reopen_last_files":true}}"#).reopen_last_files);
+        let null = parse(r#"{"ui":{"reopen_last_files":null}}"#);
+        assert!(!null.reopen_last_files);
+        assert!(null.problems.is_empty(), "{:?}", null.problems);
+        let bad = parse(r#"{"ui":{"reopen_last_files":"yes"}}"#);
+        assert!(!bad.reopen_last_files);
+        assert!(bad.problems.contains(&REOPEN_LAST_FILES_PROBLEM.to_string()));
+
+        let dir = std::env::temp_dir().join(format!("mcadr-last-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings_path = dir.join("settings.json");
+        let session_path = last_session_path(&settings_path);
+        assert_eq!(session_path, dir.join("last_session.json"));
+        assert_eq!(load_last_session(&session_path), LastSession::default());
+
+        let session = LastSession { files: vec![dir.join("a.json"), dir.join("b.mdw")], active: Some(dir.join("b.mdw")) };
+        save_last_session(&session_path, &session);
+        assert_eq!(load_last_session(&session_path), session);
+
+        save_last_session(&session_path, &LastSession::default());
+        let raw: Json = serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        assert_eq!(raw, json!({"files": [], "active": null}));
+        assert_eq!(load_last_session(&session_path), LastSession::default());
+
+        std::fs::write(&session_path, "not json").unwrap();
+        assert_eq!(load_last_session(&session_path), LastSession::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1490,6 +1603,88 @@ mod tests {
 
         let serialized = flat_display_json(&custom.flat_display);
         assert_eq!(serialized, json!({"bend_up": "dash_dot", "bend_down": "solid"}));
+    }
+
+    #[test]
+    fn part_bending_is_parsed_validated_and_saved() {
+        use mcadr_bends::{BendKind, BendRule, BendRuleCondition, DieTool, Equipment, PunchTool};
+
+        let def = parse("{}");
+        assert!(def.problems.is_empty(), "{:?}", def.problems);
+        assert!(def.part_bending.is_empty());
+        assert!(def.part_bending.auto_insert_bend_table);
+        assert!(def.part_bending.active_table_template.is_empty());
+        assert!(def.part_bending.table_templates.is_empty());
+
+        let config = PartBendingConfig {
+            equipment: vec![Equipment {
+                code: "PB1".into(),
+                name: "Press Brake 1".into(),
+                max_length_mm: Some(2500.0),
+                min_thickness_mm: Some(0.5),
+                max_thickness_mm: Some(6.0),
+                allowed_kinds: vec![BendKind::Bend, BendKind::Flange],
+                allowed_materials: vec!["Steel".into(), "Aluminum".into()],
+            }],
+            dies: vec![DieTool { code: "V12".into(), angle_deg: 88.0, radius_mm: 1.5, b_mm: 12.0 }],
+            punches: vec![PunchTool { code: "P88".into(), angle_deg: 88.0, radius_mm: 1.0, length_mm: 835.0 }],
+            rules: vec![BendRule {
+                name: "Thin steel".into(),
+                condition: BendRuleCondition {
+                    kind: Some(BendKind::Flange),
+                    materials: vec!["Steel".into(), "Aluminum".into()],
+                    min_thickness_mm: Some(0.5),
+                    max_thickness_mm: Some(2.0),
+                    min_angle_deg: Some(60.0),
+                    max_angle_deg: Some(120.0),
+                    min_radius_mm: Some(0.5),
+                    max_radius_mm: Some(3.0),
+                    min_length_mm: Some(10.0),
+                    max_length_mm: Some(2000.0),
+                },
+                equipment: "PB1".into(),
+                die: Some("V12".into()),
+                punch: Some("P88".into()),
+                length_mm: Some(100.0),
+                note: Some("Standard setup".into()),
+            }],
+            auto_insert_bend_table: false,
+            active_table_template: "Производство (Macros)".into(),
+            table_templates: mcadr_bends::BendTableTemplate::default_templates(),
+        };
+
+        let dir = std::env::temp_dir().join(format!("mcadr-part-bending-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark","ui":{"font_size":16}}"#).unwrap();
+        save_part_bending(&path, &config).unwrap();
+
+        let read = load(Some(&path));
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert_eq!(read.part_bending, config);
+        assert!(!read.part_bending.auto_insert_bend_table);
+        assert_eq!(read.part_bending.active_table_template, "Производство (Macros)");
+        assert_eq!(read.part_bending.table_templates, mcadr_bends::BendTableTemplate::default_templates());
+        assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");
+        assert_eq!(read.ui_font_size, 16.0);
+
+        let unknown = parse(r#"{"part_bending":{"equipment":[],"extra_field":1}}"#);
+        assert!(unknown.part_bending.is_empty());
+        assert!(unknown.problems.iter().any(|p| p.contains("`part_bending`:") && p.contains("extra_field")), "{:?}", unknown.problems);
+
+        let invalid_rule = parse(
+            r#"{"part_bending":{
+                "equipment":[{"code":"PB1","name":"PB"}],
+                "rules":[{"name":"Bad","equipment":"MISSING","die":"V99"}]
+            }}"#,
+        );
+        assert_eq!(invalid_rule.part_bending.equipment.len(), 1);
+        assert_eq!(invalid_rule.part_bending.rules.len(), 1);
+        assert!(invalid_rule.problems.iter().any(|p| p.contains("unknown equipment `MISSING`")), "{:?}", invalid_rule.problems);
+        assert!(invalid_rule.problems.iter().any(|p| p.contains("unknown die `V99`")), "{:?}", invalid_rule.problems);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

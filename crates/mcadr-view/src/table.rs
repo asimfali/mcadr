@@ -160,9 +160,20 @@ impl Editor {
             t
         });
         let table = {
-            let base = shaped.as_ref().unwrap_or(table);
-            let (lay, width) = (layout(base), self.width(ui));
+            let avail_mm = (f64::from(ui.available_width()) / f64::from(self.scale) - 2.0).max(0.0);
+            let width = self.width(ui);
             let width = width.as_ref();
+            {
+                let base = shaped.as_ref().unwrap_or(table);
+                if let Some(expanded) = auto_expand_columns(base, &self.widths, avail_mm, width) {
+                    let target = shaped.get_or_insert_with(|| table.clone());
+                    for (c, w) in expanded {
+                        target.set_width(c, w);
+                    }
+                }
+            }
+            let base = shaped.as_ref().unwrap_or(table);
+            let lay = layout(base);
             let wide = (0..base.columns().len())
                 .any(|c| lay.cell(0, c).is_some_and(|cell| mcadr_table::two_lines(base.cell(0, c), cell, mcadr_table::TEXT, width).is_some()));
             if wide {
@@ -693,6 +704,54 @@ fn capture_prompt(table: &Table, map: &[usize], at: Option<((usize, usize), &str
 
 /// Whether the text laid out for cell `at` runs past the cell's right edge: it is drawn cut
 /// (D377).
+/// Auto-expands columns whose text overflows their default width into unused horizontal viewport
+/// space (`avail_mm`). Respects user-dragged `manual_widths` and never exceeds `avail_mm`.
+fn auto_expand_columns(
+    table: &Table,
+    manual_widths: &BTreeMap<usize, f64>,
+    avail_mm: f64,
+    width: &dyn Fn(&str, f64) -> f64,
+) -> Option<Vec<(usize, f64)>> {
+    let cols = table.columns();
+    let total: f64 = cols.iter().sum();
+    let extra = avail_mm - total;
+    if extra <= 0.5 {
+        return None;
+    }
+    let lay = layout(table);
+    let rows = table.rows().len();
+    let mut deficits = vec![0.0_f64; cols.len()];
+    for (c, deficit) in deficits.iter_mut().enumerate() {
+        if manual_widths.contains_key(&c) {
+            continue;
+        }
+        let mut max_overflow = 0.0_f64;
+        for r in 0..rows {
+            let text = table.cell(r, c);
+            if text.is_empty() {
+                continue;
+            }
+            let Some(cell) = lay.cell(r, c) else { continue };
+            let ps = pieces(text);
+            let line = place(&ps, cell, mcadr_table::TEXT, width);
+            let overflow = line.boxes.iter().map(|b| (b.rect.x + b.rect.w) - (cell.x + cell.w)).fold(0.0_f64, f64::max);
+            if overflow > max_overflow {
+                max_overflow = overflow;
+            }
+        }
+        if max_overflow > 0.0 {
+            *deficit = max_overflow + 2.0;
+        }
+    }
+    let total_deficit: f64 = deficits.iter().sum();
+    if total_deficit <= 0.0 {
+        return None;
+    }
+    let ratio = (extra / total_deficit).min(1.0);
+    let updates: Vec<(usize, f64)> = deficits.into_iter().enumerate().filter(|&(_, d)| d > 0.0).map(|(c, d)| (c, cols[c] + d * ratio)).collect();
+    (!updates.is_empty()).then_some(updates)
+}
+
 fn cut_off(table: &Table, lay: &mcadr_table::Layout, laid: &[(Vec<Piece>, Line)], at: (usize, usize)) -> bool {
     let (Some(cell), Some((_, line))) = (lay.cell(at.0, at.1), laid.get(at.0 * table.columns().len() + at.1)) else {
         return false;
@@ -918,7 +977,9 @@ pub fn remove_requests(inspect: &Json, rows: &[usize]) -> Vec<Request> {
 pub enum Source {
     #[default]
     Parameters,
+    #[allow(dead_code)] // kept for existing table_of tests while editors live in Settings → Part
     Materials,
+    #[allow(dead_code)] // kept for existing table_of tests while editors live in Settings → Part
     Rules,
     /// The punch press's tools (D250).
     Tools,
@@ -1349,6 +1410,7 @@ pub struct SettingsState<'a> {
     pub text_color: Option<[u8; 3]>,
     pub icon_scale: f32,
     pub default_view_mm: f64,
+    pub reopen_last_files: bool,
     /// The settings file; none: there is none yet.
     pub file: Option<&'a std::path::Path>,
 }
@@ -1416,7 +1478,7 @@ fn settings_keys(ctx: &egui::Context, keys: &Keys, i18n: &I18n) -> Table {
 
 /// A row for each of the interface's own settings, and the settings file.
 fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
-    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 11);
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 12);
     settings_header(&mut t, i18n);
     let rows = [
         (i18n.t("settings-language", "Language"), cur.language.to_string(), "language"),
@@ -1432,6 +1494,11 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
             cur.text_color.map_or_else(|| "theme".to_string(), format_hex_color),
             "ui.text_color",
         ),
+        (
+            i18n.t("settings-reopen-last-files", "Reopen last files"),
+            if cur.reopen_last_files { "on" } else { "off" }.to_string(),
+            "ui.reopen_last_files",
+        ),
     ];
     for (k, (label, value, name)) in rows.into_iter().enumerate() {
         let r = 1 + k;
@@ -1439,7 +1506,7 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         t.set(r, 1, value);
         t.set(r, 3, name);
     }
-    let file = 10;
+    let file = 11;
     t.set(file, 0, i18n.t("settings-file", "File"));
     t.set(
         file,
@@ -1455,7 +1522,7 @@ pub fn editable_settings(section: SettingsSection, row: usize, column: usize) ->
     column == 1
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
-            SettingsSection::Interface => (1..=9).contains(&row),
+            SettingsSection::Interface => (1..=10).contains(&row),
             SettingsSection::Part | SettingsSection::Drawings => false,
         }
 }
@@ -1473,6 +1540,7 @@ pub enum Change {
     TextColor(Option<[u8; 3]>),
     IconScale(f32),
     DefaultViewMm(f64),
+    ReopenLastFiles(bool),
 }
 
 /// What the edits do (D376, D377): a change for each cell that stands, and the last error: a key,
@@ -1481,7 +1549,8 @@ pub enum Change {
 /// rows.
 pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &I18n) -> (Vec<Change>, Option<String>) {
     use crate::settings::{
-        DEFAULT_VIEW_PROBLEM, ICON_SCALE_PROBLEM, THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, UI_SLANT_PROBLEM, UI_TEXT_COLOR_PROBLEM, ZOOM_PROBLEM,
+        DEFAULT_VIEW_PROBLEM, ICON_SCALE_PROBLEM, REOPEN_LAST_FILES_PROBLEM, THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, UI_SLANT_PROBLEM,
+        UI_TEXT_COLOR_PROBLEM, ZOOM_PROBLEM,
     };
     let mut changes = Vec::new();
     let mut error = None;
@@ -1592,6 +1661,14 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
+                10 => match text.to_lowercase().as_str() {
+                    "on" | "true" | "yes" | "1" | "да" | "вкл" => (!cur.reopen_last_files).then_some(Change::ReopenLastFiles(true)),
+                    "off" | "false" | "no" | "0" | "нет" | "выкл" => cur.reopen_last_files.then_some(Change::ReopenLastFiles(false)),
+                    _ => {
+                        error = Some(REOPEN_LAST_FILES_PROBLEM.to_string());
+                        None
+                    }
+                },
                 _ => continue,
             },
         };
@@ -1628,6 +1705,7 @@ mod tests {
             text_color: None,
             icon_scale: 1.0,
             default_view_mm: 100.0,
+            reopen_last_files: false,
             file: None,
         }
     }
@@ -1698,6 +1776,7 @@ mod tests {
             text_color: None,
             icon_scale: 1.0,
             default_view_mm: 100.0,
+            reopen_last_files: false,
             file: None,
         };
         let row = |t: &Table, r: usize| (0..4).map(|c| t.cell(r, c).to_string()).collect::<Vec<_>>();
@@ -1712,7 +1791,7 @@ mod tests {
         assert!(editable_settings(SettingsSection::Keys, 1, 1) && editable_settings(SettingsSection::Keys, ACTIONS.len(), 1));
         assert!(!editable_settings(SettingsSection::Keys, 0, 1) && !editable_settings(SettingsSection::Keys, save, 0));
         let interface = settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default());
-        assert_eq!(interface.rows().len(), 11);
+        assert_eq!(interface.rows().len(), 12);
         assert_eq!(row(&interface, 0), ["Action", "Key", "Where", "Name in file"]);
         assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
         assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
@@ -1723,12 +1802,13 @@ mod tests {
         assert_eq!(row(&interface, 7), ["Default view span, mm", "100", "", "ui.default_view_mm"]);
         assert_eq!(row(&interface, 8), ["Font slant", "slanted", "", "ui.slant"]);
         assert_eq!(row(&interface, 9), ["Primary text color", "theme", "", "ui.text_color"]);
-        assert_eq!(row(&interface, 10), ["File", "no file yet, one is made at the first edit", "", ""]);
-        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 9, 1));
-        assert!(!editable_settings(SettingsSection::Interface, 10, 1), "the file's row is not edited");
+        assert_eq!(row(&interface, 10), ["Reopen last files", "off", "", "ui.reopen_last_files"]);
+        assert_eq!(row(&interface, 11), ["File", "no file yet, one is made at the first edit", "", ""]);
+        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 10, 1));
+        assert!(!editable_settings(SettingsSection::Interface, 11, 1), "the file's row is not edited");
         let file = std::path::Path::new("/tmp/settings.json");
         let state = SettingsState { file: Some(file), ..state };
-        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(10, 1), "/tmp/settings.json");
+        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(11, 1), "/tmp/settings.json");
         assert!(!editable_settings(SettingsSection::Part, 1, 1));
     }
 
@@ -1765,7 +1845,13 @@ mod tests {
         let (changes, error) = run(SettingsSection::Keys, &[(save, 1, "Hyper+Q")]);
         assert!(changes.is_empty() && error.unwrap().contains("is not a key"));
         assert_eq!(run(SettingsSection::Keys, &[(save, 0, "x"), (0, 1, "x")]).0, [], "only the value column of the action rows");
-        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "x")]).0, [], "the file's row is not edited");
+        assert_eq!(run(SettingsSection::Interface, &[(11, 1, "x")]).0, [], "the file's row is not edited");
+        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "on")]).0, [Change::ReopenLastFiles(true)]);
+        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "ДА")]).0, [Change::ReopenLastFiles(true)]);
+        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "вкл")]).0, [Change::ReopenLastFiles(true)]);
+        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "off")]).0, [], "already off");
+        assert_eq!(run(SettingsSection::Interface, &[(10, 1, "нет")]).0, [], "already off");
+        assert!(run(SettingsSection::Interface, &[(10, 1, "maybe")]).1.unwrap().contains("`ui`: `reopen_last_files` is true or false"));
         assert_eq!(run(SettingsSection::Interface, &[(5, 1, "16")]).0, [Change::UiFontSize(16.0)]);
         assert!(run(SettingsSection::Interface, &[(5, 1, "50")]).1.unwrap().contains("10 to 28"));
         assert_eq!(run(SettingsSection::Interface, &[(6, 1, "2.5")]).0, [Change::IconScale(2.5)]);

@@ -13,6 +13,7 @@ repository = "https://github.com/asimfali/mcadr"
 mcadr-math = { path = "crates/mcadr-math" }
 mcadr-brep = { path = "crates/mcadr-brep" }
 mcadr-ops = { path = "crates/mcadr-ops" }
+mcadr-bends = { path = "crates/mcadr-bends" }
 mcadr-graph = { path = "crates/mcadr-graph" }
 mcadr-model = { path = "crates/mcadr-model" }
 blake3 = "1.8"

@@ -1747,6 +1747,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "mcadr-bends"
+version = "0.6.4"
+dependencies = [
+ "mcadr-brep",
+ "mcadr-math",
+ "mcadr-ops",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mcadr-brep"
 version = "0.6.4"
 dependencies = [
@@ -1834,6 +1846,7 @@ dependencies = [
  "blake3",
  "criterion",
  "libm",
+ "mcadr-bends",
  "mcadr-brep",
  "mcadr-drawing",
  "mcadr-graph",
@@ -1928,6 +1941,7 @@ dependencies = [
  "egui_kittest",
  "hayro",
  "libm",
+ "mcadr-bends",
  "mcadr-brep",
  "mcadr-drawing",
  "mcadr-graph",

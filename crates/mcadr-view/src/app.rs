@@ -205,6 +205,7 @@ pub(crate) enum Request {
     Command(&'static str, Json),
     Drawing(bool),
     RefreshDrawing,
+    SetBendingConfig(mcadr_bends::PartBendingConfig),
     /// The sketch feature edited in the window, if any: its context comes with every model.
     Editing(Option<String>),
     /// The sketch is local to the named forming component.
@@ -303,6 +304,7 @@ struct Mark {
     menu: Option<Menu>,
     picking: Option<Purpose>,
     table: Option<crate::table::Source>,
+    settings: Option<(crate::table::SettingsSection, Option<part_settings::PartSettingsSection>)>,
     next_rule: Option<String>,
     material: Option<(Option<String>, String)>,
 }
@@ -835,8 +837,15 @@ fn compute_nest_preview(
     Ok(out)
 }
 
-fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context, dark: Arc<AtomicBool>) {
+fn worker(
+    requests: Receiver<Request>,
+    models: Sender<Model>,
+    ctx: egui::Context,
+    dark: Arc<AtomicBool>,
+    mut bending_config: mcadr_bends::PartBendingConfig,
+) {
     let mut session = Session::default();
+    session.set_bending_config(bending_config.clone());
     let mut meshes = MeshCache::default();
     let mut editing: Option<String> = None;
     let mut forming_edit: Option<(String, String)> = None;
@@ -848,11 +857,13 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     let mut mark = None;
     let mut show_drawing = false;
     let mut drawing_cache = crate::drawing::Cache::default();
+    let mut has_model = false;
     while let Ok(first) = requests.recv() {
         let mut pending = vec![first];
         pending.extend(requests.try_iter());
         let mut snapshots = Vec::new();
         let mut nest_jobs = Vec::new();
+        let mut silent = 0usize;
         let count = pending.len();
         let mut latest: BTreeMap<String, Json> = BTreeMap::new();
         let (mut error, mut opened, mut closed) = (None, false, false);
@@ -914,6 +925,8 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     latest.clear();
                     previewing = None;
                     session = Session::default();
+                    session.set_bending_config(bending_config.clone());
+                    has_model = false;
                     (opened, closed) = (false, true);
                 }
                 Request::Command("create_stamp", params) => {
@@ -968,6 +981,14 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     drawing_cache = crate::drawing::Cache::default();
                 }
                 Request::RefreshDrawing => drawing_cache = crate::drawing::Cache::default(),
+                Request::SetBendingConfig(config) => {
+                    bending_config = config.clone();
+                    session.set_bending_config(config);
+                    drawing_cache = crate::drawing::Cache::default();
+                    if !has_model {
+                        silent += 1;
+                    }
+                }
                 Request::Editing(name) => {
                     editing = name;
                     forming_edit = None;
@@ -1017,7 +1038,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 Err(e) => error = Some(e),
             }
         }
-        let refresh = snapshots.len() + nest_jobs.len() != count;
+        let refresh = snapshots.len() + nest_jobs.len() + silent != count;
         for reply in snapshots {
             let _ = reply.send(session.document().clone());
         }
@@ -1028,6 +1049,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         }
         if !refresh {
             continue;
+        }
+        if !closed {
+            has_model = true;
         }
         let flats = session.flats();
         if opened || closed || records || wrote.is_some() {
@@ -2079,12 +2103,15 @@ struct Viewer {
     flat_display: crate::settings::FlatDisplaySettings,
     /// Named DXF nesting profiles and the active profile name.
     nesting: crate::settings::NestSettings,
+    /// Bending equipment, tooling catalog, and default rules.
+    part_bending: mcadr_bends::PartBendingConfig,
     /// The side bar's width in pixels (`ui.side_width`).
     side_width: f32,
     /// The side bar's edge is being dragged; its width is written once the button is let go.
     side_width_dragging: bool,
     screen_colors: BTreeMap<String, [u8; 3]>,
     drawing_white_sheet_in_dark: bool,
+    reopen_last_files: bool,
     /// Personal tab background colours by document kind (`part`, `drawing`, `assembly`).
     tab_colors: BTreeMap<String, [u8; 3]>,
     /// The tab-colour controls changed since the last write; written once the pointer is released.
@@ -3063,11 +3090,18 @@ fn mode_name<'a>(i18n: &'a crate::i18n::I18n, mode: &'a str) -> &'a str {
 impl Document {
     /// A document on its own thread: its session's channels, its worker, and the model at `path`
     /// asked for once the thread runs.
-    fn spawn(path: Option<&Path>, project: Option<PathBuf>, perspective: bool, ctx: &egui::Context, dark: Arc<AtomicBool>) -> Self {
+    fn spawn(
+        path: Option<&Path>,
+        project: Option<PathBuf>,
+        perspective: bool,
+        bending_config: mcadr_bends::PartBendingConfig,
+        ctx: &egui::Context,
+        dark: Arc<AtomicBool>,
+    ) -> Self {
         let (requests, inbox) = channel();
         let (outbox, models) = channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || worker(inbox, outbox, ctx, dark));
+        std::thread::spawn(move || worker(inbox, outbox, ctx, dark, bending_config));
         let geometry = Arc::new(Geometry::new(&Scene::default(), mcadr_math::Vec3::ZERO));
         let doc = Document {
             id: next_document_id(),
@@ -3352,8 +3386,10 @@ impl Viewer {
             part_grid,
             flat_display,
             nesting,
+            part_bending,
             screen_colors,
             drawing_white_sheet_in_dark,
+            reopen_last_files,
             tab_colors,
             fillet_presets,
             chamfer_presets,
@@ -3362,7 +3398,7 @@ impl Viewer {
         crate::palette::apply_contrast(&ctx);
         crate::palette::apply_text_color(&ctx, ui_text_color);
         let scene_dark = Arc::new(AtomicBool::new(ctx.theme() == egui::Theme::Dark));
-        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx, scene_dark.clone());
+        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, part_bending.clone(), &ctx, scene_dark.clone());
         if path.is_none() {
             doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(default_view_mm) };
         }
@@ -3456,10 +3492,12 @@ impl Viewer {
             grid: part_grid,
             flat_display,
             nesting,
+            part_bending,
             side_width,
             side_width_dragging: false,
             screen_colors,
             drawing_white_sheet_in_dark,
+            reopen_last_files,
             tab_colors,
             tab_colors_dirty: false,
             tab_colors_error: None,
@@ -3489,10 +3527,63 @@ impl Viewer {
             v.set_path(Some(p));
         } else {
             v.reload_library();
+            if v.reopen_last_files
+                && let Some(sp) = v.settings.clone()
+            {
+                let session = crate::settings::load_last_session(&crate::settings::last_session_path(&sp));
+                let existing: Vec<PathBuf> = session.files.into_iter().filter(|p| p.is_file()).collect();
+                if !existing.is_empty() {
+                    let saved_settings = v.settings.take();
+                    for file in existing {
+                        v.open_path(&ctx, file);
+                    }
+                    if let Some(active_path) = session.active {
+                        if let Some(index) = v.drawing_index_by_path(&active_path) {
+                            v.activate_drawing(index);
+                        } else {
+                            let canonical = std::fs::canonicalize(&active_path).unwrap_or_else(|_| active_path.clone());
+                            if let Some(index) = v
+                                .docs
+                                .iter()
+                                .position(|d| d.path.as_ref().is_some_and(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical))
+                            {
+                                v.activate(index);
+                            }
+                        }
+                    }
+                    v.settings = saved_settings;
+                    v.save_last_session();
+                }
+            }
         }
         v.reload_library_records();
         v.reload_lessons();
         v
+    }
+
+    fn last_session(&self) -> crate::settings::LastSession {
+        let mut files = Vec::new();
+        let mut seen = BTreeSet::new();
+        for tab in &self.tab_order {
+            let path = match *tab {
+                TabRef::Model(i) => self.docs.get(i).and_then(|d| d.path.as_deref()),
+                TabRef::Drawing(i) => self.drawings.get(i).map(crate::drawing::Standalone::path),
+            };
+            if let Some(path) = path {
+                let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if seen.insert(key) {
+                    files.push(path.to_path_buf());
+                }
+            }
+        }
+        let active = self.title_path().map(Path::to_path_buf);
+        crate::settings::LastSession { files, active }
+    }
+
+    fn save_last_session(&self) {
+        let Some(settings_path) = &self.settings else { return };
+        let path = crate::settings::last_session_path(settings_path);
+        crate::settings::save_last_session(&path, &self.last_session());
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -3900,6 +3991,7 @@ impl Viewer {
         self.drawing_focus = true;
         crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
         self.focus_dock_pane(crate::dock::Pane::Drawing);
+        self.save_last_session();
         index
     }
 
@@ -3927,6 +4019,7 @@ impl Viewer {
         crate::dock::open_with_split(&mut self.dock, crate::dock::Pane::Drawing, self.split_axis, self.split_fraction);
         self.focus_dock_pane(crate::dock::Pane::Drawing);
         self.drawn = None;
+        self.save_last_session();
     }
 
     /// Applies the local-sketch close choice for drawing `index`: cancel keeps everything.
@@ -3957,6 +4050,7 @@ impl Viewer {
         }
         let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_bending_config(self.part_bending.clone(), ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
             if self.drawings.is_empty() {
@@ -4127,6 +4221,7 @@ impl Viewer {
             self.discard_local_sketch_edit();
             self.drawing_focus = false;
             self.restore_drawing_dock();
+            self.save_last_session();
             return true;
         }
         if index < self.active_drawing {
@@ -4161,6 +4256,7 @@ impl Viewer {
             }
         }
         self.restore_drawing_dock();
+        self.save_last_session();
         true
     }
 
@@ -4183,6 +4279,7 @@ impl Viewer {
         self.invalidate_link_for(&old_path);
         self.invalidate_link_for(&target);
         self.drawn = None;
+        self.save_last_session();
         Ok(())
     }
 
@@ -4314,6 +4411,7 @@ impl Viewer {
         self.invalidate_link_for(&path);
         let mut drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         drawing.set_flat_display(self.flat_display, ctx.clone(), OpenModels::capture(&self.docs, self.active));
+        drawing.set_bending_config(self.part_bending.clone(), ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
         }
@@ -4354,6 +4452,7 @@ impl Viewer {
             self.restore_drawing();
         }
         self.reload_library();
+        self.save_last_session();
     }
 
     /// Rebuilds the cached sketch text font directories and names when the document path or
@@ -5565,12 +5664,13 @@ impl Viewer {
             self.sync_sketch(i);
             self.reload_library();
             self.reload_library_records();
+            self.save_last_session();
         }
     }
 
     /// A new empty tab, activated: its own thread and channels.
     fn new_tab(&mut self, ctx: &egui::Context) {
-        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, ctx, self.scene_dark.clone());
+        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, self.part_bending.clone(), ctx, self.scene_dark.clone());
         doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(self.default_view_mm) };
         let index = self.push_model_tab(doc);
         self.activate(index);
@@ -5720,6 +5820,7 @@ impl Viewer {
         // The window shows another tab: a lesson on the closed one ends.
         self.playing = None;
         self.drawn = None;
+        self.save_last_session();
     }
 
     /// Applies the unsaved tabs dialog's choice: save every changed tab and leave once they are
@@ -6046,6 +6147,15 @@ impl Viewer {
 
     /// What of the window a lesson's step may ask about (`WINDOW` in `lessons`).
     fn lesson_window(&self) -> Json {
+        let table = self.docs[self.active].table.as_ref().map(|t| format!("{:?}", t.0).to_lowercase()).or_else(|| {
+            (self.settings_editor.is_some() && self.settings_tab == crate::table::SettingsSection::Part).then_some(()).and_then(|()| {
+                match self.part_settings.as_ref()?.section() {
+                    part_settings::PartSettingsSection::Materials => Some("materials".into()),
+                    part_settings::PartSettingsSection::SheetRules => Some("rules".into()),
+                    _ => None,
+                }
+            })
+        });
         json!({
             "model": self.docs[self.active].model.is_some(),
             "sketch": self.docs[self.active].sketch.is_some(),
@@ -6053,7 +6163,7 @@ impl Viewer {
             "picking": self.docs[self.active].picking.map(|p| format!("{p:?}").to_lowercase()),
             "form": self.docs[self.active].extrusion.is_some(),
             "sheet_rule": self.sheet_rule().is_some(),
-            "table": self.docs[self.active].table.as_ref().map(|t| format!("{:?}", t.0).to_lowercase()),
+            "table": table,
             "project": self.project.is_some(),
             "project_safe": self.project.as_ref().is_some_and(|p| !beside_program(p)),
             "own_materials": self.own_records.0,
@@ -6139,6 +6249,10 @@ impl Viewer {
             menu: self.docs[self.active].menu.clone(),
             picking: self.docs[self.active].picking,
             table: self.docs[self.active].table.as_ref().map(|t| t.0),
+            settings: self
+                .settings_editor
+                .is_some()
+                .then(|| (self.settings_tab, self.part_settings.as_ref().map(part_settings::PartSettings::section))),
             next_rule: self.docs[self.active].next_rule.clone(),
             material: self.docs[self.active].material.clone(),
         };
@@ -6170,6 +6284,23 @@ impl Viewer {
             self.docs[self.active].table = None;
             if let Some(source) = mark.table {
                 self.toggle_table(source);
+            }
+        }
+        match mark.settings {
+            Some((tab, part_sec)) => {
+                if self.settings_editor.is_none() {
+                    self.settings_editor = Some(Default::default());
+                }
+                self.settings_tab = tab;
+                if let Some(sec) = part_sec {
+                    self.ensure_part_settings().select_section(sec);
+                }
+            }
+            None => {
+                self.settings_editor = None;
+                self.settings_capture = None;
+                self.drawing_settings = None;
+                self.part_settings = None;
             }
         }
         self.docs[self.active].next_rule = mark.next_rule;
@@ -8167,6 +8298,9 @@ impl Viewer {
             if let (Some((_, editor)), Some(why)) = (&mut self.docs[i].table, &m.error) {
                 editor.error = Some(why.clone());
             }
+            if let (Some(ps), Some(why)) = (&mut self.part_settings, &m.error) {
+                ps.set_library_error(why.clone());
+            }
         }
         if active && m.opened {
             self.reload_library();
@@ -8523,7 +8657,7 @@ impl Viewer {
                 if let Some(drawing) = self.drawings.get_mut(index) {
                     drawing.show_tree(ui, i18n);
                 }
-                let list: Vec<Section> = Container::Drawing.sections().iter().copied().filter(|s| *s != Section::DrawingDecoration).collect();
+                let list: Vec<Section> = Container::Drawing.sections().to_vec();
                 for (k, s) in list.iter().enumerate() {
                     if header(ui, s.title(&self.i18n), self.side_bar.is_open(*s), "") {
                         self.side_bar.toggle(*s);
@@ -8817,6 +8951,13 @@ impl Viewer {
                 let keys = &self.keys;
                 if let Some(drawing) = self.drawings.get_mut(index) {
                     drawing.dimensions_section(ui, i18n, keys);
+                }
+            }
+            Section::DrawingDecoration => {
+                let docs = &self.docs;
+                let i18n = &self.i18n;
+                if let Some(drawing) = self.drawings.get_mut(index) {
+                    drawing.decoration_section(ui, i18n, || OpenModels::capture(docs, active));
                 }
             }
             Section::DrawingDocument => {
@@ -12050,6 +12191,59 @@ impl Viewer {
         self.settings_window_at(ctx, frame, path.as_deref());
     }
 
+    fn ensure_part_settings(&mut self) -> &mut part_settings::PartSettings {
+        self.part_settings.get_or_insert_with(|| {
+            part_settings::PartSettings::new(
+                &self.grid,
+                &self.fillet_presets,
+                &self.chamfer_presets,
+                &self.nesting,
+                &self.rounding,
+                &self.part_bending,
+            )
+        })
+    }
+
+    fn open_part_settings(&mut self, section: part_settings::PartSettingsSection) {
+        let already_open = self.settings_editor.is_some()
+            && self.settings_tab == crate::table::SettingsSection::Part
+            && self.part_settings.as_ref().is_some_and(|ps| ps.section() == section);
+        if already_open {
+            self.settings_editor = None;
+            self.settings_capture = None;
+            self.drawing_settings = None;
+            self.part_settings = None;
+            return;
+        }
+        self.reload_library_records();
+        if self.settings_editor.is_none() {
+            self.settings_editor = Some(Default::default());
+        }
+        self.settings_tab = crate::table::SettingsSection::Part;
+        self.settings_capture = None;
+        self.ensure_part_settings().select_section(section);
+    }
+
+    fn apply_library_request_direct(req: Request, project: Option<&Path>) -> Result<(), String> {
+        match req {
+            Request::Command("put_library", params) => {
+                let level = params["level"].as_str().ok_or_else(|| "missing library level".to_owned())?;
+                let was = params.get("was").and_then(Json::as_str);
+                let group = params.get("group").and_then(Json::as_str);
+                mcadr_model::library::put(level, &params["element"], was, group, project)?;
+                Ok(())
+            }
+            Request::Command("remove_library", params) => {
+                let level = params["level"].as_str().ok_or_else(|| "missing library level".to_owned())?;
+                let name = params["name"].as_str().ok_or_else(|| "missing library name".to_owned())?;
+                let group = params.get("group").and_then(Json::as_str);
+                mcadr_model::library::delete(level, name, group, project)?;
+                Ok(())
+            }
+            _ => Err("unsupported library request".to_owned()),
+        }
+    }
+
     /// [`Self::settings_window`], the settings file given: the window as the tests open it.
     fn settings_window_at(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>, path: Option<&Path>) {
         use crate::table::SettingsSection;
@@ -12065,11 +12259,20 @@ impl Viewer {
         } else {
             self.settings_capture = None;
         }
+        if section == SettingsSection::Part && self.part_settings.is_none() {
+            self.reload_library_records();
+        }
         let title = self.i18n.t("settings-title", "Settings…");
         let table = (!matches!(section, SettingsSection::Drawings | SettingsSection::Part))
             .then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
         let width = table.as_ref().map_or(780.0, |table| mcadr_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
+        let materials = &self.materials;
+        let rules = &self.rules;
+        let rule_material = &mut self.rule_material;
+        let new_material = &mut self.new_material;
+        let new_rule = &mut self.new_rule;
+        let table_zoom = self.table_zoom;
         let drawing_settings = &mut self.drawing_settings;
         let part_settings = &mut self.part_settings;
         let grid = &mut self.grid;
@@ -12110,6 +12313,7 @@ impl Viewer {
                 (SettingsSection::Interface, 1, 6) => ["0.5", "1", "1.5", "2", "2.5", "3"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 7) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
                 (SettingsSection::Interface, 1, 8) => ["slanted", "upright"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Interface, 1, 10) => ["off", "on"].into_iter().map(str::to_string).collect(),
                 _ => Vec::new(),
             }
         };
@@ -12179,6 +12383,8 @@ impl Viewer {
                             nesting,
                             &mut self.rounding,
                             &mut self.flat_display,
+                            &mut self.part_bending,
+                            part_settings::LibraryContext { materials, rules, rule_material, new_material, new_rule, table_zoom },
                             path,
                         );
                     } else {
@@ -12201,6 +12407,9 @@ impl Viewer {
         if let Some(section) = tab {
             self.settings_tab = section;
             self.settings_capture = None;
+            if section == SettingsSection::Part {
+                self.reload_library_records();
+            }
         }
         // A key cell taken by a double click waits for the key; the prompt shows meanwhile.
         if let Some((row, _)) = out.start_capture
@@ -12208,9 +12417,14 @@ impl Viewer {
         {
             self.settings_capture = Some(row);
         }
-        if drawing_saved || part_result.flat_display_changed {
+        if drawing_saved || part_result.flat_display_changed || part_result.part_bending_changed {
             for index in 0..self.docs.len() {
-                self.send_to(index, Request::RefreshDrawing);
+                if part_result.part_bending_changed {
+                    self.send_to(index, Request::SetBendingConfig(self.part_bending.clone()));
+                }
+                if self.docs[index].model.is_some() {
+                    self.send_to(index, Request::RefreshDrawing);
+                }
             }
         }
         if part_result.flat_display_changed {
@@ -12220,11 +12434,44 @@ impl Viewer {
                 self.drawings[i].set_flat_display(flat_display, ctx.clone(), sources);
             }
         }
+        if part_result.part_bending_changed {
+            let part_bending = self.part_bending.clone();
+            for i in 0..self.drawings.len() {
+                let sources = OpenModels::capture(&self.docs, self.active);
+                self.drawings[i].set_bending_config(part_bending.clone(), ctx.clone(), sources);
+            }
+        }
         if part_result.grid_changed {
             self.sync_grid();
         }
         if part_result.presets_changed {
             self.sync_preset_drafts();
+        }
+        if !part_result.library_requests.is_empty() {
+            let has_model = !self.drawing_active() && self.docs.get(self.active).is_some_and(|d| d.model.is_some());
+            if has_model {
+                for req in part_result.library_requests {
+                    self.send_to(self.active, req);
+                }
+            } else {
+                let project = self.current_project();
+                let mut last_error = None;
+                let mut changed = false;
+                for req in part_result.library_requests {
+                    if let Err(err) = Self::apply_library_request_direct(req, project.as_deref()) {
+                        last_error = Some(err);
+                    } else {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.reload_library();
+                    self.reload_library_records();
+                }
+                if let (Some(ps), Some(err)) = (&mut self.part_settings, last_error) {
+                    ps.set_library_error(err);
+                }
+            }
         }
         let acted = !out.edits.is_empty() || open || create;
         if acted {
@@ -12295,6 +12542,7 @@ impl Viewer {
             text_color: self.ui_text_color,
             icon_scale: self.icon_scale,
             default_view_mm: self.default_view_mm,
+            reopen_last_files: self.reopen_last_files,
             file,
         }
     }
@@ -12409,6 +12657,10 @@ impl Viewer {
                     }
                     touched.insert("ui");
                 }
+                Change::ReopenLastFiles(v) => {
+                    self.reopen_last_files = v;
+                    touched.insert("ui");
+                }
             }
         }
         let sections: Vec<(String, Json)> = touched.into_iter().map(|name| (name.to_string(), self.settings_section(name))).collect();
@@ -12439,10 +12691,12 @@ impl Viewer {
                 self.default_view_mm,
                 self.side_width,
                 self.drawing_white_sheet_in_dark,
+                self.reopen_last_files,
             ),
             "part_grid" => crate::settings::part_grid_json(&self.grid),
             crate::settings::FLAT_DISPLAY => crate::settings::flat_display_json(&self.flat_display),
             "nesting" => crate::settings::nesting_json(&self.nesting),
+            crate::settings::PART_BENDING => crate::settings::part_bending_json(&self.part_bending),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
             _ => unreachable!("a section the window does not write"),
@@ -12522,7 +12776,7 @@ impl Viewer {
                 egui::CentralPanel::default().show(ui, |ui| {
                     if source == Source::Rules {
                         if materials.is_empty() {
-                            ui.label(self.i18n.t("table-rules-no-material", "No materials yet: add one in the View menu, Materials"));
+                            ui.label(self.i18n.t("table-rules-no-material", "No materials yet: add one in Settings / Part / Materials"));
                             return;
                         }
                         let rows = (6.0 * ui.spacing().interact_size.y).min(ui.available_height() * 0.3);
@@ -16381,6 +16635,8 @@ impl Viewer {
                 | Act::NextTab
                 | Act::PreviousTab
                 | Act::Settings
+                | Act::MaterialTable
+                | Act::RuleTable
                 | Act::SideBar
                 | Act::SideBarRight
                 | Act::ResetLayout
@@ -16408,8 +16664,6 @@ impl Viewer {
             | Act::WorkPlane
             | Act::WorkAxis
             | Act::ParameterTable
-            | Act::MaterialTable
-            | Act::RuleTable
             | Act::ToolTable
             | Act::Rib
             | Act::Loft => self.docs[self.active].model.is_some(),
@@ -16556,8 +16810,16 @@ impl Viewer {
             Act::EdgeFinish => self.docs[self.active].edge_finish.is_some(),
             Act::ToolTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Tools),
             Act::Settings => self.settings_editor.is_some(),
-            Act::MaterialTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Materials),
-            Act::RuleTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Rules),
+            Act::MaterialTable => {
+                self.settings_editor.is_some()
+                    && self.settings_tab == crate::table::SettingsSection::Part
+                    && self.part_settings.as_ref().is_some_and(|ps| ps.section() == part_settings::PartSettingsSection::Materials)
+            }
+            Act::RuleTable => {
+                self.settings_editor.is_some()
+                    && self.settings_tab == crate::table::SettingsSection::Part
+                    && self.part_settings.as_ref().is_some_and(|ps| ps.section() == part_settings::PartSettingsSection::SheetRules)
+            }
             _ if TOOLS.contains(&act) => draft.is_some_and(|d| d.tool == tool(act)),
             _ => false,
         }
@@ -16776,10 +17038,15 @@ impl Viewer {
                 self.fillet_presets_editor = Some(crate::presets::Editor::of(&self.fillet_presets, &self.chamfer_presets));
             }
             Act::Settings => {
-                self.settings_editor = if self.settings_editor.is_some() { None } else { Some(Default::default()) };
+                if self.settings_editor.is_some() {
+                    self.settings_editor = None;
+                } else {
+                    self.reload_library_records();
+                    self.settings_editor = Some(Default::default());
+                }
             }
-            Act::MaterialTable => self.toggle_table(crate::table::Source::Materials),
-            Act::RuleTable => self.toggle_table(crate::table::Source::Rules),
+            Act::MaterialTable => self.open_part_settings(part_settings::PartSettingsSection::Materials),
+            Act::RuleTable => self.open_part_settings(part_settings::PartSettingsSection::SheetRules),
             Act::Rename => self.start_rename(),
             Act::CreateStamp => {
                 let tree = &self.docs[self.active].tree;
@@ -17733,6 +18000,7 @@ impl Viewer {
             if actions.open_settings {
                 self.settings_tab = crate::table::SettingsSection::Part;
                 if self.settings_editor.is_none() {
+                    self.reload_library_records();
                     self.settings_editor = Some(Default::default());
                 }
             }
@@ -18092,6 +18360,7 @@ impl eframe::App for Viewer {
         storage.set_string(DRAWING_DOCUMENTS, json!(self.drawing_documents).to_string());
         storage.set_string(RECENT_PROJECTS, json!(self.recent_projects).to_string());
         storage.set_string(PROJECT, json!(self.project).to_string());
+        self.save_last_session();
     }
 }
 
@@ -18547,10 +18816,12 @@ mod tests {
             grid: crate::settings::PartGrid::default(),
             flat_display: crate::settings::FlatDisplaySettings::default(),
             nesting: crate::settings::NestSettings::default(),
+            part_bending: mcadr_bends::PartBendingConfig::default(),
             side_width: crate::settings::DEFAULT_SIDE_WIDTH,
             side_width_dragging: false,
             screen_colors: BTreeMap::new(),
             drawing_white_sheet_in_dark: false,
+            reopen_last_files: false,
             tab_colors: BTreeMap::new(),
             tab_colors_dirty: false,
             tab_colors_error: None,
@@ -18822,6 +19093,8 @@ mod tests {
                 // Here a table's window lies in the frame, over the menu; in the program it is a
                 // window of its own.
                 h.state_mut().docs[0].table = None;
+                h.state_mut().settings_editor = None;
+                h.state_mut().part_settings = None;
                 window_frame(&mut h);
                 let at = h.state().playing.as_ref().unwrap().step;
                 let steps = &h.state().lessons[lesson].lesson.as_ref().unwrap().steps;
@@ -22391,7 +22664,9 @@ mod tests {
         tx.send(Request::Open { path, project: None }).unwrap();
         tx.send(Request::SetParameter("height".into(), json!(19))).unwrap();
         tx.send(Request::DrawingSource(reply.clone())).unwrap();
-        let thread = std::thread::spawn(move || worker(requests, models, egui::Context::default(), Arc::new(AtomicBool::new(false))));
+        let thread = std::thread::spawn(move || {
+            worker(requests, models, egui::Context::default(), Arc::new(AtomicBool::new(false)), mcadr_bends::PartBendingConfig::default())
+        });
         assert_eq!(snapshot.recv().unwrap().root.parameters()["height"], mcadr_math::expr::Num::Value(19.0));
         assert!(rx.recv().unwrap().error.is_none());
         tx.send(Request::DrawingSource(reply)).unwrap();
@@ -26596,6 +26871,8 @@ mod tests {
         assert_eq!(h.state().settings_tab, SettingsSection::Part);
         assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
         assert!(h.query_all_by_label("Sketch grid").next().is_some(), "the part settings tree is shown");
+        assert!(h.query_by_label("Materials").is_some());
+        assert!(h.query_by_label("Sheet rules").is_some());
         assert!(h.query_by_label("Fillets & chamfers").is_some());
         assert!(h.query_by_label("DXF nesting").is_some());
         h.get_by_label("Hotkeys").click();
@@ -26616,6 +26893,74 @@ mod tests {
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Keys, "the tab outlives the window");
         assert!(h.query_by_label("Create file").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn material_and_rule_actions_open_part_settings() {
+        use crate::app::part_settings::PartSettingsSection;
+        use crate::table::SettingsSection;
+
+        let (mut v, inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("mcadr-part-settings-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        v.project = Some(dir.clone());
+        let path = dir.join("settings.json");
+
+        v.open_part_settings(PartSettingsSection::Materials);
+        assert!(v.settings_editor.is_some());
+        assert_eq!(v.settings_tab, SettingsSection::Part);
+        assert_eq!(v.part_settings.as_ref().map(part_settings::PartSettings::section), Some(PartSettingsSection::Materials));
+        assert!(v.checked(Act::MaterialTable));
+        assert!(!v.checked(Act::RuleTable));
+
+        v.open_part_settings(PartSettingsSection::SheetRules);
+        assert_eq!(v.part_settings.as_ref().map(part_settings::PartSettings::section), Some(PartSettingsSection::SheetRules));
+        assert!(v.checked(Act::RuleTable));
+        assert!(!v.checked(Act::MaterialTable));
+
+        // Toggling again on the same section closes the settings window.
+        v.open_part_settings(PartSettingsSection::SheetRules);
+        assert!(v.settings_editor.is_none());
+        assert!(!v.checked(Act::RuleTable));
+
+        // Without an open model, both actions stay available and direct library requests work.
+        v.docs[0].model = None;
+        assert!(v.available(Act::MaterialTable.action()));
+        assert!(v.available(Act::RuleTable.action()));
+        Viewer::apply_library_request_direct(
+            Request::Command("put_library", json!({"level": "material", "element": {"name": "TestSteel", "density": 7850}})),
+            Some(&dir),
+        )
+        .unwrap();
+        v.reload_library_records();
+        assert!(v.materials.iter().any(|m| m["name"] == "TestSteel"));
+        Viewer::apply_library_request_direct(Request::Command("remove_library", json!({"level": "material", "name": "TestSteel"})), Some(&dir))
+            .unwrap();
+        v.reload_library_records();
+        assert!(!v.materials.iter().any(|m| m["name"] == "TestSteel"));
+
+        // With an open model, editing Materials in Settings → Part sends put_library to the active tab.
+        let (mut v, inbox2) = viewer("parametric.json");
+        drop(inbox);
+        v.project = Some(dir.clone());
+        v.materials = vec![json!({"name": "Steel", "density": 7850})];
+        v.open_part_settings(PartSettingsSection::Materials);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        h.event(egui::Event::Text("Steel2".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        drop(h);
+        let sent: Vec<Request> = inbox2.try_iter().collect();
+        assert!(sent.iter().any(|r| matches!(r, Request::Command("put_library", _))), "expected put_library in {sent:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -27149,10 +27494,9 @@ mod tests {
         side.run();
         let folded = side_bar.folded.clone();
         assert!(side.query_by_label("sheet — ESKD A4").is_some(), "the drawing tree is in the side bar");
-        for title in ["SHEET", "VIEWS", "DIMENSIONS", "DOCUMENT"] {
+        for title in ["SHEET", "VIEWS", "DIMENSIONS", "DECORATION", "DOCUMENT"] {
             assert!(side.query_by_label(title).is_some(), "{title}");
         }
-        assert!(side.query_by_label("ОФОРМЛЕНИЕ").is_none());
         assert!(side.query_by_label("Add sheet").is_some());
         assert!(side.query_by_label("Remove sheet").is_some());
         assert!(side.query_by_label("PARTS").is_none());
@@ -29476,7 +29820,7 @@ mod tests {
         let ctx = h.ctx.clone();
         {
             let v = h.state_mut();
-            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, &ctx, v.scene_dark.clone());
+            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, v.part_bending.clone(), &ctx, v.scene_dark.clone());
             v.set_path(Some(model.to_path_buf()));
         }
         step_until(&mut h, "model loads", |v| !v.docs[0].busy && v.docs[0].model.is_some());
@@ -31678,5 +32022,47 @@ mod tests {
         h.key_press(egui::Key::Escape);
         h.run();
         assert!(!h.state().about_open);
+    }
+
+    #[test]
+    fn last_session_is_saved_and_optionally_reopened() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-last-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let session_path = crate::settings::last_session_path(&settings_path);
+        let model_a = reference_model("symmetric_plate.json");
+        let model_b = reference_model("parametric.json");
+
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.settings = Some(settings_path.clone());
+        let ctx = egui::Context::default();
+        v.docs[0].path = Some(model_a.clone());
+        v.open_path(&ctx, model_b.clone());
+        v.activate(0);
+        v.save_last_session();
+
+        let loaded = crate::settings::load_last_session(&session_path);
+        assert_eq!(loaded.files, vec![model_a.clone(), model_b.clone()]);
+        assert_eq!(loaded.active.as_ref(), Some(&model_a));
+
+        // With reopen_last_files = false, startup stays on the Start Screen.
+        let off = crate::settings::Settings { reopen_last_files: false, ..Default::default() };
+        let v_off = Viewer::with_settings(None, None, ctx.clone(), Some(settings_path.clone()), off);
+        assert!(v_off.docs[v_off.active].model.is_none());
+        assert!(v_off.docs[v_off.active].path.is_none());
+
+        // With reopen_last_files = true, startup reopens the saved files and activates the saved tab.
+        let on = crate::settings::Settings { reopen_last_files: true, ..Default::default() };
+        let v_on = Viewer::with_settings(None, None, ctx, Some(settings_path), on);
+        assert_eq!(v_on.docs.len(), 2);
+        assert_eq!(v_on.docs[0].path.as_ref(), Some(&model_a));
+        assert_eq!(v_on.docs[1].path.as_ref(), Some(&model_b));
+        assert_eq!(v_on.active, 0);
+
+        drop(v_on);
+        drop(v_off);
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

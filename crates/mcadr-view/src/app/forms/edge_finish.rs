@@ -708,7 +708,13 @@ mod tests {
         v.docs[v.active].models = models;
         v.docs[v.active].model = None;
         std::thread::spawn(move || {
-            crate::app::worker(inbox, outbox, egui::Context::default(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            crate::app::worker(
+                inbox,
+                outbox,
+                egui::Context::default(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                mcadr_bends::PartBendingConfig::default(),
+            )
         });
         let model: Json = serde_json::from_str(include_str!("../../../../../tests/models/edge-finish-set.json")).unwrap();
         for feature in &model["features"].as_array().unwrap()[..2] {

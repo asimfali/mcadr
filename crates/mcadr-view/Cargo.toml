@@ -15,6 +15,7 @@ mcadr-math = { workspace = true }
 mcadr-brep = { workspace = true }
 mcadr-graph = { workspace = true }
 mcadr-ops = { workspace = true }
+mcadr-bends = { workspace = true }
 mcadr-sketch = { workspace = true }
 mcadr-model = { workspace = true }
 mcadr-nest = { workspace = true }

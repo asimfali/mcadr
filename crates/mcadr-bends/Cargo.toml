@@ -1,0 +1,21 @@
+[package]
+name = "mcadr-bends"
+description = "Sheet-metal bending technology: equipment, tooling, rules, metadata overrides, and bend table rows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mcadr-brep = { workspace = true }
+mcadr-ops = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+
+[dev-dependencies]
+mcadr-math = { workspace = true }
