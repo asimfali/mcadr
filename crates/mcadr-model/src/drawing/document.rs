@@ -740,9 +740,21 @@ impl DrawingDocument {
     /// Remove a view, its linked descendants, and all dimensions attached to them.
     pub fn delete_view(&mut self, index: usize, view: DimensionView) -> Result<(), String> {
         let sheet = self.file.sheets.get(index).ok_or("unknown drawing sheet")?;
-        let entries = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?;
-        let mut views = Vec::with_capacity(entries.len());
-        for entry in entries {
+        let implicit_defaults = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).is_none();
+        let default_entries = || {
+            vec![
+                serde_json::json!({"direction": "front"}),
+                serde_json::json!({"direction": "top", "parent": "front"}),
+                serde_json::json!({"direction": "left", "parent": "front"}),
+            ]
+        };
+        let entries_owned: Vec<Value> = if implicit_defaults {
+            default_entries()
+        } else {
+            sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?.clone()
+        };
+        let mut views = Vec::with_capacity(entries_owned.len());
+        for entry in &entries_owned {
             let mut value = entry.clone();
             if let Some(object) = value.as_object_mut() {
                 object.remove("source");
@@ -754,18 +766,17 @@ impl DrawingDocument {
         let keys: BTreeSet<DimensionView> = branch.iter().map(DrawingView::key).collect();
         let keep: Vec<bool> = views.iter().map(|v| !keys.contains(&v.key())).collect();
         let target = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
-        let metadata = target.get_mut("metadata").and_then(Value::as_object_mut).ok_or("invalid sheet metadata")?;
-        if let Some(arr) = metadata.get_mut(VIEWS_KEY).and_then(Value::as_array_mut) {
-            let mut idx = 0;
-            arr.retain(|_| {
-                let retain = keep.get(idx).copied().unwrap_or(false);
-                idx += 1;
-                retain
-            });
-            if arr.is_empty() {
-                metadata.remove(VIEWS_KEY);
+        let metadata = target.entry("metadata").or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let metadata = metadata.as_object_mut().ok_or("invalid sheet metadata")?;
+        let mut retained = Vec::with_capacity(entries_owned.len());
+        for (idx, entry) in entries_owned.into_iter().enumerate() {
+            if keep.get(idx).copied().unwrap_or(false) {
+                retained.push(entry);
             }
         }
+        // Keep an explicit empty array `[]` when all projection views are deleted so implicit
+        // default views do not reappear (e.g. on a flat-pattern-only sheet).
+        metadata.insert(VIEWS_KEY.to_owned(), Value::Array(retained));
         if let Some(dims) = metadata.get_mut(super::dimensions::METADATA_KEY).and_then(Value::as_array_mut) {
             dims.retain(|entry| match serde_json::from_value::<super::DrawingAnnotation>(entry.clone()) {
                 Ok(ann) => !keys.contains(&ann.view()),

@@ -8074,12 +8074,7 @@ fn layout_flat(
     });
     dimensions.masked_lines.extend(circle_centerlines(&flat_geometry, holes, point, scale, None).map(|stroke| (stroke, None)));
     dimensions.contour_views.push((DimensionView::Flat, contour_start..dimensions.contours.len()));
-    let mut used = [false; 2];
-    let mut bend_layer = |direction| {
-        let index = usize::from(direction == BendDirection::Down);
-        used[index] = true;
-        if direction == BendDirection::Down { bend_down } else { bend_up }
-    };
+    let bend_layer = |direction| if direction == BendDirection::Down { bend_down } else { bend_up };
     for center in &flat.bend_centers {
         let (element, layer) = bend_layer(center.direction);
         dimensions.masked_lines.push((
@@ -8153,36 +8148,6 @@ fn layout_flat(
     }
     if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
         label(flat_scale_label, x + w / 2.0, y - 2.0 * text_height);
-    }
-    let legend_y = y - 4.0 * style.height_mm;
-    let sample_length = 18.0;
-    let gap = style.height_mm;
-    let same_bend_style = bend_up.1 == bend_down.1;
-    let legend_entries = if !used[0] && !used[1] {
-        Vec::new()
-    } else if same_bend_style {
-        vec![(if used[0] { bend_up } else { bend_down }, "Линия гиба")]
-    } else {
-        [used[0].then_some((bend_up, "Гиб вверх")), used[1].then_some((bend_down, "Гиб вниз"))].into_iter().flatten().collect()
-    };
-    if !legend_entries.is_empty() {
-        let legend: Vec<_> =
-            legend_entries.into_iter().map(|(layer, text)| (layer, text, face.measure_width_mm(text, style.height_mm, style.width_factor))).collect();
-        let legend_width = legend.iter().map(|(_, _, width)| sample_length + 2.0 * gap + width).sum::<f64>() - gap;
-        let mut left = x + (w - legend_width) / 2.0;
-        for ((element, layer), text, width) in legend {
-            let line_y = legend_y + style.height_mm / 2.0;
-            strokes.push(Stroke {
-                element,
-                geometry: Geometry::Line { from: [left, line_y], to: [left + sample_length, line_y] },
-                width_mm: layer.width_mm,
-                dash_mm: layer.dash_mm,
-                dash_phase_mm: 0.0,
-                round_caps: false,
-            });
-            label(text.to_owned(), left + sample_length + gap + width / 2.0, legend_y);
-            left += sample_length + 2.0 * gap + width;
-        }
     }
     place_flat_bend_order_marks(
         flat,
@@ -8342,6 +8307,66 @@ fn place_flat_bend_order_marks(
         );
         labels.push(layout.number.into_label());
         placed_boxes.push(best_rect);
+    }
+
+    // Mandatory `ЛС (N)` callout (Macros `addBends`), placed at 45 deg without collisions.
+    if let Some(first_group) = groups.first() {
+        let p0 = point(first_group.representative_ends[0]);
+        let p1 = point(first_group.representative_ends[1]);
+        let seg_len = libm::hypot(p1[0] - p0[0], p1[1] - p0[1]);
+        if seg_len >= 1.0 {
+            let tip = [p0[0] + (p1[0] - p0[0]) * 0.25, p0[1] + (p1[1] - p0[1]) * 0.25];
+            let text = format!("ЛС ({})", groups.len());
+            let label_w = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+            let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
+            let mut dirs = [[-INV_SQRT2, -INV_SQRT2], [INV_SQRT2, -INV_SQRT2], [-INV_SQRT2, INV_SQRT2], [INV_SQRT2, INV_SQRT2]];
+            let out_vec = [tip[0] - view_center[0], tip[1] - view_center[1]];
+            dirs.sort_by(|a, b| {
+                let da = a[0] * out_vec[0] + a[1] * out_vec[1];
+                let db = b[0] * out_vec[0] + b[1] * out_vec[1];
+                db.total_cmp(&da)
+            });
+            let mut best_placement = [tip[0] + dirs[0][0] * RADII[1], tip[1] + dirs[0][1] * RADII[1]];
+            let mut best_score = f64::INFINITY;
+            for &r in &RADII {
+                for &dir in &dirs {
+                    let cand = [tip[0] + dir[0] * r, tip[1] + dir[1] * r];
+                    let x0 = if cand[0] >= tip[0] { cand[0] } else { cand[0] - shelf_w };
+                    let x1 = x0 + shelf_w;
+                    let rect = [x0, cand[1] - 0.5, x1, cand[1] + box_h];
+                    let mut score = r * 0.25;
+                    if rect[0] < area.x + 1.0 || rect[2] > area.x + area.w - 1.0 || rect[1] < area.y + 1.0 || rect[3] > area.y + area.h - 1.0 {
+                        score += 1000.0;
+                    }
+                    for &pb in &placed_boxes {
+                        if rects_overlap(rect, pb, 1.0) {
+                            score += 200.0;
+                        }
+                    }
+                    for &(s0, s1) in &obstacle_segs {
+                        if seg_hits_rect(s0, s1, rect) {
+                            score += 25.0;
+                        }
+                    }
+                    if score < best_score {
+                        best_score = score;
+                        best_placement = cand;
+                    }
+                }
+            }
+            let layout = mcadr_drawing::dimension::callout_with_leaders(
+                tip,
+                best_placement,
+                text,
+                template.dimensions,
+                leaders,
+                dim_line_width,
+                style,
+                face,
+                strokes,
+            );
+            labels.push(layout.number.into_label());
+        }
     }
 }
 
@@ -13910,7 +13935,8 @@ mod tests {
         let plotted_bends: Vec<_> =
             page.strokes.iter().zip(&page.sources).filter(|(stroke, id)| !stroke.dash_mm.is_empty() && id.is_some()).collect();
         assert_eq!(plotted_bends.len(), 5, "one center per physical bend");
-        assert!(labels.contains(&"Линия гиба"), "{labels:?}");
+        assert!(labels.contains(&"ЛС (3)"), "{labels:?}");
+        assert!(!labels.contains(&"Линия гиба"), "{labels:?}");
         let eskd_bend_dash = mcadr_drawing::sheet::line_type_dash_mm("dash_double_dot").unwrap();
         assert!(plotted_bends.iter().all(|(stroke, _)| stroke.dash_mm == eskd_bend_dash));
 
@@ -14094,7 +14120,7 @@ mod tests {
         let page = &pages[0];
         let dash_double_dot = line_type_dash_mm("dash_double_dot").unwrap();
         let dashed = line_type_dash_mm("dashed").unwrap();
-        assert!(page.sheet.texts.iter().any(|text| text.text == "Линия гиба"));
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "Линия гиба"));
         assert!(!page.sheet.texts.iter().any(|text| text.text == "Гиб вверх" || text.text == "Гиб вниз"));
         let plotted = page.strokes.iter().zip(&page.sources).filter(|(stroke, source)| stroke.dash_mm == dash_double_dot && source.is_some()).count();
         assert_eq!(plotted, 8, "ESKD uses dash_double_dot for both bend directions");
@@ -14116,7 +14142,6 @@ mod tests {
         let stp_pages = layout_graph_sheets(&stp_graph, &stp_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
         let stp_page = &stp_pages[0];
         for (dash, legend) in [(dash_double_dot, "Гиб вверх"), (dashed, "Гиб вниз")] {
-            assert!(stp_page.sheet.texts.iter().any(|text| text.text == legend), "missing legend `{legend}`");
             let count = stp_page.strokes.iter().zip(&stp_page.sources).filter(|(stroke, source)| stroke.dash_mm == dash && source.is_some()).count();
             assert_eq!(count, 4, "one axis per bend in direction {legend}");
         }
@@ -14128,8 +14153,6 @@ mod tests {
         let up_eval = Evaluator::default().evaluate(&up_graph);
         let up_pages = layout_graph_sheets(&up_graph, &up_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
         let up_flat = &up_pages[1];
-        assert!(up_flat.sheet.texts.iter().any(|t| t.text == "Гиб вверх"));
-        assert!(!up_flat.sheet.texts.iter().any(|t| t.text == "Гиб вниз"));
         let up_bend_strokes: Vec<_> = up_flat.strokes.iter().zip(&up_flat.sources).filter(|(s, id)| !s.dash_mm.is_empty() && id.is_some()).collect();
         assert_eq!(up_bend_strokes.len(), 5);
         assert!(up_bend_strokes.iter().all(|(s, _)| s.dash_mm == dash_double_dot));
@@ -14158,8 +14181,6 @@ mod tests {
         let down_eval = Evaluator::default().evaluate(&down_graph);
         let down_pages = layout_graph_sheets(&down_graph, &down_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
         let down_flat = &down_pages[1];
-        assert!(down_flat.sheet.texts.iter().any(|t| t.text == "Гиб вниз"));
-        assert!(!down_flat.sheet.texts.iter().any(|t| t.text == "Гиб вверх"));
         let down_bend_strokes: Vec<_> =
             down_flat.strokes.iter().zip(&down_flat.sources).filter(|(s, id)| !s.dash_mm.is_empty() && id.is_some()).collect();
         assert_eq!(down_bend_strokes.len(), 5);
