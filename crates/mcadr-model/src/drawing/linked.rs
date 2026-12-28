@@ -536,7 +536,7 @@ mod tests {
         assert!(texts.contains(&"P-9"), "expected override equipment in {texts:?}");
         assert!(texts.contains(&"спецгиб"), "expected override note in {texts:?}");
         assert!(texts.contains(&"H-12"), "expected rule equipment in {texts:?}");
-        assert!(texts.contains(&"-"), "expected `-` fallback in {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Упор=") && t.ends_with(" мм")), "expected auto backgauge note in {texts:?}");
         assert_eq!(page.table_rows.len(), 3);
         assert!(page.linked_table.as_ref().unwrap().template.auto_merge);
         // `auto_merge` must merge repeated identical cells (e.g. `H-12`, `D12` attributes, `-`) across rows 2 & 3.
@@ -602,14 +602,14 @@ mod tests {
             assert!(texts.contains(&header), "missing custom header `{header}` in {texts:?}");
         }
         assert!(texts.contains(&"H-12"), "expected equipment from semantic field in {texts:?}");
-        assert!(texts.contains(&"-"), "expected `-` fallback for empty note in {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Упор=") && t.ends_with(" мм")), "expected auto backgauge note in {texts:?}");
         let linked = pages[0].linked_table.as_ref().unwrap();
         let filled = linked.fill(&pages[0].table_rows).unwrap();
         // Verify exact custom column order on body row 1 (`row == 1`).
         let row1: Vec<&str> = (0..4).map(|c| filled.cells.iter().find(|cell| cell.row == 1 && cell.col == c).unwrap().text.as_str()).collect();
         assert_eq!(row1[0], "1");
         assert_eq!(row1[1], "H-12");
-        assert_eq!(row1[3], "-");
+        assert!(row1[3].starts_with("Упор=") && row1[3].ends_with(" мм"), "unexpected note: {}", row1[3]);
         // No merged cells since `auto_merge: false`.
         assert!(filled.cells.iter().all(|c| c.row_span == 1 && c.col_span == 1));
     }
@@ -641,5 +641,76 @@ mod tests {
         assert_eq!(bends[0]["matched_rule"], json!("part_override_rule"));
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bend_table_rolling_row_merges_seven_columns_while_regular_rows_show_backgauge_note() {
+        let mk_id = |i: u64| mcadr_brep::TopoId::derive("test.rolling_table").index(i).finish();
+        let die = mcadr_bends::DieTool { code: "D12".into(), angle_deg: 88.0, radius_mm: 1.5, b_mm: 12.0 };
+        let punch = mcadr_bends::PunchTool { code: "P1".into(), angle_deg: 88.0, radius_mm: 1.0, length_mm: 200.0 };
+        let mk_regular = |order: u32, backgauge_mm: f64| mcadr_bends::ResolvedBend {
+            order,
+            order_label: None,
+            faces: vec![mk_id(u64::from(order))],
+            kind: mcadr_bends::BendKind::Bend,
+            direction: mcadr_bends::BendDirection::Up,
+            angle_deg: 90.0,
+            inner_angle_deg: 90.0,
+            inner_radius: 1.0,
+            bend_length: 200.0,
+            equipment: Some("H-12".into()),
+            die: Some(die.clone()),
+            punch: Some(punch.clone()),
+            tool_length_mm: Some(200.0),
+            backgauge_mm: Some(backgauge_mm),
+            note: None,
+            matched_rule: None,
+            diagnostics: Vec::new(),
+        };
+        let rolling = mcadr_bends::ResolvedBend {
+            order: 4,
+            order_label: None,
+            faces: vec![mk_id(4)],
+            kind: mcadr_bends::BendKind::Bend,
+            direction: mcadr_bends::BendDirection::Up,
+            angle_deg: 90.0,
+            inner_angle_deg: 90.0,
+            inner_radius: 80.4,
+            bend_length: 200.0,
+            equipment: Some("1".into()),
+            die: None,
+            punch: None,
+            tool_length_mm: None,
+            backgauge_mm: Some(184.7),
+            note: None,
+            matched_rule: None,
+            diagnostics: Vec::new(),
+        };
+
+        let resolved = vec![mk_regular(1, 48.2), mk_regular(2, 25.0), mk_regular(3, 9.6), rolling];
+        let rows = bend_rows_from_resolved(&resolved);
+        let tpl = bend_table_to_drawing_template(&mcadr_bends::BendTableTemplate::macros_default(), 185.0);
+        let linked = LinkedTable { source: TableSource::Bends, template: tpl, overrides: BTreeMap::new() };
+        let filled = linked.fill(&rows).unwrap();
+        let h = filled.header_rows;
+
+        // Rows 1..=3 (0-indexed h..h+3): "Примеч." (col 11) must contain "Упор=... мм".
+        for (idx, expected) in ["Упор=48,2 мм", "Упор=25 мм", "Упор=9,6 мм"].into_iter().enumerate() {
+            let cell = filled.cells.iter().find(|c| c.row == h + idx && c.col == 11).expect("note cell");
+            assert_eq!(cell.text, expected, "row {} note mismatch", idx + 1);
+        }
+
+        // Row 4 (h + 3): columns 5..=11 (die_angle..=note) must merge horizontally into a single col_span == 7 "-" cell.
+        let merged = filled.cells.iter().find(|c| c.row == h + 3 && c.col == 5).expect("merged rolling cell");
+        assert_eq!(merged.text, "-");
+        assert_eq!(merged.col_span, 7);
+        assert_eq!(merged.row_span, 1);
+        for c in 6..=11 {
+            assert!(!filled.cells.iter().any(|cell| cell.row == h + 3 && cell.col == c), "expected col {c} on row 4 to be merged into col 5");
+        }
+        // Equipment column (col 4) on row 4 remains "1".
+        let eq = filled.cells.iter().find(|c| c.row == h + 3 && c.col == 4).expect("equipment cell");
+        assert_eq!(eq.text, "1");
+        assert_eq!(eq.col_span, 1);
     }
 }

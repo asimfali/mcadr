@@ -18221,6 +18221,22 @@ impl Viewer {
                     }
                 });
                 let groups = flat.bend_groups();
+                let sequences = mcadr_bends::detect_step_bend_sequences(&groups);
+                let seq_by_order = crate::flat::step_bend_order_map(&sequences);
+                let mut seq_row: Vec<Option<usize>> = vec![None; sequences.len()];
+                let mut display_rows: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
+                for (gi, group) in groups.iter().enumerate() {
+                    if let Some(&si) = seq_by_order.get(&group.order) {
+                        if let Some(ri) = seq_row[si] {
+                            display_rows[ri].push(gi);
+                        } else {
+                            seq_row[si] = Some(display_rows.len());
+                            display_rows.push(vec![gi]);
+                        }
+                    } else {
+                        display_rows.push(vec![gi]);
+                    }
+                }
                 let mut swap: Option<(usize, usize)> = None;
                 let mut edit_order: Option<(usize, u32)> = None;
                 egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -18232,10 +18248,28 @@ impl Viewer {
                         ui.strong(self.i18n.t("flat-order-len", "L"));
                         ui.strong(self.i18n.t("flat-order-move", "Move"));
                         ui.end_row();
-                        for (i, group) in groups.iter().enumerate() {
-                            let mut ord = group.order;
-                            if ui.add(egui::DragValue::new(&mut ord).range(1..=999)).changed() {
-                                edit_order = Some((i, ord));
+                        for (ri, row) in display_rows.iter().enumerate() {
+                            let group = &groups[row[0]];
+                            if row.len() > 1 {
+                                let orders: Vec<u32> = row.iter().map(|&gi| groups[gi].order).collect();
+                                let mut first_ord = orders[0];
+                                let is_contiguous = orders.iter().enumerate().all(|(k, &o)| o == first_ord + k as u32);
+                                let range_suffix = if is_contiguous {
+                                    format!("–{}", first_ord + (row.len() as u32) - 1)
+                                } else {
+                                    mcadr_bends::format_order_range(&orders)
+                                };
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::DragValue::new(&mut first_ord).range(1..=999)).changed() {
+                                        edit_order = Some((ri, first_ord));
+                                    }
+                                    ui.weak(range_suffix);
+                                });
+                            } else {
+                                let mut ord = group.order;
+                                if ui.add(egui::DragValue::new(&mut ord).range(1..=999)).changed() {
+                                    edit_order = Some((ri, ord));
+                                }
                             }
                             let dir_label = match group.direction {
                                 mcadr_ops::BendDirection::Up => self.i18n.t("flat-order-up", "Up"),
@@ -18251,41 +18285,48 @@ impl Viewer {
                             }
                             ui.label(format!("{:.1}°", group.inner_angle_deg()));
                             ui.label(format!("{:.1}", group.inner_radius));
-                            let len_text = if group.indices.len() > 1 {
+                            let len_text = if row.len() > 1 {
+                                format!("{:.1} (×{})", group.total_length, row.len())
+                            } else if group.indices.len() > 1 {
                                 format!("{:.1} (×{})", group.total_length, group.indices.len())
                             } else {
                                 format!("{:.1}", group.total_length)
                             };
                             ui.label(len_text);
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(i > 0, egui::Button::new("^").small()).clicked() {
-                                    swap = Some((i, i - 1));
+                                if ui.add_enabled(ri > 0, egui::Button::new("^").small()).clicked() {
+                                    swap = Some((ri, ri - 1));
                                 }
-                                if ui.add_enabled(i + 1 < groups.len(), egui::Button::new("v").small()).clicked() {
-                                    swap = Some((i, i + 1));
+                                if ui.add_enabled(ri + 1 < display_rows.len(), egui::Button::new("v").small()).clicked() {
+                                    swap = Some((ri, ri + 1));
                                 }
                             });
                             ui.end_row();
                         }
                     });
                 });
-                if let Some((idx, new_ord)) = edit_order {
+                if let Some((row_idx, new_ord)) = edit_order {
                     let mut next_orders = BTreeMap::new();
-                    for (i, group) in groups.iter().enumerate() {
-                        let val = if i == idx { new_ord } else { group.order };
-                        for &id in &group.faces {
-                            next_orders.insert(format!("{id:?}"), val);
+                    for (ri, row) in display_rows.iter().enumerate() {
+                        for (k, &gi) in row.iter().enumerate() {
+                            let val = if ri == row_idx { new_ord + k as u32 } else { groups[gi].order };
+                            for &id in &groups[gi].faces {
+                                next_orders.insert(format!("{id:?}"), val);
+                            }
                         }
                     }
                     flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));
                 } else if let Some((a, b)) = swap {
-                    let mut reordered: Vec<usize> = (0..groups.len()).collect();
+                    let mut reordered: Vec<usize> = (0..display_rows.len()).collect();
                     reordered.swap(a, b);
                     let mut next_orders = BTreeMap::new();
-                    for (rank, &gi) in reordered.iter().enumerate() {
-                        let ord = (rank + 1) as u32;
-                        for &id in &groups[gi].faces {
-                            next_orders.insert(format!("{id:?}"), ord);
+                    let mut ord = 1u32;
+                    for &ri in &reordered {
+                        for &gi in &display_rows[ri] {
+                            for &id in &groups[gi].faces {
+                                next_orders.insert(format!("{id:?}"), ord);
+                            }
+                            ord += 1;
                         }
                     }
                     flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));

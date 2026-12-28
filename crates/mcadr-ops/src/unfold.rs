@@ -2133,15 +2133,18 @@ impl Flat {
             .map(|(gi, members)| (gi, default_group_sort_key(&self.bend_centers, members, blank_center)))
             .collect();
         auto_groups.sort_by_key(|&(_, key)| key);
+        let blocks = group_auto_step_bend_blocks(&self.bend_centers, &components, &auto_groups);
 
         let mut next_order = 1_u32;
-        for (gi, _) in auto_groups {
-            while used.contains(&next_order) {
+        for (_, block) in blocks {
+            for gi in block {
+                while used.contains(&next_order) {
+                    next_order = next_order.saturating_add(1);
+                }
+                manual_orders[gi] = Some(next_order);
+                used.insert(next_order);
                 next_order = next_order.saturating_add(1);
             }
-            manual_orders[gi] = Some(next_order);
-            used.insert(next_order);
-            next_order = next_order.saturating_add(1);
         }
 
         for (gi, members) in components.into_iter().enumerate() {
@@ -2932,6 +2935,131 @@ fn default_group_sort_key(centers: &[BendCenter], members: &[usize], blank_cente
     (-q(dist), q(mid.x), -q(mid.y), dir_rank, min_face)
 }
 
+fn step_bend_centers_compatible(a: &BendCenter, b: &BendCenter) -> bool {
+    a.direction == b.direction && a.kind == b.kind && (a.angle_deg - b.angle_deg).abs() <= 0.1 && (a.inner_radius - b.inner_radius).abs() <= 0.05
+}
+
+/// Groups auto-ordered components that form step-bend sequences into contiguous blocks so that
+/// flanking flanges cannot split a step-bend run's default order numbering.
+///
+/// Uses the same geometric criterion as `mcadr_bends::detect_step_bend_sequences`: >= 3 parallel
+/// auto-groups with matching direction, kind, angle (±0.1°), inner radius (±0.05 mm), and equal
+/// positive normal spacing (`|d_i - d_0| <= (d_0 * 0.02).max(0.15)`).
+fn group_auto_step_bend_blocks(
+    centers: &[BendCenter],
+    components: &[Vec<usize>],
+    auto_groups: &[(usize, BendGroupSortKey)],
+) -> Vec<(BendGroupSortKey, Vec<usize>)> {
+    if auto_groups.len() < 3 {
+        return auto_groups.iter().map(|&(gi, key)| (key, vec![gi])).collect();
+    }
+
+    struct Entry<'a> {
+        auto_idx: usize,
+        gi: usize,
+        sort_key: BendGroupSortKey,
+        rep: &'a BendCenter,
+        pos: f64,
+    }
+    struct ParallelClass<'a> {
+        dir: Vec2,
+        normal: Vec2,
+        entries: Vec<Entry<'a>>,
+    }
+
+    let mut classes: Vec<ParallelClass<'_>> = Vec::new();
+    for (auto_idx, &(gi, sort_key)) in auto_groups.iter().enumerate() {
+        let members = &components[gi];
+        let rep_idx = members
+            .iter()
+            .copied()
+            .max_by(|&a, &b| centers[a].length.total_cmp(&centers[b].length).then_with(|| centers[b].face.cmp(&centers[a].face)))
+            .unwrap_or(members[0]);
+        let rep = &centers[rep_idx];
+        let vx = rep.ends[1].x - rep.ends[0].x;
+        let vy = rep.ends[1].y - rep.ends[0].y;
+        let len = libm::hypot(vx, vy);
+        if !len.is_finite() || len < 1e-3 {
+            continue;
+        }
+        let mut dir = Vec2::new(vx / len, vy / len);
+        if dir.x < -1e-6 || (dir.x.abs() <= 1e-6 && dir.y < 0.0) {
+            dir = Vec2::new(-dir.x, -dir.y);
+        }
+        let mid = Vec2::new(0.5 * (rep.ends[0].x + rep.ends[1].x), 0.5 * (rep.ends[0].y + rep.ends[1].y));
+        if let Some(cls) = classes.iter_mut().find(|c| (c.dir.x * dir.y - c.dir.y * dir.x).abs() < 1e-3) {
+            let pos = mid.x * cls.normal.x + mid.y * cls.normal.y;
+            cls.entries.push(Entry { auto_idx, gi, sort_key, rep, pos });
+        } else {
+            let normal = Vec2::new(-dir.y, dir.x);
+            let pos = mid.x * normal.x + mid.y * normal.y;
+            classes.push(ParallelClass { dir, normal, entries: vec![Entry { auto_idx, gi, sort_key, rep, pos }] });
+        }
+    }
+
+    let mut grouped = vec![false; auto_groups.len()];
+    let mut blocks: Vec<(BendGroupSortKey, Vec<usize>)> = Vec::new();
+    for mut cls in classes {
+        if cls.entries.len() < 3 {
+            continue;
+        }
+        cls.entries.sort_by(|a, b| a.pos.total_cmp(&b.pos).then_with(|| a.sort_key.cmp(&b.sort_key)));
+        let n = cls.entries.len();
+        let mut start = 0usize;
+        while start + 1 < n {
+            let d0 = cls.entries[start + 1].pos - cls.entries[start].pos;
+            if !d0.is_finite() || d0 <= 1e-3 || !step_bend_centers_compatible(cls.entries[start].rep, cls.entries[start + 1].rep) {
+                start += 1;
+                continue;
+            }
+            let pitch_tol = (d0 * 0.02).max(0.15);
+            let mut end = start + 1;
+            while end + 1 < n {
+                let d = cls.entries[end + 1].pos - cls.entries[end].pos;
+                if d.is_finite()
+                    && d > 1e-3
+                    && (d - d0).abs() <= pitch_tol
+                    && step_bend_centers_compatible(cls.entries[end].rep, cls.entries[end + 1].rep)
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_len = end - start + 1;
+            if run_len >= 3 {
+                let slice = &cls.entries[start..=end];
+                let forward = slice[0].sort_key <= slice[run_len - 1].sort_key;
+                let mut block_gis = Vec::with_capacity(run_len);
+                let mut min_key = slice[0].sort_key;
+                for e in slice {
+                    grouped[e.auto_idx] = true;
+                    if e.sort_key < min_key {
+                        min_key = e.sort_key;
+                    }
+                }
+                if forward {
+                    block_gis.extend(slice.iter().map(|e| e.gi));
+                } else {
+                    block_gis.extend(slice.iter().rev().map(|e| e.gi));
+                }
+                blocks.push((min_key, block_gis));
+                start = end + 1;
+            } else {
+                start += 1;
+            }
+        }
+    }
+
+    for (auto_idx, &(gi, sort_key)) in auto_groups.iter().enumerate() {
+        if !grouped[auto_idx] {
+            blocks.push((sort_key, vec![gi]));
+        }
+    }
+    blocks.sort_by_key(|(key, _)| *key);
+    blocks
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
@@ -3239,5 +3367,61 @@ mod tests {
         assert_eq!(flat.bend_centers[1].order, 1);
         assert_eq!(flat.bend_centers[2].order, 2);
         assert_eq!(flat.bend_centers[3].order, 3);
+    }
+
+    #[test]
+    fn bend_order_keeps_step_bend_sequence_contiguous_with_flanking_flanges() {
+        use super::{BendCenter, BendDirection, BendKind, Flat, FlatPiece};
+        use mcadr_brep::TopoId;
+        use mcadr_math::Vec2;
+        use std::collections::BTreeMap;
+
+        let mk_id = |i: u64| TopoId::derive("test.step_bend").index(i).finish();
+        // Blank width 200 mm (center x=100). Place a 9-bend step sequence spanning x=45..=141
+        // (pitch 12 mm, straddling center so middle step-bends are closer to center than flanking
+        // flanges at x=30 and x=165). Without block grouping, flanking flanges interleave into the
+        // step-bend orders.
+        let mut flat = Flat::new(
+            vec![FlatPiece::Line(Vec2::new(0.0, 0.0), Vec2::new(200.0, 0.0))],
+            vec![mk_id(99)],
+            Vec2::new(200.0, 100.0),
+            Vec::new(),
+            Vec::new(),
+            (0..1, vec![[Vec2::new(0.0, 0.0), Vec2::new(200.0, 0.0)]]),
+            None,
+        );
+        let mk_bend = |i: u64, x: f64, inner_angle_deg: f64| BendCenter {
+            ends: [Vec2::new(x, 0.0), Vec2::new(x, 100.0)],
+            face: mk_id(i),
+            direction: BendDirection::Up,
+            angle_deg: 180.0 - inner_angle_deg,
+            inner_radius: 1.0,
+            length: 100.0,
+            kind: BendKind::Flange,
+            order: 0,
+        };
+        flat.bend_centers.push(mk_bend(1, 30.0, 121.23));
+        for i in 0..9u64 {
+            flat.bend_centers.push(mk_bend(2 + i, 45.0 + (i as f64) * 12.0, 167.24));
+        }
+        flat.bend_centers.push(mk_bend(11, 165.0, 173.62));
+
+        flat.apply_bend_orders(&BTreeMap::new());
+        let step_orders: Vec<u32> = flat.bend_centers[1..10].iter().map(|b| b.order).collect();
+        let mut sorted_step = step_orders.clone();
+        sorted_step.sort();
+        let first = sorted_step[0];
+        let expected: Vec<u32> = (first..first + 9).collect();
+        assert_eq!(sorted_step, expected, "step-bend sequence must get a single contiguous range, got {step_orders:?}");
+        // Flanking flanges must not split the sequence.
+        let flank_a = flat.bend_centers[0].order;
+        let flank_b = flat.bend_centers[10].order;
+        assert!(!expected.contains(&flank_a) && !expected.contains(&flank_b));
+        // Sequence order must run monotonically along the normal (either ascending or descending).
+        let is_asc = step_orders.windows(2).all(|w| w[0] + 1 == w[1]);
+        let is_desc = step_orders.windows(2).all(|w| w[0] == w[1] + 1);
+        assert!(is_asc || is_desc, "step-bend orders must be monotonic, got {step_orders:?}");
+        // Outer-first: x=45 (dist=55 from center x=100) precedes x=141 (dist=41).
+        assert_eq!(step_orders[0], first);
     }
 }

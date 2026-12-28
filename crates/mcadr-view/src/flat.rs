@@ -116,7 +116,19 @@ fn paint_symmetry_axes(painter: &egui::Painter, flat: &Flat, screen: &impl Fn([f
     }
 }
 
+/// Maps each bend order number belonging to a detected step-bend sequence to its sequence index.
+pub(crate) fn step_bend_order_map(sequences: &[mcadr_bends::StepBendSequence]) -> std::collections::BTreeMap<u32, usize> {
+    let mut map = std::collections::BTreeMap::new();
+    for (si, seq) in sequences.iter().enumerate() {
+        for &ord in &seq.orders {
+            map.insert(ord, si);
+        }
+    }
+    map
+}
+
 /// Draws compact numbered bend order badges next to each bend group's representative line.
+/// Step-bend sequences collapse into a single range badge on the first bend of the sequence.
 fn paint_bend_numbers(
     painter: &egui::Painter,
     flat: &Flat,
@@ -128,16 +140,29 @@ fn paint_bend_numbers(
     if groups.is_empty() {
         return;
     }
+    let sequences = mcadr_bends::detect_step_bend_sequences(&groups);
+    let seq_by_order = step_bend_order_map(&sequences);
+    let mut seq_painted = vec![false; sequences.len()];
     let font = egui::FontId::proportional(11.0);
     let mut placed: Vec<egui::Rect> = Vec::with_capacity(groups.len());
-    for group in groups {
+    for group in &groups {
+        let (label, is_selected) = if let Some(&si) = seq_by_order.get(&group.order) {
+            if seq_painted[si] {
+                continue;
+            }
+            seq_painted[si] = true;
+            let seq = &sequences[si];
+            let any_selected = groups.iter().filter(|g| seq_by_order.get(&g.order) == Some(&si)).any(|g| g.faces.iter().any(|&id| selected(id)));
+            (mcadr_bends::format_order_range(&seq.orders), any_selected)
+        } else {
+            (group.order.to_string(), group.faces.iter().any(|&id| selected(id)))
+        };
         let a = screen([group.representative_ends[0].x, group.representative_ends[0].y]);
         let b = screen([group.representative_ends[1].x, group.representative_ends[1].y]);
         let mid = a.lerp(b, 0.5);
         let dir = b - a;
         let len = dir.length();
         let perp = if len > 1e-3 { egui::vec2(-dir.y / len, dir.x / len) } else { egui::vec2(0.0, -1.0) };
-        let label = group.order.to_string();
         let galley = painter.layout_no_wrap(label.clone(), font.clone(), egui::Color32::WHITE);
         let pad = egui::vec2(4.0, 2.0);
         let size = (galley.size() + pad * 2.0).max(egui::vec2(16.0, 16.0));
@@ -152,7 +177,6 @@ fn paint_bend_numbers(
             badge = egui::Rect::from_center_size(center, size);
         }
         placed.push(badge);
-        let is_selected = group.faces.iter().any(|&id| selected(id));
         let accent = if is_selected { palette.selected } else { palette.flat_bend };
         let text_color = if is_selected { palette.selected } else { palette.flat_ink };
         painter.rect(badge, 4.0, palette.flat_paper, egui::Stroke::new(1.2, accent), egui::StrokeKind::Inside);

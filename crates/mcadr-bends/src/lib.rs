@@ -933,9 +933,16 @@ pub fn format_gost_number(value: f64) -> String {
 }
 
 impl ResolvedBend {
+    /// Returns `true` for rolling ("вальцовка") bends: explicit [`BendKind::Rolled`] or large
+    /// inner radius (`> 10 mm`, matching Macros `r > 1 cm`).
+    pub fn is_rolling(&self) -> bool {
+        self.kind == BendKind::Rolled || (self.inner_radius.is_finite() && self.inner_radius > 10.0)
+    }
+
     /// Returns semantic field values for configurable bend tables (Macros default and custom templates).
     ///
-    /// Missing tooling, equipment, or notes are formatted as `"-"`.
+    /// Missing tooling, equipment, or notes are formatted as `"-"`. For non-rolling bends without
+    /// an explicit note, a populated `backgauge_mm` is formatted as `"Упор=<value> мм"`.
     pub fn table_fields(&self) -> BTreeMap<String, String> {
         let mut fields = BTreeMap::new();
         let dash = || "-".to_string();
@@ -955,7 +962,14 @@ impl ResolvedBend {
         fields.insert("punch_radius".into(), self.punch.as_ref().map(|p| format_gost_number(p.radius_mm)).unwrap_or_else(dash));
         fields.insert("length".into(), self.tool_length_mm.map(format_gost_number).unwrap_or_else(dash));
         fields.insert("backgauge".into(), self.backgauge_mm.map(format_gost_number).unwrap_or_else(dash));
-        fields.insert("note".into(), self.note.clone().unwrap_or_else(dash));
+        let note = if let Some(n) = &self.note {
+            n.clone()
+        } else if !self.is_rolling() {
+            self.backgauge_mm.map(|d| format!("Упор={} мм", format_gost_number(d))).unwrap_or_else(dash)
+        } else {
+            dash()
+        };
+        fields.insert("note".into(), note);
         fields
     }
 
@@ -2078,5 +2092,35 @@ mod tests {
         assert_eq!(rev_seqs[0].first_ends, reversed_groups[7].representative_ends);
         assert_eq!(rev_seqs[0].second_ends, reversed_groups[6].representative_ends);
         assert_eq!(rev_seqs[0].last_ends, reversed_groups[0].representative_ends);
+    }
+
+    #[test]
+    fn table_fields_formats_backgauge_note_for_non_rolling_and_dash_for_rolling() {
+        let mk_resolved = |order: u32, kind: BendKind, radius: f64, backgauge: Option<f64>, note: Option<&str>| {
+            let group = sample_group(order, u64::from(order), kind, 90.0, radius, 100.0);
+            let mut r = resolve_bend_groups(&[group], &PartBendingConfig::default(), &SheetContext::default(), &BTreeMap::new(), &[]);
+            r[0].backgauge_mm = backgauge;
+            r[0].note = note.map(str::to_string);
+            r.pop().unwrap()
+        };
+
+        let regular = mk_resolved(1, BendKind::Bend, 1.0, Some(48.2), None);
+        assert!(!regular.is_rolling());
+        assert_eq!(regular.table_fields().get("note").map(String::as_str), Some("Упор=48,2 мм"));
+
+        let step = mk_resolved(2, BendKind::Bend, 2.0, Some(9.6), None);
+        assert!(!step.is_rolling());
+        assert_eq!(step.table_fields().get("note").map(String::as_str), Some("Упор=9,6 мм"));
+
+        let rolled_radius = mk_resolved(3, BendKind::Bend, 80.4, Some(184.7), None);
+        assert!(rolled_radius.is_rolling());
+        assert_eq!(rolled_radius.table_fields().get("note").map(String::as_str), Some("-"));
+
+        let rolled_kind = mk_resolved(4, BendKind::Rolled, 5.0, Some(184.7), None);
+        assert!(rolled_kind.is_rolling());
+        assert_eq!(rolled_kind.table_fields().get("note").map(String::as_str), Some("-"));
+
+        let manual = mk_resolved(5, BendKind::Bend, 1.0, Some(48.2), Some("custom"));
+        assert_eq!(manual.table_fields().get("note").map(String::as_str), Some("custom"));
     }
 }
