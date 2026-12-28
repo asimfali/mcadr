@@ -2075,6 +2075,17 @@ impl Models {
         Self { bending_config, ..Self::default() }
     }
 
+    pub(super) fn with_render_settings(settings: &super::DrawingRenderSettings) -> Self {
+        let mut models = Self::default();
+        models.apply_render_settings(settings);
+        models
+    }
+
+    pub(super) fn apply_render_settings(&mut self, settings: &super::DrawingRenderSettings) {
+        self.flat_bend_line_types = settings.flat_bend_line_types.clone();
+        self.bending_config = settings.bending_config.clone();
+    }
+
     pub(super) fn flat_bend_line_types(&self) -> Option<(&str, &str)> {
         self.flat_bend_line_types.as_ref().map(|(u, d)| (u.as_str(), d.as_str()))
     }

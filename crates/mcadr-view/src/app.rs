@@ -206,6 +206,7 @@ pub(crate) enum Request {
     Drawing(bool),
     RefreshDrawing,
     SetBendingConfig(mcadr_bends::PartBendingConfig),
+    SetFlatDisplay(crate::settings::FlatDisplaySettings),
     /// The sketch feature edited in the window, if any: its context comes with every model.
     Editing(Option<String>),
     /// The sketch is local to the named forming component.
@@ -843,9 +844,11 @@ fn worker(
     ctx: egui::Context,
     dark: Arc<AtomicBool>,
     mut bending_config: mcadr_bends::PartBendingConfig,
+    mut flat_display: crate::settings::FlatDisplaySettings,
 ) {
     let mut session = Session::default();
     session.set_bending_config(bending_config.clone());
+    session.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
     let mut meshes = MeshCache::default();
     let mut editing: Option<String> = None;
     let mut forming_edit: Option<(String, String)> = None;
@@ -926,6 +929,7 @@ fn worker(
                     previewing = None;
                     session = Session::default();
                     session.set_bending_config(bending_config.clone());
+                    session.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
                     has_model = false;
                     (opened, closed) = (false, true);
                 }
@@ -984,6 +988,14 @@ fn worker(
                 Request::SetBendingConfig(config) => {
                     bending_config = config.clone();
                     session.set_bending_config(config);
+                    drawing_cache = crate::drawing::Cache::default();
+                    if !has_model {
+                        silent += 1;
+                    }
+                }
+                Request::SetFlatDisplay(display) => {
+                    flat_display = display;
+                    session.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
                     drawing_cache = crate::drawing::Cache::default();
                     if !has_model {
                         silent += 1;
@@ -3095,13 +3107,14 @@ impl Document {
         project: Option<PathBuf>,
         perspective: bool,
         bending_config: mcadr_bends::PartBendingConfig,
+        flat_display: crate::settings::FlatDisplaySettings,
         ctx: &egui::Context,
         dark: Arc<AtomicBool>,
     ) -> Self {
         let (requests, inbox) = channel();
         let (outbox, models) = channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || worker(inbox, outbox, ctx, dark, bending_config));
+        std::thread::spawn(move || worker(inbox, outbox, ctx, dark, bending_config, flat_display));
         let geometry = Arc::new(Geometry::new(&Scene::default(), mcadr_math::Vec3::ZERO));
         let doc = Document {
             id: next_document_id(),
@@ -3398,7 +3411,7 @@ impl Viewer {
         crate::palette::apply_contrast(&ctx);
         crate::palette::apply_text_color(&ctx, ui_text_color);
         let scene_dark = Arc::new(AtomicBool::new(ctx.theme() == egui::Theme::Dark));
-        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, part_bending.clone(), &ctx, scene_dark.clone());
+        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, part_bending.clone(), flat_display, &ctx, scene_dark.clone());
         if path.is_none() {
             doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(default_view_mm) };
         }
@@ -5329,6 +5342,13 @@ impl Viewer {
         }
     }
 
+    fn drawing_render_settings(&self) -> mcadr_model::drawing::DrawingRenderSettings {
+        mcadr_model::drawing::DrawingRenderSettings {
+            flat_bend_line_types: Some((self.flat_display.bend_up.as_line_type().to_owned(), self.flat_display.bend_down.as_line_type().to_owned())),
+            bending_config: self.part_bending.clone(),
+        }
+    }
+
     /// Exports drawing `index` with the same command handler and options as CLI/MCP; unsaved
     /// edits of that drawing and modified source models are refused rather than exporting a stale
     /// PDF from disk.
@@ -5373,7 +5393,7 @@ impl Viewer {
             monochrome: options.monochrome,
             thin_lines: options.thin_lines,
         };
-        match mcadr_model::drawing::run_drawing(&command) {
+        match mcadr_model::drawing::run_drawing_with_settings(&command, &self.drawing_render_settings()) {
             Ok(reply) => {
                 self.drawings[index].clear_error();
                 Ok(reply["pages"].as_u64().unwrap_or(0) as usize)
@@ -5670,7 +5690,15 @@ impl Viewer {
 
     /// A new empty tab, activated: its own thread and channels.
     fn new_tab(&mut self, ctx: &egui::Context) {
-        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, self.part_bending.clone(), ctx, self.scene_dark.clone());
+        let mut doc = Document::spawn(
+            None,
+            None,
+            self.docs[self.active].camera.perspective,
+            self.part_bending.clone(),
+            self.flat_display,
+            ctx,
+            self.scene_dark.clone(),
+        );
         doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(self.default_view_mm) };
         let index = self.push_model_tab(doc);
         self.activate(index);
@@ -12418,6 +12446,9 @@ impl Viewer {
         }
         if drawing_saved || part_result.flat_display_changed || part_result.part_bending_changed {
             for index in 0..self.docs.len() {
+                if part_result.flat_display_changed {
+                    self.send_to(index, Request::SetFlatDisplay(self.flat_display));
+                }
                 if part_result.part_bending_changed {
                     self.send_to(index, Request::SetBendingConfig(self.part_bending.clone()));
                 }
@@ -22672,7 +22703,14 @@ mod tests {
         tx.send(Request::SetParameter("height".into(), json!(19))).unwrap();
         tx.send(Request::DrawingSource(reply.clone())).unwrap();
         let thread = std::thread::spawn(move || {
-            worker(requests, models, egui::Context::default(), Arc::new(AtomicBool::new(false)), mcadr_bends::PartBendingConfig::default())
+            worker(
+                requests,
+                models,
+                egui::Context::default(),
+                Arc::new(AtomicBool::new(false)),
+                mcadr_bends::PartBendingConfig::default(),
+                crate::settings::FlatDisplaySettings::default(),
+            )
         });
         assert_eq!(snapshot.recv().unwrap().root.parameters()["height"], mcadr_math::expr::Num::Value(19.0));
         assert!(rx.recv().unwrap().error.is_none());
@@ -29827,7 +29865,8 @@ mod tests {
         let ctx = h.ctx.clone();
         {
             let v = h.state_mut();
-            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, v.part_bending.clone(), &ctx, v.scene_dark.clone());
+            v.docs[0] =
+                Document::spawn(Some(model), Some(root.to_path_buf()), false, v.part_bending.clone(), v.flat_display, &ctx, v.scene_dark.clone());
             v.set_path(Some(model.to_path_buf()));
         }
         step_until(&mut h, "model loads", |v| !v.docs[0].busy && v.docs[0].model.is_some());

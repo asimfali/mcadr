@@ -714,6 +714,7 @@ mod tests {
                 egui::Context::default(),
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 mcadr_bends::PartBendingConfig::default(),
+                crate::settings::FlatDisplaySettings::default(),
             )
         });
         let model: Json = serde_json::from_str(include_str!("../../../../../tests/models/edge-finish-set.json")).unwrap();

@@ -37,11 +37,18 @@ mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
-pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
+pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
 pub use document::{
     DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatView, LocalFragment, Lookup, PreviewResult, RootSource,
     SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
+
+/// Render settings shared between drawing preview and PDF export (bend line types and bending rules).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrawingRenderSettings {
+    pub flat_bend_line_types: Option<(String, String)>,
+    pub bending_config: mcadr_bends::PartBendingConfig,
+}
 mod linked;
 mod standard;
 use dimensions::{
@@ -9127,36 +9134,36 @@ fn flat_strokes(
 
 #[cfg(test)]
 pub(crate) fn document_pages(graph: &Graph, evaluation: &Evaluation, project: Option<&Path>) -> Result<(Vec<DrawingPage>, FontStore), String> {
-    document_pages_with_bending(graph, evaluation, project, &mcadr_bends::PartBendingConfig::default(), None, &mut ProjectionCache::default())
+    document_pages_with_bending(graph, evaluation, project, &DrawingRenderSettings::default(), None, &mut ProjectionCache::default())
 }
 
 pub(crate) fn document_pages_with_bending(
     graph: &Graph,
     evaluation: &Evaluation,
     project: Option<&Path>,
-    bending_config: &mcadr_bends::PartBendingConfig,
+    settings: &DrawingRenderSettings,
     doc_ctx: Option<(&crate::levels::Doc, Option<&str>)>,
     cache: &mut ProjectionCache,
 ) -> Result<(Vec<DrawingPage>, FontStore), String> {
     let fonts = FontStore::load_dirs(&workspace::font_dirs(project)?).map_err(|e| e.to_string())?;
-    let models = document::Models::with_bending_config(bending_config.clone());
+    let models = document::Models::with_render_settings(settings);
     let pages = layout_sources(graph, evaluation, project, &BTreeMap::new(), &fonts, &models, doc_ctx, cache)?;
     Ok((pages, fonts))
 }
 
 /// Like [`write_pdf_rows_with_options`] for a single model graph, resolving bend tables and
-/// flat-pattern bend callouts with `bending_config` and optional document context.
+/// flat-pattern bend callouts with `settings` and optional document context.
 pub(crate) fn write_pdf_with_bending(
     graph: &Graph,
     evaluation: &Evaluation,
     project: Option<&Path>,
     path: &Path,
     options: PdfOverrides,
-    bending_config: &mcadr_bends::PartBendingConfig,
+    settings: &DrawingRenderSettings,
     doc_ctx: Option<(&crate::levels::Doc, Option<&str>)>,
 ) -> Result<usize, String> {
     let mut cache = ProjectionCache::default();
-    let models = document::Models::with_bending_config(bending_config.clone());
+    let models = document::Models::with_render_settings(settings);
     export_rows(std::iter::once(Ok((graph, evaluation))), project, path, options, |(g, e), fonts| {
         layout_sources(g, e, project, &BTreeMap::new(), fonts, &models, doc_ctx, &mut cache)
     })
@@ -9197,13 +9204,26 @@ pub fn write_pdf_files<'a>(
     path: &Path,
     options: PdfOverrides,
 ) -> Result<usize, String> {
+    write_pdf_files_with_settings(paths, level, project, path, options, &DrawingRenderSettings::default())
+}
+
+/// Like [`write_pdf_files`], applying `settings` (flat-pattern bend line types and bending config).
+pub fn write_pdf_files_with_settings<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    level: Option<&str>,
+    project: Option<&Path>,
+    path: &Path,
+    options: PdfOverrides,
+    settings: &DrawingRenderSettings,
+) -> Result<usize, String> {
     let evaluator = mcadr_graph::Evaluator::default();
     let mut cache = ProjectionCache::default();
     export_rows(paths.into_iter().map(Ok), project, path, options, |input, fonts| {
         if workspace::project_root(input).as_deref() != project {
             return Err(format!("{}: all PDF rows must belong to the same project", input.display()));
         }
-        let (graph, models) = document::load_row(input, level, &evaluator)?;
+        let (graph, mut models) = document::load_row(input, level, &evaluator)?;
+        models.apply_render_settings(settings);
         let evaluation = evaluator.evaluate(&graph);
         layout_sources(&graph, &evaluation, project, &BTreeMap::new(), fonts, &models, None, &mut cache)
     })

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::document::{DrawingDocument, DrawingSession, absolute_path, extract_embedded_drawing};
-use super::{PdfOverrides, ProjectionDirection, ProjectionSide, dimensions::DimensionView, write_pdf_files};
+use super::{PdfOverrides, ProjectionDirection, ProjectionSide, dimensions::DimensionView, write_pdf_files_with_settings};
 
 /// Parameters of the `drawing` command (D398, D452–D474).
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -169,11 +169,21 @@ fn check_pdf_target(pdf: &Path, doc: &DrawingDocument) -> Result<(), String> {
 
 /// Runs the shared `drawing` command and returns `sheets`, `saved` and `pages`.
 pub fn run_drawing(command: &DrawingCommand) -> Result<Value, String> {
+    run_drawing_with_settings(command, &super::DrawingRenderSettings::default())
+}
+
+/// Like [`run_drawing`], applying `settings` (flat-pattern bend line types and bending config)
+/// during both preview edits and PDF export.
+pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::DrawingRenderSettings) -> Result<Value, String> {
     let mut session = DrawingSession::open(&command.path)?;
     if let Some(pdf) = &command.pdf {
         check_pdf_target(pdf, session.doc())?;
     }
     let mut preview = super::DrawingPreview::default();
+    if let Some((up, down)) = &settings.flat_bend_line_types {
+        preview.set_flat_bend_line_types(up, down);
+    }
+    preview.set_bending_config(settings.bending_config.clone());
     for edit in &command.edits {
         match edit {
             DrawingEdit::ProjectView { index, parent, side } => {
@@ -239,7 +249,7 @@ pub fn run_drawing(command: &DrawingCommand) -> Result<Value, String> {
         Some(pdf) => {
             let options = PdfOverrides { monochrome: command.monochrome, thin_lines: command.thin_lines };
             let project = crate::workspace::project_root(&command.path);
-            write_pdf_files([command.path.as_path()], None, project.as_deref(), pdf, options)
+            write_pdf_files_with_settings([command.path.as_path()], None, project.as_deref(), pdf, options, settings)
                 .map_err(|error| if saved { format!("PDF export failed after the drawing was saved: {error}") } else { error })?
         }
         None => 0,
@@ -953,6 +963,136 @@ mod tests {
         assert_eq!(result["drawing"], json!(explicit_drawing.display().to_string()));
         assert_eq!(fs::read(&legacy_named).unwrap(), legacy_bytes);
         assert_eq!(DrawingDocument::open(&explicit_drawing).unwrap().source(), Some(Path::new("Старый-копия.mpt")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flat_bend_line_types_match_between_preview_and_pdf_export() {
+        let dir = project_dir("flat-bend-lines");
+        let model_path = dir.join("models/z_sheet.mpt");
+        let drawing_path = dir.join("drawings/z_sheet.mdw");
+        let mut model_json = json!({
+            "format": "mcadr/1",
+            "features": [
+                {
+                    "name": "path",
+                    "op": "sketch",
+                    "sketch": {
+                        "points": { "a": [0, 0], "b": [0, 30], "c": [30, 30], "d": [30, 60] },
+                        "lines": {
+                            "ab": { "from": "a", "to": "b" },
+                            "bc": { "from": "b", "to": "c" },
+                            "cd": { "from": "c", "to": "d" }
+                        }
+                    }
+                },
+                {
+                    "name": "sheet_body",
+                    "op": "sheet",
+                    "inputs": ["path"],
+                    "thickness": 2,
+                    "radius": 2,
+                    "side": "left",
+                    "z0": 0,
+                    "z1": 40
+                }
+            ]
+        });
+        let base_text = model_json.to_string();
+        let base_graph = crate::build_graph(&model_path, None, &base_text).unwrap();
+        let evaluator = mcadr_graph::Evaluator::default();
+        let base_eval = evaluator.evaluate(&base_graph);
+        let sheet_node = base_graph.nodes().iter().position(|n| n.name == "sheet_body").unwrap() as u32;
+        let mcadr_ops::Value::Body(body) = base_eval.results[sheet_node as usize].as_ref().unwrap().as_ref() else {
+            panic!("expected sheet body");
+        };
+        let face_id = body.faces().iter().find(|f| matches!(f.surface, mcadr_brep::Surface::Plane(_))).map(|f| format!("{:032x}", f.id.0)).unwrap();
+        model_json["features"].as_array_mut().unwrap().push(json!({
+            "name": "flat",
+            "op": "unfold",
+            "inputs": ["sheet_body"],
+            "face": face_id,
+            "k_factor": 0.44
+        }));
+        fs::write(&model_path, model_json.to_string()).unwrap();
+
+        let doc = crate::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+        let choice = super::super::ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+
+        let mut drawing_session = DrawingSession::new_empty(&drawing_path).unwrap();
+        drawing_session.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        drawing_session.set_sheet_flat(0, Some(super::super::FlatView { source: choice.source, origin: None, scale: None })).unwrap();
+        drawing_session.save().unwrap();
+
+        let dashed_pattern = "[3 1.5] 0 d";
+        let dash_double_dot_pattern = "[6 1 0.8 1 0.8 1] 0 d";
+
+        // 1. Standalone drawing PDF export: default falls back to layer style (no dashed bend lines).
+        let default_pdf = dir.join("default.pdf");
+        run_drawing(&DrawingCommand {
+            path: drawing_path.clone(),
+            edits: Vec::new(),
+            save: false,
+            pdf: Some(default_pdf.clone()),
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        let default_bytes = String::from_utf8_lossy(&fs::read(&default_pdf).unwrap()).into_owned();
+        assert!(default_bytes.contains(dash_double_dot_pattern), "expected dash_double_dot in default PDF");
+        assert!(!default_bytes.contains(dashed_pattern), "did not expect dashed bend lines in default PDF");
+
+        // 2. Standalone drawing PDF export with explicit flat_bend_line_types emits both patterns.
+        let custom_pdf = dir.join("custom.pdf");
+        let settings = super::super::DrawingRenderSettings {
+            flat_bend_line_types: Some(("dash_double_dot".into(), "dashed".into())),
+            bending_config: mcadr_bends::PartBendingConfig::default(),
+        };
+        run_drawing_with_settings(
+            &DrawingCommand {
+                path: drawing_path.clone(),
+                edits: Vec::new(),
+                save: false,
+                pdf: Some(custom_pdf.clone()),
+                monochrome: None,
+                thin_lines: None,
+            },
+            &settings,
+        )
+        .unwrap();
+        let custom_bytes = String::from_utf8_lossy(&fs::read(&custom_pdf).unwrap()).into_owned();
+        assert!(custom_bytes.contains(dash_double_dot_pattern), "expected dash_double_dot for bend-up in custom PDF");
+        assert!(custom_bytes.contains(dashed_pattern), "expected dashed for bend-down in custom PDF");
+
+        // 3. Embedded drawing sheet in Session: drawing_pages() and export_pdf both apply flat_bend_line_types.
+        let mut session = crate::session::Session::default();
+        session.execute("open", &json!({"path": model_path.display().to_string(), "project": dir.display().to_string()})).unwrap();
+        session
+            .execute(
+                "add",
+                &json!({
+                    "name": "sheet",
+                    "op": "drawing_sheet",
+                    "inputs": ["flat"],
+                    "standard": "ESKD",
+                    "format": "A4"
+                }),
+            )
+            .unwrap();
+        session.set_flat_bend_line_types("dash_double_dot", "dashed");
+        let (pages, _fonts) = session.drawing_pages().unwrap();
+        assert!(pages[0].strokes.iter().any(|s| s.dash_mm == [3.0, 1.5]), "expected dashed bend-down stroke in session drawing_pages()");
+        assert!(
+            pages[0].strokes.iter().any(|s| s.dash_mm == [6.0, 1.0, 0.8, 1.0, 0.8, 1.0]),
+            "expected dash_double_dot bend-up stroke in session drawing_pages()"
+        );
+
+        let embedded_pdf = dir.join("embedded.pdf");
+        session.execute("export_pdf", &json!({"path": embedded_pdf.display().to_string()})).unwrap();
+        let embedded_bytes = String::from_utf8_lossy(&fs::read(&embedded_pdf).unwrap()).into_owned();
+        assert!(embedded_bytes.contains(dash_double_dot_pattern), "expected dash_double_dot in embedded PDF");
+        assert!(embedded_bytes.contains(dashed_pattern), "expected dashed in embedded PDF");
+
         fs::remove_dir_all(dir).unwrap();
     }
 }
