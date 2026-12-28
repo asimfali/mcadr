@@ -335,6 +335,11 @@ pub fn edit_layer_trace_params(feature: &str, layer: &str, settings: &mcadr_trac
 pub enum ModeAction {
     EditMetadata(Json),
     TraceUnderlay(Json),
+    /// Create a new sketch layer and save its trace metadata in one click.
+    CreateLayerAndMetadata {
+        layer: Json,
+        metadata: Json,
+    },
 }
 
 /// Why an underlay is not shown, or why an interaction was refused. The window formats it in
@@ -1638,14 +1643,15 @@ impl SketchEdit {
         self.underlay.message = None;
     }
 
+    /// Reads saved `TraceSettings` for `layer` from non-hashed `feature.metadata`, or `None` if not set.
+    pub fn underlay_saved_layer_trace_settings(&self, layer: &str) -> Option<mcadr_trace::TraceSettings> {
+        let key = mcadr_trace::layer_trace_metadata_key(layer);
+        self.json.get("metadata").and_then(|m| m.get(&key)).and_then(|v| serde_json::from_value::<mcadr_trace::TraceSettings>(v.clone()).ok())
+    }
+
     /// Reads saved `TraceSettings` for `layer` from non-hashed `feature.metadata`.
     pub fn underlay_layer_trace_settings(&self, layer: &str) -> mcadr_trace::TraceSettings {
-        let key = mcadr_trace::layer_trace_metadata_key(layer);
-        self.json
-            .get("metadata")
-            .and_then(|m| m.get(&key))
-            .and_then(|v| serde_json::from_value::<mcadr_trace::TraceSettings>(v.clone()).ok())
-            .unwrap_or_default()
+        self.underlay_saved_layer_trace_settings(layer).unwrap_or_default()
     }
 
     /// Syncs the cached live mask settings and color from the currently active sketch layer.
@@ -1669,8 +1675,11 @@ impl SketchEdit {
         }
         self.underlay.mask_settings = settings.clone();
         let val = serde_json::to_value(&settings).unwrap_or(Json::Null);
-        if let Some(meta) = self.json.get_mut("metadata").and_then(Json::as_object_mut) {
-            meta.insert(key, val);
+        if let Some(obj) = self.json.as_object_mut() {
+            let meta = obj.entry("metadata").or_insert_with(|| Json::Object(serde_json::Map::new()));
+            if let Some(m) = meta.as_object_mut() {
+                m.insert(key, val);
+            }
         }
         edit_layer_trace_params(&self.feature, &layer, &settings)
     }
@@ -2087,17 +2096,51 @@ impl SketchEdit {
                     self.underlay_set_mode_error(UnderlayError::ClickImage);
                     return Err(UnderlayError::ClickImage);
                 }
-                let mut settings = self.underlay_layer_trace_settings(&self.active_layer);
+                let saved = self.underlay_saved_layer_trace_settings(&self.active_layer);
+                let mut settings = saved.clone().unwrap_or_default();
                 let Some(sample) = self.underlay.sample_stroke_at(px, settings.luma_threshold) else {
                     self.underlay_set_mode_error(UnderlayError::NoStroke);
                     return Err(UnderlayError::NoStroke);
                 };
-                settings.width_px = (sample.width_px * 10.0).round() / 10.0;
+                let new_width = (sample.width_px * 10.0).round() / 10.0;
+                let has_curves = self.layer_has_curves(&self.active_layer);
+                let width_differs = saved.as_ref().is_some_and(|s| (s.width_px - new_width).abs() > (s.width_px * 0.2).max(0.5));
+                let need_new_layer = width_differs || (has_curves && saved.is_none());
+
+                let mut created_layer: Option<Json> = None;
+                if need_new_layer {
+                    let base = format!("Линия {new_width:.1} px");
+                    let layers = self.layers_shared();
+                    let name = if !layers.contains_key(&base) {
+                        base
+                    } else {
+                        let mut n = 2usize;
+                        loop {
+                            let cand = format!("{base} ({n})");
+                            if !layers.contains_key(&cand) {
+                                break cand;
+                            }
+                            n += 1;
+                        }
+                    };
+                    let color = self.next_layer_color(Some(self.underlay.mask_color));
+                    drop(layers);
+                    if let Some(layer_cmd) = self.add_layer(&name, Some(color)) {
+                        self.underlay.mask_color = color;
+                        created_layer = Some(layer_cmd);
+                    }
+                }
+
+                settings.width_px = new_width;
                 settings.color = Some(sample.color);
                 self.underlay.show_trace_mask = true;
                 self.underlay_cancel_mode();
-                let params = self.underlay_set_layer_trace_settings(settings);
-                Ok(Some(ModeAction::EditMetadata(params)))
+                let metadata = self.underlay_set_layer_trace_settings(settings);
+                if let Some(layer) = created_layer {
+                    Ok(Some(ModeAction::CreateLayerAndMetadata { layer, metadata }))
+                } else {
+                    Ok(Some(ModeAction::EditMetadata(metadata)))
+                }
             }
             Mode::TraceRoi { first, .. } => {
                 let pt = Self::snap_crop_pixel(&cfg, world);
