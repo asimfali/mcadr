@@ -335,6 +335,11 @@ pub fn edit_layer_trace_params(feature: &str, layer: &str, settings: &mcadr_trac
 pub enum ModeAction {
     EditMetadata(Json),
     TraceUnderlay(Json),
+    /// Create a new sketch layer and save its trace metadata in one click.
+    CreateLayerAndMetadata {
+        layer: Json,
+        metadata: Json,
+    },
 }
 
 /// Why an underlay is not shown, or why an interaction was refused. The window formats it in
@@ -898,6 +903,60 @@ struct MaskTextureCache {
     handle: egui::TextureHandle,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InkSatKey {
+    image: ImageKey,
+    luma_threshold: u8,
+}
+
+/// Cached 2D summed-area table (prefix sum) of dark ink pixels (`luma < luma_threshold && a >= 128`)
+/// for O(1) column/row content-boundary snapping during crop mode.
+struct InkSatCache {
+    key: InkSatKey,
+    w: usize,
+    h: usize,
+    sat: Vec<u32>,
+}
+
+impl InkSatCache {
+    fn build(key: InkSatKey, pixels: &[egui::Color32], w: usize, h: usize, thr: u8) -> Self {
+        let stride = w + 1;
+        let mut sat = vec![0u32; stride * (h + 1)];
+        for y in 0..h {
+            let mut row_sum = 0u32;
+            let src_row = y * w;
+            let dst_row = (y + 1) * stride;
+            let prev_row = y * stride;
+            for x in 0..w {
+                let c = pixels[src_row + x];
+                let ink = u32::from(c.a() >= 128 && (((u32::from(c.r()) * 77 + u32::from(c.g()) * 150 + u32::from(c.b()) * 29) >> 8) as u8) < thr);
+                row_sum += ink;
+                sat[dst_row + x + 1] = sat[prev_row + x + 1] + row_sum;
+            }
+        }
+        Self { key, w, h, sat }
+    }
+
+    #[inline]
+    fn rect_count(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> u32 {
+        if x0 >= x1 || y0 >= y1 || x1 > self.w || y1 > self.h {
+            return 0;
+        }
+        let s = self.w + 1;
+        self.sat[y1 * s + x1] + self.sat[y0 * s + x0] - self.sat[y0 * s + x1] - self.sat[y1 * s + x0]
+    }
+
+    #[inline]
+    fn col_has_ink(&self, x: usize, y0: usize, y1: usize) -> bool {
+        self.rect_count(x, y0, x + 1, y1) > 0
+    }
+
+    #[inline]
+    fn row_has_ink(&self, y: usize, x0: usize, x1: usize) -> bool {
+        self.rect_count(x0, y, x1, y + 1) > 0
+    }
+}
+
 /// What the window is doing with the underlay right now: placing a two-point scale, attaching
 /// an anchor point, cropping with a rectangle, picking a stroke, or tracing a region/contour.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -977,6 +1036,7 @@ pub struct UnderlayState {
     texture: RefCell<Option<TextureCache>>,
     trace_field: RefCell<Option<(TraceFieldKey, mcadr_trace::StrokeField)>>,
     mask_texture: RefCell<Option<MaskTextureCache>>,
+    ink_sat: RefCell<Option<InkSatCache>>,
 }
 
 impl Default for UnderlayState {
@@ -1006,6 +1066,7 @@ impl Default for UnderlayState {
             texture: RefCell::new(None),
             trace_field: RefCell::new(None),
             mask_texture: RefCell::new(None),
+            ink_sat: RefCell::new(None),
         }
     }
 }
@@ -1042,6 +1103,7 @@ impl UnderlayState {
         self.texture.replace(None);
         self.trace_field.replace(None);
         self.mask_texture.replace(None);
+        self.ink_sat.replace(None);
     }
 
     /// Applies the metadata value of the sketch feature (`None` when there is no underlay) and
@@ -1169,9 +1231,10 @@ impl UnderlayState {
         cache.as_ref().map(|t| t.handle.id())
     }
 
-    /// Snaps a pixel coordinate `[x, y]` to the nearest dark-pixel edge (light↔dark boundary)
-    /// along X and Y within `radius_px` image pixels, or to the image border. Zero allocations.
-    fn snap_pixel_to_edge(&self, cfg: &Underlay, raw: [u32; 2], radius_px: i32) -> ([u32; 2], bool) {
+    /// Snaps a pixel coordinate `[x, y]` to the nearest image border, local dark-pixel edge, or
+    /// content-boundary tangent along the crosshair (via cached O(1) ink summed-area table) within
+    /// `radius_px` image pixels.
+    fn snap_pixel_to_edge(&self, cfg: &Underlay, raw: [u32; 2], radius_px: i32, active_span: Option<([u32; 2], [u32; 2])>) -> ([u32; 2], bool) {
         let Some(decoded) = self.decoded.as_ref() else {
             return (raw, false);
         };
@@ -1179,81 +1242,113 @@ impl UnderlayState {
         if w <= 1 || h <= 1 {
             return (raw, false);
         }
+        let wu = w as usize;
+        let hu = h as usize;
         let pixels = &decoded.image.pixels;
-        if pixels.len() < (w as usize) * (h as usize) {
+        if pixels.len() < wu * hu {
             return (raw, false);
         }
         let thr = self.mask_settings.luma_threshold;
-        let is_ink = |x: i32, y: i32| -> bool {
-            let c = pixels[(y as usize) * (w as usize) + (x as usize)];
-            if c.a() < 128 {
-                return false;
+        let sat_key = InkSatKey { image: decoded.key.clone(), luma_threshold: thr };
+        {
+            let mut cache = self.ink_sat.borrow_mut();
+            if cache.as_ref().is_none_or(|c| c.key != sat_key) {
+                *cache = Some(InkSatCache::build(sat_key, pixels, wu, hu, thr));
             }
-            let luma = ((u32::from(c.r()) * 77 + u32::from(c.g()) * 150 + u32::from(c.b()) * 29) >> 8) as u8;
-            luma < thr
+        }
+        let sat_guard = self.ink_sat.borrow();
+        let Some(sat) = sat_guard.as_ref() else {
+            return (raw, false);
         };
+
+        let is_ink = |x: i32, y: i32| -> bool { sat.rect_count(x as usize, y as usize, x as usize + 1, y as usize + 1) > 0 };
 
         let rx = raw[0] as i32;
         let ry = raw[1] as i32;
         let y_sample = ry.clamp(0, h - 1);
 
-        let mut best_x: Option<(i32, u32)> = None;
-        for border in [0, w] {
-            let d = (border - rx).abs();
-            if d <= radius_px && best_x.is_none_or(|(bd, _)| d < bd) {
-                best_x = Some((d, border as u32));
+        // Candidate vertical bands for X content-boundary tangent snapping:
+        // active crop rect Y span (if dragging/resizing), or a local band around cursor + full height.
+        let y_band_primary = match active_span {
+            Some((_, [ya, yb])) if yb > ya.saturating_add(2) => (ya as usize, (yb as usize).min(hu)),
+            _ => ((ry.saturating_sub(h / 3)).max(0) as usize, ((ry + h / 2).min(h)).max(1) as usize),
+        };
+
+        let mut best_x: Option<(i32, u8, u32)> = None;
+        let mut consider_x = |cand: u32, prio: u8| {
+            let d = (cand as i32 - rx).abs();
+            if d <= radius_px && best_x.is_none_or(|(bd, bp, _)| (d, prio) < (bd, bp)) {
+                best_x = Some((d, prio, cand));
             }
-        }
+        };
+        consider_x(0, 0);
+        consider_x(cfg.width_px, 0);
+
         let x0 = (rx - radius_px).max(1);
         let x1 = (rx + radius_px).min(w - 1);
         for x in x0..=x1 {
-            let mut edge = false;
+            let xu = x as usize;
+            let mut local_edge = false;
             for dy in [-1, 0, 1] {
                 let yy = (y_sample + dy).clamp(0, h - 1);
                 if is_ink(x - 1, yy) != is_ink(x, yy) {
-                    edge = true;
+                    local_edge = true;
                     break;
                 }
             }
-            if edge {
-                let d = (x - rx).abs();
-                if best_x.is_none_or(|(bd, _)| d < bd) {
-                    best_x = Some((d, x as u32));
-                }
+            if local_edge {
+                consider_x(x as u32, 0);
+                continue;
+            }
+            if sat.col_has_ink(xu - 1, y_band_primary.0, y_band_primary.1) != sat.col_has_ink(xu, y_band_primary.0, y_band_primary.1) {
+                consider_x(x as u32, 1);
+            } else if sat.col_has_ink(xu - 1, 0, hu) != sat.col_has_ink(xu, 0, hu) {
+                consider_x(x as u32, 2);
             }
         }
 
-        // Sample Y along the snapped X (if any) so approaching a dark corner from outside catches
-        // both the vertical and horizontal edges of the corner.
-        let x_sample = best_x.map_or(rx, |(_, x)| x as i32).clamp(0, w - 1);
-        let mut best_y: Option<(i32, u32)> = None;
-        for border in [0, h] {
-            let d = (border - ry).abs();
-            if d <= radius_px && best_y.is_none_or(|(bd, _)| d < bd) {
-                best_y = Some((d, border as u32));
+        // Sample Y along the snapped X (if any) + horizontal content-boundary tangents.
+        let x_sample = best_x.map_or(rx, |(_, _, x)| x as i32).clamp(0, w - 1);
+        let x_band_primary = match active_span {
+            Some(([xa, xb], _)) if xb > xa.saturating_add(2) => (xa as usize, (xb as usize).min(wu)),
+            _ => ((rx.saturating_sub(w / 3)).max(0) as usize, ((rx + w / 2).min(w)).max(1) as usize),
+        };
+
+        let mut best_y: Option<(i32, u8, u32)> = None;
+        let mut consider_y = |cand: u32, prio: u8| {
+            let d = (cand as i32 - ry).abs();
+            if d <= radius_px && best_y.is_none_or(|(bd, bp, _)| (d, prio) < (bd, bp)) {
+                best_y = Some((d, prio, cand));
             }
-        }
+        };
+        consider_y(0, 0);
+        consider_y(cfg.height_px, 0);
+
         let y0 = (ry - radius_px).max(1);
         let y1 = (ry + radius_px).min(h - 1);
         for y in y0..=y1 {
-            let mut edge = false;
+            let yu = y as usize;
+            let mut local_edge = false;
             for dx in [-1, 0, 1] {
                 let xx = (x_sample + dx).clamp(0, w - 1);
                 if is_ink(xx, y - 1) != is_ink(xx, y) {
-                    edge = true;
+                    local_edge = true;
                     break;
                 }
             }
-            if edge {
-                let d = (y - ry).abs();
-                if best_y.is_none_or(|(bd, _)| d < bd) {
-                    best_y = Some((d, y as u32));
-                }
+            if local_edge {
+                consider_y(y as u32, 0);
+                continue;
+            }
+            if sat.row_has_ink(yu - 1, x_band_primary.0, x_band_primary.1) != sat.row_has_ink(yu, x_band_primary.0, x_band_primary.1) {
+                consider_y(y as u32, 1);
+            } else if sat.row_has_ink(yu - 1, 0, wu) != sat.row_has_ink(yu, 0, wu) {
+                consider_y(y as u32, 2);
             }
         }
 
         let snapped = best_x.is_some() || best_y.is_some();
-        ([best_x.map_or(raw[0], |(_, x)| x), best_y.map_or(raw[1], |(_, y)| y)], snapped)
+        ([best_x.map_or(raw[0], |(_, _, x)| x), best_y.map_or(raw[1], |(_, _, y)| y)], snapped)
     }
 
     fn ensure_stroke_field(&self, cfg: &Underlay, luma_threshold: u8, color_filter: Option<([u8; 3], u8)>) -> Option<TraceFieldKey> {
@@ -1453,7 +1548,11 @@ impl UnderlayState {
 
                 // Crosshair guide lines at hover pixel across the full image.
                 if let Some(hpx) = hover {
-                    let guide = egui::Stroke::new(0.8, palette.draft.gamma_multiply(0.55));
+                    let guide = if *snapped_edge {
+                        egui::Stroke::new(1.0, palette.grid_snap.gamma_multiply(0.85))
+                    } else {
+                        egui::Stroke::new(0.8, palette.draft.gamma_multiply(0.55))
+                    };
                     let vx0 = screen(cfg.pixel_to_world([f64::from(hpx[0]), 0.0]));
                     let vx1 = screen(cfg.pixel_to_world([f64::from(hpx[0]), f64::from(cfg.height_px)]));
                     let hy0 = screen(cfg.pixel_to_world([0.0, f64::from(hpx[1])]));
@@ -1638,14 +1737,15 @@ impl SketchEdit {
         self.underlay.message = None;
     }
 
+    /// Reads saved `TraceSettings` for `layer` from non-hashed `feature.metadata`, or `None` if not set.
+    pub fn underlay_saved_layer_trace_settings(&self, layer: &str) -> Option<mcadr_trace::TraceSettings> {
+        let key = mcadr_trace::layer_trace_metadata_key(layer);
+        self.json.get("metadata").and_then(|m| m.get(&key)).and_then(|v| serde_json::from_value::<mcadr_trace::TraceSettings>(v.clone()).ok())
+    }
+
     /// Reads saved `TraceSettings` for `layer` from non-hashed `feature.metadata`.
     pub fn underlay_layer_trace_settings(&self, layer: &str) -> mcadr_trace::TraceSettings {
-        let key = mcadr_trace::layer_trace_metadata_key(layer);
-        self.json
-            .get("metadata")
-            .and_then(|m| m.get(&key))
-            .and_then(|v| serde_json::from_value::<mcadr_trace::TraceSettings>(v.clone()).ok())
-            .unwrap_or_default()
+        self.underlay_saved_layer_trace_settings(layer).unwrap_or_default()
     }
 
     /// Syncs the cached live mask settings and color from the currently active sketch layer.
@@ -1669,8 +1769,11 @@ impl SketchEdit {
         }
         self.underlay.mask_settings = settings.clone();
         let val = serde_json::to_value(&settings).unwrap_or(Json::Null);
-        if let Some(meta) = self.json.get_mut("metadata").and_then(Json::as_object_mut) {
-            meta.insert(key, val);
+        if let Some(obj) = self.json.as_object_mut() {
+            let meta = obj.entry("metadata").or_insert_with(|| Json::Object(serde_json::Map::new()));
+            if let Some(m) = meta.as_object_mut() {
+                m.insert(key, val);
+            }
         }
         edit_layer_trace_params(&self.feature, &layer, &settings)
     }
@@ -1795,15 +1898,21 @@ impl SketchEdit {
     }
 
     /// Snaps `world` to an integer pixel and (unless `Shift` / `crop_free` is held) magnetically
-    /// aligns to the nearest dark-pixel edge or image border within 10 screen pixels.
+    /// aligns to the nearest dark-pixel edge, content-boundary tangent, or image border within
+    /// 14 screen pixels.
     fn snap_crop_pixel_smart(&self, cfg: &Underlay, world: [f64; 2], height: f64) -> ([u32; 2], bool) {
         let raw = Self::snap_crop_pixel(cfg, world);
         if self.underlay.crop_free {
             return (raw, false);
         }
         let per_pixel = self.camera.per_pixel(height);
-        let radius_px = ((10.0 * per_pixel / cfg.scale.max(1e-9)).round() as i32).clamp(1, 24);
-        self.underlay.snap_pixel_to_edge(cfg, raw, radius_px)
+        let radius_px = ((14.0 * per_pixel / cfg.scale.max(1e-9)).round() as i32).clamp(1, 32);
+        let active_span = match &self.underlay.mode {
+            Mode::Crop { resize: Some((_, [rx, ry, rw, rh])), .. } => Some(([(*rx), rx + rw], [(*ry), ry + rh])),
+            Mode::Crop { first: Some(a), .. } => Some(([a[0].min(raw[0]), a[0].max(raw[0])], [a[1].min(raw[1]), a[1].max(raw[1])])),
+            _ => None,
+        };
+        self.underlay.snap_pixel_to_edge(cfg, raw, radius_px, active_span)
     }
 
     /// Picks one of the 8 resize handles (4 corners, 4 side midpoints) of an existing crop rect.
@@ -2087,17 +2196,51 @@ impl SketchEdit {
                     self.underlay_set_mode_error(UnderlayError::ClickImage);
                     return Err(UnderlayError::ClickImage);
                 }
-                let mut settings = self.underlay_layer_trace_settings(&self.active_layer);
+                let saved = self.underlay_saved_layer_trace_settings(&self.active_layer);
+                let mut settings = saved.clone().unwrap_or_default();
                 let Some(sample) = self.underlay.sample_stroke_at(px, settings.luma_threshold) else {
                     self.underlay_set_mode_error(UnderlayError::NoStroke);
                     return Err(UnderlayError::NoStroke);
                 };
-                settings.width_px = (sample.width_px * 10.0).round() / 10.0;
+                let new_width = (sample.width_px * 10.0).round() / 10.0;
+                let has_curves = self.layer_has_curves(&self.active_layer);
+                let width_differs = saved.as_ref().is_some_and(|s| (s.width_px - new_width).abs() > (s.width_px * 0.2).max(0.5));
+                let need_new_layer = width_differs || (has_curves && saved.is_none());
+
+                let mut created_layer: Option<Json> = None;
+                if need_new_layer {
+                    let base = format!("Линия {new_width:.1} px");
+                    let layers = self.layers_shared();
+                    let name = if !layers.contains_key(&base) {
+                        base
+                    } else {
+                        let mut n = 2usize;
+                        loop {
+                            let cand = format!("{base} ({n})");
+                            if !layers.contains_key(&cand) {
+                                break cand;
+                            }
+                            n += 1;
+                        }
+                    };
+                    let color = self.next_layer_color(Some(self.underlay.mask_color));
+                    drop(layers);
+                    if let Some(layer_cmd) = self.add_layer(&name, Some(color)) {
+                        self.underlay.mask_color = color;
+                        created_layer = Some(layer_cmd);
+                    }
+                }
+
+                settings.width_px = new_width;
                 settings.color = Some(sample.color);
                 self.underlay.show_trace_mask = true;
                 self.underlay_cancel_mode();
-                let params = self.underlay_set_layer_trace_settings(settings);
-                Ok(Some(ModeAction::EditMetadata(params)))
+                let metadata = self.underlay_set_layer_trace_settings(settings);
+                if let Some(layer) = created_layer {
+                    Ok(Some(ModeAction::CreateLayerAndMetadata { layer, metadata }))
+                } else {
+                    Ok(Some(ModeAction::EditMetadata(metadata)))
+                }
             }
             Mode::TraceRoi { first, .. } => {
                 let pt = Self::snap_crop_pixel(&cfg, world);
@@ -2906,12 +3049,59 @@ mod tests {
         state.set_loaded(cfg.clone(), PathBuf::from("box.png"), ImageData { size: [100, 80], image: Arc::new(img), pdf: None });
 
         // Clicking near (27, 23) should magnetically snap to the dark rectangle corner (30, 20).
-        let (pt, snapped) = state.snap_pixel_to_edge(&cfg, [27, 23], 8);
+        let (pt, snapped) = state.snap_pixel_to_edge(&cfg, [27, 23], 8, None);
         assert!(snapped);
         assert_eq!(pt, [30, 20]);
 
         // Handle resize moves only the dragged side/corner.
         assert_eq!(SketchEdit::resize_crop_rect([30, 20, 40, 40], CropHandle::Right, [80, 35]), [30, 20, 50, 40]);
         assert_eq!(SketchEdit::resize_crop_rect([30, 20, 40, 40], CropHandle::TopLeft, [25, 15]), [25, 15, 45, 45]);
+    }
+
+    #[test]
+    fn crop_snaps_to_non_rectangular_content_bounds_in_empty_corner() {
+        // 120x100 white image with a dark diamond centered at (60, 40), radius 20 (bounds x=40..=80, y=20..=60),
+        // whose top-left bounding corner (40, 20) is pure white, plus a distractor blob at bottom-left [10..20, 85..95].
+        let mut rgba = vec![255u8; 120 * 100 * 4];
+        for y in 0..100i32 {
+            for x in 0..120i32 {
+                let in_diamond = (x - 60).abs() + (y - 40).abs() <= 20;
+                let in_distractor = (10..20).contains(&x) && (85..95).contains(&y);
+                if in_diamond || in_distractor {
+                    let o = ((y as usize) * 120 + (x as usize)) * 4;
+                    rgba[o] = 0;
+                    rgba[o + 1] = 0;
+                    rgba[o + 2] = 0;
+                }
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([120, 100], &rgba);
+        let cfg = Underlay {
+            file: "diamond.png".into(),
+            width_px: 120,
+            height_px: 100,
+            scale: 1.0,
+            center: [0.0, 0.0],
+            rotation_deg: 0.0,
+            opacity: DEFAULT_OPACITY,
+            visible: true,
+            locked: false,
+            page: None,
+            dpi: None,
+            crop: None,
+        };
+        let mut state = UnderlayState::default();
+        state.set_loaded(cfg.clone(), PathBuf::from("diamond.png"), ImageData { size: [120, 100], image: Arc::new(img), pdf: None });
+
+        // Hovering in empty white space near the diamond's top-left bounding corner (36, 17)
+        // must snap magnetically to (40, 20) despite no dark pixels near (40, 20) and the bottom-left distractor.
+        let (pt_tl, snapped_tl) = state.snap_pixel_to_edge(&cfg, [36, 17], 10, None);
+        assert!(snapped_tl);
+        assert_eq!(pt_tl, [40, 20]);
+
+        // Dragging bottom-right near (84, 63) with active span from (40, 20) snaps to (81, 61) (exclusive outer edge).
+        let (pt_br, snapped_br) = state.snap_pixel_to_edge(&cfg, [84, 63], 10, Some(([40, 84], [20, 63])));
+        assert!(snapped_br);
+        assert_eq!(pt_br, [81, 61]);
     }
 }

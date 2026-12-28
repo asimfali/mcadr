@@ -18,6 +18,9 @@ use crate::draw::{Draft, projectable};
 use crate::measure::{Shape, Taken};
 use crate::palette::Palette;
 
+/// Distinct colors assigned to newly created sketch layers.
+pub const LAYER_PALETTE: [[u8; 3]; 6] = [[35, 165, 80], [45, 120, 225], [225, 130, 30], [180, 65, 195], [25, 170, 185], [215, 55, 55]];
+
 /// What the background thread knows of the sketch being edited: its feature's ID (for
 /// `Op::eval`), its inputs by name (the body or work plane it lies on, what it projects from)
 /// and what it could project from (D214): the features before it, bodies as they stand there
@@ -1155,6 +1158,45 @@ impl SketchEdit {
     /// Whether point `name` is locked by any incident curve/text on a locked layer.
     pub fn is_locked_point(&self, name: &str) -> bool {
         self.has_layers() && self.locked_points_shared().contains(name)
+    }
+
+    /// Whether `layer` already contains at least one sketched curve (`lines`, `arcs`, `circles`, `beziers`).
+    pub fn layer_has_curves(&self, layer: &str) -> bool {
+        let is_default = layer == mcadr_sketch::DEFAULT_LAYER;
+        for kind in ["lines", "arcs", "circles", "beziers"] {
+            if let Some(map) = self.json.get(kind).and_then(Json::as_object) {
+                for val in map.values() {
+                    let item_layer = val.get("layer").and_then(Json::as_str);
+                    let matches = match item_layer {
+                        Some(l) if !l.is_empty() => l == layer,
+                        _ => is_default,
+                    };
+                    if matches {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Picks the next distinct color from [`LAYER_PALETTE`], avoiding `avoid` when possible.
+    pub fn next_layer_color(&self, avoid: Option<[u8; 3]>) -> [u8; 3] {
+        let layers = self.layers_shared();
+        let start = (layers.len() + usize::from(avoid.is_some())) % LAYER_PALETTE.len();
+        for offset in 0..LAYER_PALETTE.len() {
+            let c = LAYER_PALETTE[(start + offset) % LAYER_PALETTE.len()];
+            if Some(c) != avoid && !layers.values().any(|l| l.color == Some(c)) {
+                return c;
+            }
+        }
+        for offset in 0..LAYER_PALETTE.len() {
+            let c = LAYER_PALETTE[(start + offset) % LAYER_PALETTE.len()];
+            if Some(c) != avoid {
+                return c;
+            }
+        }
+        LAYER_PALETTE[start]
     }
 
     /// Creates a new layer (switching `active_layer` to it) and returns `edit_sketch` params.

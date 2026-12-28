@@ -9402,7 +9402,6 @@ impl Viewer {
             // Sketch layers: compact list of layers with color swatch, active toggle, visibility,
             // lock, construction flag, add/remove and moving selected curves between layers.
             ui.collapsing(self.i18n.t("sketch-layers", "Layers"), |ui| {
-                const PALETTE: [[u8; 3]; 6] = [[35, 165, 80], [45, 120, 225], [225, 130, 30], [180, 65, 195], [25, 170, 185], [215, 55, 55]];
                 let layers_map = sk.layers_shared();
                 let mut entries: Vec<(String, mcadr_sketch::SketchLayer)> = Vec::with_capacity(layers_map.len() + 1);
                 let default_def = layers_map.get(mcadr_sketch::DEFAULT_LAYER).cloned().unwrap_or_default();
@@ -9495,7 +9494,7 @@ impl Viewer {
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let add_clicked = ui.button(self.i18n.t("sketch-layers-add", "+ Layer")).clicked();
                     if (add_clicked || enter) && !sk.new_layer_name.trim().is_empty() {
-                        let color = PALETTE[layers_map.len() % PALETTE.len()];
+                        let color = crate::sketch::LAYER_PALETTE[layers_map.len() % crate::sketch::LAYER_PALETTE.len()];
                         let name = sk.new_layer_name.trim().to_string();
                         if let Some(p) = sk.add_layer(&name, Some(color)) {
                             sent.push(Request::Command("edit_sketch", p));
@@ -9920,7 +9919,7 @@ impl Viewer {
                             .selectable_label(picking, self.i18n.t("sketch-trace-eyedropper", "Pick line width & color"))
                             .on_hover_text(self.i18n.t(
                                 "sketch-trace-eyedropper-hint",
-                                "Click a stroke on the underlay to sample its thickness and color for the active layer",
+                                "Click a stroke on the underlay to sample its thickness and color (automatically creates a new layer when picking a different stroke width)",
                             ))
                             .clicked()
                         {
@@ -15792,6 +15791,10 @@ impl Viewer {
                     match act {
                         crate::underlay::ModeAction::EditMetadata(p) => sent.push(Request::Command("edit_metadata", p)),
                         crate::underlay::ModeAction::TraceUnderlay(p) => sent.push(Request::Command("trace_underlay", p)),
+                        crate::underlay::ModeAction::CreateLayerAndMetadata { layer, metadata } => {
+                            sent.push(Request::Command("edit_sketch", layer));
+                            sent.push(Request::Command("edit_metadata", metadata));
+                        }
                     }
                 } else if r.clicked()
                     && let Some((x, y)) = offset
@@ -15800,6 +15803,10 @@ impl Viewer {
                     match act {
                         crate::underlay::ModeAction::EditMetadata(p) => sent.push(Request::Command("edit_metadata", p)),
                         crate::underlay::ModeAction::TraceUnderlay(p) => sent.push(Request::Command("trace_underlay", p)),
+                        crate::underlay::ModeAction::CreateLayerAndMetadata { layer, metadata } => {
+                            sent.push(Request::Command("edit_sketch", layer));
+                            sent.push(Request::Command("edit_metadata", metadata));
+                        }
                     }
                 }
             }
@@ -31838,6 +31845,78 @@ mod tests {
             sent.iter().any(|r| matches!(r, Request::Command("trace_underlay", p) if p["layer"] == "contour" && p["region"] == "full")),
             "expected trace_underlay command: {sent:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn underlay_eyedropper_creates_new_layer_on_different_stroke_width() {
+        let dir = std::env::temp_dir().join(format!("mcadr-underlay-auto-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 140x100 white PNG with a thick (6 px) line at y=25 and a thin (2 px) line at y=75.
+        let png_path = dir.join("two_widths.png");
+        {
+            let mut rgba = vec![255u8; 140 * 100 * 4];
+            for y in 22..=27 {
+                for x in 15..=125 {
+                    let o = (y * 140 + x) * 4;
+                    rgba[o] = 10;
+                    rgba[o + 1] = 10;
+                    rgba[o + 2] = 10;
+                }
+            }
+            for y in 74..=75 {
+                for x in 15..=125 {
+                    let o = (y * 140 + x) * 4;
+                    rgba[o] = 10;
+                    rgba[o + 1] = 10;
+                    rgba[o + 2] = 10;
+                }
+            }
+            let mut buf = Vec::new();
+            let mut enc = png::Encoder::new(&mut buf, 140, 100);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+            std::fs::write(&png_path, buf).unwrap();
+        }
+
+        let (mut v, inbox) = viewer_in_sketch();
+        v.insert_underlay_file(&png_path);
+        inbox.try_iter().for_each(drop);
+
+        let sk = v.docs[v.active].sketch.as_mut().unwrap();
+        let cfg = sk.underlay.config.clone().unwrap();
+        let h = 600.0;
+
+        // 1. First pick on thick line configures the active default layer ("0").
+        let thick_pt = sk.camera.offset(cfg.pixel_to_world([70.0, 25.0]), h);
+        sk.underlay_start_pick_stroke();
+        let first_color = sk.underlay.mask_color;
+        let crate::underlay::ModeAction::EditMetadata(meta1) = sk.underlay_mode_click(thick_pt.0, thick_pt.1, h).unwrap().unwrap() else {
+            panic!("expected EditMetadata on first eyedropper pick");
+        };
+        assert_eq!(sk.active_layer, mcadr_sketch::DEFAULT_LAYER);
+        let key0 = mcadr_trace::layer_trace_metadata_key(mcadr_sketch::DEFAULT_LAYER);
+        assert!(meta1["set"][&key0]["width_px"].as_f64().unwrap() >= 5.0);
+
+        // 2. Second pick on thin line automatically creates a new layer with a distinct color.
+        let thin_pt = sk.camera.offset(cfg.pixel_to_world([70.0, 75.0]), h);
+        sk.underlay_start_pick_stroke();
+        let crate::underlay::ModeAction::CreateLayerAndMetadata { layer, metadata } =
+            sk.underlay_mode_click(thin_pt.0, thin_pt.1, h).unwrap().unwrap()
+        else {
+            panic!("expected CreateLayerAndMetadata when picking a thin stroke after thick");
+        };
+        let new_layer = sk.active_layer.clone();
+        assert_ne!(new_layer, mcadr_sketch::DEFAULT_LAYER);
+        assert!(layer["layers"][&new_layer].is_object(), "layer command should create {new_layer}: {layer}");
+        let key_new = mcadr_trace::layer_trace_metadata_key(&new_layer);
+        let thin_w = metadata["set"][&key_new]["width_px"].as_f64().unwrap();
+        assert!(thin_w <= 3.0, "expected thin stroke width, got {thin_w}");
+        assert_ne!(sk.underlay.mask_color, first_color, "new layer should get a distinct mask color");
+        assert!(sk.underlay.show_trace_mask);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
