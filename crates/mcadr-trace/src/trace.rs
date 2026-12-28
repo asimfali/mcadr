@@ -285,6 +285,14 @@ pub struct TraceResult {
     pub matched_pixels: usize,
 }
 
+/// A single unbranched chain of 1-pixel skeleton pixels between endpoints/junctions, or a closed loop.
+#[derive(Clone, Debug)]
+struct SkeletonBranch {
+    pixels: Vec<usize>,
+    closed: bool,
+    median_width: f32,
+}
+
 /// Precomputed ink mask, exact Euclidean distance transform and propagated local stroke widths
 /// over the active (cropped) underlay rectangle. Cached in the viewer so adjusting width tolerance
 /// or running multiple traces never recomputes the distance transform.
@@ -300,8 +308,17 @@ pub struct StrokeField {
     pub ink: Vec<u8>,
     /// Exact Euclidean distance to the nearest background pixel, length `width * height`.
     pub dist: Vec<f32>,
-    /// Local stroke width in pixels propagated from medial-axis ridges across each stroke.
+    /// Local stroke width in pixels propagated from skeleton branch medians across each stroke.
     pub stroke_width: Vec<f32>,
+    /// Grayscale luminance buffer (length `width * height`). Pixels with `alpha < 128` or failing
+    /// `color_filter` are stored as `255` so bilinear ray sampling respects both filters.
+    luma: Vec<u8>,
+    /// Luminance threshold used to build `ink`.
+    luma_threshold: u8,
+    /// 1-pixel Zhang-Suen skeleton of `ink`.
+    skeleton: Vec<u8>,
+    /// Extracted skeleton branches with robust sub-pixel median widths.
+    branches: Vec<SkeletonBranch>,
 }
 
 #[inline]
@@ -329,30 +346,47 @@ impl StrokeField {
         let (wu, hu) = (w as usize, h as usize);
         let len = wu * hu;
         if len == 0 || rgba.len() < (full_w as usize) * (full_h as usize) * 4 {
-            return Self { origin_x: ox, origin_y: oy, width: 0, height: 0, ink: Vec::new(), dist: Vec::new(), stroke_width: Vec::new() };
+            return Self {
+                origin_x: ox,
+                origin_y: oy,
+                width: 0,
+                height: 0,
+                ink: Vec::new(),
+                dist: Vec::new(),
+                stroke_width: Vec::new(),
+                luma: Vec::new(),
+                luma_threshold,
+                skeleton: Vec::new(),
+                branches: Vec::new(),
+            };
         }
 
-        // 1. Ink mask (parallel over rows, deterministic indexed write).
+        // 1. Ink mask and filtered grayscale luma (parallel over rows, deterministic indexed write).
         let tol_sq = color_filter.map(|(_, tol)| u32::from(tol) * u32::from(tol)).unwrap_or(0);
         let target_rgb = color_filter.map(|(rgb, _)| rgb);
         let full_wu = full_w as usize;
         let mut ink = vec![0u8; len];
-        ink.par_chunks_mut(wu).enumerate().for_each(|(row, dst)| {
+        let mut luma = vec![255u8; len];
+        ink.par_chunks_mut(wu).zip(luma.par_chunks_mut(wu)).enumerate().for_each(|(row, (ink_dst, luma_dst))| {
             let src_row = (oy as usize + row) * full_wu + ox as usize;
-            for (col, slot) in dst.iter_mut().enumerate() {
+            for col in 0..wu {
                 let off = (src_row + col) * 4;
                 let a = rgba[off + 3];
                 if a < 128 {
                     continue;
                 }
                 let (r, g, b) = (rgba[off], rgba[off + 1], rgba[off + 2]);
-                let dark = rgb_luma(r, g, b) < luma_threshold;
                 let color_ok = match target_rgb {
                     Some(t) => color_within_tol(r, g, b, t, tol_sq),
                     None => true,
                 };
-                if dark && color_ok {
-                    *slot = 1;
+                if !color_ok {
+                    continue;
+                }
+                let l = rgb_luma(r, g, b);
+                luma_dst[col] = l;
+                if l < luma_threshold {
+                    ink_dst[col] = 1;
                 }
             }
         });
@@ -360,15 +394,204 @@ impl StrokeField {
         // 2. Exact 2D Euclidean Distance Transform (Felzenszwalb & Huttenlocher, O(W * H)).
         let dist = euclidean_distance_transform(&ink, wu, hu);
 
-        // 3. Propagate medial-axis ridge widths across each stroke so edges keep true width.
-        let stroke_width = propagate_stroke_widths(&ink, &dist, wu, hu);
+        // 3. Full 1-pixel skeleton, branch extraction, sub-pixel normal width measurement, and
+        //    deterministic Voronoi BFS propagation across `ink`.
+        let mut skeleton = ink.clone();
+        zhang_suen_thin(&mut skeleton, wu, hu);
 
-        Self { origin_x: ox, origin_y: oy, width: w, height: h, ink, dist, stroke_width }
+        let mut field = Self {
+            origin_x: ox,
+            origin_y: oy,
+            width: w,
+            height: h,
+            ink,
+            dist,
+            stroke_width: vec![0.0f32; len],
+            luma,
+            luma_threshold,
+            skeleton,
+            branches: Vec::new(),
+        };
+        field.compute_branch_widths();
+        field
+    }
+
+    /// Extracts skeleton branches, measures sub-pixel normal stroke widths with robust per-branch
+    /// medians, and propagates them across all `ink` pixels via deterministic multi-source BFS.
+    fn compute_branch_widths(&mut self) {
+        let wu = self.width as usize;
+        let hu = self.height as usize;
+        let len = wu * hu;
+        if len == 0 {
+            return;
+        }
+
+        let (mut branches, deg) = extract_skeleton_branches(&self.skeleton, wu, hu);
+        let thresh_f = f32::from(self.luma_threshold);
+        let mut junction_max_w = vec![0.0f32; len];
+        let mut skel_w = vec![0.0f32; len];
+        let mut widths_buf: Vec<f32> = Vec::new();
+        let mut sorted_buf: Vec<f32> = Vec::new();
+
+        for branch in &mut branches {
+            let pixels = &branch.pixels;
+            let closed = branch.closed;
+            let unique_len = if closed && pixels.len() >= 2 && pixels.first() == pixels.last() { pixels.len() - 1 } else { pixels.len() };
+            if unique_len == 0 {
+                continue;
+            }
+
+            widths_buf.clear();
+            widths_buf.reserve(unique_len);
+            let k = 2usize;
+            for i in 0..unique_len {
+                let p = pixels[i];
+                let d_p = self.dist[p];
+                let (prev_i, next_i) = if closed {
+                    let step = k.min(unique_len.saturating_sub(1));
+                    ((i + unique_len - step) % unique_len, (i + step) % unique_len)
+                } else {
+                    (i.saturating_sub(k), (i + k).min(unique_len - 1))
+                };
+                let p_prev = pixels[prev_i];
+                let p_next = pixels[next_i];
+                let tx = (p_next % wu) as f32 - (p_prev % wu) as f32;
+                let ty = (p_next / wu) as f32 - (p_prev / wu) as f32;
+                let tlen = libm::hypotf(tx, ty);
+                let w_px = if tlen <= 1e-4 {
+                    (2.0 * d_p).max(1.0)
+                } else {
+                    let nx = -ty / tlen;
+                    let ny = tx / tlen;
+                    let origin = [(p % wu) as f32, (p / wu) as f32];
+                    let luma_center = f32::from(self.luma[p]);
+                    let mid = ((luma_center + 255.0) * 0.5).min(thresh_f);
+                    let max_step = (d_p * 1.8).max(3.0) + 2.0;
+                    match (self.ray_half_width(origin, [nx, ny], mid, max_step), self.ray_half_width(origin, [-nx, -ny], mid, max_step)) {
+                        (Some(dp), Some(dn)) => (dp + dn).max(1.0),
+                        _ => (2.0 * d_p).max(1.0),
+                    }
+                };
+                widths_buf.push(w_px);
+            }
+
+            // Trim inflated widths near junction endpoints on open branches.
+            let (mut start, mut end) = (0usize, widths_buf.len());
+            if !closed && pixels.len() >= 2 {
+                let first_idx = pixels[0];
+                let last_idx = pixels[pixels.len() - 1];
+                let margin_start = if deg[first_idx] >= 3 { (self.dist[first_idx] as usize).clamp(1, 6) } else { 0 };
+                let margin_end = if deg[last_idx] >= 3 { (self.dist[last_idx] as usize).clamp(1, 6) } else { 0 };
+                if widths_buf.len() > margin_start + margin_end + 2 {
+                    start = margin_start;
+                    end = widths_buf.len() - margin_end;
+                }
+            }
+
+            sorted_buf.clear();
+            sorted_buf.extend_from_slice(&widths_buf[start..end]);
+            sorted_buf.sort_by(f32::total_cmp);
+            let m = sorted_buf.len();
+            let median_width = if m == 0 {
+                1.0
+            } else if m % 2 == 1 {
+                sorted_buf[m / 2]
+            } else {
+                0.5 * (sorted_buf[m / 2 - 1] + sorted_buf[m / 2])
+            };
+
+            for &idx in pixels {
+                if deg[idx] >= 3 {
+                    if median_width > junction_max_w[idx] {
+                        junction_max_w[idx] = median_width;
+                    }
+                } else {
+                    skel_w[idx] = median_width;
+                }
+            }
+            branch.median_width = median_width;
+        }
+
+        // Seed multi-source BFS deterministically in row-major order over all skeleton pixels.
+        let mut stroke_w = vec![0.0f32; len];
+        let mut queue: Vec<usize> = Vec::new();
+        for idx in 0..len {
+            if self.skeleton[idx] == 0 {
+                continue;
+            }
+            let w = if deg[idx] >= 3 {
+                if junction_max_w[idx] > 0.0 { junction_max_w[idx] } else { (2.0 * self.dist[idx]).max(1.0) }
+            } else if deg[idx] == 0 {
+                (2.0 * self.dist[idx]).max(1.0)
+            } else if skel_w[idx] > 0.0 {
+                skel_w[idx]
+            } else {
+                (2.0 * self.dist[idx]).max(1.0)
+            };
+            stroke_w[idx] = w;
+            queue.push(idx);
+        }
+
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let cw = stroke_w[cur];
+            let x = (cur % wu) as i32;
+            let y = (cur / wu) as i32;
+            for &(dx, dy) in &NEIGHBORS_8 {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx >= 0 && nx < wu as i32 && ny >= 0 && ny < hu as i32 {
+                    let nidx = (ny as usize) * wu + nx as usize;
+                    if self.ink[nidx] != 0 && stroke_w[nidx] == 0.0 {
+                        stroke_w[nidx] = cw;
+                        queue.push(nidx);
+                    }
+                }
+            }
+        }
+
+        // Fallback for any unreachable ink pixel.
+        for i in 0..len {
+            if self.ink[i] != 0 && stroke_w[i] == 0.0 {
+                stroke_w[i] = (2.0 * self.dist[i] - 1.0).max(1.0);
+            }
+        }
+
+        self.stroke_width = stroke_w;
+        self.branches = branches;
+    }
+
+    /// Marches along `dir` from `origin` in `0.5` px steps until bilinear luma reaches `mid`,
+    /// linearly interpolating the exact sub-pixel crossing distance. Returns `None` if `mid` is not
+    /// reached within `max_step`.
+    fn ray_half_width(&self, origin: [f32; 2], dir: [f32; 2], mid: f32, max_step: f32) -> Option<f32> {
+        let wu = self.width as usize;
+        let hu = self.height as usize;
+        let step = 0.5f32;
+        let mut prev_t = 0.0f32;
+        let mut prev_v = sample_luma_bilinear(&self.luma, wu, hu, origin[0], origin[1]);
+        if prev_v >= mid {
+            return Some(0.0);
+        }
+        let mut t = step;
+        while t <= max_step + 1e-4 {
+            let v = sample_luma_bilinear(&self.luma, wu, hu, origin[0] + t * dir[0], origin[1] + t * dir[1]);
+            if v >= mid {
+                let dv = v - prev_v;
+                let frac = if dv > 1e-4 { ((mid - prev_v) / dv).clamp(0.0, 1.0) } else { 1.0 };
+                return Some(prev_t + frac * (t - prev_t));
+            }
+            prev_t = t;
+            prev_v = v;
+            t += step;
+        }
+        None
     }
 
     /// Eyedropper: samples the local stroke width (px) and RGB color near `px_full` (in full-image
-    /// pixel coordinates). Searches within `12 px` for the nearest ink pixel, preferring the
-    /// closest medial-axis ridge pixel.
+    /// pixel coordinates). Searches within `12 px` preferring the nearest regular skeleton pixel,
+    /// then any skeleton pixel, then the nearest ink pixel.
     pub fn sample_stroke(&self, rgba: &[u8], full_w: u32, px_full: [f64; 2]) -> Option<StrokeSample> {
         if self.width == 0 || self.height == 0 {
             return None;
@@ -384,22 +607,39 @@ impl StrokeField {
             return None;
         }
         let wu = self.width as usize;
-        let mut best: Option<(i32, usize, usize)> = None;
+        let hu = self.height as usize;
+        let mut nbuf = [0usize; 8];
+        let mut best_reg: Option<(i32, usize, usize)> = None;
+        let mut best_skel: Option<(i32, usize, usize)> = None;
+        let mut best_ink: Option<(i32, usize, usize)> = None;
         for y in y0..=(y1 as usize) {
             let dy = y as i32 - ly;
             let row = y * wu;
             for x in x0..=(x1 as usize) {
-                if self.ink[row + x] == 0 {
+                let idx = row + x;
+                if self.ink[idx] == 0 {
                     continue;
                 }
                 let dx = x as i32 - lx;
                 let d2 = dx * dx + dy * dy;
-                if d2 <= radius * radius && best.is_none_or(|(bd2, _, _)| d2 < bd2) {
-                    best = Some((d2, x, y));
+                if d2 > radius * radius {
+                    continue;
+                }
+                if best_ink.is_none_or(|(bd2, _, _)| d2 < bd2) {
+                    best_ink = Some((d2, x, y));
+                }
+                if self.skeleton[idx] != 0 {
+                    if best_skel.is_none_or(|(bd2, _, _)| d2 < bd2) {
+                        best_skel = Some((d2, x, y));
+                    }
+                    let deg = neighbors_of(&self.skeleton, wu, hu, idx, &mut nbuf);
+                    if deg <= 2 && best_reg.is_none_or(|(bd2, _, _)| d2 < bd2) {
+                        best_reg = Some((d2, x, y));
+                    }
                 }
             }
         }
-        let (_, bx, by) = best?;
+        let (_, bx, by) = best_reg.or(best_skel).or(best_ink)?;
         let idx = by * wu + bx;
         let width_px = f64::from(self.stroke_width[idx]).max(1.0);
         let fx = self.origin_x + bx as u32;
@@ -595,107 +835,51 @@ fn euclidean_distance_transform(ink: &[u8], w: usize, h: usize) -> Vec<f32> {
     dist
 }
 
-/// Propagates medial-axis ridge widths across each stroke so edge pixels of a thick stroke
-/// report the stroke's true thickness rather than `2 * dist_to_edge`.
-fn propagate_stroke_widths(ink: &[u8], dist: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let len = w * h;
-    let mut stroke_w = vec![0.0f32; len];
-    if len == 0 {
-        return stroke_w;
+/// Bilinearly samples `luma` at `(x, y)`, returning `255.0` (background) outside bounds.
+fn sample_luma_bilinear(luma: &[u8], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    if x < 0.0 || y < 0.0 || x > (w - 1) as f32 || y > (h - 1) as f32 {
+        return 255.0;
     }
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let v00 = f32::from(luma[y0 * w + x0]);
+    let v10 = f32::from(luma[y0 * w + x1]);
+    let v01 = f32::from(luma[y1 * w + x0]);
+    let v11 = f32::from(luma[y1 * w + x1]);
+    let top = v00 + (v10 - v00) * fx;
+    let bot = v01 + (v11 - v01) * fx;
+    top + (bot - top) * fy
+}
 
-    // Collect medial-axis ridges (8-neighborhood local maxima of `dist`).
-    let mut ridges: Vec<(u32, f32, f32)> = Vec::new();
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let idx = row + x;
-            if ink[idx] == 0 {
-                continue;
-            }
-            let d = dist[idx];
-            if d <= 0.0 {
-                continue;
-            }
-            let mut is_max = true;
-            for dy in -1i32..=1 {
-                let ny = y as i32 + dy;
-                if ny < 0 || ny >= h as i32 {
-                    continue;
-                }
-                let nrow = (ny as usize) * w;
-                for dx in -1i32..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let nx = x as i32 + dx;
-                    if nx < 0 || nx >= w as i32 {
-                        continue;
-                    }
-                    if dist[nrow + nx as usize] > d + 1e-4 {
-                        is_max = false;
-                        break;
-                    }
-                }
-                if !is_max {
-                    break;
-                }
-            }
-            if is_max {
-                // Distinguish a 2-pixel plateau across the stroke (even width -> 2*d) from a
-                // 1-pixel ridge peak (odd width -> 2*d - 1).
-                let d_at = |nx: i32, ny: i32| -> f32 {
-                    if nx >= 0 && nx < w as i32 && ny >= 0 && ny < h as i32 { dist[(ny as usize) * w + nx as usize] } else { 0.0 }
-                };
-                let (xi, yi) = (x as i32, y as i32);
-                let (dl, dr, du, dd) = (d_at(xi - 1, yi), d_at(xi + 1, yi), d_at(xi, yi - 1), d_at(xi, yi + 1));
-                let eq = |v: f32| (v - d).abs() <= 1e-4;
-                let lt = |v: f32| v < d - 1e-4;
-                let even_plateau = (eq(dl) && lt(dr)) || (eq(dr) && lt(dl)) || (eq(du) && lt(dd)) || (eq(dd) && lt(du));
-                let width = if even_plateau { 2.0 * d } else { (2.0 * d - 1.0).max(1.0) };
-                ridges.push((idx as u32, d, width));
-            }
-        }
-    }
-
-    // Sort deterministically by descending radius (then index) so thick strokes claim their full
-    // cross-section cleanly.
-    ridges.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    // Paint each ridge's disk onto connected ink pixels.
-    for (idx_u32, r, width) in ridges {
-        let idx = idx_u32 as usize;
-        let cx = (idx % w) as i32;
-        let cy = (idx / w) as i32;
-        let ir = libm::ceilf(r + 0.5) as i32;
-        let r2 = (r + 0.6) * (r + 0.6);
-        let x0 = (cx - ir).max(0) as usize;
-        let y0 = (cy - ir).max(0) as usize;
-        let x1 = (cx + ir).min(w as i32 - 1) as usize;
-        let y1 = (cy + ir).min(h as i32 - 1) as usize;
-        for ny in y0..=y1 {
-            let dy = (ny as i32 - cy) as f32;
-            let nrow = ny * w;
-            for nx in x0..=x1 {
-                let nidx = nrow + nx;
-                if ink[nidx] == 0 || stroke_w[nidx] > 0.0 {
-                    continue;
-                }
-                let dx = (nx as i32 - cx) as f32;
-                if dx * dx + dy * dy <= r2 {
-                    stroke_w[nidx] = width;
+/// Restricts a binary mask to `region`.
+fn apply_region(mask: &mut [u8], wu: usize, hu: usize, origin_x: u32, origin_y: u32, region: TraceRegion) {
+    match region {
+        TraceRegion::Full => {}
+        TraceRegion::Roi([rx, ry, rw, rh]) => {
+            let w_u32 = wu as u32;
+            let h_u32 = hu as u32;
+            let x0 = rx.saturating_sub(origin_x).min(w_u32) as usize;
+            let y0 = ry.saturating_sub(origin_y).min(h_u32) as usize;
+            let x1 = rx.saturating_add(rw).saturating_sub(origin_x).min(w_u32) as usize;
+            let y1 = ry.saturating_add(rh).saturating_sub(origin_y).min(h_u32) as usize;
+            for y in 0..hu {
+                let row = y * wu;
+                if y < y0 || y >= y1 {
+                    mask[row..row + wu].fill(0);
+                } else {
+                    mask[row..row + x0].fill(0);
+                    mask[row + x1..row + wu].fill(0);
                 }
             }
         }
-    }
-
-    // Fallback for any ink pixel not covered by a ridge disk.
-    for i in 0..len {
-        if ink[i] != 0 && stroke_w[i] == 0.0 {
-            stroke_w[i] = (2.0 * dist[i] - 1.0).max(1.0);
+        TraceRegion::SingleContour(pt_full) => {
+            keep_single_component(mask, wu, hu, pt_full[0] - f64::from(origin_x), pt_full[1] - f64::from(origin_y));
         }
     }
-    stroke_w
 }
 
 /// Traces centerline curves from a precomputed [`StrokeField`] using `settings`, `placement` and
@@ -710,50 +894,51 @@ pub fn trace_stroke_field(
     if field.width == 0 || field.height == 0 {
         return Ok(TraceResult { curves: Vec::new(), skipped: 0, matched_pixels: 0 });
     }
-    let mut mask = field.match_mask(settings.width_px, settings.width_tol_pct);
     let wu = field.width as usize;
     let hu = field.height as usize;
 
-    // Restrict mask to requested region.
-    match region {
-        TraceRegion::Full => {}
-        TraceRegion::Roi([rx, ry, rw, rh]) => {
-            let x0 = rx.saturating_sub(field.origin_x).min(field.width) as usize;
-            let y0 = ry.saturating_sub(field.origin_y).min(field.height) as usize;
-            let x1 = rx.saturating_add(rw).saturating_sub(field.origin_x).min(field.width) as usize;
-            let y1 = ry.saturating_add(rh).saturating_sub(field.origin_y).min(field.height) as usize;
-            for y in 0..hu {
-                let row = y * wu;
-                if y < y0 || y >= y1 {
-                    mask[row..row + wu].fill(0);
-                } else {
-                    mask[row..row + x0].fill(0);
-                    mask[row + x1..row + wu].fill(0);
+    // 1. Filter precomputed skeleton branches by median width (or reuse full skeleton).
+    let mut filtered_skel = if settings.width_px > 0.0 {
+        let tol = (settings.width_px * settings.width_tol_pct.clamp(1.0, 100.0) / 100.0).max(0.5);
+        let lo = (settings.width_px - tol) as f32;
+        let hi = (settings.width_px + tol) as f32;
+        let mut mask = vec![0u8; wu * hu];
+        for branch in &field.branches {
+            if branch.median_width >= lo && branch.median_width <= hi {
+                for &idx in &branch.pixels {
+                    mask[idx] = 1;
                 }
             }
         }
-        TraceRegion::SingleContour(pt_full) => {
-            keep_single_component(&mut mask, wu, hu, pt_full[0] - f64::from(field.origin_x), pt_full[1] - f64::from(field.origin_y));
-        }
-    }
+        mask
+    } else {
+        field.skeleton.clone()
+    };
 
-    let matched_pixels = mask.iter().filter(|&&v| v != 0).count();
-    if matched_pixels == 0 {
+    apply_region(&mut filtered_skel, wu, hu, field.origin_x, field.origin_y, region);
+
+    if !filtered_skel.iter().any(|&v| v != 0) {
         return Ok(TraceResult { curves: Vec::new(), skipped: 0, matched_pixels: 0 });
     }
 
-    // 1. Active-list Zhang-Suen thinning.
-    zhang_suen_thin(&mut mask, wu, hu);
+    let mut matched_mask = field.match_mask(settings.width_px, settings.width_tol_pct);
+    apply_region(&mut matched_mask, wu, hu, field.origin_x, field.origin_y, region);
+    let matched_pixels = matched_mask.iter().filter(|&&v| v != 0).count();
+
+    // Clean any tiny 2x2 L-corner step left at a merged T-junction so the skeleton stays strictly
+    // 1-pixel 8-connected before polyline extraction.
+    remove_l_corners_all(&mut filtered_skel, wu, hu);
 
     // 2. Extract polyline graph & prune short noise spurs.
     let spur_len_px = (settings.width_px * 1.25).max(3.0);
-    let polylines = extract_polylines(&mask, wu, hu, spur_len_px);
+    let polylines = extract_polylines(&filtered_skel, wu, hu, spur_len_px);
 
     // 3. Transform to world mm and fit mixed primitives (Line / Arc / Circle / Bezier).
     let mut curves = Vec::new();
     let mut skipped = 0usize;
     let ox = f64::from(field.origin_x);
     let oy = f64::from(field.origin_y);
+    let max_shift = 0.5 * placement.scale.abs();
     for (pts_px, closed) in polylines {
         if pts_px.len() < 2 {
             skipped += 1;
@@ -761,7 +946,7 @@ pub fn trace_stroke_field(
         }
         let world: Vec<Vec2> = pts_px.iter().map(|&[px, py]| placement.pixel_to_world([ox + px + 0.5, oy + py + 0.5])).collect();
         let before = curves.len();
-        fit_polyline(&world, closed, settings.fit_tol_mm, &mut curves);
+        fit_polyline(&world, closed, settings.fit_tol_mm, max_shift, &mut curves);
         if curves.len() == before {
             skipped += 1;
         }
@@ -778,11 +963,11 @@ pub fn trace_raster(image: &RasterRgba, settings: &TraceSettings, placement: &Tr
     trace_stroke_field(&field, settings, placement, region)
 }
 
-/// Keeps only the 8-connected component of `mask` containing (or nearest within 16 px to) `(lx, ly)`.
+/// Keeps only the 8-connected component of `mask` containing (or nearest within 24 px to) `(lx, ly)`.
 fn keep_single_component(mask: &mut [u8], w: usize, h: usize, lx: f64, ly: f64) {
     let cx = lx.round() as i32;
     let cy = ly.round() as i32;
-    let radius = 16i32;
+    let radius = 24i32;
     let x0 = (cx - radius).max(0) as usize;
     let y0 = (cy - radius).max(0) as usize;
     let x1 = (cx + radius).min(w as i32 - 1);
@@ -918,36 +1103,57 @@ fn zhang_suen_thin(mask: &mut [u8], w: usize, h: usize) {
     }
 
     // Post-pass: remove redundant 4-connected L-corner staircase pixels (simple points with
-    // A(p) == 1) so diagonal curves become strictly 1-pixel 8-connected chains without false
+    // C(p) == 1) so diagonal curves become strictly 1-pixel 8-connected chains without false
     // junctions.
-    for &idx in &active {
-        if mask[idx] == 0 {
-            continue;
-        }
-        let p2 = mask[idx - w];
-        let p3 = mask[idx - w + 1];
-        let p4 = mask[idx + 1];
-        let p5 = mask[idx + w + 1];
-        let p6 = mask[idx + w];
-        let p7 = mask[idx + w - 1];
-        let p8 = mask[idx - 1];
-        let p9 = mask[idx - w - 1];
-        let has_l = (p2 & p4) | (p4 & p6) | (p6 & p8) | (p8 & p2);
-        if has_l == 0 {
-            continue;
-        }
-        let b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
-        if b < 2 {
-            continue;
-        }
-        // Exact 8-connected component count C(p) of the 8-neighborhood (Guo-Hall):
-        // removing a pixel with C(p) == 1 and an L-corner is guaranteed to preserve 8-connectivity.
-        let c = u8::from(p2 == 0 && (p3 == 1 || p4 == 1))
-            + u8::from(p4 == 0 && (p5 == 1 || p6 == 1))
-            + u8::from(p6 == 0 && (p7 == 1 || p8 == 1))
-            + u8::from(p8 == 0 && (p9 == 1 || p2 == 1));
-        if c == 1 {
-            mask[idx] = 0;
+    remove_l_corners(mask, w, &active);
+}
+
+#[inline]
+fn remove_l_corner_at(mask: &mut [u8], w: usize, idx: usize) {
+    if mask[idx] == 0 {
+        return;
+    }
+    let p2 = mask[idx - w];
+    let p3 = mask[idx - w + 1];
+    let p4 = mask[idx + 1];
+    let p5 = mask[idx + w + 1];
+    let p6 = mask[idx + w];
+    let p7 = mask[idx + w - 1];
+    let p8 = mask[idx - 1];
+    let p9 = mask[idx - w - 1];
+    let has_l = (p2 & p4) | (p4 & p6) | (p6 & p8) | (p8 & p2);
+    if has_l == 0 {
+        return;
+    }
+    let b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+    if b < 2 {
+        return;
+    }
+    // Exact 8-connected component count C(p) of the 8-neighborhood (Guo-Hall):
+    // removing a pixel with C(p) == 1 and an L-corner is guaranteed to preserve 8-connectivity.
+    let c = u8::from(p2 == 0 && (p3 == 1 || p4 == 1))
+        + u8::from(p4 == 0 && (p5 == 1 || p6 == 1))
+        + u8::from(p6 == 0 && (p7 == 1 || p8 == 1))
+        + u8::from(p8 == 0 && (p9 == 1 || p2 == 1));
+    if c == 1 {
+        mask[idx] = 0;
+    }
+}
+
+fn remove_l_corners(mask: &mut [u8], w: usize, active: &[usize]) {
+    for &idx in active {
+        remove_l_corner_at(mask, w, idx);
+    }
+}
+
+fn remove_l_corners_all(mask: &mut [u8], w: usize, h: usize) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    for y in 1..h - 1 {
+        let row = y * w;
+        for x in 1..w - 1 {
+            remove_l_corner_at(mask, w, row + x);
         }
     }
 }
@@ -973,9 +1179,9 @@ fn neighbors_of(mask: &[u8], w: usize, h: usize, idx: usize, out: &mut [usize; 8
     n
 }
 
-/// Extracts ordered pixel polylines from a 1-pixel skeleton, pruning short dead-end spurs at
-/// junctions. Returns `(points_px, is_closed)`.
-fn extract_polylines(mask: &[u8], w: usize, h: usize, spur_len_px: f64) -> Vec<(Vec<[f64; 2]>, bool)> {
+/// Extracts pixel-index branches (open chains between endpoints/junctions and pure closed loops)
+/// along with the 8-connected degree map of the skeleton.
+fn extract_skeleton_branches(mask: &[u8], w: usize, h: usize) -> (Vec<SkeletonBranch>, Vec<u8>) {
     let len = w * h;
     let mut deg = vec![0u8; len];
     let mut nbuf = [0usize; 8];
@@ -992,7 +1198,7 @@ fn extract_polylines(mask: &[u8], w: usize, h: usize, spur_len_px: f64) -> Vec<(
 
     let edge_key = |a: usize, b: usize| if a < b { (a, b) } else { (b, a) };
 
-    let mut raw_paths: Vec<(Vec<usize>, bool)> = Vec::new();
+    let mut raw_paths: Vec<SkeletonBranch> = Vec::new();
 
     // 1. Start from every non-regular node (endpoints deg == 1, junctions deg >= 3).
     for start in 0..len {
@@ -1034,7 +1240,7 @@ fn extract_polylines(mask: &[u8], w: usize, h: usize, spur_len_px: f64) -> Vec<(
                 }
             }
             let closed = path.len() >= 3 && path.first() == path.last();
-            raw_paths.push((path, closed));
+            raw_paths.push(SkeletonBranch { pixels: path, closed, median_width: 0.0 });
         }
     }
 
@@ -1079,8 +1285,16 @@ fn extract_polylines(mask: &[u8], w: usize, h: usize, spur_len_px: f64) -> Vec<(
             }
         }
         let closed = path.len() >= 4 && path.first() == path.last();
-        raw_paths.push((path, closed));
+        raw_paths.push(SkeletonBranch { pixels: path, closed, median_width: 0.0 });
     }
+
+    (raw_paths, deg)
+}
+
+/// Extracts ordered pixel polylines from a 1-pixel skeleton, pruning short dead-end spurs at
+/// junctions. Returns `(points_px, is_closed)`.
+fn extract_polylines(mask: &[u8], w: usize, h: usize, spur_len_px: f64) -> Vec<(Vec<[f64; 2]>, bool)> {
+    let (raw_paths, deg) = extract_skeleton_branches(mask, w, h);
 
     // 3. Prune short dead-end spurs attached to a junction.
     let path_len_px = |p: &[usize]| -> f64 {
@@ -1094,7 +1308,9 @@ fn extract_polylines(mask: &[u8], w: usize, h: usize, spur_len_px: f64) -> Vec<(
     };
 
     let mut result = Vec::with_capacity(raw_paths.len());
-    for (path, closed) in raw_paths {
+    for branch in raw_paths {
+        let path = branch.pixels;
+        let closed = branch.closed;
         if !closed && path.len() >= 2 {
             let d0 = deg[path[0]];
             let d1 = deg[path[path.len() - 1]];
@@ -1131,9 +1347,9 @@ fn dist_point_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     libm::hypot(p.x - (a.x + t * ab.x), p.y - (a.y + t * ab.y))
 }
 
-fn rdp_simplify(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
+fn rdp_simplify_indices(pts: &[Vec2], eps: f64) -> Vec<usize> {
     if pts.len() <= 2 {
-        return pts.to_vec();
+        return (0..pts.len()).collect();
     }
     let mut keep = vec![false; pts.len()];
     keep[0] = true;
@@ -1159,7 +1375,7 @@ fn rdp_simplify(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
             stack.push((best_k, j));
         }
     }
-    pts.iter().enumerate().filter_map(|(i, &p)| keep[i].then_some(p)).collect()
+    (0..pts.len()).filter(|&i| keep[i]).collect()
 }
 
 /// Algebraic Kasa circle fit: returns `(center, radius, max_radial_error)` if well-conditioned.
@@ -1262,6 +1478,15 @@ fn try_fit_arc(pts: &[Vec2], tol: f64) -> Option<TracedCurve> {
     if max_err > tol || radius > chord * 50.0 || radius < tol * 2.0 {
         return None;
     }
+    // Reject false circumcircle fits on sparse RDP-simplified polygon corners by verifying that
+    // chord midpoints stay on the circle within `tol`.
+    for pair in pts.windows(2) {
+        let mx = 0.5 * (pair[0].x + pair[1].x);
+        let my = 0.5 * (pair[0].y + pair[1].y);
+        if (libm::hypot(mx - center.x, my - center.y) - radius).abs() > tol {
+            return None;
+        }
+    }
     // Verify monotonic angular progression and compute total signed sweep.
     let mut sweep = 0.0f64;
     let mut prev_a = libm::atan2(pts[0].y - center.y, pts[0].x - center.x);
@@ -1299,44 +1524,335 @@ fn try_fit_arc(pts: &[Vec2], tol: f64) -> Option<TracedCurve> {
     Some(TracedCurve::Arc { center, from, to })
 }
 
+/// Applies constrained Laplacian smoothing (3 iterations) to reduce pixel staircasing while
+/// clamping each point within `max_shift` of its original position.
+fn smooth_staircase(world: &[Vec2], closed: bool, max_shift: f64) -> (Vec<Vec2>, bool) {
+    let is_loop = closed && world.len() >= 3;
+    let mut orig: Vec<Vec2> = world.to_vec();
+    if is_loop && orig.len() >= 4 && libm::hypot(orig[0].x - orig[orig.len() - 1].x, orig[0].y - orig[orig.len() - 1].y) <= 1e-9 {
+        orig.pop();
+    }
+    let n = orig.len();
+    if n < 3 {
+        return (orig, false);
+    }
+    let mut cur = orig.clone();
+    let mut next = vec![Vec2::new(0.0, 0.0); n];
+    for _ in 0..3 {
+        for i in 0..n {
+            let mut np = if is_loop {
+                let p_prev = cur[(i + n - 1) % n];
+                let p_cur = cur[i];
+                let p_next = cur[(i + 1) % n];
+                Vec2::new(0.5 * p_cur.x + 0.25 * (p_prev.x + p_next.x), 0.5 * p_cur.y + 0.25 * (p_prev.y + p_next.y))
+            } else if i == 0 || i == n - 1 {
+                cur[i]
+            } else {
+                let p_prev = cur[i - 1];
+                let p_cur = cur[i];
+                let p_next = cur[i + 1];
+                Vec2::new(0.5 * p_cur.x + 0.25 * (p_prev.x + p_next.x), 0.5 * p_cur.y + 0.25 * (p_prev.y + p_next.y))
+            };
+            if max_shift > 0.0 {
+                let dx = np.x - orig[i].x;
+                let dy = np.y - orig[i].y;
+                let d = libm::hypot(dx, dy);
+                if d > max_shift {
+                    let s = max_shift / d;
+                    np = Vec2::new(orig[i].x + dx * s, orig[i].y + dy * s);
+                }
+            }
+            next[i] = np;
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    (cur, is_loop)
+}
+
+#[inline]
+fn vec_turns_past(v1: Vec2, v2: Vec2, cos_corner: f64) -> bool {
+    let l1 = libm::hypot(v1.x, v1.y);
+    let l2 = libm::hypot(v2.x, v2.y);
+    if l1 > 1e-9 && l2 > 1e-9 { (v1.x * v2.x + v1.y * v2.y) / (l1 * l2) < cos_corner } else { false }
+}
+
+#[inline]
+fn is_corner(prev: Vec2, cur: Vec2, next: Vec2, cos_corner: f64) -> bool {
+    vec_turns_past(vsub(cur, prev), vsub(next, cur), cos_corner)
+}
+
+/// Detects sharp corners on an RDP-simplified polyline, including corners softened into a tiny
+/// 1-2 segment bevel by thick-stroke skeletonization.
+fn detect_corners(simp: &[Vec2], is_loop: bool, tol: f64, cos_corner: f64) -> Vec<usize> {
+    let m = simp.len();
+    if m < 3 {
+        return if is_loop { Vec::new() } else { (0..m).collect() };
+    }
+    let long_edge = tol * 6.0;
+    let short_edge = tol * 2.5;
+    let max_bevel = tol * 3.0;
+    let edge_len = |i: usize, j: usize| libm::hypot(simp[j].x - simp[i].x, simp[j].y - simp[i].y);
+
+    let mut corners: Vec<usize> = Vec::new();
+    let (start_i, end_i) = if is_loop { (0, m) } else { (1, m - 1) };
+    let mut i = start_i;
+    while i < end_i {
+        let prev = if is_loop { (i + m - 1) % m } else { i - 1 };
+        let next = if is_loop { (i + 1) % m } else { i + 1 };
+        if is_corner(simp[prev], simp[i], simp[next], cos_corner) {
+            corners.push(i);
+            i += 1;
+            continue;
+        }
+        // Check whether a short bevel between two long straight edges hides a sharp corner.
+        let l_in = edge_len(prev, i);
+        let l_step = edge_len(i, next);
+        if l_in >= long_edge && l_step <= short_edge {
+            let mut bevel_len = l_step;
+            let mut j = next;
+            let mut steps = 1usize;
+            while steps <= 3 && bevel_len <= max_bevel {
+                let j_next = if is_loop {
+                    (j + 1) % m
+                } else if j + 1 < m {
+                    j + 1
+                } else {
+                    break;
+                };
+                if is_loop && j_next == i {
+                    break;
+                }
+                let l_out = edge_len(j, j_next);
+                if l_out >= long_edge {
+                    if vec_turns_past(vsub(simp[i], simp[prev]), vsub(simp[j_next], simp[j]), cos_corner) {
+                        let mid = if is_loop { (i + steps / 2) % m } else { i + steps / 2 };
+                        if corners.last() != Some(&mid) {
+                            corners.push(mid);
+                        }
+                        i += steps + 1;
+                        bevel_len = f64::INFINITY;
+                    }
+                    break;
+                }
+                if l_out > short_edge {
+                    break;
+                }
+                bevel_len += l_out;
+                j = j_next;
+                steps += 1;
+            }
+            if bevel_len.is_infinite() {
+                continue;
+            }
+        }
+        i += 1;
+    }
+    corners
+}
+
+/// Computes a smooth cyclic forward tangent at vertex `k` of a closed polyline using a small chord
+/// window on both sides.
+fn cyclic_tangent(pts: &[Vec2], k: usize, min_dist: f64) -> Vec2 {
+    let m = pts.len();
+    if m < 2 {
+        return Vec2::new(1.0, 0.0);
+    }
+    let pk = pts[k];
+    let max_step = 3usize.min((m / 2).max(1));
+    let mut prev_i = (k + m - max_step) % m;
+    for step in 1..=max_step {
+        let i = (k + m - step) % m;
+        if libm::hypot(pts[i].x - pk.x, pts[i].y - pk.y) >= min_dist {
+            prev_i = i;
+            break;
+        }
+    }
+    let mut next_i = (k + max_step) % m;
+    for step in 1..=max_step {
+        let i = (k + step) % m;
+        if libm::hypot(pts[i].x - pk.x, pts[i].y - pk.y) >= min_dist {
+            next_i = i;
+            break;
+        }
+    }
+    normalize_v(vsub(pts[next_i], pts[prev_i]))
+}
+
 /// Splits a polyline into smooth segments at sharp corners, then classifies each segment as
 /// `Line`, `Arc` or adaptive Schneider `Bezier`.
-fn fit_polyline(world: &[Vec2], closed: bool, tol: f64, out: &mut Vec<TracedCurve>) {
+fn fit_polyline(world: &[Vec2], closed: bool, tol: f64, max_shift: f64, out: &mut Vec<TracedCurve>) {
     if world.len() < 2 {
         return;
     }
-    if closed && let Some(circle) = try_fit_full_circle(world, tol) {
+    let (smoothed, is_loop) = smooth_staircase(world, closed, max_shift);
+    if smoothed.len() < 2 {
+        return;
+    }
+
+    if is_loop && let Some(circle) = try_fit_full_circle(&smoothed, tol) {
         out.push(circle);
         return;
     }
 
-    // Lightly simplify pixel staircasing before corner detection.
-    let simp = rdp_simplify(world, (tol * 0.4).max(1e-4));
-    if simp.len() < 2 {
+    let before = out.len();
+    let cos_corner = libm::cos(38.0 * std::f64::consts::PI / 180.0);
+    let rdp_eps = (tol * 0.4).max(1e-4);
+
+    if is_loop && smoothed.len() >= 3 {
+        // Run RDP on a closed copy for corner detection, then fit on the dense `smoothed` slices
+        // so Line/Arc/Bezier error checks never miss deviation along long straight edges.
+        let n = smoothed.len();
+        let mut closed_chain = smoothed.clone();
+        closed_chain.push(smoothed[0]);
+        let mut simp_idx = rdp_simplify_indices(&closed_chain, rdp_eps);
+        if simp_idx.len() >= 2 && simp_idx.last() == Some(&n) {
+            simp_idx.pop();
+        }
+        if simp_idx.len() < 2 {
+            return;
+        }
+        let simp: Vec<Vec2> = simp_idx.iter().map(|&idx| smoothed[idx]).collect();
+        let corners = detect_corners(&simp, true, tol, cos_corner);
+        if corners.is_empty() && n >= 3 {
+            // Smooth closed loop (e.g. ellipse or organic blob): split cleanly into 2 halves at
+            // the farthest point from index 0 with matching cyclic tangents.
+            let p0 = smoothed[0];
+            let mut split = 1usize;
+            let mut best_d = -1.0f64;
+            for (i, &p) in smoothed.iter().enumerate().take(n).skip(1) {
+                let d = libm::hypot(p.x - p0.x, p.y - p0.y);
+                if d > best_d {
+                    best_d = d;
+                    split = i;
+                }
+            }
+            let min_dist = tol * 3.0;
+            let t0 = cyclic_tangent(&smoothed, 0, min_dist);
+            let ts = cyclic_tangent(&smoothed, split, min_dist);
+            let half1: Vec<Vec2> = smoothed[0..=split].to_vec();
+            let mut half2: Vec<Vec2> = smoothed[split..].to_vec();
+            half2.push(p0);
+            fit_cubic_schneider(&half1, t0, Vec2::new(-ts.x, -ts.y), tol, 0, out);
+            fit_cubic_schneider(&half2, ts, Vec2::new(-t0.x, -t0.y), tol, 0, out);
+        } else if corners.len() == 1 && n >= 3 {
+            // Single corner loop (e.g. teardrop): rotate to corner, split at farthest opposite point.
+            let start_d = simp_idx[corners[0]];
+            let mut rot: Vec<Vec2> = Vec::with_capacity(n);
+            rot.extend_from_slice(&smoothed[start_d..]);
+            rot.extend_from_slice(&smoothed[..start_d]);
+            let p0 = rot[0];
+            let mut split = 1usize;
+            let mut best_d = -1.0f64;
+            for (i, &p) in rot.iter().enumerate().take(n).skip(1) {
+                let d = libm::hypot(p.x - p0.x, p.y - p0.y);
+                if d > best_d {
+                    best_d = d;
+                    split = i;
+                }
+            }
+            let min_dist = tol * 3.0;
+            let ts = cyclic_tangent(&rot, split, min_dist);
+            let half1: Vec<Vec2> = rot[0..=split].to_vec();
+            let mut half2: Vec<Vec2> = rot[split..].to_vec();
+            half2.push(p0);
+            let t_start = endpoint_tangent(&half1, true, min_dist);
+            let t_end = endpoint_tangent(&half2, false, min_dist);
+            fit_cubic_schneider(&half1, t_start, Vec2::new(-ts.x, -ts.y), tol, 0, out);
+            fit_cubic_schneider(&half2, ts, t_end, tol, 0, out);
+        } else if !corners.is_empty() {
+            // Rotate dense loop so it starts and ends at the first sharp corner.
+            let start_d = simp_idx[corners[0]];
+            let mut rot: Vec<Vec2> = Vec::with_capacity(n + 1);
+            rot.extend_from_slice(&smoothed[start_d..]);
+            rot.extend_from_slice(&smoothed[..start_d]);
+            rot.push(rot[0]);
+            let mut rot_corners: Vec<usize> = corners.iter().map(|&ci| (simp_idx[ci] + n - start_d) % n).collect();
+            rot_corners.push(n);
+            for pair in rot_corners.windows(2) {
+                fit_smooth_segment(&rot[pair[0]..=pair[1]], tol, out);
+            }
+        }
+
+        snap_closed_loop(&mut out[before..], tol);
         return;
     }
 
-    // Find corner indices where turning angle exceeds 38 degrees.
-    let cos_corner = libm::cos(38.0 * std::f64::consts::PI / 180.0);
-    let mut corners: Vec<usize> = vec![0];
-    for i in 1..simp.len() - 1 {
-        let v1 = vsub(simp[i], simp[i - 1]);
-        let v2 = vsub(simp[i + 1], simp[i]);
-        let l1 = libm::hypot(v1.x, v1.y);
-        let l2 = libm::hypot(v2.x, v2.y);
-        if l1 > 1e-9 && l2 > 1e-9 {
-            let dot = (v1.x * v2.x + v1.y * v2.y) / (l1 * l2);
-            if dot < cos_corner {
-                corners.push(i);
-            }
-        }
+    // Open polyline: detect corners on RDP simplification, then fit dense `smoothed` slices.
+    let simp_idx = rdp_simplify_indices(&smoothed, rdp_eps);
+    if simp_idx.len() < 2 {
+        return;
     }
-    corners.push(simp.len() - 1);
+    let simp: Vec<Vec2> = simp_idx.iter().map(|&idx| smoothed[idx]).collect();
+    let mut corners: Vec<usize> = vec![0];
+    for ci in detect_corners(&simp, false, tol, cos_corner) {
+        corners.push(simp_idx[ci]);
+    }
+    corners.push(smoothed.len() - 1);
 
     // Fit each smooth sub-chain between consecutive corners.
     for pair in corners.windows(2) {
-        let seg = &simp[pair[0]..=pair[1]];
-        fit_smooth_segment(seg, tol, out);
+        fit_smooth_segment(&smoothed[pair[0]..=pair[1]], tol, out);
+    }
+}
+
+/// Snaps the final curve's `to` endpoint to the first curve's `from` endpoint when within
+/// tolerance so closed contours are watertight for laser cutting.
+fn snap_closed_loop(curves: &mut [TracedCurve], tol: f64) {
+    if curves.is_empty() {
+        return;
+    }
+    let start = match curves.first() {
+        Some(TracedCurve::Line { from, .. } | TracedCurve::Bezier { from, .. }) => *from,
+        _ => return,
+    };
+    if curves.len() == 1 && matches!(curves[0], TracedCurve::Circle { .. }) {
+        return;
+    }
+    let snap_tol = tol.max(1e-4);
+    if let Some(TracedCurve::Line { to, .. } | TracedCurve::Bezier { to, .. }) = curves.last_mut()
+        && libm::hypot(to.x - start.x, to.y - start.y) <= snap_tol
+    {
+        *to = start;
+    }
+}
+
+/// Computes an inward-pointing endpoint tangent using a chord window of at least `min_dist`
+/// (up to 3 steps) to suppress single-pixel noise.
+fn endpoint_tangent(pts: &[Vec2], from_start: bool, min_dist: f64) -> Vec2 {
+    let n = pts.len();
+    if n < 2 {
+        return Vec2::new(1.0, 0.0);
+    }
+    if from_start {
+        let p0 = pts[0];
+        let max_j = 3usize.min(n - 1);
+        let mut chosen = max_j;
+        for (j, &p) in pts.iter().enumerate().take(n).skip(1) {
+            if libm::hypot(p.x - p0.x, p.y - p0.y) >= min_dist {
+                chosen = j;
+                break;
+            }
+            if j >= max_j {
+                chosen = j;
+                break;
+            }
+        }
+        normalize_v(vsub(pts[chosen], p0))
+    } else {
+        let p0 = pts[n - 1];
+        let min_j = n.saturating_sub(4);
+        let mut chosen = min_j;
+        for j in (0..n - 1).rev() {
+            if libm::hypot(pts[j].x - p0.x, pts[j].y - p0.y) >= min_dist {
+                chosen = j;
+                break;
+            }
+            if j <= min_j {
+                chosen = j;
+                break;
+            }
+        }
+        normalize_v(vsub(pts[chosen], p0))
     }
 }
 
@@ -1347,13 +1863,15 @@ fn fit_smooth_segment(pts: &[Vec2], tol: f64, out: &mut Vec<TracedCurve>) {
     let first = pts[0];
     let last = pts[pts.len() - 1];
     let chord = libm::hypot(last.x - first.x, last.y - first.y);
-    if chord <= 1e-6 && pts.len() <= 2 {
+    if chord < 1e-4 && pts.len() <= 2 {
         return;
     }
     // 1. Line test.
     let max_line_err = pts.iter().map(|&p| dist_point_to_segment(p, first, last)).fold(0.0f64, f64::max);
-    if max_line_err <= tol && chord > 1e-6 {
-        out.push(TracedCurve::Line { from: first, to: last });
+    if max_line_err <= tol {
+        if chord >= 1e-4 {
+            out.push(TracedCurve::Line { from: first, to: last });
+        }
         return;
     }
     // 2. Circular arc test.
@@ -1361,9 +1879,10 @@ fn fit_smooth_segment(pts: &[Vec2], tol: f64, out: &mut Vec<TracedCurve>) {
         out.push(arc);
         return;
     }
-    // 3. Adaptive Schneider cubic Bezier fit.
-    let t_left = normalize_v(vsub(pts[1], pts[0]));
-    let t_right = normalize_v(vsub(pts[pts.len() - 2], pts[pts.len() - 1]));
+    // 3. Adaptive Schneider cubic Bezier fit with chord-window endpoint tangents.
+    let min_dist = tol * 3.0;
+    let t_left = endpoint_tangent(pts, true, min_dist);
+    let t_right = endpoint_tangent(pts, false, min_dist);
     fit_cubic_schneider(pts, t_left, t_right, tol, 0, out);
 }
 
@@ -1491,7 +2010,7 @@ fn reparameterize(pts: &[Vec2], bez: [Vec2; 4], u: &mut [f64]) {
 fn fit_cubic_schneider(pts: &[Vec2], t_left: Vec2, t_right: Vec2, tol: f64, depth: usize, out: &mut Vec<TracedCurve>) {
     if pts.len() == 2 {
         let d = libm::hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-        if d > 1e-6 {
+        if d >= 1e-4 {
             out.push(TracedCurve::Line { from: pts[0], to: pts[1] });
         }
         return;
@@ -1503,11 +2022,12 @@ fn fit_cubic_schneider(pts: &[Vec2], t_left: Vec2, t_right: Vec2, tol: f64, dept
         out.push(TracedCurve::Bezier { from: bez[0], c1: bez[1], c2: bez[2], to: bez[3] });
         return;
     }
-    if max_err < tol * 4.0 {
-        for _ in 0..4 {
+    if max_err < tol * 6.0 {
+        for _ in 0..8 {
             reparameterize(pts, bez, &mut u);
-            bez = generate_bezier(pts, &u, t_left, t_right);
-            let (e, s) = max_bezier_error(pts, bez, &u);
+            let cand = generate_bezier(pts, &u, t_left, t_right);
+            let (e, s) = max_bezier_error(pts, cand, &u);
+            bez = cand;
             max_err = e;
             split = s;
             if max_err <= tol {
@@ -1592,6 +2112,76 @@ mod tests {
                 let t = i as f64 / steps as f64;
                 let p = eval_cubic(b, t);
                 self.draw_disc(p.x, p.y, r, rgb);
+            }
+        }
+
+        fn draw_aa_line(&mut self, a: [f64; 2], b: [f64; 2], width_px: f64, rgb: [u8; 3]) {
+            let half = width_px * 0.5;
+            let x0 = (a[0].min(b[0]) - half - 2.0).floor().max(0.0) as u32;
+            let y0 = (a[1].min(b[1]) - half - 2.0).floor().max(0.0) as u32;
+            let x1 = (a[0].max(b[0]) + half + 2.0).ceil().min(f64::from(self.w - 1)) as u32;
+            let y1 = (a[1].max(b[1]) + half + 2.0).ceil().min(f64::from(self.h - 1)) as u32;
+            let ab = Vec2::new(b[0] - a[0], b[1] - a[1]);
+            let len2 = ab.x * ab.x + ab.y * ab.y;
+            let a_v = Vec2::new(a[0], a[1]);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let p = Vec2::new(f64::from(x), f64::from(y));
+                    let d = if len2 <= 1e-12 {
+                        libm::hypot(p.x - a_v.x, p.y - a_v.y)
+                    } else {
+                        let t = (((p.x - a_v.x) * ab.x + (p.y - a_v.y) * ab.y) / len2).clamp(0.0, 1.0);
+                        libm::hypot(p.x - (a_v.x + t * ab.x), p.y - (a_v.y + t * ab.y))
+                    };
+                    let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let o = ((y as usize) * (self.w as usize) + x as usize) * 4;
+                        for ch in 0..3 {
+                            let bg = f64::from(self.rgba[o + ch]);
+                            let fg = f64::from(rgb[ch]);
+                            self.rgba[o + ch] = (bg * (1.0 - cov) + fg * cov).round() as u8;
+                        }
+                        self.rgba[o + 3] = 255;
+                    }
+                }
+            }
+        }
+
+        fn draw_aa_ellipse(&mut self, c: [f64; 2], rx: f64, ry: f64, width_px: f64, rgb: [u8; 3]) {
+            let steps = (2.0 * std::f64::consts::PI * rx.max(ry) * 4.0).ceil().max(128.0) as usize;
+            let mut pts = Vec::with_capacity(steps);
+            for i in 0..steps {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / (steps as f64);
+                let (s, co) = libm::sincos(a);
+                pts.push([c[0] + rx * co, c[1] + ry * s]);
+            }
+            let half = width_px * 0.5;
+            let x0 = (c[0] - rx - half - 2.0).floor().max(0.0) as u32;
+            let y0 = (c[1] - ry - half - 2.0).floor().max(0.0) as u32;
+            let x1 = (c[0] + rx + half + 2.0).ceil().min(f64::from(self.w - 1)) as u32;
+            let y1 = (c[1] + ry + half + 2.0).ceil().min(f64::from(self.h - 1)) as u32;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let px = f64::from(x);
+                    let py = f64::from(y);
+                    let mut min_d = f64::INFINITY;
+                    for &[ex, ey] in &pts {
+                        let d = libm::hypot(px - ex, py - ey);
+                        if d < min_d {
+                            min_d = d;
+                        }
+                    }
+                    let cov = (half + 0.5 - min_d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let o = ((y as usize) * (self.w as usize) + x as usize) * 4;
+                        for ch in 0..3 {
+                            let bg = f64::from(self.rgba[o + ch]);
+                            let fg = f64::from(rgb[ch]);
+                            self.rgba[o + ch] = (bg * (1.0 - cov) + fg * cov).round() as u8;
+                        }
+                        self.rgba[o + 3] = 255;
+                    }
+                }
             }
         }
 
@@ -1704,6 +2294,159 @@ mod tests {
             assert!(from.y > 0.0, "expected upper line: {from:?}");
         } else {
             panic!("expected Line");
+        }
+    }
+
+    #[test]
+    fn subpixel_width_is_angle_invariant_on_antialiased_strokes() {
+        let mut c = Canvas::white(300, 260);
+        // Width 2.0 px: horizontal, vertical, 45° diagonal.
+        c.draw_aa_line([20.0, 30.0], [130.0, 30.0], 2.0, [0, 0, 0]);
+        c.draw_aa_line([200.0, 20.0], [200.0, 120.0], 2.0, [0, 0, 0]);
+        c.draw_aa_line([20.0, 80.0], [100.0, 160.0], 2.0, [0, 0, 0]);
+
+        // Width 5.0 px: horizontal, vertical, 45° diagonal.
+        c.draw_aa_line([20.0, 210.0], [130.0, 210.0], 5.0, [0, 0, 0]);
+        c.draw_aa_line([250.0, 20.0], [250.0, 140.0], 5.0, [0, 0, 0]);
+        c.draw_aa_line([130.0, 100.0], [210.0, 180.0], 5.0, [0, 0, 0]);
+
+        let img = c.into_raster();
+        let field = StrokeField::compute(&img.rgba, img.width, img.height, None, 200, None);
+
+        let w2_h = field.sample_stroke(&img.rgba, img.width, [75.0, 30.0]).unwrap().width_px;
+        let w2_v = field.sample_stroke(&img.rgba, img.width, [200.0, 70.0]).unwrap().width_px;
+        let w2_d = field.sample_stroke(&img.rgba, img.width, [60.0, 120.0]).unwrap().width_px;
+
+        let w5_h = field.sample_stroke(&img.rgba, img.width, [75.0, 210.0]).unwrap().width_px;
+        let w5_v = field.sample_stroke(&img.rgba, img.width, [250.0, 80.0]).unwrap().width_px;
+        let w5_d = field.sample_stroke(&img.rgba, img.width, [170.0, 140.0]).unwrap().width_px;
+
+        let w2_min = w2_h.min(w2_v).min(w2_d);
+        let w2_max = w2_h.max(w2_v).max(w2_d);
+        let w5_min = w5_h.min(w5_v).min(w5_d);
+        let w5_max = w5_h.max(w5_v).max(w5_d);
+
+        assert!(w2_max - w2_min <= 0.4, "2 px angle spread too large: h={w2_h}, v={w2_v}, d={w2_d}");
+        assert!(w5_max - w5_min <= 0.4, "5 px angle spread too large: h={w5_h}, v={w5_v}, d={w5_d}");
+        assert!(w2_max < 3.0 && w5_min > 4.0, "widths not cleanly separated: 2px=[{w2_min}..{w2_max}], 5px=[{w5_min}..{w5_max}]");
+    }
+
+    #[test]
+    fn thick_closed_contour_with_acute_corners_and_thin_t_junctions() {
+        let mut c = Canvas::white(240, 220);
+        // Thick (5 px) closed diamond with acute top/bottom corners (~48°).
+        let top = [120.0, 20.0];
+        let right = [165.0, 110.0];
+        let bottom = [120.0, 200.0];
+        let left = [75.0, 110.0];
+        c.draw_aa_line(top, right, 5.0, [0, 0, 0]);
+        c.draw_aa_line(right, bottom, 5.0, [0, 0, 0]);
+        c.draw_aa_line(bottom, left, 5.0, [0, 0, 0]);
+        c.draw_aa_line(left, top, 5.0, [0, 0, 0]);
+
+        // Two thin (2 px) interior horizontal lines meeting the thick edges at T-junctions.
+        let t_upper = (85.0 - 20.0) / (110.0 - 20.0);
+        let ul = [top[0] + t_upper * (left[0] - top[0]), 85.0];
+        let ur = [top[0] + t_upper * (right[0] - top[0]), 85.0];
+        let t_lower = (135.0 - 110.0) / (200.0 - 110.0);
+        let ll = [left[0] + t_lower * (bottom[0] - left[0]), 135.0];
+        let lr = [right[0] + t_lower * (bottom[0] - right[0]), 135.0];
+        c.draw_aa_line(ul, ur, 2.0, [0, 0, 0]);
+        c.draw_aa_line(ll, lr, 2.0, [0, 0, 0]);
+
+        let img = c.into_raster();
+        let pl = unit_placement(img.width, img.height);
+        let field = StrokeField::compute(&img.rgba, img.width, img.height, None, 200, None);
+
+        // Trace thick contour.
+        let thick_res = trace_stroke_field(
+            &field,
+            &TraceSettings { width_px: 5.0, width_tol_pct: 35.0, fit_tol_mm: 0.15, ..TraceSettings::default() },
+            &pl,
+            TraceRegion::Full,
+        )
+        .unwrap();
+        assert!(!thick_res.curves.is_empty(), "expected thick contour curves");
+        assert!(thick_res.curves.len() <= 8, "expected minimal diamond contour, got {}: {:?}", thick_res.curves.len(), thick_res.curves);
+
+        // Verify continuous closed chain (no corner dropouts, no split at T-junctions).
+        let endpoints = |cv: &TracedCurve| -> (Vec2, Vec2) {
+            match *cv {
+                TracedCurve::Line { from, to } | TracedCurve::Bezier { from, to, .. } | TracedCurve::Arc { from, to, .. } => (from, to),
+                _ => panic!("unexpected curve variant in diamond test: {cv:?}"),
+            }
+        };
+        let n = thick_res.curves.len();
+        for i in 0..n {
+            let (_, end_i) = endpoints(&thick_res.curves[i]);
+            let (start_next, _) = endpoints(&thick_res.curves[(i + 1) % n]);
+            let gap = libm::hypot(end_i.x - start_next.x, end_i.y - start_next.y);
+            assert!(gap < 1e-6, "contour gap between curve {i} and {}: {gap} mm ({:?})", (i + 1) % n, thick_res.curves);
+        }
+
+        // Verify no thin stubs and all four diamond corners are reached.
+        let expected_corners = [top, right, bottom, left].map(|px| pl.pixel_to_world([px[0] + 0.5, px[1] + 0.5]));
+        for corner in expected_corners {
+            let min_d = thick_res
+                .curves
+                .iter()
+                .map(|cv| {
+                    let (a, b) = endpoints(cv);
+                    libm::hypot(a.x - corner.x, a.y - corner.y).min(libm::hypot(b.x - corner.x, b.y - corner.y))
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(min_d < 0.5, "missing acute corner {corner:?}, min distance {min_d} mm");
+        }
+
+        // Trace thin interior lines.
+        let thin_res = trace_stroke_field(
+            &field,
+            &TraceSettings { width_px: 2.0, width_tol_pct: 35.0, fit_tol_mm: 0.15, ..TraceSettings::default() },
+            &pl,
+            TraceRegion::Full,
+        )
+        .unwrap();
+        assert_eq!(thin_res.curves.len(), 2, "expected only the 2 thin lines: {:?}", thin_res.curves);
+        for (cv, &(el, er)) in thin_res.curves.iter().zip([&(ul, ur), &(ll, lr)].iter()) {
+            let (a, b) = endpoints(cv);
+            let wl = pl.pixel_to_world([el[0] + 0.5, el[1] + 0.5]);
+            let wr = pl.pixel_to_world([er[0] + 0.5, er[1] + 0.5]);
+            let d_direct = libm::hypot(a.x - wl.x, a.y - wl.y).max(libm::hypot(b.x - wr.x, b.y - wr.y));
+            let d_rev = libm::hypot(a.x - wr.x, a.y - wr.y).max(libm::hypot(b.x - wl.x, b.y - wl.y));
+            let d = d_direct.min(d_rev);
+            assert!(d < 0.6, "thin line endpoint did not cleanly reach T-junction: d={d} mm, {cv:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_closed_organic_curve_fits_minimal_closed_beziers() {
+        let mut c = Canvas::white(160, 120);
+        // 60x35 px ellipse, 4 px thick (semi-axes rx=30, ry=17.5).
+        c.draw_aa_ellipse([80.0, 60.0], 30.0, 17.5, 4.0, [0, 0, 0]);
+        let img = c.into_raster();
+        let pl = unit_placement(img.width, img.height);
+        let res = trace_raster(
+            &img,
+            &TraceSettings { width_px: 4.0, width_tol_pct: 35.0, fit_tol_mm: 0.15, ..TraceSettings::default() },
+            &pl,
+            TraceRegion::Full,
+        )
+        .unwrap();
+
+        assert!(
+            res.curves.len() >= 2 && res.curves.len() <= 6,
+            "expected 2..=6 smooth Bezier curves for ellipse, got {}: {:?}",
+            res.curves.len(),
+            res.curves
+        );
+        assert!(res.curves.iter().all(|cv| matches!(cv, TracedCurve::Bezier { .. })), "expected all Bezier curves: {:?}", res.curves);
+
+        let n = res.curves.len();
+        for i in 0..n {
+            let TracedCurve::Bezier { to, .. } = res.curves[i] else { unreachable!() };
+            let TracedCurve::Bezier { from, .. } = res.curves[(i + 1) % n] else { unreachable!() };
+            let gap = libm::hypot(to.x - from.x, to.y - from.y);
+            assert!(gap < 1e-6, "ellipse loop gap between curve {i} and {}: {gap} mm", (i + 1) % n);
         }
     }
 }
