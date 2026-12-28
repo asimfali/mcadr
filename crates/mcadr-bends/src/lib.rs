@@ -12,7 +12,24 @@ pub use mcadr_ops::{BendDirection, BendGroup, BendKind};
 pub const BOUND_TOL: f64 = 1e-6;
 
 /// Canonical semantic field keys supported in configurable bend table columns.
-pub const BEND_TABLE_FIELDS: &[&str] =
+pub const BEND_TABLE_FIELDS: &[&str] = &[
+    "order",
+    "direction",
+    "angle",
+    "radius",
+    "equipment",
+    "die_angle",
+    "die_radius",
+    "die_b",
+    "punch_angle",
+    "punch_radius",
+    "length",
+    "backgauge",
+    "note",
+];
+
+/// Canonical 12-column field order for the built-in Macros bend table template.
+pub const MACROS_DEFAULT_FIELDS: &[&str] =
     &["order", "direction", "angle", "radius", "equipment", "die_angle", "die_radius", "die_b", "punch_angle", "punch_radius", "length", "note"];
 
 fn default_true() -> bool {
@@ -21,6 +38,10 @@ fn default_true() -> bool {
 
 fn is_true(v: &bool) -> bool {
     *v
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Column definition inside a configurable [`BendTableTemplate`].
@@ -48,14 +69,19 @@ pub struct BendTableTemplate {
 }
 
 impl BendTableTemplate {
-    /// Built-in compact 3-column template (185 mm total width).
+    /// Built-in compact 4-column template (185 mm total width).
     pub fn simple_default() -> Self {
         let col = |field: &str, header: &str, width_mm: f64| BendTableColumn { field: field.into(), headers: vec![header.into()], width_mm };
         Self {
             name: "Простой".into(),
             auto_merge: true,
             fit_stamp_width: true,
-            columns: vec![col("order", "№ сгиба", 55.0), col("direction", "Направление", 65.0), col("angle", "Угол сгиба, °", 65.0)],
+            columns: vec![
+                col("order", "№ сгиба", 40.0),
+                col("direction", "Направление", 50.0),
+                col("angle", "Угол сгиба, °", 47.5),
+                col("radius", "R сгиба, мм", 47.5),
+            ],
         }
     }
 
@@ -309,6 +335,8 @@ pub struct PartBendingConfig {
     pub rules: Vec<BendRule>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_insert_bend_table: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_dimension_bends: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub active_table_template: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -323,6 +351,7 @@ impl Default for PartBendingConfig {
             punches: Vec::new(),
             rules: Vec::new(),
             auto_insert_bend_table: true,
+            auto_dimension_bends: false,
             active_table_template: String::new(),
             table_templates: Vec::new(),
         }
@@ -337,6 +366,7 @@ impl PartBendingConfig {
             && self.punches.is_empty()
             && self.rules.is_empty()
             && self.auto_insert_bend_table
+            && !self.auto_dimension_bends
             && self.active_table_template.is_empty()
             && self.table_templates.is_empty()
     }
@@ -723,6 +753,7 @@ pub struct SheetContext {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedBend {
     pub order: u32,
+    pub order_label: Option<String>,
     pub faces: Vec<TopoId>,
     pub kind: BendKind,
     pub direction: BendDirection,
@@ -734,6 +765,7 @@ pub struct ResolvedBend {
     pub die: Option<DieTool>,
     pub punch: Option<PunchTool>,
     pub tool_length_mm: Option<f64>,
+    pub backgauge_mm: Option<f64>,
     pub note: Option<String>,
     pub matched_rule: Option<String>,
     pub diagnostics: Vec<String>,
@@ -863,6 +895,7 @@ pub fn resolve_bend_groups(
             orig_idx,
             ResolvedBend {
                 order,
+                order_label: None,
                 faces: group.faces.clone(),
                 kind,
                 direction: group.direction,
@@ -874,6 +907,7 @@ pub fn resolve_bend_groups(
                 die,
                 punch,
                 tool_length_mm,
+                backgauge_mm: None,
                 note,
                 matched_rule: matched_rule_name,
                 diagnostics,
@@ -899,9 +933,16 @@ pub fn format_gost_number(value: f64) -> String {
 }
 
 impl ResolvedBend {
+    /// Returns `true` for rolling ("вальцовка") bends: explicit [`BendKind::Rolled`] or large
+    /// inner radius (`> 10 mm`, matching Macros `r > 1 cm`).
+    pub fn is_rolling(&self) -> bool {
+        self.kind == BendKind::Rolled || (self.inner_radius.is_finite() && self.inner_radius > 10.0)
+    }
+
     /// Returns semantic field values for configurable bend tables (Macros default and custom templates).
     ///
-    /// Missing tooling, equipment, or notes are formatted as `"-"`.
+    /// Missing tooling, equipment, or notes are formatted as `"-"`. For non-rolling bends without
+    /// an explicit note, a populated `backgauge_mm` is formatted as `"Упор=<value> мм"`.
     pub fn table_fields(&self) -> BTreeMap<String, String> {
         let mut fields = BTreeMap::new();
         let dash = || "-".to_string();
@@ -909,7 +950,7 @@ impl ResolvedBend {
             BendDirection::Up => "Вверх",
             BendDirection::Down => "Вниз",
         };
-        fields.insert("order".into(), self.order.to_string());
+        fields.insert("order".into(), self.order_label.clone().unwrap_or_else(|| self.order.to_string()));
         fields.insert("direction".into(), direction.into());
         fields.insert("angle".into(), format_gost_number(self.inner_angle_deg));
         fields.insert("radius".into(), format_gost_number(self.inner_radius));
@@ -920,15 +961,361 @@ impl ResolvedBend {
         fields.insert("punch_angle".into(), self.punch.as_ref().map(|p| format_gost_number(p.angle_deg)).unwrap_or_else(dash));
         fields.insert("punch_radius".into(), self.punch.as_ref().map(|p| format_gost_number(p.radius_mm)).unwrap_or_else(dash));
         fields.insert("length".into(), self.tool_length_mm.map(format_gost_number).unwrap_or_else(dash));
-        fields.insert("note".into(), self.note.clone().unwrap_or_else(dash));
+        fields.insert("backgauge".into(), self.backgauge_mm.map(format_gost_number).unwrap_or_else(dash));
+        let note = if let Some(n) = &self.note {
+            n.clone()
+        } else if !self.is_rolling() {
+            self.backgauge_mm.map(|d| format!("Упор={} мм", format_gost_number(d))).unwrap_or_else(dash)
+        } else {
+            dash()
+        };
+        fields.insert("note".into(), note);
         fields
     }
 
     /// Returns the 12 default Macros columns in canonical order.
     pub fn macros_row_values(&self) -> Vec<String> {
         let fields = self.table_fields();
-        BEND_TABLE_FIELDS.iter().map(|k| fields.get(*k).cloned().unwrap_or_else(|| "-".into())).collect()
+        MACROS_DEFAULT_FIELDS.iter().map(|k| fields.get(*k).cloned().unwrap_or_else(|| "-".into())).collect()
     }
+}
+
+/// Bend-to-edge (backgauge / "Упор") dimension derived from a flat pattern's outer contour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatBendDimension {
+    pub order: u32,
+    pub faces: Vec<TopoId>,
+    pub direction: BendDirection,
+    /// Representative bend line endpoints in flat 2D coordinates (mm).
+    pub bend_ends: [mcadr_math::Vec2; 2],
+    /// Nearest parallel outer-contour edge endpoints in flat 2D coordinates (mm).
+    pub reference_edge: [mcadr_math::Vec2; 2],
+    /// Perpendicular distance from the bend line to `reference_edge` (mm) — backgauge ("Упор").
+    pub distance_mm: f64,
+}
+
+/// Computes deterministic bend-to-edge (backgauge) dimensions for each bend group on a flat pattern.
+///
+/// Ported from `Macros/Draw.cs::FlatBend` + `DimsData`: for each bend line, finds parallel outer
+/// contour edges (preferring edges longer than 5 mm), selects the closer of the two extreme
+/// parallel outer edges along the bend normal, and breaks ties by midpoint proximity along the
+/// bend direction, then longer edge, then coordinates.
+pub fn compute_flat_bend_dimensions(flat: &mcadr_ops::Flat, groups: &[BendGroup]) -> Vec<FlatBendDimension> {
+    compute_flat_bend_dimensions_from_pieces(&flat.pieces, flat.outer.clone(), groups)
+}
+
+fn compute_flat_bend_dimensions_from_pieces(
+    pieces: &[mcadr_ops::FlatPiece],
+    outer: std::ops::Range<usize>,
+    groups: &[BendGroup],
+) -> Vec<FlatBendDimension> {
+    use mcadr_math::Vec2;
+    use mcadr_ops::FlatPiece;
+
+    let outer_lines: Vec<[Vec2; 2]> = outer
+        .filter_map(|idx| match pieces.get(idx) {
+            Some(FlatPiece::Line(from, to)) => Some([*from, *to]),
+            _ => None,
+        })
+        .collect();
+    if outer_lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        let [b0, b1] = group.representative_ends;
+        let vx = b1.x - b0.x;
+        let vy = b1.y - b0.y;
+        let len = (vx * vx + vy * vy).sqrt();
+        if !len.is_finite() || len < 1e-3 {
+            continue;
+        }
+        let dir = Vec2::new(vx / len, vy / len);
+        let normal = Vec2::new(-dir.y, dir.x);
+        let bend_mid_proj = ((b0.x + b1.x) * 0.5) * dir.x + ((b0.y + b1.y) * 0.5) * dir.y;
+
+        let mut all_parallel: Vec<([Vec2; 2], f64, f64, f64)> = Vec::new(); // (edge, t, edge_len, mid_proj)
+        for &[from, to] in &outer_lines {
+            let ex = to.x - from.x;
+            let ey = to.y - from.y;
+            let edge_len = (ex * ex + ey * ey).sqrt();
+            if !edge_len.is_finite() || edge_len <= 1e-3 {
+                continue;
+            }
+            let edx = ex / edge_len;
+            let edy = ey / edge_len;
+            let cross = (edx * dir.y - edy * dir.x).abs();
+            if cross >= 1e-4 {
+                continue;
+            }
+            let emx = (from.x + to.x) * 0.5;
+            let emy = (from.y + to.y) * 0.5;
+            let t = (emx - b0.x) * normal.x + (emy - b0.y) * normal.y;
+            if !t.is_finite() || t.abs() <= 1e-3 {
+                continue;
+            }
+            let mid_proj = emx * dir.x + emy * dir.y;
+            all_parallel.push(([from, to], t, edge_len, mid_proj));
+        }
+
+        if all_parallel.is_empty() {
+            continue;
+        }
+
+        let long_candidates: Vec<_> = all_parallel.iter().copied().filter(|c| c.2 > 5.0).collect();
+        let candidates = if long_candidates.is_empty() { &all_parallel } else { &long_candidates };
+
+        let mut min_t = f64::INFINITY;
+        let mut max_t = f64::NEG_INFINITY;
+        for &(_, t, _, _) in candidates {
+            if t < min_t {
+                min_t = t;
+            }
+            if t > max_t {
+                max_t = t;
+            }
+        }
+        let chosen_t = if min_t.abs() <= max_t.abs() { min_t } else { max_t };
+
+        let best = candidates.iter().filter(|&&(_, t, _, _)| (t - chosen_t).abs() <= 1e-3).min_by(|a, b| {
+            let da = (a.3 - bend_mid_proj).abs();
+            let db = (b.3 - bend_mid_proj).abs();
+            da.total_cmp(&db)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0[0].x.total_cmp(&b.0[0].x))
+                .then_with(|| a.0[0].y.total_cmp(&b.0[0].y))
+                .then_with(|| a.0[1].x.total_cmp(&b.0[1].x))
+                .then_with(|| a.0[1].y.total_cmp(&b.0[1].y))
+        });
+
+        if let Some(&(reference_edge, _, _, _)) = best {
+            out.push(FlatBendDimension {
+                order: group.order,
+                faces: group.faces.clone(),
+                direction: group.direction,
+                bend_ends: [b0, b1],
+                reference_edge,
+                distance_mm: chosen_t.abs(),
+            });
+        }
+    }
+    out
+}
+
+/// Applies computed [`FlatBendDimension`] backgauge distances to resolved bends, matching by
+/// `order` and `faces`.
+pub fn apply_backgauge_distances(resolved: &mut [ResolvedBend], dims: &[FlatBendDimension]) {
+    for bend in resolved.iter_mut() {
+        if let Some(dim) = dims.iter().find(|d| d.order == bend.order && d.faces == bend.faces) {
+            bend.backgauge_mm = Some(dim.distance_mm);
+        }
+    }
+}
+
+/// Formats a list of bend order numbers as compressed contiguous ranges (e.g. `"1-8"`, `"1-3, 5-6"`).
+pub fn format_order_range(orders: &[u32]) -> String {
+    if orders.is_empty() {
+        return String::new();
+    }
+    let mut sorted = orders.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut parts = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &n in &sorted[1..] {
+        if n == end.saturating_add(1) {
+            end = n;
+        } else {
+            if start == end {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{end}"));
+            }
+            start = n;
+            end = n;
+        }
+    }
+    if start == end {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{end}"));
+    }
+    parts.join(", ")
+}
+
+/// Detected contiguous sequence of 3 or more parallel, equal-angle, equal-radius, equal-pitch bends
+/// representing step-bending (multi-bend arc approximation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepBendSequence {
+    pub first_order: u32,
+    pub last_order: u32,
+    pub orders: Vec<u32>,
+    pub first_ends: [mcadr_math::Vec2; 2],
+    pub second_ends: [mcadr_math::Vec2; 2],
+    pub last_ends: [mcadr_math::Vec2; 2],
+    pub pitch_mm: f64,
+    pub total_span_mm: f64,
+    pub step_count: usize,
+}
+
+fn step_bend_pair_compatible(a: &BendGroup, b: &BendGroup) -> bool {
+    a.direction == b.direction
+        && a.kind == b.kind
+        && (a.inner_angle_deg() - b.inner_angle_deg()).abs() <= 0.1
+        && (a.inner_radius - b.inner_radius).abs() <= 0.05
+}
+
+/// Detects step-bending sequences deterministically from a flat pattern's bend groups.
+///
+/// Groups bends into parallel direction classes, sorts each class by normal projection, and scans
+/// maximal contiguous runs of length >= 3 with matching direction, kind, inner angle (±0.1°),
+/// inner radius (±0.05 mm), and equal pitch (`|step_i - step_0| <= (step_0 * 0.02).max(0.15)`).
+pub fn detect_step_bend_sequences(groups: &[BendGroup]) -> Vec<StepBendSequence> {
+    use mcadr_math::Vec2;
+
+    if groups.len() < 3 {
+        return Vec::new();
+    }
+
+    struct ParallelEntry<'a> {
+        group: &'a BendGroup,
+        pos: f64,
+    }
+
+    struct ParallelClass<'a> {
+        dir: Vec2,
+        normal: Vec2,
+        entries: Vec<ParallelEntry<'a>>,
+    }
+
+    let mut classes: Vec<ParallelClass<'_>> = Vec::new();
+    for group in groups {
+        let [b0, b1] = group.representative_ends;
+        let vx = b1.x - b0.x;
+        let vy = b1.y - b0.y;
+        let len = (vx * vx + vy * vy).sqrt();
+        if !len.is_finite() || len < 1e-3 {
+            continue;
+        }
+        let mut dir = Vec2::new(vx / len, vy / len);
+        if dir.x < -1e-6 || (dir.x.abs() <= 1e-6 && dir.y < 0.0) {
+            dir = Vec2::new(-dir.x, -dir.y);
+        }
+
+        if let Some(cls) = classes.iter_mut().find(|c| (c.dir.x * dir.y - c.dir.y * dir.x).abs() < 1e-3) {
+            let pos = group.midpoint.x * cls.normal.x + group.midpoint.y * cls.normal.y;
+            cls.entries.push(ParallelEntry { group, pos });
+        } else {
+            let normal = Vec2::new(-dir.y, dir.x);
+            let pos = group.midpoint.x * normal.x + group.midpoint.y * normal.y;
+            classes.push(ParallelClass { dir, normal, entries: vec![ParallelEntry { group, pos }] });
+        }
+    }
+
+    let mut sequences = Vec::new();
+    for mut cls in classes {
+        if cls.entries.len() < 3 {
+            continue;
+        }
+        cls.entries.sort_by(|a, b| a.pos.total_cmp(&b.pos).then_with(|| a.group.order.cmp(&b.group.order)));
+
+        let n = cls.entries.len();
+        let mut start = 0usize;
+        while start + 1 < n {
+            let d0 = cls.entries[start + 1].pos - cls.entries[start].pos;
+            if !d0.is_finite() || d0 <= 1e-3 || !step_bend_pair_compatible(cls.entries[start].group, cls.entries[start + 1].group) {
+                start += 1;
+                continue;
+            }
+            let pitch_tol = (d0 * 0.02).max(0.15);
+            let mut end = start + 1;
+            while end + 1 < n {
+                let d = cls.entries[end + 1].pos - cls.entries[end].pos;
+                if d.is_finite()
+                    && d > 1e-3
+                    && (d - d0).abs() <= pitch_tol
+                    && step_bend_pair_compatible(cls.entries[end].group, cls.entries[end + 1].group)
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_len = end - start + 1;
+            if run_len >= 3 {
+                let slice = &cls.entries[start..=end];
+                let forward = slice[0].group.order <= slice[run_len - 1].group.order;
+                let (first_ends, second_ends, last_ends) = if forward {
+                    (slice[0].group.representative_ends, slice[1].group.representative_ends, slice[run_len - 1].group.representative_ends)
+                } else {
+                    (slice[run_len - 1].group.representative_ends, slice[run_len - 2].group.representative_ends, slice[0].group.representative_ends)
+                };
+                let mut orders: Vec<u32> = slice.iter().map(|e| e.group.order).collect();
+                orders.sort();
+                let first_order = orders[0];
+                let last_order = orders[orders.len() - 1];
+                let total_span_mm = (slice[run_len - 1].pos - slice[0].pos).abs();
+                let step_count = run_len - 1;
+                let pitch_mm = total_span_mm / (step_count as f64);
+                sequences.push(StepBendSequence {
+                    first_order,
+                    last_order,
+                    orders,
+                    first_ends,
+                    second_ends,
+                    last_ends,
+                    pitch_mm,
+                    total_span_mm,
+                    step_count,
+                });
+                start = end + 1;
+            } else {
+                start += 1;
+            }
+        }
+    }
+
+    sequences.sort_by_key(|s| (s.first_order, s.last_order));
+    sequences
+}
+
+/// Collapses step-bend sequences into a single table row per sequence positioned at its first bend.
+///
+/// The collapsed row receives `order_label = Some(format_order_range(&seq.orders))`, merged sorted
+/// `faces` from all members of the sequence, and `backgauge_mm = Some(seq.pitch_mm)`.
+pub fn collapse_step_bend_rows(bends: &[ResolvedBend], sequences: &[StepBendSequence]) -> Vec<ResolvedBend> {
+    if sequences.is_empty() {
+        return bends.to_vec();
+    }
+    let mut order_to_seq: BTreeMap<u32, usize> = BTreeMap::new();
+    for (seq_idx, seq) in sequences.iter().enumerate() {
+        for &order in &seq.orders {
+            order_to_seq.insert(order, seq_idx);
+        }
+    }
+    let mut seen_seq = BTreeSet::new();
+    let mut out = Vec::with_capacity(bends.len());
+    for bend in bends {
+        if let Some(&seq_idx) = order_to_seq.get(&bend.order) {
+            if seen_seq.insert(seq_idx) {
+                let seq = &sequences[seq_idx];
+                let mut merged = bend.clone();
+                merged.order_label = Some(format_order_range(&seq.orders));
+                let mut faces: Vec<TopoId> =
+                    bends.iter().filter(|b| order_to_seq.get(&b.order) == Some(&seq_idx)).flat_map(|b| b.faces.iter().copied()).collect();
+                faces.sort();
+                faces.dedup();
+                merged.faces = faces;
+                merged.backgauge_mm = Some(seq.pitch_mm);
+                out.push(merged);
+            }
+        } else {
+            out.push(bend.clone());
+        }
+    }
+    out
 }
 
 fn first_matching_rule<'a>(
@@ -1411,7 +1798,9 @@ mod tests {
         assert!(simple.auto_merge);
         assert!(simple.fit_stamp_width);
         assert_eq!(simple.header_row_count(), 1);
-        assert_eq!(simple.columns.len(), 3);
+        assert_eq!(simple.columns.len(), 4);
+        assert_eq!(simple.columns.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(), vec!["order", "direction", "angle", "radius"]);
+        assert_eq!(simple.columns[3].headers, vec!["R сгиба, мм"]);
         let simple_sum: f64 = simple.columns.iter().map(|c| c.width_mm).sum();
         assert!((simple_sum - 185.0).abs() < 1e-9);
         assert!(simple.columns.iter().all(|c| BEND_TABLE_FIELDS.contains(&c.field.as_str())));
@@ -1422,7 +1811,7 @@ mod tests {
         assert!(macros.fit_stamp_width);
         assert_eq!(macros.header_row_count(), 3);
         assert_eq!(macros.columns.len(), 12);
-        let expected_fields: Vec<&str> = BEND_TABLE_FIELDS.to_vec();
+        let expected_fields: Vec<&str> = MACROS_DEFAULT_FIELDS.to_vec();
         let actual_fields: Vec<&str> = macros.columns.iter().map(|c| c.field.as_str()).collect();
         assert_eq!(actual_fields, expected_fields);
         let expected_widths = vec![14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 15.0, 25.0];
@@ -1442,22 +1831,23 @@ mod tests {
     fn scaled_widths_respects_fit_stamp_width_and_preserves_sum() {
         let simple = BendTableTemplate::simple_default();
         let scaled = simple.scaled_widths_mm(370.0);
-        assert_eq!(scaled, vec![110.0, 130.0, 130.0]);
+        assert_eq!(scaled, vec![80.0, 100.0, 95.0, 95.0]);
 
         let odd = simple.scaled_widths_mm(100.0);
         let sum: f64 = odd.iter().fold(0.0, |acc, &w| acc + w);
         assert_eq!(sum, 100.0);
-        assert!((odd[0] - 55.0 * 100.0 / 185.0).abs() < 1e-12);
-        assert!((odd[1] - 65.0 * 100.0 / 185.0).abs() < 1e-12);
-        assert!((odd[2] - 65.0 * 100.0 / 185.0).abs() < 1e-12);
+        assert!((odd[0] - 40.0 * 100.0 / 185.0).abs() < 1e-12);
+        assert!((odd[1] - 50.0 * 100.0 / 185.0).abs() < 1e-12);
+        assert!((odd[2] - 47.5 * 100.0 / 185.0).abs() < 1e-12);
+        assert!((odd[3] - 47.5 * 100.0 / 185.0).abs() < 1e-12);
 
         // Disabled fit_stamp_width or non-positive target returns raw widths.
         let mut fixed = simple.clone();
         fixed.fit_stamp_width = false;
-        assert_eq!(fixed.scaled_widths_mm(100.0), vec![55.0, 65.0, 65.0]);
-        assert_eq!(simple.scaled_widths_mm(0.0), vec![55.0, 65.0, 65.0]);
-        assert_eq!(simple.scaled_widths_mm(-5.0), vec![55.0, 65.0, 65.0]);
-        assert_eq!(simple.scaled_widths_mm(f64::NAN), vec![55.0, 65.0, 65.0]);
+        assert_eq!(fixed.scaled_widths_mm(100.0), vec![40.0, 50.0, 47.5, 47.5]);
+        assert_eq!(simple.scaled_widths_mm(0.0), vec![40.0, 50.0, 47.5, 47.5]);
+        assert_eq!(simple.scaled_widths_mm(-5.0), vec![40.0, 50.0, 47.5, 47.5]);
+        assert_eq!(simple.scaled_widths_mm(f64::NAN), vec![40.0, 50.0, 47.5, 47.5]);
 
         // Empty columns return empty vec.
         let empty = BendTableTemplate { name: "Empty".into(), auto_merge: true, fit_stamp_width: true, columns: Vec::new() };
@@ -1571,5 +1961,166 @@ mod tests {
         // Unknown fields are rejected.
         assert!(serde_json::from_str::<BendTableColumn>(r#"{"field":"order","headers":["№"],"width_mm":20,"extra":1}"#).is_err());
         assert!(serde_json::from_str::<BendTableTemplate>(r#"{"name":"T","columns":[],"extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn auto_dimension_bends_serde_roundtrip_and_is_empty() {
+        let mut cfg = PartBendingConfig::default();
+        assert!(!cfg.auto_dimension_bends);
+        assert!(cfg.is_empty());
+
+        cfg.auto_dimension_bends = true;
+        assert!(!cfg.is_empty());
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"auto_dimension_bends\":true"), "{json}");
+        let back: PartBendingConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+        assert!(back.auto_dimension_bends);
+
+        let legacy: PartBendingConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.auto_dimension_bends);
+    }
+
+    #[test]
+    fn compute_flat_bend_dimensions_picks_nearest_extreme_parallel_edge() {
+        use mcadr_ops::FlatPiece;
+
+        // 200 x 100 blank rectangle with two vertical bends (x=30, x=150) and one horizontal bend (y=25).
+        let pieces = vec![
+            FlatPiece::Line(Vec2::new(0.0, 0.0), Vec2::new(200.0, 0.0)),
+            FlatPiece::Line(Vec2::new(200.0, 0.0), Vec2::new(200.0, 100.0)),
+            FlatPiece::Line(Vec2::new(200.0, 100.0), Vec2::new(0.0, 100.0)),
+            FlatPiece::Line(Vec2::new(0.0, 100.0), Vec2::new(0.0, 0.0)),
+        ];
+
+        let mut g1 = sample_group(1, 1, BendKind::Bend, 90.0, 1.0, 100.0);
+        g1.representative_ends = [Vec2::new(30.0, 0.0), Vec2::new(30.0, 100.0)];
+        g1.midpoint = Vec2::new(30.0, 50.0);
+
+        let mut g2 = sample_group(2, 2, BendKind::Bend, 90.0, 1.0, 100.0);
+        g2.representative_ends = [Vec2::new(150.0, 0.0), Vec2::new(150.0, 100.0)];
+        g2.midpoint = Vec2::new(150.0, 50.0);
+
+        let mut g3 = sample_group(3, 3, BendKind::Bend, 90.0, 1.0, 200.0);
+        g3.representative_ends = [Vec2::new(0.0, 25.0), Vec2::new(200.0, 25.0)];
+        g3.midpoint = Vec2::new(100.0, 25.0);
+
+        let groups = vec![g1, g2, g3];
+        let dims = compute_flat_bend_dimensions_from_pieces(&pieces, 0..4, &groups);
+        assert_eq!(dims.len(), 3);
+        assert!((dims[0].distance_mm - 30.0).abs() < 1e-9); // nearest to x=0
+        assert!((dims[1].distance_mm - 50.0).abs() < 1e-9); // nearest to x=200
+        assert!((dims[2].distance_mm - 25.0).abs() < 1e-9); // nearest to y=0
+
+        // Verify deterministic repeat and apply_backgauge_distances + table_fields + macros_row_values length.
+        assert_eq!(dims, compute_flat_bend_dimensions_from_pieces(&pieces, 0..4, &groups));
+        let mut resolved = resolve_bend_groups(&groups, &PartBendingConfig::default(), &SheetContext::default(), &BTreeMap::new(), &[]);
+        apply_backgauge_distances(&mut resolved, &dims);
+        assert_eq!(resolved[0].backgauge_mm, Some(30.0));
+        assert_eq!(resolved[1].backgauge_mm, Some(50.0));
+        assert_eq!(resolved[2].backgauge_mm, Some(25.0));
+        assert_eq!(resolved[0].table_fields().get("backgauge").map(String::as_str), Some("30"));
+        assert_eq!(resolved[0].macros_row_values().len(), 12);
+    }
+
+    #[test]
+    fn format_order_range_compresses_contiguous_runs() {
+        assert_eq!(format_order_range(&[]), "");
+        assert_eq!(format_order_range(&[9]), "9");
+        assert_eq!(format_order_range(&[1, 2, 3, 4, 5, 6, 7, 8]), "1-8");
+        assert_eq!(format_order_range(&[8, 3, 2, 1, 5, 6, 3]), "1-3, 5-6, 8");
+        assert_eq!(format_order_range(&[1, 3, 5]), "1, 3, 5");
+    }
+
+    #[test]
+    fn detect_step_bend_sequences_filters_by_count_angle_radius_and_pitch() {
+        let mk = |order: u32, x: f64, turn_angle_deg: f64, radius: f64, kind: BendKind, dir: BendDirection| {
+            let mut g = sample_group(order, u64::from(order), kind, turn_angle_deg, radius, 100.0);
+            g.direction = dir;
+            g.representative_ends = [Vec2::new(x, 0.0), Vec2::new(x, 100.0)];
+            g.midpoint = Vec2::new(x, 50.0);
+            g
+        };
+
+        // 8 equal-pitch 170° inner angle (turn = 10°) bends + 2 adjacent 175° inner angle (turn = 5°) bends
+        // + 2 equal-angle 135° inner angle (turn = 45°) bends.
+        let mut groups = Vec::new();
+        for i in 0..8u32 {
+            groups.push(mk(i + 1, 321.7 + (i as f64) * 9.6, 10.0, 2.0, BendKind::Bend, BendDirection::Up));
+        }
+        groups.push(mk(9, 321.7 + 8.0 * 9.6, 5.0, 2.0, BendKind::Bend, BendDirection::Up));
+        groups.push(mk(10, 321.7 + 9.0 * 9.6, 5.0, 2.0, BendKind::Bend, BendDirection::Up));
+        groups.push(mk(11, 12.0, 45.0, 2.0, BendKind::Bend, BendDirection::Up));
+        groups.push(mk(12, 22.0, 45.0, 2.0, BendKind::Bend, BendDirection::Up));
+
+        let seqs = detect_step_bend_sequences(&groups);
+        assert_eq!(seqs.len(), 1);
+        let seq = &seqs[0];
+        assert_eq!(seq.first_order, 1);
+        assert_eq!(seq.last_order, 8);
+        assert_eq!(seq.orders, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(seq.step_count, 7);
+        assert!((seq.pitch_mm - 9.6).abs() < 1e-9);
+        assert!((seq.total_span_mm - 7.0 * 9.6).abs() < 1e-9);
+        assert_eq!(seq.first_ends, groups[0].representative_ends);
+        assert_eq!(seq.second_ends, groups[1].representative_ends);
+        assert_eq!(seq.last_ends, groups[7].representative_ends);
+
+        // Collapse table rows: 1-8 becomes a single row with backgauge_mm = pitch, others stay separate.
+        let resolved = resolve_bend_groups(&groups, &PartBendingConfig::default(), &SheetContext::default(), &BTreeMap::new(), &[]);
+        let collapsed = collapse_step_bend_rows(&resolved, &seqs);
+        assert_eq!(collapsed.len(), 5); // "1-8", 9, 10, 11, 12
+        assert_eq!(collapsed[0].order_label.as_deref(), Some("1-8"));
+        assert_eq!(collapsed[0].table_fields().get("order").map(String::as_str), Some("1-8"));
+        assert!((collapsed[0].backgauge_mm.unwrap() - 9.6).abs() < 1e-9);
+        assert_eq!(collapsed[0].faces.len(), 8);
+        for (i, expected_order) in [9u32, 10, 11, 12].into_iter().enumerate() {
+            assert_eq!(collapsed[i + 1].order, expected_order);
+            assert_eq!(collapsed[i + 1].order_label, None);
+            assert_eq!(collapsed[i + 1].table_fields().get("order").map(String::as_str), Some(expected_order.to_string().as_str()));
+        }
+
+        // Reversing order numbering keeps endpoints oriented by smaller endpoint order.
+        let mut reversed_groups = groups[0..8].to_vec();
+        for (i, g) in reversed_groups.iter_mut().enumerate() {
+            g.order = 8 - (i as u32);
+        }
+        let rev_seqs = detect_step_bend_sequences(&reversed_groups);
+        assert_eq!(rev_seqs.len(), 1);
+        assert_eq!(rev_seqs[0].first_order, 1);
+        assert_eq!(rev_seqs[0].last_order, 8);
+        assert_eq!(rev_seqs[0].first_ends, reversed_groups[7].representative_ends);
+        assert_eq!(rev_seqs[0].second_ends, reversed_groups[6].representative_ends);
+        assert_eq!(rev_seqs[0].last_ends, reversed_groups[0].representative_ends);
+    }
+
+    #[test]
+    fn table_fields_formats_backgauge_note_for_non_rolling_and_dash_for_rolling() {
+        let mk_resolved = |order: u32, kind: BendKind, radius: f64, backgauge: Option<f64>, note: Option<&str>| {
+            let group = sample_group(order, u64::from(order), kind, 90.0, radius, 100.0);
+            let mut r = resolve_bend_groups(&[group], &PartBendingConfig::default(), &SheetContext::default(), &BTreeMap::new(), &[]);
+            r[0].backgauge_mm = backgauge;
+            r[0].note = note.map(str::to_string);
+            r.pop().unwrap()
+        };
+
+        let regular = mk_resolved(1, BendKind::Bend, 1.0, Some(48.2), None);
+        assert!(!regular.is_rolling());
+        assert_eq!(regular.table_fields().get("note").map(String::as_str), Some("Упор=48,2 мм"));
+
+        let step = mk_resolved(2, BendKind::Bend, 2.0, Some(9.6), None);
+        assert!(!step.is_rolling());
+        assert_eq!(step.table_fields().get("note").map(String::as_str), Some("Упор=9,6 мм"));
+
+        let rolled_radius = mk_resolved(3, BendKind::Bend, 80.4, Some(184.7), None);
+        assert!(rolled_radius.is_rolling());
+        assert_eq!(rolled_radius.table_fields().get("note").map(String::as_str), Some("-"));
+
+        let rolled_kind = mk_resolved(4, BendKind::Rolled, 5.0, Some(184.7), None);
+        assert!(rolled_kind.is_rolling());
+        assert_eq!(rolled_kind.table_fields().get("note").map(String::as_str), Some("-"));
+
+        let manual = mk_resolved(5, BendKind::Bend, 1.0, Some(48.2), Some("custom"));
+        assert_eq!(manual.table_fields().get("note").map(String::as_str), Some("custom"));
     }
 }

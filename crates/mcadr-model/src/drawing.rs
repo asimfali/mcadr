@@ -37,22 +37,29 @@ mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
-pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
+pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
 pub use document::{
     DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatView, LocalFragment, Lookup, PreviewResult, RootSource,
     SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
+
+/// Render settings shared between drawing preview and PDF export (bend line types and bending rules).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrawingRenderSettings {
+    pub flat_bend_line_types: Option<(String, String)>,
+    pub bending_config: mcadr_bends::PartBendingConfig,
+}
 mod linked;
 mod standard;
 use dimensions::{
     Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY,
     chain_ends, clip_segment_to_circle, stagger_sides,
 };
-pub use linked::{BEND_TABLE_KEY, TABLE_KEY};
+pub use linked::{BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, TABLE_KEY};
 pub use linked::{LinkedTable, TableRow, TableSource, bend_rows_from_resolved, bend_table_to_drawing_template};
 pub use mcadr_drawing::pdf::PdfOverrides;
 use mcadr_drawing::sheet::{
-    TableTemplate, append_table, append_table_above_title_block, layout_table_pages, substitute_placeholders, title_block_width_mm,
+    TableTemplate, append_table, append_table_above_title_block, append_table_at, layout_table_pages, substitute_placeholders, title_block_width_mm,
 };
 pub(crate) use standard::changes as standard_changes;
 pub use standard::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
@@ -210,6 +217,7 @@ pub struct DrawingPage {
     pub has_flat_view: bool,
     pub bend_table_shown: bool,
     pub bend_table_override: Option<bool>,
+    pub bend_table_rect: Option<[f64; 4]>,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
     pub hatch: HatchStyle,
     /// Section designation style of the sheet standard, reused by draft previews on screen.
@@ -1341,6 +1349,7 @@ fn layout_sources(
             has_flat_view: false,
             bend_table_shown: false,
             bend_table_override: None,
+            bend_table_rect: None,
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -1383,6 +1392,7 @@ fn layout_sources(
         let sheet_text_start = page.sheet.texts.len();
         let mut pending_bend_marks: Option<PendingFlatBendMarks> = None;
         let mut flat_resolved_bends: Option<Vec<mcadr_bends::ResolvedBend>> = None;
+        let mut flat_step_sequences: Vec<mcadr_bends::StepBendSequence> = Vec::new();
         let mut placed = Vec::new();
         for (graph, evaluation, ix, views, model) in inputs {
             page.work_planes.clear();
@@ -1410,9 +1420,14 @@ fn layout_sources(
                         &models.bending_config,
                         doc_props,
                     );
+                    let bend_dims =
+                        models.bending_config.auto_dimension_bends.then(|| mcadr_bends::compute_flat_bend_dimensions(flat, &flat.bend_groups()));
                     layout_flat(
                         flat,
                         Some(&resolved.bends),
+                        &resolved.step_sequences,
+                        bend_dims.as_deref().unwrap_or(&[]),
+                        models.bending_config.auto_dimension_bends,
                         area,
                         None,
                         None,
@@ -1426,6 +1441,7 @@ fn layout_sources(
                     .map(|pending| {
                         pending_bend_marks = pending;
                         flat_resolved_bends = Some(resolved.bends);
+                        flat_step_sequences = resolved.step_sequences;
                     })
                 }
                 (_, feature) => {
@@ -1534,9 +1550,16 @@ fn layout_sources(
                 &models.bending_config,
                 doc_props,
             );
+            let bend_dims = models
+                .bending_config
+                .auto_dimension_bends
+                .then(|| mcadr_bends::compute_flat_bend_dimensions(flat_entry.flat, &flat_entry.flat.bend_groups()));
             pending_bend_marks = layout_flat(
                 flat_entry.flat,
                 Some(&resolved.bends),
+                &resolved.step_sequences,
+                bend_dims.as_deref().unwrap_or(&[]),
+                models.bending_config.auto_dimension_bends,
                 page.view_area,
                 flat_entry.origin,
                 flat_entry.scale,
@@ -1549,6 +1572,7 @@ fn layout_sources(
             )
             .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             flat_resolved_bends = Some(resolved.bends);
+            flat_step_sequences = resolved.step_sequences;
         }
         if has_scale_cell
             && explicit_scale.is_none()
@@ -1580,10 +1604,22 @@ fn layout_sources(
                 let target_w = title_block_width_mm(template, &spec, page.sheet.frame);
                 let tpl = bend_table_to_drawing_template(&models.bending_config.active_table_template_resolved(), target_w);
                 let linked_tpl = LinkedTable { template: tpl, source: TableSource::Bends, overrides: BTreeMap::new() };
-                if let Ok(filled) = linked_tpl.fill(&bend_rows_from_resolved(resolved)) {
+                let collapsed_bends = mcadr_bends::collapse_step_bend_rows(resolved, &flat_step_sequences);
+                if let Ok(filled) = linked_tpl.fill(&bend_rows_from_resolved(&collapsed_bends)) {
+                    let custom_origin =
+                        node.metadata.get(BEND_TABLE_ORIGIN_KEY).and_then(Value::as_array).filter(|arr| arr.len() == 2).and_then(|arr| {
+                            let x = arr[0].as_f64()?;
+                            let y = arr[1].as_f64()?;
+                            (x.is_finite() && y.is_finite()).then_some([x, y])
+                        });
                     let table_text_start = page.sheet.texts.len();
-                    if let Ok(rect) = append_table_above_title_block(&mut page.sheet, template, &spec, &filled, &props, fonts) {
+                    let placed = match custom_origin {
+                        Some(origin) => append_table_at(&mut page.sheet, template, &spec, &filled, origin, &props, fonts),
+                        None => append_table_above_title_block(&mut page.sheet, template, &spec, &filled, &props, fonts),
+                    };
+                    if let Ok(rect) = placed {
                         page.bend_table_shown = true;
+                        page.bend_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
                         page.dimensions.bend_table_texts = table_text_start..page.sheet.texts.len();
                         bend_table_rect = Some(rect);
                     }
@@ -8155,6 +8191,9 @@ fn emit_detail_callout_mark(
 fn layout_flat(
     flat: &Flat,
     resolved_bends: Option<&[mcadr_bends::ResolvedBend]>,
+    step_sequences: &[mcadr_bends::StepBendSequence],
+    bend_dims: &[mcadr_bends::FlatBendDimension],
+    auto_dimension_bends: bool,
     area: SheetRect,
     explicit_origin: Option<[f64; 2]>,
     explicit_scale: Option<f64>,
@@ -8169,9 +8208,100 @@ fn layout_flat(
     // GOST 2.307-2011, 5.10 and 5.11: extension overrun and contour-to-dimension clearance.
     let text_height = template.text.height_mm;
     let offset = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm;
     let overrun = template.dimensions.extension(text_height);
     let text_gap = template.dimensions.text_gap(text_height);
-    let gutter = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
+
+    // Pre-classify bend dimensions and step-bend sequences into vertical / horizontal / inclined
+    // groups so gutter sizing and placement tiers stay completely consistent.
+    enum BendDimKind {
+        Vertical { ref_left: bool },
+        Horizontal { ref_below: bool },
+        Inclined { dir: Vec2 },
+    }
+    let suppressed_orders: BTreeSet<u32> = if auto_dimension_bends {
+        step_sequences.iter().flat_map(|seq| seq.orders.iter().copied().filter(|&o| o != seq.first_order)).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut seq_vert: Vec<&mcadr_bends::StepBendSequence> = Vec::new();
+    let mut seq_horiz: Vec<&mcadr_bends::StepBendSequence> = Vec::new();
+    let mut seq_inclined: Vec<(&mcadr_bends::StepBendSequence, Vec2)> = Vec::new();
+    if auto_dimension_bends {
+        for seq in step_sequences {
+            let vx = seq.first_ends[1].x - seq.first_ends[0].x;
+            let vy = seq.first_ends[1].y - seq.first_ends[0].y;
+            let len = libm::hypot(vx, vy);
+            if !len.is_finite() || len < 1e-3 {
+                continue;
+            }
+            if vx.abs() <= 1e-3 * len {
+                seq_vert.push(seq);
+            } else if vy.abs() <= 1e-3 * len {
+                seq_horiz.push(seq);
+            } else {
+                seq_inclined.push((seq, Vec2::new(vx / len, vy / len)));
+            }
+        }
+    }
+    let classified: Vec<(&mcadr_bends::FlatBendDimension, BendDimKind)> = if auto_dimension_bends {
+        bend_dims
+            .iter()
+            .filter(|d| !suppressed_orders.contains(&d.order))
+            .filter_map(|d| {
+                let vx = d.bend_ends[1].x - d.bend_ends[0].x;
+                let vy = d.bend_ends[1].y - d.bend_ends[0].y;
+                let len = libm::hypot(vx, vy);
+                if !len.is_finite() || len < 1e-3 {
+                    return None;
+                }
+                let kind = if vx.abs() <= 1e-3 * len {
+                    let ref_x = (d.reference_edge[0].x + d.reference_edge[1].x) * 0.5;
+                    let bend_x = (d.bend_ends[0].x + d.bend_ends[1].x) * 0.5;
+                    BendDimKind::Vertical { ref_left: ref_x < bend_x }
+                } else if vy.abs() <= 1e-3 * len {
+                    let ref_y = (d.reference_edge[0].y + d.reference_edge[1].y) * 0.5;
+                    let bend_y = (d.bend_ends[0].y + d.bend_ends[1].y) * 0.5;
+                    BendDimKind::Horizontal { ref_below: ref_y < bend_y }
+                } else {
+                    BendDimKind::Inclined { dir: Vec2::new(vx / len, vy / len) }
+                };
+                Some((d, kind))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut vert_left: Vec<&mcadr_bends::FlatBendDimension> = Vec::new();
+    let mut vert_right: Vec<&mcadr_bends::FlatBendDimension> = Vec::new();
+    let mut horiz_below: Vec<&mcadr_bends::FlatBendDimension> = Vec::new();
+    let mut horiz_above: Vec<&mcadr_bends::FlatBendDimension> = Vec::new();
+    let mut inclined: Vec<(&mcadr_bends::FlatBendDimension, Vec2)> = Vec::new();
+    for (d, kind) in classified {
+        match kind {
+            BendDimKind::Vertical { ref_left: true } => vert_left.push(d),
+            BendDimKind::Vertical { ref_left: false } => vert_right.push(d),
+            BendDimKind::Horizontal { ref_below: true } => horiz_below.push(d),
+            BendDimKind::Horizontal { ref_below: false } => horiz_above.push(d),
+            BendDimKind::Inclined { dir } => inclined.push((d, dir)),
+        }
+    }
+    let sort_by_dist = |list: &mut Vec<&mcadr_bends::FlatBendDimension>| {
+        list.sort_by(|a, b| a.distance_mm.total_cmp(&b.distance_mm).then_with(|| a.order.cmp(&b.order)));
+    };
+    sort_by_dist(&mut vert_left);
+    sort_by_dist(&mut vert_right);
+    sort_by_dist(&mut horiz_below);
+    sort_by_dist(&mut horiz_above);
+    let seq_vert_tiers = seq_vert.len() * 2;
+    let seq_horiz_tiers = seq_horiz.len() * 2;
+    let max_vert_tier = seq_vert_tiers + vert_left.len().max(vert_right.len());
+    let max_horiz_tier = seq_horiz_tiers + horiz_below.len().max(horiz_above.len());
+    let max_tier = max_vert_tier.max(max_horiz_tier);
+    let extra_gutter = if auto_dimension_bends && max_tier > 0 { (max_tier as f64) * step } else { 0.0 };
+
+    let gutter = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm) + extra_gutter;
     let available = [area.w - 2.0 * gutter, area.h - 2.0 * gutter];
     let scale = match explicit_scale {
         Some(s) if s.is_finite() && s > 0.0 => s,
@@ -8291,6 +8421,116 @@ fn layout_flat(
         }),
     );
     dimensions.placed_annotations.extend([None, None]);
+    if auto_dimension_bends {
+        let mut push_bend_dim = |anchors: [[f64; 2]; 2],
+                                 direction: LinearDirection,
+                                 placement: [f64; 2],
+                                 nominal_mm: f64,
+                                 reference: bool,
+                                 grid_pitch: Option<(usize, f64)>| {
+            dimensions.dimensions.push(PlacedDimension {
+                grid_pitch,
+                angular_pitch: None,
+                view: DimensionView::Flat,
+                placement,
+                note: None,
+                geometry: PlacedGeometry::Linear(
+                    LinearDimension { anchors, direction, placement, nominal_mm, mark: LinearMark::Plain, reference, label_offset: None },
+                    [None; 2],
+                ),
+            });
+            dimensions.placed_annotations.push(None);
+        };
+        let pick_min_y = |ends: [Vec2; 2]| {
+            let p0 = point(ends[0]);
+            let p1 = point(ends[1]);
+            if p0[1] <= p1[1] { p0 } else { p1 }
+        };
+        let pick_min_x = |ends: [Vec2; 2]| {
+            let p0 = point(ends[0]);
+            let p1 = point(ends[1]);
+            if p0[0] <= p1[0] { p0 } else { p1 }
+        };
+        for (seq_idx, seq) in seq_vert.iter().enumerate() {
+            let a = pick_min_y(seq.first_ends);
+            let b = pick_min_y(seq.second_ends);
+            let c = pick_min_y(seq.last_ends);
+            let pitch_y = y - offset - ((seq_idx * 2) as f64) * step;
+            let span_y = y - offset - ((seq_idx * 2 + 1) as f64) * step;
+            push_bend_dim([a, b], LinearDirection::Horizontal, [(a[0] + b[0]) * 0.5, pitch_y], seq.pitch_mm, true, None);
+            push_bend_dim(
+                [a, c],
+                LinearDirection::Horizontal,
+                [(a[0] + c[0]) * 0.5, span_y],
+                seq.total_span_mm,
+                false,
+                Some((seq.step_count, seq.pitch_mm)),
+            );
+        }
+        for side in [&vert_left, &vert_right] {
+            for (tier, d) in side.iter().enumerate() {
+                let a = pick_min_y(d.reference_edge);
+                let b = pick_min_y(d.bend_ends);
+                let place_y = y - offset - ((seq_vert_tiers + tier) as f64) * step;
+                push_bend_dim([a, b], LinearDirection::Horizontal, [(a[0] + b[0]) * 0.5, place_y], d.distance_mm, true, None);
+            }
+        }
+        for (seq_idx, seq) in seq_horiz.iter().enumerate() {
+            let a = pick_min_x(seq.first_ends);
+            let b = pick_min_x(seq.second_ends);
+            let c = pick_min_x(seq.last_ends);
+            let pitch_x = x - offset - ((seq_idx * 2) as f64) * step;
+            let span_x = x - offset - ((seq_idx * 2 + 1) as f64) * step;
+            push_bend_dim([a, b], LinearDirection::Vertical, [pitch_x, (a[1] + b[1]) * 0.5], seq.pitch_mm, true, None);
+            push_bend_dim(
+                [a, c],
+                LinearDirection::Vertical,
+                [span_x, (a[1] + c[1]) * 0.5],
+                seq.total_span_mm,
+                false,
+                Some((seq.step_count, seq.pitch_mm)),
+            );
+        }
+        for side in [&horiz_below, &horiz_above] {
+            for (tier, d) in side.iter().enumerate() {
+                let a = pick_min_x(d.reference_edge);
+                let b = pick_min_x(d.bend_ends);
+                let place_x = x - offset - ((seq_horiz_tiers + tier) as f64) * step;
+                push_bend_dim([a, b], LinearDirection::Vertical, [place_x, (a[1] + b[1]) * 0.5], d.distance_mm, true, None);
+            }
+        }
+        for (seq_idx, (seq, dir)) in seq_inclined.iter().enumerate() {
+            let pick_min_proj = |ends: [Vec2; 2]| {
+                if (ends[0].x * dir.x + ends[0].y * dir.y) <= (ends[1].x * dir.x + ends[1].y * dir.y) { point(ends[0]) } else { point(ends[1]) }
+            };
+            let a = pick_min_proj(seq.first_ends);
+            let b = pick_min_proj(seq.second_ends);
+            let c = pick_min_proj(seq.last_ends);
+            let pitch_off = offset + ((seq_idx * 2) as f64) * step;
+            let span_off = offset + ((seq_idx * 2 + 1) as f64) * step;
+            let mid_ab = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            let mid_ac = [(a[0] + c[0]) * 0.5, (a[1] + c[1]) * 0.5];
+            push_bend_dim([a, b], LinearDirection::Aligned, [mid_ab[0] - dir.x * pitch_off, mid_ab[1] - dir.y * pitch_off], seq.pitch_mm, true, None);
+            push_bend_dim(
+                [a, c],
+                LinearDirection::Aligned,
+                [mid_ac[0] - dir.x * span_off, mid_ac[1] - dir.y * span_off],
+                seq.total_span_mm,
+                false,
+                Some((seq.step_count, seq.pitch_mm)),
+            );
+        }
+        for (d, dir) in inclined {
+            let pick_min_proj = |ends: [Vec2; 2]| {
+                if (ends[0].x * dir.x + ends[0].y * dir.y) <= (ends[1].x * dir.x + ends[1].y * dir.y) { point(ends[0]) } else { point(ends[1]) }
+            };
+            let a = pick_min_proj(d.reference_edge);
+            let b = pick_min_proj(d.bend_ends);
+            let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            let off = offset + ((seq_inclined.len() * 2) as f64) * step;
+            push_bend_dim([a, b], LinearDirection::Aligned, [mid[0] - dir.x * off, mid[1] - dir.y * off], d.distance_mm, true, None);
+        }
+    }
     dimension_views.insert(DimensionView::Flat, flat_geometry);
 
     let mut labels = Vec::new();
@@ -8313,8 +8553,18 @@ fn layout_flat(
     if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
         label(flat_scale_label, x + w / 2.0, y - 2.0 * text_height);
     }
-    let pending_marks =
-        build_pending_flat_bend_marks(flat, resolved_bends, &point, scale, area, [x, y, w, h], offset, style, &dimensions.contours[contour_start..]);
+    let pending_marks = build_pending_flat_bend_marks(
+        flat,
+        resolved_bends,
+        step_sequences,
+        &point,
+        scale,
+        area,
+        [x, y, w, h],
+        offset,
+        style,
+        &dimensions.contours[contour_start..],
+    );
     sheet.append_texts(labels);
     Ok(pending_marks)
 }
@@ -8443,6 +8693,7 @@ struct PendingFlatBendMarks {
 fn build_pending_flat_bend_marks(
     flat: &Flat,
     resolved_bends: Option<&[mcadr_bends::ResolvedBend]>,
+    step_sequences: &[mcadr_bends::StepBendSequence],
     point: &impl Fn(Vec2) -> [f64; 2],
     scale: f64,
     area: SheetRect,
@@ -8452,6 +8703,8 @@ fn build_pending_flat_bend_marks(
     contour_strokes: &[(Stroke<'static>, Option<TopoId>)],
 ) -> Option<PendingFlatBendMarks> {
     let groups = flat.bend_groups();
+    let suppressed_orders: BTreeSet<u32> =
+        step_sequences.iter().flat_map(|seq| seq.orders.iter().copied().filter(|&o| o != seq.first_order)).collect();
     let mut targets = Vec::new();
     let mut covered_faces = BTreeSet::new();
     let mut max_order = 0u32;
@@ -8465,6 +8718,9 @@ fn build_pending_flat_bend_marks(
             for &face in &rb.faces {
                 covered_faces.insert(face);
             }
+            if suppressed_orders.contains(&rb.order) {
+                continue;
+            }
             let p0 = point(group.representative_ends[0]);
             let p1 = point(group.representative_ends[1]);
             if libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0 {
@@ -8476,6 +8732,9 @@ fn build_pending_flat_bend_marks(
             max_order = max_order.max(group.order);
             for &face in &group.faces {
                 covered_faces.insert(face);
+            }
+            if suppressed_orders.contains(&group.order) {
+                continue;
             }
             let p0 = point(group.representative_ends[0]);
             let p1 = point(group.representative_ends[1]);
@@ -9127,36 +9386,36 @@ fn flat_strokes(
 
 #[cfg(test)]
 pub(crate) fn document_pages(graph: &Graph, evaluation: &Evaluation, project: Option<&Path>) -> Result<(Vec<DrawingPage>, FontStore), String> {
-    document_pages_with_bending(graph, evaluation, project, &mcadr_bends::PartBendingConfig::default(), None, &mut ProjectionCache::default())
+    document_pages_with_bending(graph, evaluation, project, &DrawingRenderSettings::default(), None, &mut ProjectionCache::default())
 }
 
 pub(crate) fn document_pages_with_bending(
     graph: &Graph,
     evaluation: &Evaluation,
     project: Option<&Path>,
-    bending_config: &mcadr_bends::PartBendingConfig,
+    settings: &DrawingRenderSettings,
     doc_ctx: Option<(&crate::levels::Doc, Option<&str>)>,
     cache: &mut ProjectionCache,
 ) -> Result<(Vec<DrawingPage>, FontStore), String> {
     let fonts = FontStore::load_dirs(&workspace::font_dirs(project)?).map_err(|e| e.to_string())?;
-    let models = document::Models::with_bending_config(bending_config.clone());
+    let models = document::Models::with_render_settings(settings);
     let pages = layout_sources(graph, evaluation, project, &BTreeMap::new(), &fonts, &models, doc_ctx, cache)?;
     Ok((pages, fonts))
 }
 
 /// Like [`write_pdf_rows_with_options`] for a single model graph, resolving bend tables and
-/// flat-pattern bend callouts with `bending_config` and optional document context.
+/// flat-pattern bend callouts with `settings` and optional document context.
 pub(crate) fn write_pdf_with_bending(
     graph: &Graph,
     evaluation: &Evaluation,
     project: Option<&Path>,
     path: &Path,
     options: PdfOverrides,
-    bending_config: &mcadr_bends::PartBendingConfig,
+    settings: &DrawingRenderSettings,
     doc_ctx: Option<(&crate::levels::Doc, Option<&str>)>,
 ) -> Result<usize, String> {
     let mut cache = ProjectionCache::default();
-    let models = document::Models::with_bending_config(bending_config.clone());
+    let models = document::Models::with_render_settings(settings);
     export_rows(std::iter::once(Ok((graph, evaluation))), project, path, options, |(g, e), fonts| {
         layout_sources(g, e, project, &BTreeMap::new(), fonts, &models, doc_ctx, &mut cache)
     })
@@ -9197,13 +9456,26 @@ pub fn write_pdf_files<'a>(
     path: &Path,
     options: PdfOverrides,
 ) -> Result<usize, String> {
+    write_pdf_files_with_settings(paths, level, project, path, options, &DrawingRenderSettings::default())
+}
+
+/// Like [`write_pdf_files`], applying `settings` (flat-pattern bend line types and bending config).
+pub fn write_pdf_files_with_settings<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    level: Option<&str>,
+    project: Option<&Path>,
+    path: &Path,
+    options: PdfOverrides,
+    settings: &DrawingRenderSettings,
+) -> Result<usize, String> {
     let evaluator = mcadr_graph::Evaluator::default();
     let mut cache = ProjectionCache::default();
     export_rows(paths.into_iter().map(Ok), project, path, options, |input, fonts| {
         if workspace::project_root(input).as_deref() != project {
             return Err(format!("{}: all PDF rows must belong to the same project", input.display()));
         }
-        let (graph, models) = document::load_row(input, level, &evaluator)?;
+        let (graph, mut models) = document::load_row(input, level, &evaluator)?;
+        models.apply_render_settings(settings);
         let evaluation = evaluator.evaluate(&graph);
         layout_sources(&graph, &evaluation, project, &BTreeMap::new(), fonts, &models, None, &mut cache)
     })
@@ -19104,6 +19376,7 @@ mod tests {
         let pending = build_pending_flat_bend_marks(
             &flat,
             None,
+            &[],
             &|p| [p.x, p.y],
             1.0,
             SheetRect { x: 0.0, y: 0.0, w: 297.0, h: 210.0 },
@@ -19132,5 +19405,195 @@ mod tests {
         assert!(!view_has_ls_callout(std::slice::from_ref(&tech_req), 0, &dims));
         dims.tech_req_texts = 10..10;
         assert!(view_has_ls_callout(&[tech_req], 0, &dims));
+    }
+
+    #[test]
+    fn step_bend_layout_collapses_table_suppresses_marks_and_dimensions_pitch_and_span() {
+        let outer = vec![
+            FlatPiece::Line(Vec2::new(0.0, 0.0), Vec2::new(200.0, 0.0)),
+            FlatPiece::Line(Vec2::new(200.0, 0.0), Vec2::new(200.0, 100.0)),
+            FlatPiece::Line(Vec2::new(200.0, 100.0), Vec2::new(0.0, 100.0)),
+            FlatPiece::Line(Vec2::new(0.0, 100.0), Vec2::new(0.0, 0.0)),
+        ];
+        let pitch = 10.0;
+        let mut centers = Vec::new();
+        for i in 0..5u32 {
+            let x = 50.0 + (i as f64) * pitch;
+            centers.push(mcadr_ops::BendCenter {
+                ends: [Vec2::new(x, 0.0), Vec2::new(x, 100.0)],
+                direction: BendDirection::Up,
+                face: TopoId::derive("step.bend").index(u64::from(i + 1)).finish(),
+                angle_deg: 10.0,
+                inner_radius: 2.0,
+                length: 100.0,
+                kind: mcadr_ops::BendKind::Bend,
+                order: i + 1,
+            });
+        }
+        // Separate 90° flange bend at x = 180.
+        centers.push(mcadr_ops::BendCenter {
+            ends: [Vec2::new(180.0, 0.0), Vec2::new(180.0, 100.0)],
+            direction: BendDirection::Up,
+            face: TopoId::derive("step.bend").index(6).finish(),
+            angle_deg: 90.0,
+            inner_radius: 2.0,
+            length: 100.0,
+            kind: mcadr_ops::BendKind::Flange,
+            order: 6,
+        });
+
+        let fixture = include_str!("../../../tests/models/sheet_flange.json");
+        let graph = crate::parse(fixture).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let body = eval.results.iter().rev().find_map(|r| r.as_ref().ok().and_then(|v| v.body())).unwrap();
+        let mut flat = mcadr_ops::unfold_side(body, false, 0.5).unwrap();
+        flat.size = Vec2::new(200.0, 100.0);
+        flat.outer = 0..4;
+        flat.pieces = outer;
+        flat.ids.clear();
+        flat.bend_centers = centers;
+        flat.bend_curves.clear();
+        flat.bend_curve_directions.clear();
+
+        let groups = flat.bend_groups();
+        let step_seqs = mcadr_bends::detect_step_bend_sequences(&groups);
+        assert_eq!(step_seqs.len(), 1);
+        assert_eq!(step_seqs[0].orders, vec![1, 2, 3, 4, 5]);
+        assert_eq!(step_seqs[0].step_count, 4);
+        assert!((step_seqs[0].pitch_mm - pitch).abs() < 1e-9);
+        assert!((step_seqs[0].total_span_mm - 4.0 * pitch).abs() < 1e-9);
+
+        let bend_dims = mcadr_bends::compute_flat_bend_dimensions(&flat, &groups);
+        let mut resolved = mcadr_bends::resolve_bend_groups(
+            &groups,
+            &mcadr_bends::PartBendingConfig::default(),
+            &mcadr_bends::SheetContext::default(),
+            &BTreeMap::new(),
+            &[],
+        );
+        mcadr_bends::apply_backgauge_distances(&mut resolved, &bend_dims);
+
+        // Collapsed table rows: "1-5" with backgauge = pitch, and "6" with backgauge = 20.
+        let collapsed = mcadr_bends::collapse_step_bend_rows(&resolved, &step_seqs);
+        let rows = bend_rows_from_resolved(&collapsed);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].fields.get("order").map(String::as_str), Some("1-5"));
+        assert_eq!(rows[0].fields.get("backgauge").map(String::as_str), Some("10"));
+        assert_eq!(rows[1].fields.get("order").map(String::as_str), Some("6"));
+        assert_eq!(rows[1].fields.get("backgauge").map(String::as_str), Some("20"));
+
+        let template = load_standard("ESKD", None).unwrap();
+        let fonts = repo_fonts();
+        let area = SheetRect { x: 20.0, y: 5.0, w: 395.0, h: 287.0 };
+        let spec = SheetSpec {
+            format: "A3".into(),
+            orientation: Some(mcadr_drawing::sheet::Orientation::Landscape),
+            title_block: None,
+            gap_mm: None,
+            properties: BTreeMap::new(),
+        };
+        let sheet = layout_sheet(&template, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let label_style = view_text_style(&template);
+        let label_margin = 2.0 * label_style.height_mm;
+        let label_face = fonts.resolve_style(&label_style).ok().cloned();
+        let mut page = DrawingPage {
+            targets: BTreeMap::new(),
+            view_area: area,
+            centers: template.formats.get(&spec.format).and_then(|fmt| fmt.centers(spec.orientation)),
+            body_name: None,
+            lost_supports: BTreeMap::new(),
+            views: Vec::new(),
+            projections: Vec::new(),
+            sections: BTreeMap::new(),
+            section_marks: BTreeMap::new(),
+            detail_callouts: BTreeMap::new(),
+            view_labels: BTreeMap::new(),
+            view_arrows: BTreeMap::new(),
+            dimension_labels: BTreeMap::new(),
+            section_break_cells: BTreeMap::new(),
+            unbroken_targets: BTreeMap::new(),
+            local_section_hatches: Vec::new(),
+            local_section_previews: BTreeMap::new(),
+            label_margin,
+            label_style,
+            label_face,
+            source_body: None,
+            work_planes: BTreeMap::new(),
+            can_fill_table: false,
+            standard_name: template.name.clone(),
+            available_standards: Arc::default(),
+            standard_changes: Ok(Vec::new()),
+            standard_tables: Arc::default(),
+            linked_table: None,
+            table_rows: Vec::new(),
+            has_flat_view: true,
+            bend_table_shown: false,
+            bend_table_override: None,
+            bend_table_rect: None,
+            hatch: template.hatch,
+            section_mark: template.section_mark.clone(),
+            thick_line_mm: template.strokes_mm.thick,
+            next_section_letter: "А".into(),
+            dimensions: DimensionLayers::default(),
+            name: "step_bend".into(),
+            sheet,
+            strokes: Vec::new(),
+            unfold: None,
+            sources: Vec::new(),
+            dimension_views: BTreeMap::new(),
+            unresolved_dimensions: Vec::new(),
+            technical_requirements: Vec::new(),
+            dimensioned_arcs: BTreeSet::new(),
+        };
+        let mut sheet_scale = None;
+        let pending = layout_flat(
+            &flat,
+            Some(&resolved),
+            &step_seqs,
+            &bend_dims,
+            true,
+            area,
+            None,
+            None,
+            &template,
+            &fonts,
+            &mut page,
+            false,
+            &mut sheet_scale,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Bend marks: total bend count is 6, callout targets only 1 and 6.
+        assert_eq!(pending.bend_count, 6);
+        let target_orders: Vec<u32> = pending.targets.iter().map(|t| t.order).collect();
+        assert_eq!(target_orders, vec![1, 6]);
+
+        // Dimensions: 2 overall + 1 pitch (ref) + 1 span (4×10) + 1 edge-to-first-bend (50, ref) + 1 edge-to-flange (20, ref).
+        assert_eq!(page.dimensions.dimensions.len(), 6);
+        let extra = &page.dimensions.dimensions[2..];
+        let mut has_pitch = false;
+        let mut has_span = false;
+        let mut has_first_edge = false;
+        let mut has_flange_edge = false;
+        for d in extra {
+            let PlacedGeometry::Linear(ref lin, _) = d.geometry else { panic!("expected linear dimension") };
+            if (lin.nominal_mm - 10.0).abs() < 1e-6 && lin.reference && d.grid_pitch.is_none() {
+                has_pitch = true;
+            } else if (lin.nominal_mm - 40.0).abs() < 1e-6 && !lin.reference && d.grid_pitch == Some((4, 10.0)) {
+                has_span = true;
+            } else if (lin.nominal_mm - 50.0).abs() < 1e-6 && lin.reference && d.grid_pitch.is_none() {
+                has_first_edge = true;
+            } else if (lin.nominal_mm - 20.0).abs() < 1e-6 && lin.reference && d.grid_pitch.is_none() {
+                has_flange_edge = true;
+            } else {
+                panic!("unexpected bend dimension: nominal={}, ref={}, grid_pitch={:?}", lin.nominal_mm, lin.reference, d.grid_pitch);
+            }
+        }
+        assert!(has_pitch, "missing pitch dimension");
+        assert!(has_span, "missing span dimension with grid_pitch");
+        assert!(has_first_edge, "missing edge-to-first-bend reference dimension");
+        assert!(has_flange_edge, "missing edge-to-flange reference dimension");
     }
 }

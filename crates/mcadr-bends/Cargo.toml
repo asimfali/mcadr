@@ -12,10 +12,8 @@ workspace = true
 
 [dependencies]
 mcadr-brep = { workspace = true }
+mcadr-math = { workspace = true }
 mcadr-ops = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
-
-[dev-dependencies]
-mcadr-math = { workspace = true }

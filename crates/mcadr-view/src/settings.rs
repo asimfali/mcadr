@@ -1613,6 +1613,7 @@ mod tests {
         assert!(def.problems.is_empty(), "{:?}", def.problems);
         assert!(def.part_bending.is_empty());
         assert!(def.part_bending.auto_insert_bend_table);
+        assert!(!def.part_bending.auto_dimension_bends);
         assert!(def.part_bending.active_table_template.is_empty());
         assert!(def.part_bending.table_templates.is_empty());
 
@@ -1649,6 +1650,7 @@ mod tests {
                 note: Some("Standard setup".into()),
             }],
             auto_insert_bend_table: false,
+            auto_dimension_bends: true,
             active_table_template: "Производство (Macros)".into(),
             table_templates: mcadr_bends::BendTableTemplate::default_templates(),
         };
@@ -1664,6 +1666,7 @@ mod tests {
         assert!(read.problems.is_empty(), "{:?}", read.problems);
         assert_eq!(read.part_bending, config);
         assert!(!read.part_bending.auto_insert_bend_table);
+        assert!(read.part_bending.auto_dimension_bends);
         assert_eq!(read.part_bending.active_table_template, "Производство (Macros)");
         assert_eq!(read.part_bending.table_templates, mcadr_bends::BendTableTemplate::default_templates());
         assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "other sections kept");

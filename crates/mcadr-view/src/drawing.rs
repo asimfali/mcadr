@@ -129,6 +129,27 @@ impl DimensionDrag {
     }
 }
 
+struct BendTableDrag {
+    page: usize,
+    origin: [f64; 2],
+    size: [f64; 2],
+    frame: mcadr_drawing::sheet::SheetRect,
+    start: [f64; 2],
+    delta: [f64; 2],
+}
+
+impl BendTableDrag {
+    fn clamped_origin(&self) -> [f64; 2] {
+        let max_x = (self.frame.x + self.frame.w - self.size[0]).max(self.frame.x);
+        let max_y = (self.frame.y + self.frame.h - self.size[1]).max(self.frame.y);
+        [(self.origin[0] + self.delta[0]).clamp(self.frame.x, max_x), (self.origin[1] + self.delta[1]).clamp(self.frame.y, max_y)]
+    }
+}
+
+fn bend_table_screen_rect(rect_mm: [f64; 4], point: impl Fn([f64; 2]) -> Pos2) -> Rect {
+    Rect::from_two_pos(point([rect_mm[0], rect_mm[1]]), point([rect_mm[0] + rect_mm[2], rect_mm[1] + rect_mm[3]]))
+}
+
 const DETAIL_SHELF_HANDLE_HIT_PX: f32 = 8.0;
 
 struct DetailShelfDrag {
@@ -202,6 +223,7 @@ fn strip_trailing_note(text: &str, note: Option<&str>) -> String {
 enum LabelHit {
     View { page_index: usize, view_key: DimensionView },
     Dimension { page_index: usize, dim_index: usize },
+    BendTable { page_index: usize },
 }
 
 enum InlineNoteEdit {
@@ -317,6 +339,7 @@ pub(crate) struct DrawingView {
     placement: Option<placement::Tool>,
     move_drag: Option<ViewMove>,
     dimension_drag: Option<DimensionDrag>,
+    bend_table_drag: Option<BendTableDrag>,
     detail_shelf_drag: Option<DetailShelfDrag>,
     view_callout_drag: Option<ViewCalloutDrag>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
@@ -372,6 +395,7 @@ pub(crate) enum DrawingAction<'a> {
     SelectSheet(&'a DrawingPage),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
+    SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
     PlaceFragment(&'a DrawingPage, [f64; 2]),
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
     ViewTool(&'a DrawingPage, view_tools::ToolCommit),
@@ -1371,6 +1395,18 @@ impl Standalone {
         }
     }
 
+    /// Override the bend table bottom-left origin in sheet mm (`None` resets it above the title
+    /// block) and trigger a re-render.
+    pub fn set_sheet_bend_table_origin(&mut self, sheet_index: usize, origin: Option<[f64; 2]>, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_bend_table_origin(sheet_index, origin)).is_ok() {
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx, sources);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         let doc = DrawingDocument::open(path)?;
@@ -1698,6 +1734,7 @@ impl Standalone {
         self.view.pending_view_tool_enter = false;
         self.view.move_drag = None;
         self.view.dimension_drag = None;
+        self.view.bend_table_drag = None;
         self.view.inline_note_edit = None;
         self.view.label_context_menu = None;
         self.cancel_flat_placement();
@@ -2094,6 +2131,7 @@ impl Standalone {
             self.view.pending_view_tool_enter = false;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
+            self.view.bend_table_drag = None;
             self.view.fragment_place = None;
         }
         self.creation_panel(ui, lang, &mut pick, &mut sources);
@@ -2108,6 +2146,7 @@ impl Standalone {
             self.view.dimension = None;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
+            self.view.bend_table_drag = None;
             self.cancel_flat_placement();
         }
         self.view_tools_panel(ui, lang, &mut pick, &mut sources);
@@ -2763,6 +2802,8 @@ impl Standalone {
                         self.cancel_command();
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::SetBendTableOrigin { sheet_index, origin }) = action {
+                    self.set_sheet_bend_table_origin(sheet_index, origin, ui.ctx().clone(), sources());
                 } else if let Some(DrawingAction::Move(page, views)) = action {
                     let name = page.name.clone();
                     let old = page.views.clone();
@@ -2845,6 +2886,11 @@ impl Preview {
                     return Some(LabelHit::Dimension { page_index: index, dim_index });
                 }
             }
+            if let Some(bt) = page.bend_table_rect
+                && bend_table_screen_rect(bt, point).contains(pos)
+            {
+                return Some(LabelHit::BendTable { page_index: index });
+            }
         }
         None
     }
@@ -2870,6 +2916,10 @@ impl Preview {
         }
         if view.dimension_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.dimension_drag = None;
+            ui.ctx().request_repaint();
+        }
+        if view.bend_table_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.bend_table_drag = None;
             ui.ctx().request_repaint();
         }
         let view_tool_active = view.view_tool.is_some();
@@ -2917,16 +2967,25 @@ impl Preview {
             view.section_letter = None;
             ui.ctx().request_repaint();
         }
-        if let Some(hit) = double_click_label
-            && let Some(page) = match hit {
-                LabelHit::View { page_index, .. } | LabelHit::Dimension { page_index, .. } => self.pages.get(page_index),
-            }
-        {
+        let mut pick = None;
+        if let Some(hit) = double_click_label {
             match hit {
-                LabelHit::View { page_index, view_key } => open_inline_view_note(view, page, page_index, view_key),
-                LabelHit::Dimension { page_index, dim_index } => open_inline_dimension_note(view, page, page_index, dim_index),
+                LabelHit::View { page_index, view_key } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        open_inline_view_note(view, page, page_index, view_key);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                LabelHit::Dimension { page_index, dim_index } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        open_inline_dimension_note(view, page, page_index, dim_index);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                LabelHit::BendTable { page_index } => {
+                    pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
+                }
             }
-            ui.ctx().request_repaint();
         }
         if !command_active
             && response.secondary_clicked()
@@ -2947,7 +3006,6 @@ impl Preview {
             }),
             _ => (false, false),
         };
-        let mut pick = None;
         let drag_enabled = view.creation.is_none()
             && view.dimension.is_none()
             && view.placement.is_none()
@@ -2957,6 +3015,7 @@ impl Preview {
         if !drag_enabled {
             view.detail_shelf_drag = None;
             view.view_callout_drag = None;
+            view.bend_table_drag = None;
         }
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
@@ -3022,6 +3081,23 @@ impl Preview {
                     }
                 }
                 let local = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
+                if let Some(bt) = page.bend_table_rect
+                    && bend_table_screen_rect(bt, point).contains(origin)
+                {
+                    view.bend_table_drag = Some(BendTableDrag {
+                        page: index,
+                        origin: [bt[0], bt[1]],
+                        size: [bt[2], bt[3]],
+                        frame: page.sheet.frame,
+                        start: local,
+                        delta: [0.0, 0.0],
+                    });
+                    view.move_drag = None;
+                    view.dimension_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    break;
+                }
                 if let Some(hit) = dimension_hit(page, local, &point, view.canvas.scale as f32) {
                     let original = page.annotations()[hit.annotation].clone();
                     let frame = page.dimension_line_frame(&original);
@@ -3137,6 +3213,27 @@ impl Preview {
                     page,
                     view_tools::ToolCommit::SetDetail { sheet: 0, view: drag.view, detail: Some(detail), scale: None },
                 ));
+            }
+        }
+        if view.bend_table_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.bend_table_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.bend_table_drag) {
+                    drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.bend_table_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+            }
+            if libm::hypot(drag.delta[0], drag.delta[1]) > 0.1 {
+                pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: drag.page, origin: Some(drag.clamped_origin()) });
             }
         }
         if view.dimension_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -3318,6 +3415,28 @@ impl Preview {
                 && paper.contains(at)
             {
                 pick = Some(DrawingAction::SelectSheet(page));
+            }
+            if let Some(bt) = page.bend_table_rect {
+                let bt_rect = bend_table_screen_rect(bt, point);
+                if let Some(drag) = view.bend_table_drag.as_ref().filter(|d| d.page == index) {
+                    let preview_origin = drag.clamped_origin();
+                    let preview_rect = bend_table_screen_rect([preview_origin[0], preview_origin[1], drag.size[0], drag.size[1]], point);
+                    let stroke = Stroke::new(1.5, SELECTED);
+                    let corners = [preview_rect.left_top(), preview_rect.right_top(), preview_rect.right_bottom(), preview_rect.left_bottom()];
+                    for i in 0..4 {
+                        painter.add(egui::Shape::dashed_line(&[corners[i], corners[(i + 1) % 4]], stroke, 6.0, 4.0));
+                    }
+                    painter.rect_filled(preview_rect, 0.0, SELECTED.gamma_multiply(0.08));
+                } else if drag_enabled
+                    && view.move_drag.is_none()
+                    && view.dimension_drag.is_none()
+                    && view.detail_shelf_drag.is_none()
+                    && view.view_callout_drag.is_none()
+                    && hover.is_some_and(|pos| bt_rect.contains(pos))
+                {
+                    painter.rect_stroke(bt_rect, 0.0, Stroke::new(1.0, SELECTED.gamma_multiply(0.6)), egui::StrokeKind::Outside);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
             }
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
                 let keys = drag.keys();
@@ -3506,44 +3625,55 @@ impl Preview {
                     .get(page_index)
                     .and_then(|p| p.views.iter().find(|v| v.key() == view_key))
                     .is_some_and(|v| v.label_offset.is_some() || v.arrow_offset.is_some()),
-                LabelHit::Dimension { .. } => false,
+                LabelHit::Dimension { .. } | LabelHit::BendTable { .. } => false,
             };
             let area_resp =
                 egui::Area::new(egui::Id::new("drawing-label-context-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(140.0);
-                        if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
-                            match hit {
-                                LabelHit::View { page_index, view_key } => {
-                                    if let Some(page) = self.pages.get(page_index) {
-                                        open_inline_view_note(view, page, page_index, view_key);
-                                    }
-                                }
-                                LabelHit::Dimension { page_index, dim_index } => {
-                                    if let Some(page) = self.pages.get(page_index) {
-                                        open_inline_dimension_note(view, page, page_index, dim_index);
-                                    }
+                        match hit {
+                            LabelHit::BendTable { page_index } => {
+                                if ui.button(lang.t("drawing-bend-table-reset-position", "Reset bend table position")).clicked() {
+                                    pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
+                                    close_menu = true;
                                 }
                             }
-                            close_menu = true;
-                        }
-                        if has_offset
-                            && ui.button(lang.t("drawing-view-param-reset-positions", "Reset positions")).clicked()
-                            && let LabelHit::View { page_index, view_key } = hit
-                            && let Some(page) = self.pages.get(page_index)
-                            && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
-                        {
-                            pick = Some(DrawingAction::ViewTool(
-                                page,
-                                view_tools::ToolCommit::SetViewCallout {
-                                    sheet: 0,
-                                    view: view_key,
-                                    label_note: model_view.label_note.clone(),
-                                    label_offset: None,
-                                    arrow_offset: None,
-                                },
-                            ));
-                            close_menu = true;
+                            LabelHit::View { .. } | LabelHit::Dimension { .. } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    match hit {
+                                        LabelHit::View { page_index, view_key } => {
+                                            if let Some(page) = self.pages.get(page_index) {
+                                                open_inline_view_note(view, page, page_index, view_key);
+                                            }
+                                        }
+                                        LabelHit::Dimension { page_index, dim_index } => {
+                                            if let Some(page) = self.pages.get(page_index) {
+                                                open_inline_dimension_note(view, page, page_index, dim_index);
+                                            }
+                                        }
+                                        LabelHit::BendTable { .. } => {}
+                                    }
+                                    close_menu = true;
+                                }
+                                if has_offset
+                                    && ui.button(lang.t("drawing-view-param-reset-positions", "Reset positions")).clicked()
+                                    && let LabelHit::View { page_index, view_key } = hit
+                                    && let Some(page) = self.pages.get(page_index)
+                                    && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
+                                {
+                                    pick = Some(DrawingAction::ViewTool(
+                                        page,
+                                        view_tools::ToolCommit::SetViewCallout {
+                                            sheet: 0,
+                                            view: view_key,
+                                            label_note: model_view.label_note.clone(),
+                                            label_offset: None,
+                                            arrow_offset: None,
+                                        },
+                                    ));
+                                    close_menu = true;
+                                }
+                            }
                         }
                     });
                 });

@@ -206,6 +206,7 @@ pub(crate) enum Request {
     Drawing(bool),
     RefreshDrawing,
     SetBendingConfig(mcadr_bends::PartBendingConfig),
+    SetFlatDisplay(crate::settings::FlatDisplaySettings),
     /// The sketch feature edited in the window, if any: its context comes with every model.
     Editing(Option<String>),
     /// The sketch is local to the named forming component.
@@ -843,9 +844,11 @@ fn worker(
     ctx: egui::Context,
     dark: Arc<AtomicBool>,
     mut bending_config: mcadr_bends::PartBendingConfig,
+    mut flat_display: crate::settings::FlatDisplaySettings,
 ) {
     let mut session = Session::default();
     session.set_bending_config(bending_config.clone());
+    session.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
     let mut meshes = MeshCache::default();
     let mut editing: Option<String> = None;
     let mut forming_edit: Option<(String, String)> = None;
@@ -926,6 +929,7 @@ fn worker(
                     previewing = None;
                     session = Session::default();
                     session.set_bending_config(bending_config.clone());
+                    session.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
                     has_model = false;
                     (opened, closed) = (false, true);
                 }
@@ -984,6 +988,14 @@ fn worker(
                 Request::SetBendingConfig(config) => {
                     bending_config = config.clone();
                     session.set_bending_config(config);
+                    drawing_cache = crate::drawing::Cache::default();
+                    if !has_model {
+                        silent += 1;
+                    }
+                }
+                Request::SetFlatDisplay(display) => {
+                    flat_display = display;
+                    session.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
                     drawing_cache = crate::drawing::Cache::default();
                     if !has_model {
                         silent += 1;
@@ -3095,13 +3107,14 @@ impl Document {
         project: Option<PathBuf>,
         perspective: bool,
         bending_config: mcadr_bends::PartBendingConfig,
+        flat_display: crate::settings::FlatDisplaySettings,
         ctx: &egui::Context,
         dark: Arc<AtomicBool>,
     ) -> Self {
         let (requests, inbox) = channel();
         let (outbox, models) = channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || worker(inbox, outbox, ctx, dark, bending_config));
+        std::thread::spawn(move || worker(inbox, outbox, ctx, dark, bending_config, flat_display));
         let geometry = Arc::new(Geometry::new(&Scene::default(), mcadr_math::Vec3::ZERO));
         let doc = Document {
             id: next_document_id(),
@@ -3398,7 +3411,7 @@ impl Viewer {
         crate::palette::apply_contrast(&ctx);
         crate::palette::apply_text_color(&ctx, ui_text_color);
         let scene_dark = Arc::new(AtomicBool::new(ctx.theme() == egui::Theme::Dark));
-        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, part_bending.clone(), &ctx, scene_dark.clone());
+        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, part_bending.clone(), flat_display, &ctx, scene_dark.clone());
         if path.is_none() {
             doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(default_view_mm) };
         }
@@ -5329,6 +5342,13 @@ impl Viewer {
         }
     }
 
+    fn drawing_render_settings(&self) -> mcadr_model::drawing::DrawingRenderSettings {
+        mcadr_model::drawing::DrawingRenderSettings {
+            flat_bend_line_types: Some((self.flat_display.bend_up.as_line_type().to_owned(), self.flat_display.bend_down.as_line_type().to_owned())),
+            bending_config: self.part_bending.clone(),
+        }
+    }
+
     /// Exports drawing `index` with the same command handler and options as CLI/MCP; unsaved
     /// edits of that drawing and modified source models are refused rather than exporting a stale
     /// PDF from disk.
@@ -5373,7 +5393,7 @@ impl Viewer {
             monochrome: options.monochrome,
             thin_lines: options.thin_lines,
         };
-        match mcadr_model::drawing::run_drawing(&command) {
+        match mcadr_model::drawing::run_drawing_with_settings(&command, &self.drawing_render_settings()) {
             Ok(reply) => {
                 self.drawings[index].clear_error();
                 Ok(reply["pages"].as_u64().unwrap_or(0) as usize)
@@ -5670,7 +5690,15 @@ impl Viewer {
 
     /// A new empty tab, activated: its own thread and channels.
     fn new_tab(&mut self, ctx: &egui::Context) {
-        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, self.part_bending.clone(), ctx, self.scene_dark.clone());
+        let mut doc = Document::spawn(
+            None,
+            None,
+            self.docs[self.active].camera.perspective,
+            self.part_bending.clone(),
+            self.flat_display,
+            ctx,
+            self.scene_dark.clone(),
+        );
         doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(self.default_view_mm) };
         let index = self.push_model_tab(doc);
         self.activate(index);
@@ -12418,6 +12446,9 @@ impl Viewer {
         }
         if drawing_saved || part_result.flat_display_changed || part_result.part_bending_changed {
             for index in 0..self.docs.len() {
+                if part_result.flat_display_changed {
+                    self.send_to(index, Request::SetFlatDisplay(self.flat_display));
+                }
                 if part_result.part_bending_changed {
                     self.send_to(index, Request::SetBendingConfig(self.part_bending.clone()));
                 }
@@ -17967,7 +17998,7 @@ impl Viewer {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
                 self.send(Request::Command("update_drawing_dimension", params));
             }
-            Some(crate::drawing::DrawingAction::SelectSheet(_)) | None => {}
+            Some(crate::drawing::DrawingAction::SelectSheet(_) | crate::drawing::DrawingAction::SetBendTableOrigin { .. }) | None => {}
         }
     }
 
@@ -18190,6 +18221,22 @@ impl Viewer {
                     }
                 });
                 let groups = flat.bend_groups();
+                let sequences = mcadr_bends::detect_step_bend_sequences(&groups);
+                let seq_by_order = crate::flat::step_bend_order_map(&sequences);
+                let mut seq_row: Vec<Option<usize>> = vec![None; sequences.len()];
+                let mut display_rows: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
+                for (gi, group) in groups.iter().enumerate() {
+                    if let Some(&si) = seq_by_order.get(&group.order) {
+                        if let Some(ri) = seq_row[si] {
+                            display_rows[ri].push(gi);
+                        } else {
+                            seq_row[si] = Some(display_rows.len());
+                            display_rows.push(vec![gi]);
+                        }
+                    } else {
+                        display_rows.push(vec![gi]);
+                    }
+                }
                 let mut swap: Option<(usize, usize)> = None;
                 let mut edit_order: Option<(usize, u32)> = None;
                 egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -18201,10 +18248,28 @@ impl Viewer {
                         ui.strong(self.i18n.t("flat-order-len", "L"));
                         ui.strong(self.i18n.t("flat-order-move", "Move"));
                         ui.end_row();
-                        for (i, group) in groups.iter().enumerate() {
-                            let mut ord = group.order;
-                            if ui.add(egui::DragValue::new(&mut ord).range(1..=999)).changed() {
-                                edit_order = Some((i, ord));
+                        for (ri, row) in display_rows.iter().enumerate() {
+                            let group = &groups[row[0]];
+                            if row.len() > 1 {
+                                let orders: Vec<u32> = row.iter().map(|&gi| groups[gi].order).collect();
+                                let mut first_ord = orders[0];
+                                let is_contiguous = orders.iter().enumerate().all(|(k, &o)| o == first_ord + k as u32);
+                                let range_suffix = if is_contiguous {
+                                    format!("–{}", first_ord + (row.len() as u32) - 1)
+                                } else {
+                                    mcadr_bends::format_order_range(&orders)
+                                };
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::DragValue::new(&mut first_ord).range(1..=999)).changed() {
+                                        edit_order = Some((ri, first_ord));
+                                    }
+                                    ui.weak(range_suffix);
+                                });
+                            } else {
+                                let mut ord = group.order;
+                                if ui.add(egui::DragValue::new(&mut ord).range(1..=999)).changed() {
+                                    edit_order = Some((ri, ord));
+                                }
                             }
                             let dir_label = match group.direction {
                                 mcadr_ops::BendDirection::Up => self.i18n.t("flat-order-up", "Up"),
@@ -18220,41 +18285,48 @@ impl Viewer {
                             }
                             ui.label(format!("{:.1}°", group.inner_angle_deg()));
                             ui.label(format!("{:.1}", group.inner_radius));
-                            let len_text = if group.indices.len() > 1 {
+                            let len_text = if row.len() > 1 {
+                                format!("{:.1} (×{})", group.total_length, row.len())
+                            } else if group.indices.len() > 1 {
                                 format!("{:.1} (×{})", group.total_length, group.indices.len())
                             } else {
                                 format!("{:.1}", group.total_length)
                             };
                             ui.label(len_text);
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(i > 0, egui::Button::new("^").small()).clicked() {
-                                    swap = Some((i, i - 1));
+                                if ui.add_enabled(ri > 0, egui::Button::new("^").small()).clicked() {
+                                    swap = Some((ri, ri - 1));
                                 }
-                                if ui.add_enabled(i + 1 < groups.len(), egui::Button::new("v").small()).clicked() {
-                                    swap = Some((i, i + 1));
+                                if ui.add_enabled(ri + 1 < display_rows.len(), egui::Button::new("v").small()).clicked() {
+                                    swap = Some((ri, ri + 1));
                                 }
                             });
                             ui.end_row();
                         }
                     });
                 });
-                if let Some((idx, new_ord)) = edit_order {
+                if let Some((row_idx, new_ord)) = edit_order {
                     let mut next_orders = BTreeMap::new();
-                    for (i, group) in groups.iter().enumerate() {
-                        let val = if i == idx { new_ord } else { group.order };
-                        for &id in &group.faces {
-                            next_orders.insert(format!("{id:?}"), val);
+                    for (ri, row) in display_rows.iter().enumerate() {
+                        for (k, &gi) in row.iter().enumerate() {
+                            let val = if ri == row_idx { new_ord + k as u32 } else { groups[gi].order };
+                            for &id in &groups[gi].faces {
+                                next_orders.insert(format!("{id:?}"), val);
+                            }
                         }
                     }
                     flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));
                 } else if let Some((a, b)) = swap {
-                    let mut reordered: Vec<usize> = (0..groups.len()).collect();
+                    let mut reordered: Vec<usize> = (0..display_rows.len()).collect();
                     reordered.swap(a, b);
                     let mut next_orders = BTreeMap::new();
-                    for (rank, &gi) in reordered.iter().enumerate() {
-                        let ord = (rank + 1) as u32;
-                        for &id in &groups[gi].faces {
-                            next_orders.insert(format!("{id:?}"), ord);
+                    let mut ord = 1u32;
+                    for &ri in &reordered {
+                        for &gi in &display_rows[ri] {
+                            for &id in &groups[gi].faces {
+                                next_orders.insert(format!("{id:?}"), ord);
+                            }
+                            ord += 1;
                         }
                     }
                     flat_cmd = Some(json!({"feature": chosen, "bend_orders": next_orders}));
@@ -22672,7 +22744,14 @@ mod tests {
         tx.send(Request::SetParameter("height".into(), json!(19))).unwrap();
         tx.send(Request::DrawingSource(reply.clone())).unwrap();
         let thread = std::thread::spawn(move || {
-            worker(requests, models, egui::Context::default(), Arc::new(AtomicBool::new(false)), mcadr_bends::PartBendingConfig::default())
+            worker(
+                requests,
+                models,
+                egui::Context::default(),
+                Arc::new(AtomicBool::new(false)),
+                mcadr_bends::PartBendingConfig::default(),
+                crate::settings::FlatDisplaySettings::default(),
+            )
         });
         assert_eq!(snapshot.recv().unwrap().root.parameters()["height"], mcadr_math::expr::Num::Value(19.0));
         assert!(rx.recv().unwrap().error.is_none());
@@ -29827,7 +29906,8 @@ mod tests {
         let ctx = h.ctx.clone();
         {
             let v = h.state_mut();
-            v.docs[0] = Document::spawn(Some(model), Some(root.to_path_buf()), false, v.part_bending.clone(), &ctx, v.scene_dark.clone());
+            v.docs[0] =
+                Document::spawn(Some(model), Some(root.to_path_buf()), false, v.part_bending.clone(), v.flat_display, &ctx, v.scene_dark.clone());
             v.set_path(Some(model.to_path_buf()));
         }
         step_until(&mut h, "model loads", |v| !v.docs[0].busy && v.docs[0].model.is_some());
