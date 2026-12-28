@@ -262,8 +262,12 @@ impl PartSettings {
                         }
                     }
                     PartSettingsSection::FlatPattern => {
-                        if state.show_flat_display(ui, i18n, flat_display, settings_path) {
+                        let (display_changed, bending_changed) = state.show_flat_display(ui, i18n, flat_display, part_bending, settings_path);
+                        if display_changed {
                             result.flat_display_changed = true;
+                        }
+                        if bending_changed {
+                            result.part_bending_changed = true;
                         }
                     }
                     PartSettingsSection::Materials | PartSettingsSection::SheetRules => unreachable!(),
@@ -944,8 +948,16 @@ impl PartSettings {
         self.show_bending_validation_errors(ui, i18n);
     }
 
-    fn show_flat_display(&mut self, ui: &mut egui::Ui, i18n: &I18n, flat_display: &mut FlatDisplaySettings, settings_path: Option<&Path>) -> bool {
+    fn show_flat_display(
+        &mut self,
+        ui: &mut egui::Ui,
+        i18n: &I18n,
+        flat_display: &mut FlatDisplaySettings,
+        part_bending: &mut PartBendingConfig,
+        settings_path: Option<&Path>,
+    ) -> (bool, bool) {
         let mut changed = false;
+        let mut bending_changed = false;
         ui.heading(PartSettingsSection::FlatPattern.label(i18n));
         ui.add_space(4.0);
 
@@ -979,10 +991,21 @@ impl PartSettings {
             ui.end_row();
         });
 
+        ui.add_space(8.0);
+        let mut auto_dim = part_bending.auto_dimension_bends;
+        if ui.checkbox(&mut auto_dim, i18n.t("part-settings-flat-auto-dimension-bends", "Automatically dimension bends on flat pattern")).changed() {
+            self.bending_draft.auto_dimension_bends = auto_dim;
+            part_bending.auto_dimension_bends = auto_dim;
+            bending_changed = true;
+        }
+
         if changed {
             self.status = Some(Self::persist_flat_display(flat_display, settings_path, i18n));
         }
-        changed
+        if bending_changed {
+            self.persist_part_bending(part_bending, settings_path, i18n);
+        }
+        (changed, bending_changed)
     }
 
     fn show_rounding(&mut self, ui: &mut egui::Ui, i18n: &I18n, rounding: &mut RoundingSettings, settings_path: Option<&Path>) -> bool {
@@ -1591,6 +1614,7 @@ fn bend_field_label<'a>(i18n: &'a I18n, field: &'a str) -> &'a str {
         "punch_angle" => i18n.t("part-settings-bending-field-punch-angle", "Punch: angle"),
         "punch_radius" => i18n.t("part-settings-bending-field-punch-radius", "Punch: R"),
         "length" => i18n.t("part-settings-bending-field-length", "L, mm"),
+        "backgauge" => i18n.t("part-settings-bending-field-backgauge", "Backgauge, mm"),
         "note" => i18n.t("part-settings-bending-field-note", "Note"),
         other => other,
     }

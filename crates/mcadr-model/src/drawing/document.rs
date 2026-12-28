@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    BEND_TABLE_KEY, DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY,
-    ViewReference, expected_section_side, load_standard, next_free_section_letter, resolve_standard, resolve_view_links, valid_section_letter,
+    BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY,
+    SectionView, VIEWS_KEY, ViewReference, expected_section_side, load_standard, next_free_section_letter, resolve_standard, resolve_view_links,
+    valid_section_letter,
 };
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
@@ -266,6 +267,25 @@ fn set_sheet_bend_table(sheet: &mut Sheet, show: Option<bool>) -> Result<(), Str
         }
         Some(show) => {
             metadata.insert(BEND_TABLE_KEY.into(), Value::Bool(show));
+        }
+    }
+    Ok(())
+}
+
+fn set_sheet_bend_table_origin(sheet: &mut Sheet, origin: Option<[f64; 2]>) -> Result<(), String> {
+    if origin.is_none() && !sheet.get("metadata").is_some_and(|metadata| metadata.get(BEND_TABLE_ORIGIN_KEY).is_some()) {
+        return Ok(());
+    }
+    let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+    match origin {
+        None => {
+            metadata.remove(BEND_TABLE_ORIGIN_KEY);
+        }
+        Some([x, y]) => {
+            if !x.is_finite() || !y.is_finite() {
+                return Err("bend table origin must be finite coordinates".into());
+            }
+            metadata.insert(BEND_TABLE_ORIGIN_KEY.into(), serde_json::json!([x, y]));
         }
     }
     Ok(())
@@ -2035,6 +2055,15 @@ impl DrawingSession {
         self.edit(|doc| {
             let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
             set_sheet_bend_table(target, show)
+        })
+    }
+
+    /// Override the bend table bottom-left origin in sheet mm (`None` resets it above the title block)
+    /// as one history step.
+    pub fn set_sheet_bend_table_origin(&mut self, sheet_index: usize, origin: Option<[f64; 2]>) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            set_sheet_bend_table_origin(target, origin)
         })
     }
 }
@@ -4478,7 +4507,7 @@ mod tests {
             properties: BTreeMap::new(),
         };
 
-        // 1. Default config (`auto_insert_bend_table == true`) inserts compact 3-column "Простой" table flush above title block.
+        // 1. Default config (`auto_insert_bend_table == true`) inserts compact 4-column "Простой" table flush above title block.
         let mut preview = DrawingPreview::default();
         let rendered = preview.render(session.doc()).unwrap();
         let page = &rendered.pages[0];
@@ -4486,7 +4515,7 @@ mod tests {
         assert!(page.bend_table_shown);
         assert_eq!(page.bend_table_override, None);
         let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
-        for header in ["№ сгиба", "Направление", "Угол сгиба, °"] {
+        for header in ["№ сгиба", "Направление", "Угол сгиба, °", "R сгиба, мм"] {
             assert!(texts.contains(&header), "missing simple header `{header}` in {texts:?}");
         }
         assert!(!texts.contains(&"Код оборудования"), "unexpected Macros header in simple table");
@@ -4569,6 +4598,120 @@ mod tests {
         session.set_sheet_bend_table(0, None).unwrap();
         assert_eq!(session.sheet_bend_table(0), None);
         assert!(preview.render(session.doc()).unwrap().pages[0].bend_table_shown);
+
+        // 5. Custom bend table origin persists across preview and save/reopen PDF export.
+        let default_rect = preview.render(session.doc()).unwrap().pages[0].bend_table_rect.expect("default bend table rect");
+        assert!((default_rect[1] - tb_top).abs() < 1e-6);
+
+        session.set_sheet_bend_table_origin(0, Some([25.0, 10.0])).unwrap();
+        let moved_page = &preview.render(session.doc()).unwrap().pages[0];
+        let moved_rect = moved_page.bend_table_rect.expect("moved bend table rect");
+        assert!((moved_rect[0] - 25.0).abs() < 1e-6);
+        assert!((moved_rect[1] - 10.0).abs() < 1e-6);
+        assert!((moved_rect[2] - default_rect[2]).abs() < 1e-6);
+        assert!((moved_rect[3] - default_rect[3]).abs() < 1e-6);
+
+        session.save().unwrap();
+        let reopened = DrawingDocument::open(&drawing_path).unwrap();
+        let reopened_rect = preview.render(&reopened).unwrap().pages[0].bend_table_rect.expect("reopened bend table rect");
+        assert!((reopened_rect[0] - 25.0).abs() < 1e-6);
+        assert!((reopened_rect[1] - 10.0).abs() < 1e-6);
+
+        let pdf_path = dir.join("moved_bend_table.pdf");
+        let pdf_settings = super::super::DrawingRenderSettings::default();
+        super::super::command::run_drawing_with_settings(
+            &super::super::command::DrawingCommand {
+                path: drawing_path,
+                edits: Vec::new(),
+                save: false,
+                pdf: Some(pdf_path.clone()),
+                monochrome: None,
+                thin_lines: None,
+            },
+            &pdf_settings,
+        )
+        .unwrap();
+        let pdf_bytes = fs::read(&pdf_path).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        // Resetting origin puts it back above the title block.
+        session.set_sheet_bend_table_origin(0, None).unwrap();
+        let reset_rect = preview.render(session.doc()).unwrap().pages[0].bend_table_rect.expect("reset bend table rect");
+        assert!((reset_rect[0] - default_rect[0]).abs() < 1e-6);
+        assert!((reset_rect[1] - default_rect[1]).abs() < 1e-6);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_dimension_bends_adds_backgauge_dimensions_in_preview_and_pdf() {
+        let dir = temp_dir("flat-auto-dim-bends");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_flange.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_flange.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let doc = crate::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+
+        let drawing_path = drawings.join("sheet_flange.drawing.json");
+        let choice = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+        let output_id = choice.source.output.0;
+
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        session.set_sheet_flat(0, Some(FlatView { source: choice.source, origin: None, scale: None })).unwrap();
+        session.save().unwrap();
+
+        // With auto_dimension_bends == false (default), only the 2 overall dimensions are placed.
+        let mut preview = DrawingPreview::default();
+        let off_page = &preview.render(session.doc()).unwrap().pages[0];
+        assert!(off_page.has_flat_view);
+        assert_eq!(off_page.dimensions.dimensions.len(), 2);
+
+        // With auto_dimension_bends == true, each bend with a backgauge distance gets a linear dimension.
+        let graph = crate::build_doc(&model_path, None, &doc).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let ix = graph.nodes().iter().position(|n| n.id == output_id).unwrap() as u32;
+        let flat = crate::session::flat_of_in_graph(&doc, None, None, &graph, &evaluation, ix, None).unwrap();
+        let expected_backgauges: Vec<f64> =
+            mcadr_bends::compute_flat_bend_dimensions(&flat, &flat.bend_groups()).into_iter().map(|d| d.distance_mm).collect();
+        assert!(!expected_backgauges.is_empty(), "expected at least one bend backgauge distance");
+
+        let auto_cfg = mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() };
+        preview.set_bending_config(auto_cfg.clone());
+        let on_page = &preview.render(session.doc()).unwrap().pages[0];
+        assert!(on_page.has_flat_view);
+        assert_eq!(on_page.dimensions.dimensions.len(), 2 + expected_backgauges.len());
+        let placed_nominals: Vec<f64> = on_page.dimensions.dimensions[2..]
+            .iter()
+            .map(|d| match d.geometry {
+                crate::drawing::PlacedGeometry::Linear(ref l, _) => l.nominal_mm,
+                _ => panic!("expected linear bend dimension"),
+            })
+            .collect();
+        for bg in &expected_backgauges {
+            assert!(placed_nominals.iter().any(|&n| (n - bg).abs() < 1e-6), "missing backgauge dimension {bg} in {placed_nominals:?}");
+        }
+
+        // PDF export also succeeds with auto_dimension_bends == true.
+        let pdf_path = dir.join("auto_dim.pdf");
+        let settings = super::super::DrawingRenderSettings { flat_bend_line_types: None, bending_config: auto_cfg };
+        super::super::command::run_drawing_with_settings(
+            &super::super::command::DrawingCommand {
+                path: drawing_path,
+                edits: Vec::new(),
+                save: false,
+                pdf: Some(pdf_path.clone()),
+                monochrome: None,
+                thin_lines: None,
+            },
+            &settings,
+        )
+        .unwrap();
+        let pdf_bytes = fs::read(&pdf_path).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
 
         fs::remove_dir_all(dir).unwrap();
     }

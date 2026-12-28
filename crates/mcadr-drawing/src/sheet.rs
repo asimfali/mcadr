@@ -2270,6 +2270,38 @@ pub fn append_table_above_title_block(
     Ok(SheetRect { x: x_left, y: y_bottom, w: table_w, h: table_h })
 }
 
+/// Place a table at `origin_mm` (`[x_left, y_bottom]` in sheet coordinates), clamped
+/// deterministically inside `sheet.frame`. Returns the placed rectangle in sheet coordinates.
+pub fn append_table_at(
+    sheet: &mut SheetLayout,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    table: &TableTemplate,
+    origin_mm: [f64; 2],
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+) -> Result<SheetRect, SheetError> {
+    validate_table("table", table)?;
+    let table_w = table.total_width_mm();
+    let table_h = table.total_height_mm();
+    if table_w > sheet.frame.w + 1e-6 || table_h > sheet.frame.h + 1e-6 {
+        return Err(SheetError::InvalidTemplate("table exceeds available sheet area".into()));
+    }
+    let max_x = (sheet.frame.x + sheet.frame.w - table_w).max(sheet.frame.x);
+    let max_y = (sheet.frame.y + sheet.frame.h - table_h).max(sheet.frame.y);
+    let x_left = origin_mm[0].clamp(sheet.frame.x, max_x);
+    let y_bottom = origin_mm[1].clamp(sheet.frame.y, max_y);
+    let target = SheetRect { x: x_left, y: y_bottom, w: table_w, h: table_h };
+    let xform = BlockTransform::new(StampAnchor::FrameBottomRightInside, 0.0, target, table);
+    let effective_props = merge_properties(&[props, &spec.properties]);
+    let mut lines = Vec::new();
+    let mut texts = Vec::new();
+    place_table_block(template, table, xform, sheet.frame, &effective_props, fonts, &mut lines, &mut texts)?;
+    sheet.lines.extend(lines);
+    sheet.append_texts(texts);
+    Ok(target)
+}
+
 /// Splits `table` top-to-bottom across multiple sheets without breaking `row_span` groups.
 /// Repeats the top `table.header_rows` on continuation sheets when `rule.repeat_header` is true.
 pub fn paginate_table(
@@ -3715,5 +3747,48 @@ mod tests {
         tall.rows_mm = vec![60.0; 10];
         let err = append_table_above_title_block(&mut sheet_a4, &std_tpl, &spec_a4, &tall, &BTreeMap::new(), &fonts).unwrap_err();
         assert!(matches!(err, SheetError::InvalidTemplate(_)));
+    }
+
+    #[test]
+    fn append_table_at_places_and_clamps_inside_frame() {
+        let std_tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let spec_a3 = SheetSpec {
+            format: "A3".into(),
+            orientation: Some(Orientation::Landscape),
+            title_block: Some("form1".into()),
+            gap_mm: None,
+            properties: BTreeMap::new(),
+        };
+        let mut sheet = layout_sheet(&std_tpl, &spec_a3, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let frame = sheet.frame;
+        let table = default_bend_table_template();
+        let tw = table.total_width_mm();
+        let th = table.total_height_mm();
+
+        let before_lines = sheet.lines.len();
+        let before_texts = sheet.texts.len();
+        let placed = append_table_at(&mut sheet, &std_tpl, &spec_a3, &table, [frame.x + 12.0, frame.y + 8.0], &BTreeMap::new(), &fonts).unwrap();
+        assert!((placed.x - (frame.x + 12.0)).abs() < 1e-6);
+        assert!((placed.y - (frame.y + 8.0)).abs() < 1e-6);
+        assert!((placed.w - tw).abs() < 1e-6);
+        assert!((placed.h - th).abs() < 1e-6);
+        for line in &sheet.lines[before_lines..] {
+            assert!(line.from[0] >= placed.x - 1e-6 && line.from[0] <= placed.x + placed.w + 1e-6);
+            assert!(line.from[1] >= placed.y - 1e-6 && line.from[1] <= placed.y + placed.h + 1e-6);
+            assert!(line.to[0] >= placed.x - 1e-6 && line.to[0] <= placed.x + placed.w + 1e-6);
+            assert!(line.to[1] >= placed.y - 1e-6 && line.to[1] <= placed.y + placed.h + 1e-6);
+        }
+        assert!(sheet.texts.len() > before_texts);
+
+        // Out-of-bounds negative origin clamps to bottom-left of frame.
+        let clamped_low = append_table_at(&mut sheet, &std_tpl, &spec_a3, &table, [-50.0, -30.0], &BTreeMap::new(), &fonts).unwrap();
+        assert!((clamped_low.x - frame.x).abs() < 1e-6);
+        assert!((clamped_low.y - frame.y).abs() < 1e-6);
+
+        // Out-of-bounds high origin clamps to top-right inside frame.
+        let clamped_high = append_table_at(&mut sheet, &std_tpl, &spec_a3, &table, [1000.0, 1000.0], &BTreeMap::new(), &fonts).unwrap();
+        assert!((clamped_high.x - (frame.x + frame.w - tw)).abs() < 1e-6);
+        assert!((clamped_high.y - (frame.y + frame.h - th)).abs() < 1e-6);
     }
 }

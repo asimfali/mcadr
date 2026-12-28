@@ -17998,7 +17998,7 @@ impl Viewer {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
                 self.send(Request::Command("update_drawing_dimension", params));
             }
-            Some(crate::drawing::DrawingAction::SelectSheet(_)) | None => {}
+            Some(crate::drawing::DrawingAction::SelectSheet(_) | crate::drawing::DrawingAction::SetBendTableOrigin { .. }) | None => {}
         }
     }
 

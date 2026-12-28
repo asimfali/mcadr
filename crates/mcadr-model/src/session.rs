@@ -4966,6 +4966,7 @@ pub(crate) type FlatMemo = BTreeMap<[u8; 32], Arc<Result<Flat, String>>>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedFlatBends {
     pub bends: Vec<mcadr_bends::ResolvedBend>,
+    pub step_sequences: Vec<mcadr_bends::StepBendSequence>,
     pub diagnostics: Vec<String>,
 }
 
@@ -5141,8 +5142,11 @@ pub fn resolve_flat_bends(
     let groups = flat.bend_groups();
     let sheet = sheet_context_for_feature(doc, active, project, graph, ix, doc_props);
     let (overrides, diagnostics) = collect_bend_overrides(graph, evaluation, ix, &groups, settings);
-    let bends = mcadr_bends::resolve_bend_groups(&groups, config, &sheet, &overrides, &settings.rules);
-    ResolvedFlatBends { bends, diagnostics }
+    let mut bends = mcadr_bends::resolve_bend_groups(&groups, config, &sheet, &overrides, &settings.rules);
+    let bend_dims = mcadr_bends::compute_flat_bend_dimensions(flat, &groups);
+    mcadr_bends::apply_backgauge_distances(&mut bends, &bend_dims);
+    let step_sequences = mcadr_bends::detect_step_bend_sequences(&groups);
+    ResolvedFlatBends { bends, step_sequences, diagnostics }
 }
 
 /// The blank of feature `ix` of `graph`: an `unfold` feature's, or a sheet or plate body's laid

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const TABLE_KEY: &str = "drawing.linked_table";
 pub const BEND_TABLE_KEY: &str = "drawing.bend_table";
+pub const BEND_TABLE_ORIGIN_KEY: &str = "drawing.bend_table_origin";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -144,7 +145,8 @@ impl TableSource {
                 config,
                 doc_props,
             );
-            return Ok(bend_rows_from_resolved(&resolved.bends));
+            let collapsed = mcadr_bends::collapse_step_bend_rows(&resolved.bends, &resolved.step_sequences);
+            return Ok(bend_rows_from_resolved(&collapsed));
         }
 
         // 2. Otherwise check for an enabled `Op::Unfold` feature in the model graph.
@@ -168,7 +170,8 @@ impl TableSource {
                     config,
                     doc_props,
                 );
-                return Ok(bend_rows_from_resolved(&resolved.bends));
+                let collapsed = mcadr_bends::collapse_step_bend_rows(&resolved.bends, &resolved.step_sequences);
+                return Ok(bend_rows_from_resolved(&collapsed));
             }
         }
 
@@ -205,7 +208,8 @@ impl TableSource {
                     doc_props,
                 );
                 if !resolved.bends.is_empty() {
-                    return Ok(bend_rows_from_resolved(&resolved.bends));
+                    let collapsed = mcadr_bends::collapse_step_bend_rows(&resolved.bends, &resolved.step_sequences);
+                    return Ok(bend_rows_from_resolved(&collapsed));
                 }
             }
         }
