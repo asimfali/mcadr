@@ -1720,7 +1720,6 @@ fn layout_sources(
                     if let Ok(rect) = placed {
                         page.bend_table_shown = true;
                         page.bend_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
-                        page.dimensions.reserved_rects.push(rect);
                         page.dimensions.bend_table_texts = table_text_start..page.sheet.texts.len();
                         bend_table_rect = Some(rect);
                     }
@@ -1763,7 +1762,7 @@ fn layout_sources(
         let req_x_min = page.sheet.frame.x + page.sheet.frame.w - title_width_mm;
         let req_x_max = page.sheet.frame.x + page.sheet.frame.w;
         let mut req_base_y = area.y;
-        for &r in &page.dimensions.reserved_rects {
+        for r in page.dimensions.reserved_rects.iter().copied().chain(bend_table_rect) {
             if r.x < req_x_max && r.x + r.w > req_x_min && r.y <= req_base_y + 20.0 {
                 req_base_y = req_base_y.max(r.y + r.h + 2.0);
             }
@@ -8920,22 +8919,30 @@ fn layout_flat(
     }
     // GOST 2.316-2008: flat pattern designation (`\u{e001}` unfold glyph at 7 mm height + optional `(scale)`) is placed ABOVE the view.
     let show_scale = !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str());
-    let title_y = (y + h + offset + text_height * 2.4).min(area.y + area.h - text_height * 2.2);
     let glyph_style = TextStyle { height_mm: (text_height * 2.0).max(7.0), ..style.clone() };
     let glyph_face = fonts.resolve_style(&glyph_style).map_err(|e| e.to_string())?;
     let glyph_text = "\u{e001}".to_owned();
     let glyph_w = glyph_face.measure_width_mm(&glyph_text, glyph_style.height_mm, glyph_style.width_factor);
-    let center_x = x + w / 2.0;
+    let scale_text = format!("({flat_scale_label})");
+    let scale_w = if show_scale { face.measure_width_mm(&scale_text, style.height_mm, style.width_factor) } else { 0.0 };
+    let gap = text_height * 0.6;
+    let total_w = if show_scale { glyph_w + gap + scale_w } else { glyph_w };
+    let dim_top_y = y + h + offset + text_gap + text_height;
+    let preferred_y = dim_top_y + text_height * 1.5;
+    let (title_x, title_y) = if preferred_y + glyph_style.height_mm <= area.y + area.h + 0.5 {
+        (x + w * 0.5 - total_w * 0.5, preferred_y)
+    } else {
+        // When the blank fills the full sheet height, place the unfold mark above the left half
+        // so it never collides with the centred overall dimension number above the view.
+        let side_y = (y + h + offset + 1.5).min(area.y + area.h - glyph_style.height_mm);
+        let side_x = (x + 2.0).max(area.x + 2.0);
+        (side_x, side_y.max(y + h + 1.5))
+    };
     if show_scale {
-        let scale_text = format!("({flat_scale_label})");
-        let scale_w = face.measure_width_mm(&scale_text, style.height_mm, style.width_factor);
-        let gap = text_height * 0.6;
-        let total_w = glyph_w + gap + scale_w;
-        let start_x = center_x - total_w * 0.5;
         labels.push(PlacedText {
             element: DrawingElement::Text,
             text: glyph_text,
-            anchor: [start_x, title_y],
+            anchor: [title_x, title_y],
             width_mm: glyph_w,
             style: glyph_style,
             align: Align::Left,
@@ -8944,7 +8951,7 @@ fn layout_flat(
         labels.push(PlacedText {
             element: DrawingElement::Text,
             text: scale_text,
-            anchor: [start_x + glyph_w + gap, title_y + text_height * 0.35],
+            anchor: [title_x + glyph_w + gap, title_y + text_height * 0.35],
             width_mm: scale_w,
             style: style.clone(),
             align: Align::Left,
@@ -8954,10 +8961,10 @@ fn layout_flat(
         labels.push(PlacedText {
             element: DrawingElement::Text,
             text: glyph_text,
-            anchor: [center_x, title_y],
+            anchor: [title_x, title_y],
             width_mm: glyph_w,
             style: glyph_style,
-            align: Align::Center,
+            align: Align::Left,
             compressed: false,
         });
     }

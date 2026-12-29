@@ -949,7 +949,7 @@ pub fn compute_free_flat_zone(page: &DrawingPage, template: &StandardTemplate) -
             obstacles.push(inflate_rect(SheetRect { x: lo[0], y: lo[1], w: hi[0] - lo[0], h: hi[1] - lo[1] }, gap));
         }
     }
-    for &r in &page.dimensions.reserved_rects {
+    for r in page.dimensions.reserved_rects.iter().copied().chain(page.bend_table_rect.map(|[x, y, w, h]| SheetRect { x, y, w, h })) {
         obstacles.push(inflate_rect(r, gap * 0.5));
     }
 
