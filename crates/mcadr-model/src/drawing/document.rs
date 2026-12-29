@@ -2102,6 +2102,24 @@ impl DrawingSession {
         }
     }
 
+    /// One-click sheet auto-layout: if the sheet has a flat pattern, lays it out (orientation,
+    /// ESKD scale, automatic `PartBreak`s, or sheet-2 overflow), then runs 3D bend auto-dimensioning
+    /// on the sheet's views. Returns `(added_dimensions, optional_flat_outcome)`.
+    pub fn auto_layout_sheet(
+        &mut self,
+        index: usize,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(usize, Option<FlatAutoLayoutOutcome>), String> {
+        let flat_outcome = if self.doc.sheet_flat(index)?.is_some() { Some(self.auto_layout_flat(index, preview, lookup)?) } else { None };
+        let added = match self.auto_dimension_bends(index, preview, lookup) {
+            Ok(n) => n,
+            Err(_) if flat_outcome.is_some() => 0,
+            Err(e) => return Err(e),
+        };
+        Ok((added, flat_outcome))
+    }
+
     /// Automatically synthesizes and appends missing 3D bend/sheet dimensions on sheet `index`
     /// using the sheet's standard automation settings without modifying existing dimensions.
     /// Returns the number of newly added annotations.

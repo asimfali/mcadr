@@ -311,10 +311,24 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
 
     let mut items = Vec::new();
     let ref_suffix = if settings.mark_overall_reference { settings.reference_suffix.clone() } else { String::new() };
-    let angle_suffix = if settings.mark_bend_angles_controlled { settings.controlled_suffix.clone() } else { String::new() };
+    let ctrl_suffix = if settings.mark_bend_angles_controlled { settings.controlled_suffix.clone() } else { String::new() };
+
+    // Count how many distinct bends touch each planar flange face.
+    // A face shared by >= 2 bends is an interior web (e.g. U-channel bottom wall between two bends),
+    // whose outer span is already governed by `OverallSpan` rather than a free flange length.
+    let mut flange_bend_count: BTreeMap<TopoId, usize> = BTreeMap::new();
+    for bend in &bends {
+        for flange in &bend.flanges {
+            *flange_bend_count.entry(flange.face_id).or_insert(0) += 1;
+        }
+    }
 
     for bend in &bends {
         for flange in &bend.flanges {
+            let is_interior_web = flange_bend_count.get(&flange.face_id).copied().unwrap_or(0) >= 2;
+            if is_interior_web && is_world_aligned(flange.tangent_dir) {
+                continue;
+            }
             if flange.length_mm > 0.1 {
                 let mut supports = vec![bend.inner_face, flange.face_id];
                 if let Some(edge_id) = flange.outer_edge_id {
@@ -326,8 +340,8 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                     profile_axis: Some(bend.axis),
                     measure_dir: Some(flange.tangent_dir),
                     support_ids: supports,
-                    suffix: ref_suffix.clone(),
-                    reference: settings.mark_overall_reference,
+                    suffix: ctrl_suffix.clone(),
+                    reference: false,
                 });
             }
         }
@@ -347,7 +361,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 profile_axis: Some(bend.axis),
                 measure_dir: None,
                 support_ids: vec![bend.inner_face, fpair[0], fpair[1]],
-                suffix: angle_suffix.clone(),
+                suffix: ctrl_suffix.clone(),
                 reference: false,
             });
         }
@@ -397,11 +411,22 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             if inferred_thickness.is_some_and(|t| (span - t).abs() <= 0.05) {
                 continue;
             }
+            // Skip an overall span along an axis when a flange length along that exact axis
+            // already equals the full overall span (e.g. U-channel leg height = overall height).
+            let dir = dirs[axis_index as usize];
+            let covered_by_flange = items.iter().any(|existing| {
+                matches!(existing.id, RequirementId::FlangeLength { .. })
+                    && existing.measure_dir.is_some_and(|d| d.dot(dir).abs() >= 0.995)
+                    && (existing.nominal - span).abs() <= 0.25
+            });
+            if covered_by_flange {
+                continue;
+            }
             items.push(SheetRequirement {
                 id: RequirementId::OverallSpan { axis_index },
                 nominal: span,
                 profile_axis: None,
-                measure_dir: Some(dirs[axis_index as usize]),
+                measure_dir: Some(dir),
                 support_ids: Vec::new(),
                 suffix: ref_suffix.clone(),
                 reference: settings.mark_overall_reference,

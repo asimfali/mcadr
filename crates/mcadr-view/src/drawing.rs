@@ -57,6 +57,17 @@ fn auto_layout_flat_button(ui: &mut egui::Ui, lang: &crate::i18n::I18n) -> bool 
     .inner
 }
 
+fn auto_layout_sheet_button(ui: &mut egui::Ui, lang: &crate::i18n::I18n) -> bool {
+    let label = lang.t("drawing-auto-layout-sheet", "Auto-layout sheet");
+    let hint = lang.t("drawing-auto-layout-sheet-hint", "Auto-layout flat pattern and dimension 3D bends on this sheet in one step");
+    ui.horizontal_wrapped(|ui| {
+        let clicked = crate::icons::button(ui, crate::icons::Icon::Standard, label, hint, true).clicked();
+        ui.add(egui::Label::new(label).wrap()).on_hover_text(hint);
+        clicked
+    })
+    .inner
+}
+
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
@@ -1473,6 +1484,28 @@ impl Standalone {
         }
     }
 
+    pub fn auto_layout_sheet(&mut self, ctx: &egui::Context, sources: OpenModels) {
+        let sheet_index = self.selected_sheet();
+        let flat_display = self.flat_display;
+        let bending_config = self.bending_config.clone();
+        let mut preview = DrawingPreview::default();
+        preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
+        preview.set_bending_config(bending_config);
+        let result = self.session_edit(|session| session.auto_layout_sheet(sheet_index, &mut preview, &|path| sources.lookup(path)));
+        if let Ok((_, flat_outcome)) = result {
+            if let Some(outcome) = flat_outcome
+                && outcome.created_new_sheet
+            {
+                self.select_sheet(outcome.target_sheet);
+            }
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx.clone(), sources);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         let doc = DrawingDocument::open(path)?;
@@ -2189,6 +2222,9 @@ impl Standalone {
         });
         let sheet = self.selected_sheet();
         let has_flat = self.doc().and_then(|d| d.sheet_flat(sheet).ok().flatten()).is_some();
+        if auto_layout_sheet_button(ui, lang) {
+            self.auto_layout_sheet(ui.ctx(), sources());
+        }
         if has_flat && auto_layout_flat_button(ui, lang) {
             self.auto_layout_flat(ui.ctx(), sources());
         }

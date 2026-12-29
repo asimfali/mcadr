@@ -1690,7 +1690,15 @@ fn layout_sources(
         {
             requirements.push(REFERENCE_NOTE.to_owned());
         }
-        let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, area.y, &req_style, req_face);
+        let req_x_min = page.sheet.frame.x + page.sheet.frame.w - title_width_mm;
+        let req_x_max = page.sheet.frame.x + page.sheet.frame.w;
+        let mut req_base_y = area.y;
+        for &r in &page.dimensions.reserved_rects {
+            if r.x < req_x_max && r.x + r.w > req_x_min && r.y <= req_base_y + 20.0 {
+                req_base_y = req_base_y.max(r.y + r.h + 2.0);
+            }
+        }
+        let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
         let req_start = page.sheet.texts.len();
         page.sheet.append_texts(req_texts);
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
@@ -2378,65 +2386,55 @@ fn detect_symmetry_axes(
     }
     let mid_x = f64::midpoint(lo.x, hi.x);
     let mid_y = f64::midpoint(lo.y, hi.y);
-    let tol = (span_x.max(span_y) * 1e-5).max(1e-3);
-    let quant = |v: f64| -> i64 { (v / tol).round() as i64 };
-    let point_key = |p: Vec2, sx: f64, sy: f64| [quant(sx * (p.x - mid_x)), quant(sy * (p.y - mid_y))];
+    let tol = (span_x.max(span_y) * 1e-4).max(1e-2);
+    let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol;
+    let mirror = |p: Vec2, sx: f64, sy: f64| Vec2::new(mid_x + sx * (p.x - mid_x), mid_y + sy * (p.y - mid_y));
 
     let arc_pt = |c: Vec2, r: f64, ang: f64| {
         let (s, cs) = libm::sincos(ang);
         Vec2::new(c.x + r * cs, c.y + r * s)
     };
+    let arc_samples: Vec<(Vec2, f64, Vec2, Vec2, Vec2)> = arcs
+        .iter()
+        .map(|&(c, r, start, sweep)| (c, r, arc_pt(c, r, start), arc_pt(c, r, start + sweep), arc_pt(c, r, start + sweep * 0.5)))
+        .collect();
 
     let is_symmetric = |sx: f64, sy: f64| -> bool {
-        let line_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            lines
-                .iter()
-                .map(|&[a, b]| {
-                    let mut ends = [point_key(a, fx, fy), point_key(b, fx, fy)];
-                    ends.sort_unstable();
-                    ends
-                })
-                .collect::<BTreeSet<_>>()
-        };
-        if line_set(false) != line_set(true) {
+        let lines_ok = lines.iter().all(|&[a, b]| {
+            let ma = mirror(a, sx, sy);
+            let mb = mirror(b, sx, sy);
+            lines.iter().any(|&[c, d]| (near(ma, c) && near(mb, d)) || (near(ma, d) && near(mb, c)))
+        });
+        if !lines_ok {
             return false;
         }
-        let circle_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            circles.iter().map(|&(c, r)| (point_key(c, fx, fy), quant(r))).collect::<BTreeSet<_>>()
-        };
-        if circle_set(false) != circle_set(true) {
+        let circles_ok = circles.iter().all(|&(c, r)| {
+            let mc = mirror(c, sx, sy);
+            circles.iter().any(|&(c2, r2)| near(mc, c2) && (r - r2).abs() <= tol)
+        });
+        if !circles_ok {
             return false;
         }
-        let arc_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            arcs.iter()
-                .map(|&(c, r, start, sweep)| {
-                    let p0 = arc_pt(c, r, start);
-                    let p1 = arc_pt(c, r, start + sweep);
-                    let pm = arc_pt(c, r, start + sweep * 0.5);
-                    let mut ends = [point_key(p0, fx, fy), point_key(p1, fx, fy)];
-                    ends.sort_unstable();
-                    (point_key(c, fx, fy), quant(r), ends, point_key(pm, fx, fy))
-                })
-                .collect::<BTreeSet<_>>()
+        let point_on_arc = |pt: Vec2, c: Vec2, start: f64, sweep: f64| -> bool {
+            use std::f64::consts::TAU;
+            let ang = libm::atan2(pt.y - c.y, pt.x - c.x);
+            let rel = (ang - start).rem_euclid(TAU);
+            let ang_tol = 1e-2;
+            rel <= sweep + ang_tol || rel >= TAU - ang_tol
         };
-        if arc_set(false) != arc_set(true) {
+        let arcs_ok = arc_samples.iter().all(|&(c, r, _, _, pm)| {
+            let mc = mirror(c, sx, sy);
+            let mpm = mirror(pm, sx, sy);
+            arcs.iter().any(|&(c2, r2, start2, sweep2)| near(mc, c2) && (r - r2).abs() <= tol && point_on_arc(mpm, c2, start2, sweep2))
+        });
+        if !arcs_ok {
             return false;
         }
-        let bend_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            bends
-                .iter()
-                .map(|&([a, b], up)| {
-                    let mut ends = [point_key(a, fx, fy), point_key(b, fx, fy)];
-                    ends.sort_unstable();
-                    (ends, up)
-                })
-                .collect::<BTreeSet<_>>()
-        };
-        bend_set(false) == bend_set(true)
+        bends.iter().all(|&([a, b], up)| {
+            let ma = mirror(a, sx, sy);
+            let mb = mirror(b, sx, sy);
+            bends.iter().any(|&([c, d], up2)| up == up2 && ((near(ma, c) && near(mb, d)) || (near(ma, d) && near(mb, c))))
+        })
     };
 
     SymmetryAxes { vertical_x: is_symmetric(-1.0, 1.0).then_some(mid_x), horizontal_y: is_symmetric(1.0, -1.0).then_some(mid_y) }
@@ -3260,9 +3258,10 @@ impl ProjectionGeometry {
             ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
         };
         let top_row_symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
+        let sym_lines = merge_visible_segments(&projection.lines);
         let sym_arcs: Vec<(Vec2, f64, f64, f64)> = projection.contour_arcs.iter().map(|a| (a.center, a.radius, a.start, a.sweep)).collect();
         let sym_bounds = (Vec2::new(minimum[0], minimum[1]), Vec2::new(minimum[0] + size[0], minimum[1] + size[1]));
-        let symmetry = detect_symmetry_axes(sym_bounds, &projection.lines, &sym_arcs, &projection.circles, &[]);
+        let symmetry = detect_symmetry_axes(sym_bounds, &sym_lines, &sym_arcs, &projection.circles, &[]);
         let targets =
             if with_targets { DimensionGeometry::projection_targets(&mut projection) } else { Arc::new(dimensions::ProjectionTargets::default()) };
         Self {

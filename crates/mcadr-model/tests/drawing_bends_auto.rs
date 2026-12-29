@@ -110,8 +110,8 @@ fn example1_flange_u_channel_symmetry_asymmetry_and_flat_one_break() {
             }
           }
         },
-        { "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 0.8, "radius": 1.5, "side": "left", "z0": 0, "z1": 500 },
-        { "name": "drawing", "op": "drawing_sheet", "inputs": ["s"], "standard": "ESKD", "format": "A4" }
+        { "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 0.8, "radius": 1.5, "side": "left", "z0": 0, "z1": 80 },
+        { "name": "drawing", "op": "drawing_sheet", "inputs": ["s"], "standard": "ESKD", "format": "A3" }
       ]
     }"#;
     let graph = mcadr_model::parse(sym_src).unwrap();
@@ -121,11 +121,24 @@ fn example1_flange_u_channel_symmetry_asymmetry_and_flat_one_break() {
     let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
     let tpl = eskd_template();
 
+    assert!(
+        pages[0].view_symmetry_axes(DimensionView::Top).is_some_and(|s| s.vertical_x.is_some()),
+        "1:1 U-channel Top profile view must have a vertical symmetry axis; bounds={:?}, front={:?}, top={:?}, left={:?}",
+        body.bounds(),
+        pages[0].view_symmetry_axes(DimensionView::Front),
+        pages[0].view_symmetry_axes(DimensionView::Top),
+        pages[0].view_symmetry_axes(DimensionView::Left)
+    );
     let synth_sym = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
     assert!(!synth_sym.added.is_empty(), "symmetric U-channel must generate dimensions");
+    // Symmetric U-channel must NOT duplicate the leg height (only 1 controlled `**` flange, no duplicate OverallSpan)
+    // and must NOT emit an interior web span (96*) under the outer overall span (102*).
+    let controlled_flanges = synth_sym.added.iter().filter(|a| matches!(a, DrawingAnnotation::Linear(_)) && a.note() == Some("**")).count();
+    assert_eq!(controlled_flanges, 1, "symmetric U-channel must place exactly 1 controlled (**) flange dimension: {:?}", synth_sym.added);
 
-    // Flat pattern: horizontal with 1 central break (clear centre, like `Flange`).
-    let flat = build_unfold_from_sheet(sym_src);
+    // Long flat pattern (500 mm): horizontal with 1 central break (clear centre, like `Flange`).
+    let long_src = sym_src.replace("\"z1\": 80", "\"z1\": 500");
+    let flat = build_unfold_from_sheet(&long_src);
     let flat_h = if flat.size.y > flat.size.x { flat.rotated_90_ccw() } else { flat };
     let sym_flat = SymmetryAxes { vertical_x: Some(flat_h.size.x * 0.5), horizontal_y: Some(flat_h.size.y * 0.5) };
     let breaks = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl).expect("long Flange must plan 1 central break");
