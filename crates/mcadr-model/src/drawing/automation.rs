@@ -67,6 +67,8 @@ pub struct BendFeature3D {
     pub angle_deg: f64,
     /// Whether both flanges are aligned with world principal axes.
     pub orthogonal: bool,
+    /// True for a rolled-arc cylinder (large radius) or an arc-to-flange bend with only 1 planar flange.
+    pub single_flange: bool,
     pub flanges: [FlangeFace3D; 2],
 }
 
@@ -205,7 +207,8 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
         let Surface::Cylinder(cyl) = face.surface else { continue };
         let axis = canonical_unit(cyl.axis);
         let planar_neighbors = adjacent_flange_faces(body, &face_adj, fi as Ix, axis);
-        if planar_neighbors.len() < 2 {
+        let cyl_neighbors = adjacent_parallel_cylinders(body, &face_adj, fi as Ix, axis);
+        if planar_neighbors.len() + cyl_neighbors.len() < 2 {
             continue;
         }
         let perp = cyl.origin - axis * cyl.origin.dot(axis);
@@ -261,57 +264,96 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
         };
         let mut adj_planes = adjacent_flange_faces(body, &face_adj, flange_host, axis);
         if adj_planes.len() < 2 {
-            adj_planes = adjacent_flange_faces(body, &face_adj, primary_ix, axis);
+            let primary_planes = adjacent_flange_faces(body, &face_adj, primary_ix, axis);
+            if primary_planes.len() > adj_planes.len() {
+                adj_planes = primary_planes;
+            }
         }
-        if adj_planes.len() < 2 {
-            continue;
-        }
-        adj_planes.sort_by_key(|&(f, _)| body.faces()[f as usize].id);
-        let (f0_ix, f1_ix) = (adj_planes[0].0, adj_planes[1].0);
-        let (Some(p0), Some(p1)) = (body.faces()[f0_ix as usize].surface.plane(), body.faces()[f1_ix as usize].surface.plane()) else {
-            continue;
-        };
-        if thickness_normal.is_none() {
-            thickness_normal = Some(canonical_unit(p0.normal));
-        }
+        if adj_planes.len() >= 2 {
+            adj_planes.sort_by_key(|&(f, _)| body.faces()[f as usize].id);
+            let (f0_ix, f1_ix) = (adj_planes[0].0, adj_planes[1].0);
+            let (Some(p0), Some(p1)) = (body.faces()[f0_ix as usize].surface.plane(), body.faces()[f1_ix as usize].surface.plane()) else {
+                continue;
+            };
+            if thickness_normal.is_none() {
+                thickness_normal = Some(canonical_unit(p0.normal));
+            }
 
-        let orthogonal = (is_world_aligned(p0.normal) && is_world_aligned(p1.normal))
-            || (p0.normal.dot(p1.normal).abs() <= 1e-3 && (is_world_aligned(p0.normal) || is_world_aligned(p1.normal)));
+            let orthogonal = (is_world_aligned(p0.normal) && is_world_aligned(p1.normal))
+                || (p0.normal.dot(p1.normal).abs() <= 1e-3 && (is_world_aligned(p0.normal) || is_world_aligned(p1.normal)));
 
-        let mut flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
-        let mut flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
-        let angle_deg = libm::acos(flange0.tangent_dir.dot(flange1.tangent_dir).clamp(-1.0, 1.0)).to_degrees().clamp(0.0, 180.0);
-        if (angle_deg - 90.0).abs() > 0.25 {
-            flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
-            flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+            let mut flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
+            let mut flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
+            let angle_deg = libm::acos(flange0.tangent_dir.dot(flange1.tangent_dir).clamp(-1.0, 1.0)).to_degrees().clamp(0.0, 180.0);
+            if (angle_deg - 90.0).abs() > 0.25 {
+                flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+                flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+            }
+
+            bends.push(BendFeature3D {
+                inner_face: body.faces()[primary_ix as usize].id,
+                outer_face: outer_ix.map(|ix| body.faces()[ix as usize].id),
+                axis,
+                origin: primary_cyl.origin,
+                inner_radius_mm: inner_r,
+                outer_radius_mm: outer_r,
+                angle_deg,
+                orthogonal,
+                single_flange: false,
+                flanges: [flange0, flange1],
+            });
+        } else if adj_planes.len() == 1 {
+            // Rolled arc (large radius) or bend between a rolled arc and a planar flange.
+            let adj_cyls = adjacent_parallel_cylinders(body, &face_adj, primary_ix, axis);
+            if adj_cyls.is_empty() {
+                continue;
+            }
+            let f0_ix = adj_planes[0].0;
+            let Some(p0) = body.faces()[f0_ix as usize].surface.plane() else { continue };
+            if thickness_normal.is_none() {
+                thickness_normal = Some(canonical_unit(p0.normal));
+            }
+            let is_rolled = inner_r >= settings.bend_radius_min_mm;
+            let flange0 = if is_rolled {
+                FlangeFace3D {
+                    face_id: body.faces()[f0_ix as usize].id,
+                    normal: p0.normal,
+                    tangent_dir: Vec3::new(0.0, 0.0, 0.0),
+                    outer_edge_id: None,
+                    length_mm: 0.0,
+                }
+            } else {
+                build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0)
+            };
+            bends.push(BendFeature3D {
+                inner_face: body.faces()[primary_ix as usize].id,
+                outer_face: outer_ix.map(|ix| body.faces()[ix as usize].id),
+                axis,
+                origin: primary_cyl.origin,
+                inner_radius_mm: inner_r,
+                outer_radius_mm: outer_r,
+                angle_deg: 90.0,
+                orthogonal: true,
+                single_flange: true,
+                flanges: [flange0.clone(), flange0],
+            });
         }
-
-        bends.push(BendFeature3D {
-            inner_face: body.faces()[primary_ix as usize].id,
-            outer_face: outer_ix.map(|ix| body.faces()[ix as usize].id),
-            axis,
-            origin: primary_cyl.origin,
-            inner_radius_mm: inner_r,
-            outer_radius_mm: outer_r,
-            angle_deg,
-            orthogonal,
-            flanges: [flange0, flange1],
-        });
     }
 
     bends.sort_by_key(|b| b.inner_face);
 
-    // Fallback thickness detection for flat plates without bends (largest parallel opposite planar pair).
+    // Fallback thickness detection for flat plates or sheets where cylinder-pair thickness lookup failed.
     let mut thickness_faces: Option<[TopoId; 2]> = None;
-    if inferred_thickness.is_none() {
-        if let Some((t, normal, pair)) = detect_flat_sheet_thickness(body) {
-            inferred_thickness = Some(t);
-            thickness_normal = Some(normal);
-            thickness_faces = Some(pair);
-        }
-    } else if let Some(t) = inferred_thickness
+    if let Some(t) = inferred_thickness
         && let Some((normal, pair)) = find_thickness_face_pair(body, t)
     {
+        thickness_normal = Some(normal);
+        thickness_faces = Some(pair);
+    }
+    if thickness_faces.is_none()
+        && let Some((t, normal, pair)) = detect_flat_sheet_thickness(body)
+    {
+        inferred_thickness = Some(t);
         thickness_normal = Some(normal);
         thickness_faces = Some(pair);
     }
@@ -344,7 +386,8 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             let other_id = bend.flanges[1 - flange_idx].face_id;
             is_multi_axis_base(other_id).then_some(other_id)
         };
-        for (fi, flange) in bend.flanges.iter().enumerate() {
+        let flange_count = if bend.single_flange { 1 } else { 2 };
+        for (fi, flange) in bend.flanges.iter().take(flange_count).enumerate() {
             let axes_count = flange_bend_axes.get(&flange.face_id).map_or(0, Vec::len);
             let is_interior_web = axes_count >= 2;
             if is_multi_axis_base(flange.face_id) || (is_interior_web && is_world_aligned(flange.tangent_dir)) {
@@ -380,12 +423,13 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             }
         }
 
-        let need_angle = match settings.bend_angle_mode {
-            BendAngleDimMode::None => false,
-            BendAngleDimMode::All => true,
-            BendAngleDimMode::NonOrthogonalOnly => (bend.angle_deg - 90.0).abs() > 0.25,
-            BendAngleDimMode::NonOrthogonalAndRotated => (bend.angle_deg - 90.0).abs() > 0.25 || !bend.orthogonal,
-        };
+        let need_angle = !bend.single_flange
+            && match settings.bend_angle_mode {
+                BendAngleDimMode::None => false,
+                BendAngleDimMode::All => true,
+                BendAngleDimMode::NonOrthogonalOnly => (bend.angle_deg - 90.0).abs() > 0.25,
+                BendAngleDimMode::NonOrthogonalAndRotated => (bend.angle_deg - 90.0).abs() > 0.25 || !bend.orthogonal,
+            };
         if need_angle {
             let mut fpair = [bend.flanges[0].face_id, bend.flanges[1].face_id];
             fpair.sort();
@@ -412,7 +456,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 profile_axis: Some(bend.axis),
                 measure_dir: None,
                 support_ids: vec![bend.inner_face],
-                suffix: String::new(),
+                suffix: ctrl_suffix.clone(),
                 reference: false,
             });
         }
@@ -1285,46 +1329,62 @@ fn flat_layout_gutter(template: &StandardTemplate) -> f64 {
 }
 
 /// Planned base + projection 3D views for an empty drawing sheet.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InitialViewsPlan {
     pub base_direction: ProjectionDirection,
     pub scale: f64,
     pub base_origin: [f64; 2],
     pub projection_side: ProjectionSide,
+    /// Optional automatic `PartBreak`s applied to the projection view when a long profile
+    /// (e.g. 1000 mm rolled fairing) would otherwise force a tiny scale.
+    pub projection_breaks: Vec<PartBreak>,
 }
 
-/// Plans a minimal sufficient pair of 3D views (main view looking at the largest planar sheet face
-/// and one side projection view) at the largest standard ESKD scale that fits comfortably in `area`
-/// with room for bend/overall dimensions and technical requirements.
+/// Plans a minimal sufficient pair of 3D views (main view looking at the profile cross-section
+/// for extruded profiles, or at the largest planar sheet face for stamped/flanged plates,
+/// and one side projection view with automatic `PartBreak` for long profiles) at the largest
+/// standard ESKD scale that fits comfortably in `area`.
 pub fn plan_initial_sheet_views(body: &Body, area: SheetRect, template: &StandardTemplate) -> Option<InitialViewsPlan> {
-    // Choose the normal of the largest planar face so the main sheet face is shown in true size.
-    let mut best_plane: Option<(f64, TopoId, Vec3)> = None;
-    for (fi, face) in body.faces().iter().enumerate() {
-        let Surface::Plane(plane) = face.surface else { continue };
-        let area_mm2 = body.face_area(fi as Ix).abs();
-        let better = match best_plane {
-            None => true,
-            Some((best_a, best_id, _)) => area_mm2 > best_a + 1e-4 || ((area_mm2 - best_a).abs() <= 1e-4 && face.id < best_id),
-        };
-        if better {
-            best_plane = Some((area_mm2, face.id, plane.normal));
+    let direction_for_axis = |u: Vec3| -> ProjectionDirection {
+        if u.x.abs() >= 0.999 {
+            ProjectionDirection::Left
+        } else if u.y.abs() >= 0.999 {
+            ProjectionDirection::Front
+        } else if u.z.abs() >= 0.999 {
+            ProjectionDirection::Top
+        } else {
+            ProjectionDirection::from_normal(u)
+        }
+    };
+
+    let mut cyl_axes: Vec<Vec3> = Vec::new();
+    for face in body.faces() {
+        if let Surface::Cylinder(c) = face.surface {
+            cyl_axes.push(canonical_unit(c.axis));
         }
     }
+    let common_profile_axis =
+        if !cyl_axes.is_empty() && cyl_axes.iter().skip(1).all(|a| a.dot(cyl_axes[0]).abs() >= 0.998) { Some(cyl_axes[0]) } else { None };
 
-    let base_direction = match best_plane {
-        Some((_, _, n)) => {
-            let u = canonical_unit(n);
-            if u.x.abs() >= 0.999 {
-                ProjectionDirection::Left
-            } else if u.y.abs() >= 0.999 {
-                ProjectionDirection::Front
-            } else if u.z.abs() >= 0.999 {
-                ProjectionDirection::Top
-            } else {
-                ProjectionDirection::from_normal(u)
+    let base_direction = if let Some(axis) = common_profile_axis {
+        direction_for_axis(axis)
+    } else {
+        let mut best_plane: Option<(f64, TopoId, Vec3)> = None;
+        for (fi, face) in body.faces().iter().enumerate() {
+            let Surface::Plane(plane) = face.surface else { continue };
+            let area_mm2 = body.face_area(fi as Ix).abs();
+            let better = match best_plane {
+                None => true,
+                Some((best_a, best_id, _)) => area_mm2 > best_a + 1e-4 || ((area_mm2 - best_a).abs() <= 1e-4 && face.id < best_id),
+            };
+            if better {
+                best_plane = Some((area_mm2, face.id, plane.normal));
             }
         }
-        None => ProjectionDirection::Front,
+        match best_plane {
+            Some((_, _, n)) => direction_for_axis(canonical_unit(n)),
+            None => ProjectionDirection::Front,
+        }
     };
 
     let [vx, vy] = base_direction.camera_frame().ok()?;
@@ -1340,7 +1400,7 @@ pub fn plan_initial_sheet_views(body: &Body, area: SheetRect, template: &Standar
         Vec3::new(lo.x, hi.y, hi.z),
         Vec3::new(hi.x, hi.y, hi.z),
     ];
-    let span_along = |axis: Vec3| -> f64 {
+    let range_along = |axis: Vec3| -> (f64, f64) {
         let mut mn = f64::INFINITY;
         let mut mx = f64::NEG_INFINITY;
         for c in corners {
@@ -1348,11 +1408,14 @@ pub fn plan_initial_sheet_views(body: &Body, area: SheetRect, template: &Standar
             mn = mn.min(p);
             mx = mx.max(p);
         }
-        (mx - mn).max(1e-3)
+        (mn, mx)
     };
-    let main_w = span_along(vx);
-    let main_h = span_along(vy);
-    let depth = span_along(vz);
+    let (vx_lo, vx_hi) = range_along(vx);
+    let (vy_lo, vy_hi) = range_along(vy);
+    let (vz_lo, vz_hi) = range_along(vz);
+    let main_w = (vx_hi - vx_lo).max(1e-3);
+    let main_h = (vy_hi - vy_lo).max(1e-3);
+    let depth = (vz_hi - vz_lo).max(1e-3);
 
     let first_off = template.dimensions.first_offset();
     let step = template.dimensions.spacing_mm.max(1.0);
@@ -1366,44 +1429,104 @@ pub fn plan_initial_sheet_views(body: &Body, area: SheetRect, template: &Standar
         return None;
     }
 
-    let fit_side = |side: ProjectionSide| -> Option<(f64, [f64; 2])> {
-        let scale = SCALE_DENOMINATORS.iter().copied().find(|&d| match side {
-            ProjectionSide::Right => (main_w + depth) / d + view_gap <= avail_w + 1e-6 && main_h / d <= avail_h + 1e-6,
-            ProjectionSide::Below => main_w / d <= avail_w + 1e-6 && (main_h + depth) / d + view_gap <= avail_h + 1e-6,
-            _ => false,
-        })?;
-        let origin = match side {
-            ProjectionSide::Right => {
-                let total_w = (main_w + depth) / scale + view_gap;
-                let total_h = main_h / scale;
-                [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h)]
+    let fit_side = |side: ProjectionSide| -> Option<(f64, [f64; 2], Vec<PartBreak>)> {
+        let gap_mm = template.part_break.gap_mm;
+        let break_style = Some(template.part_break.default_style);
+        let min_cut_paper = template.automation.break_min_cut_mm;
+        let allow_break = common_profile_axis.is_some() && depth > 1.8 * main_w.max(main_h);
+
+        for &scale in &SCALE_DENOMINATORS {
+            match side {
+                ProjectionSide::Right => {
+                    if main_h / scale > avail_h + 1e-6 {
+                        continue;
+                    }
+                    let rem_w = avail_w - main_w / scale - view_gap;
+                    if depth / scale <= rem_w + 1e-6 {
+                        let total_w = (main_w + depth) / scale + view_gap;
+                        let total_h = main_h / scale;
+                        let origin = [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h)];
+                        return Some((scale, origin, Vec::new()));
+                    }
+                    if allow_break && rem_w >= 36.0 {
+                        let target_w = rem_w.min(60.0);
+                        let cut = depth - (target_w - gap_mm).max(12.0) * scale;
+                        if cut >= min_cut_paper * scale {
+                            let start = 0.5 * (depth - cut);
+                            let brk = PartBreak {
+                                axis: BreakAxis::Horizontal,
+                                start,
+                                end: start + cut,
+                                gap_mm: Some(gap_mm),
+                                style: break_style,
+                                tilt_deg: 0.0,
+                            };
+                            let total_w = main_w / scale + view_gap + target_w;
+                            let total_h = main_h / scale;
+                            let origin = [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h)];
+                            return Some((scale, origin, vec![brk]));
+                        }
+                    }
+                }
+                ProjectionSide::Below => {
+                    if main_w / scale > avail_w + 1e-6 {
+                        continue;
+                    }
+                    let rem_h = avail_h - main_h / scale - view_gap;
+                    if depth / scale <= rem_h + 1e-6 {
+                        let total_w = main_w / scale;
+                        let total_h = (main_h + depth) / scale + view_gap;
+                        let origin = [
+                            area.x + gutter_x + 0.5 * (avail_w - total_w),
+                            area.y + gutter_bottom + 0.5 * (avail_h - total_h) + depth / scale + view_gap,
+                        ];
+                        return Some((scale, origin, Vec::new()));
+                    }
+                    if allow_break && rem_h >= 36.0 {
+                        let target_h = rem_h.min(60.0);
+                        let cut = depth - (target_h - gap_mm).max(12.0) * scale;
+                        if cut >= min_cut_paper * scale {
+                            let start = 0.5 * (depth - cut);
+                            let brk = PartBreak {
+                                axis: BreakAxis::Vertical,
+                                start,
+                                end: start + cut,
+                                gap_mm: Some(gap_mm),
+                                style: break_style,
+                                tilt_deg: 0.0,
+                            };
+                            let total_w = main_w / scale;
+                            let total_h = main_h / scale + view_gap + target_h;
+                            let origin = [
+                                area.x + gutter_x + 0.5 * (avail_w - total_w),
+                                area.y + gutter_bottom + 0.5 * (avail_h - total_h) + target_h + view_gap,
+                            ];
+                            return Some((scale, origin, vec![brk]));
+                        }
+                    }
+                }
+                _ => return None,
             }
-            ProjectionSide::Below => {
-                let total_w = main_w / scale;
-                let total_h = (main_h + depth) / scale + view_gap;
-                [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h) + depth / scale + view_gap]
-            }
-            _ => return None,
-        };
-        Some((scale, origin))
+        }
+        None
     };
 
     let right = fit_side(ProjectionSide::Right);
     let below = fit_side(ProjectionSide::Below);
-    let (projection_side, scale, base_origin) = match (right, below) {
-        (Some((sr, or)), Some((sb, ob))) => {
+    let (projection_side, scale, base_origin, projection_breaks) = match (right, below) {
+        (Some((sr, or, br)), Some((sb, ob, bb))) => {
             if sr <= sb + 1e-6 {
-                (ProjectionSide::Right, sr, or)
+                (ProjectionSide::Right, sr, or, br)
             } else {
-                (ProjectionSide::Below, sb, ob)
+                (ProjectionSide::Below, sb, ob, bb)
             }
         }
-        (Some((sr, or)), None) => (ProjectionSide::Right, sr, or),
-        (None, Some((sb, ob))) => (ProjectionSide::Below, sb, ob),
+        (Some((sr, or, br)), None) => (ProjectionSide::Right, sr, or, br),
+        (None, Some((sb, ob, bb))) => (ProjectionSide::Below, sb, ob, bb),
         (None, None) => return None,
     };
 
-    Some(InitialViewsPlan { base_direction, scale, base_origin, projection_side })
+    Some(InitialViewsPlan { base_direction, scale, base_origin, projection_side, projection_breaks })
 }
 
 /// Synthesizes editable [`DrawingAnnotation::Linear`] annotations on `DimensionView::Flat`
@@ -1505,10 +1628,11 @@ pub fn synthesize_flat_dimensions(
     }
 
     let groups = flat.bend_groups();
-    let bend_dims = mcadr_bends::compute_flat_bend_dimensions(flat, &groups);
+    let mut bend_dims = mcadr_bends::compute_flat_bend_dimensions(flat, &groups);
     if bend_dims.is_empty() {
         return added;
     }
+    bend_dims.sort_by(|a, b| a.distance_mm.total_cmp(&b.distance_mm).then_with(|| a.order.cmp(&b.order)));
 
     let edge_targets: Vec<(TopoId, [[f64; 2]; 2])> = geom.edge_targets().collect();
     let point = |p: Vec2| geom.transform.paper(p.into());
@@ -1567,8 +1691,10 @@ pub fn synthesize_flat_dimensions(
         }
     };
 
-    let mut vert_tier = 0usize;
-    let mut horiz_tier = 0usize;
+    let mut vert_left_tier = 0usize;
+    let mut vert_right_tier = 0usize;
+    let mut horiz_below_tier = 0usize;
+    let mut horiz_above_tier = 0usize;
     for d in &bend_dims {
         let Some(ref_anchor) = find_edge_anchor(d.reference_edge, &[]) else { continue };
         let Some(bend_anchor) = find_edge_anchor(d.bend_ends, &d.faces) else { continue };
@@ -1582,8 +1708,18 @@ pub fn synthesize_flat_dimensions(
             let a =
                 if point(d.reference_edge[0])[1] <= point(d.reference_edge[1])[1] { point(d.reference_edge[0]) } else { point(d.reference_edge[1]) };
             let b = if point(d.bend_ends[0])[1] <= point(d.bend_ends[1])[1] { point(d.bend_ends[0]) } else { point(d.bend_ends[1]) };
-            let default_y = y - offset - (vert_tier as f64) * step;
-            let local_y = a[1].min(b[1]) - offset;
+            let ref_left = (d.reference_edge[0].x + d.reference_edge[1].x) < (d.bend_ends[0].x + d.bend_ends[1].x);
+            let tier = if ref_left {
+                let t = vert_left_tier;
+                vert_left_tier += 1;
+                t
+            } else {
+                let t = vert_right_tier;
+                vert_right_tier += 1;
+                t
+            };
+            let default_y = y - offset - (tier as f64) * step;
+            let local_y = a[1].min(b[1]) - offset - (tier as f64) * step;
             let place_y = if a[1].min(b[1]) > y + offset * 1.5 {
                 let c_place = [(a[0] + b[0]) * 0.5, local_y];
                 let c_box = dim_box(a, b, c_place, LinearDirection::Horizontal);
@@ -1591,15 +1727,24 @@ pub fn synthesize_flat_dimensions(
             } else {
                 default_y
             };
-            vert_tier += 1;
             let p = [(a[0] + b[0]) * 0.5, place_y];
             (LinearDirection::Horizontal, p, dim_box(a, b, p, LinearDirection::Horizontal))
         } else if vy.abs() <= 1e-3 * len {
             let a =
                 if point(d.reference_edge[0])[0] <= point(d.reference_edge[1])[0] { point(d.reference_edge[0]) } else { point(d.reference_edge[1]) };
             let b = if point(d.bend_ends[0])[0] <= point(d.bend_ends[1])[0] { point(d.bend_ends[0]) } else { point(d.bend_ends[1]) };
-            let default_x = x - offset - (horiz_tier as f64) * step;
-            let local_x = a[0].min(b[0]) - offset;
+            let ref_below = (d.reference_edge[0].y + d.reference_edge[1].y) < (d.bend_ends[0].y + d.bend_ends[1].y);
+            let tier = if ref_below {
+                let t = horiz_below_tier;
+                horiz_below_tier += 1;
+                t
+            } else {
+                let t = horiz_above_tier;
+                horiz_above_tier += 1;
+                t
+            };
+            let default_x = x - offset - (tier as f64) * step;
+            let local_x = a[0].min(b[0]) - offset - (tier as f64) * step;
             let place_x = if a[0].min(b[0]) > x + offset * 1.5 {
                 let c_place = [local_x, (a[1] + b[1]) * 0.5];
                 let c_box = dim_box(a, b, c_place, LinearDirection::Vertical);
@@ -1607,7 +1752,6 @@ pub fn synthesize_flat_dimensions(
             } else {
                 default_x
             };
-            horiz_tier += 1;
             let p = [place_x, (a[1] + b[1]) * 0.5];
             (LinearDirection::Vertical, p, dim_box(a, b, p, LinearDirection::Vertical))
         } else {
@@ -1825,6 +1969,19 @@ fn adjacent_flange_faces(body: &Body, adj: &BTreeMap<Ix, BTreeSet<Ix>>, face_ix:
     out
 }
 
+fn adjacent_parallel_cylinders(body: &Body, adj: &BTreeMap<Ix, BTreeSet<Ix>>, face_ix: Ix, bend_axis: Vec3) -> Vec<(Ix, f64)> {
+    let Some(neighbors) = adj.get(&face_ix) else { return Vec::new() };
+    let mut out = Vec::new();
+    for &n in neighbors {
+        if let Surface::Cylinder(cyl) = body.faces()[n as usize].surface
+            && canonical_unit(cyl.axis).dot(bend_axis).abs() >= 0.998
+        {
+            out.push((n, cyl.radius));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_flange_info(
     body: &Body,
@@ -1906,7 +2063,10 @@ fn detect_flat_sheet_thickness(body: &Body) -> Option<(f64, Vec3, [TopoId; 2])> 
         let Surface::Plane(p) = face.surface else { continue };
         let area = body.face_area(fi as Ix).abs();
         if area > 1e-3 {
-            planes.push((area, fi as Ix, p.normal, p.origin));
+            let n_len = vec3_len(p.normal);
+            if n_len > 1e-9 {
+                planes.push((area, fi as Ix, p.normal * (1.0 / n_len), p.origin));
+            }
         }
     }
     planes.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| body.faces()[a.1 as usize].id.cmp(&body.faces()[b.1 as usize].id)));
@@ -1930,7 +2090,10 @@ fn all_thickness_face_pairs(body: &Body, thickness: f64) -> Vec<(Vec3, [TopoId; 
     let mut planes: Vec<(f64, Ix, Vec3, Vec3)> = Vec::new();
     for (fi, face) in body.faces().iter().enumerate() {
         let Surface::Plane(p) = face.surface else { continue };
-        planes.push((body.face_area(fi as Ix).abs(), fi as Ix, p.normal, p.origin));
+        let n_len = vec3_len(p.normal);
+        if n_len > 1e-9 {
+            planes.push((body.face_area(fi as Ix).abs(), fi as Ix, p.normal * (1.0 / n_len), p.origin));
+        }
     }
     planes.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| body.faces()[a.1 as usize].id.cmp(&body.faces()[b.1 as usize].id)));
     let mut out = Vec::new();
@@ -1938,7 +2101,7 @@ fn all_thickness_face_pairs(body: &Body, thickness: f64) -> Vec<(Vec3, [TopoId; 
     for i in 0..planes.len() {
         let (_, fi, ni, oi) = planes[i];
         for &(_, fj, nj, oj) in &planes[i + 1..] {
-            if ni.dot(nj) <= -0.999 && ((oi - oj).dot(ni).abs() - thickness).abs() <= 0.05 {
+            if ni.dot(nj).abs() >= 0.999 && ((oi - oj).dot(ni).abs() - thickness).abs() <= 0.05 {
                 let mut pair = [body.faces()[fi as usize].id, body.faces()[fj as usize].id];
                 pair.sort();
                 if seen.insert(pair) {
@@ -2522,34 +2685,47 @@ fn build_radius_dimension(
     let (&arc_id, arc) =
         arcs.iter().find(|(id, _)| bend_ids.contains(id)).or_else(|| arcs.iter().find(|(_, a)| (a.radius - bend.inner_radius_mm).abs() <= 0.15))?;
 
-    let mid_angle = arc.start + 0.5 * arc.sweep;
-    let (s, c) = libm::sincos(mid_angle);
     let center = geom.transform.paper(arc.center.into());
     let r_paper = arc.radius / geom.transform.scale;
     let _ = rect;
 
+    let mut candidate_dists: Vec<f64> = Vec::with_capacity(8);
+    if r_paper >= 12.0 {
+        // For large rolled arcs (like R44 / R80), try placing the radius label inside the arc
+        // or past the center on the concave side so it stays clear of adjacent projection views.
+        candidate_dists.push(-first_off);
+        candidate_dists.push(0.0);
+        candidate_dists.push(r_paper * 0.35);
+    }
     for tier in 0..4u32 {
-        let dist = r_paper + first_off + (tier as f64) * step;
-        let placement = [center[0] + c * dist, center[1] + s * dist];
-        let dim = RadiusDimension {
-            view,
-            arc: format!("{arc_id:?}"),
-            fraction: 0.5,
-            placement,
-            line_style: RadiusStyle::Short,
-            shared_arcs: Vec::new(),
-            sphere: SpherePrefix::None,
-            note: note.clone(),
-        };
-        if geom.resolve_radius(&dim).is_none() {
-            continue;
-        }
-        let bbox = SheetRect { x: placement[0] - 8.0, y: placement[1] - text_h, w: 16.0, h: text_h * 2.0 };
-        if rect_inside(bbox, page.view_area)
-            && !occupied.iter().any(|&o| rects_overlap(bbox, o))
-            && !other_views.iter().any(|&o| rects_overlap(bbox, o))
-        {
-            return Some((DrawingAnnotation::Radius(dim), bbox));
+        candidate_dists.push(r_paper + first_off + (tier as f64) * step);
+    }
+
+    for fraction in [0.5_f64, 0.3, 0.7] {
+        let ang = arc.start + fraction * arc.sweep;
+        let (sa, ca) = libm::sincos(ang);
+        for &dist in &candidate_dists {
+            let placement = [center[0] + ca * dist, center[1] + sa * dist];
+            let dim = RadiusDimension {
+                view,
+                arc: format!("{arc_id:?}"),
+                fraction,
+                placement,
+                line_style: RadiusStyle::Short,
+                shared_arcs: Vec::new(),
+                sphere: SpherePrefix::None,
+                note: note.clone(),
+            };
+            if geom.resolve_radius(&dim).is_none() {
+                continue;
+            }
+            let bbox = SheetRect { x: placement[0] - 8.0, y: placement[1] - text_h, w: 16.0, h: text_h * 2.0 };
+            if rect_inside(bbox, page.view_area)
+                && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+            {
+                return Some((DrawingAnnotation::Radius(dim), bbox));
+            }
         }
     }
     None

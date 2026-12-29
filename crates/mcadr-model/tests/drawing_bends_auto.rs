@@ -580,3 +580,112 @@ fn empty_sheet_auto_layout_creates_3d_views_and_flat_sheet_with_bend_table() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn example6_rolled_fairing_obt() {
+    let obt_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "sketch1",
+          "op": "sketch",
+          "plane": { "normal": [1.0, 0.0, 0.0], "origin": [0.0, 0.0, 0.0], "x_axis": [0.0, 1.0, 0.0] },
+          "sketch": {
+            "arcs": { "a1": { "center": "p5", "from": "p4", "to": "p3" } },
+            "constraints": [
+              { "line": "l1", "type": "length", "value": 20.0 },
+              { "line": "l1", "type": "horizontal" },
+              { "line": "l2", "type": "vertical" },
+              { "curves": ["l3", "a1"], "type": "tangent" }
+            ],
+            "lines": {
+              "l1": { "from": "origin", "to": "p1" },
+              "l2": { "from": "p1", "to": "p2" },
+              "l3": { "from": "p2", "to": "p3" },
+              "l4": { "from": "p4", "to": "p6" }
+            },
+            "points": {
+              "p1": [20.0, 0.0],
+              "p2": [20.0, 46.90325210325928],
+              "p3": [-10.981619843313638, 99.65213502857247],
+              "p4": [44.1832424526246, 166.49423094919834],
+              "p5": [28.791248775612765, 123.01240025683029],
+              "p6": [48.612537965437156, 176.96347488857347]
+            }
+          }
+        },
+        {
+          "inputs": ["sketch1"],
+          "name": "sheet1",
+          "op": "sheet",
+          "path": "l1",
+          "side": "left",
+          "start": "p6",
+          "thickness": 2.0,
+          "radius": 2.0,
+          "z0": 0.0,
+          "z1": 1000.0
+        }
+      ]
+    }"#;
+
+    let dir = std::env::temp_dir().join(format!("mcadr-obt-diag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("obt.mpt");
+    let drawing_path = dir.join("obt.mdw");
+    let empty_drawing = r#"{
+      "format": "mcadr-drawing/1",
+      "sheets": [
+        { "name": "sheet", "op": "drawing_sheet", "standard": "ESKD", "format": "A4" }
+      ]
+    }"#;
+    std::fs::write(&part_path, obt_src).unwrap();
+    std::fs::write(&drawing_path, empty_drawing).unwrap();
+
+    let graph = mcadr_model::parse(obt_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let tpl = eskd_template();
+    let reqs = mcadr_model::drawing::automation::extract_sheet_requirements(body, &tpl.automation);
+    assert_eq!(reqs.bends.len(), 4, "obt.mpt must detect 2 sharp bends, 1 rolled arc, and 1 arc-to-flange bend");
+    assert!(reqs.thickness_mm.is_some_and(|t| (t - 2.0).abs() < 0.05), "obt.mpt sheet thickness must be 2.0 mm, got {:?}", reqs.thickness_mm);
+    assert!(
+        reqs.items.iter().any(|r| matches!(r.id, mcadr_model::drawing::automation::RequirementId::BendRadius { .. }) && r.suffix == "**"),
+        "rolled arc must emit controlled BendRadius (**)"
+    );
+
+    let mut session = mcadr_model::drawing::DrawingSession::open(&drawing_path).unwrap();
+    let mut preview = mcadr_model::drawing::DrawingPreview::default();
+    preview.set_bending_config(mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() });
+    let (added, flat_outcome) = session.auto_layout_sheet_with_default(0, Some((&part_path, None)), &mut preview, &|_| None).unwrap();
+    assert!(added >= 5, "obt.mpt sheet 1 must synthesize profile bend, radius, thickness, and overall dimensions (got {added})");
+    let flat_outcome = flat_outcome.expect("obt.mpt must create sheet 2 flat layout");
+    assert!(flat_outcome.breaks >= 1, "long 1000 mm flat blank must insert at least 1 PartBreak");
+
+    let rendered = preview.render(session.doc()).unwrap();
+    assert_eq!(rendered.pages.len(), 2);
+    assert_eq!(rendered.pages[0].views.len(), 2, "sheet 1 must have profile view + broken projection view");
+    assert!(rendered.pages[0].views.iter().any(|v| !v.breaks.is_empty()), "long 3D projection view must carry a PartBreak");
+    assert!(rendered.pages[0].annotations().iter().any(|a| matches!(a, DrawingAnnotation::Radius(r) if r.note.as_deref() == Some("**"))));
+    assert!(rendered.pages[1].bend_table_shown, "sheet 2 must render the bend table");
+    assert!(rendered.pages[1].annotations().iter().filter(|a| a.view() == DimensionView::Flat).count() >= 6);
+
+    session.save().unwrap();
+    let pdf_path = dir.join("obt.pdf");
+    let settings = mcadr_model::drawing::DrawingRenderSettings {
+        flat_bend_line_types: None,
+        bending_config: mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() },
+    };
+    let pages_written = mcadr_model::drawing::write_pdf_files_with_settings(
+        [drawing_path.as_path()],
+        None,
+        None,
+        &pdf_path,
+        mcadr_model::drawing::PdfOverrides::default(),
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(pages_written, 2, "obt.mpt PDF export must cleanly write both sheets");
+    let _ = std::fs::remove_dir_all(&dir);
+}

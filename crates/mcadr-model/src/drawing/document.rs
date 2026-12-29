@@ -546,11 +546,24 @@ impl DrawingDocument {
         key: DimensionView,
         side: super::ProjectionSide,
     ) -> Result<DrawingView, String> {
+        self.projected_view_with_breaks(index, page, key, side, Vec::new())
+    }
+
+    /// Like [`Self::projected_view`], pre-attaching `breaks` so long broken profiles fit on the sheet.
+    pub fn projected_view_with_breaks(
+        &self,
+        index: usize,
+        page: &super::DrawingPage,
+        key: DimensionView,
+        side: super::ProjectionSide,
+        breaks: Vec<super::PartBreak>,
+    ) -> Result<DrawingView, String> {
         use super::ProjectionSide::*;
         let parent = page.views.iter().find(|v| v.key() == key).ok_or("missing parent view")?;
         let target = page.targets.get(&key).ok_or("missing parent output")?;
         let direction = parent.direction.projected(side)?;
         let projection = page.project_body(target.value.body().ok_or("missing body")?, direction)?;
+        let has_breaks = !breaks.is_empty();
         let mut view = DrawingView {
             id: Some(self.next_view_id(index)?),
             direction,
@@ -563,7 +576,7 @@ impl DrawingDocument {
             detail: None,
             crop: None,
             local_sections: Vec::new(),
-            breaks: Vec::new(),
+            breaks,
             side: Some(side),
             legacy_key: None,
             origin: parent.origin,
@@ -574,15 +587,32 @@ impl DrawingDocument {
             label_offset: None,
             arrow_offset: None,
         };
-        let gap = self.sheet_standard(index)?.view_gap_mm;
-        let child = projection.view_size(&view);
+        let template = self.sheet_standard(index)?;
+        let gap = template.view_gap_mm;
+        let mut child = projection.view_size(&view);
+        if has_breaks {
+            for brk in &mut view.breaks {
+                let base_coord = match brk.axis {
+                    super::BreakAxis::Horizontal => projection.geometry.minimum[0],
+                    super::BreakAxis::Vertical => projection.geometry.minimum[1],
+                };
+                brk.start += base_coord;
+                brk.end += base_coord;
+                let cut_paper = (brk.end - brk.start).max(0.0) / view.scale;
+                let gap_mm = brk.gap_mm.unwrap_or(template.part_break.gap_mm);
+                match brk.axis {
+                    super::BreakAxis::Horizontal => child[0] = (child[0] - cut_paper + gap_mm).max(gap_mm),
+                    super::BreakAxis::Vertical => child[1] = (child[1] - cut_paper + gap_mm).max(gap_mm),
+                }
+            }
+        }
         match side {
             Above => view.origin[1] += target.size[1] + gap,
             Below => view.origin[1] -= gap + child[1],
             Right => view.origin[0] += target.size[0] + gap,
             Left => view.origin[0] -= gap + child[0],
         }
-        if !projection.fits_placement(page, &view) {
+        if !has_breaks && !projection.fits_placement(page, &view) {
             return Err("projected view does not fit on the sheet or overlaps another view".into());
         }
         Ok(view)
@@ -2154,24 +2184,53 @@ impl DrawingSession {
                 if !synth_dims.is_empty()
                     && let Ok(values) = synth_dims.iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()
                 {
-                    let _ = self.edit(|doc| {
-                        let target = doc.file.sheets.get_mut(target_sheet).ok_or_else(|| format!("unknown drawing sheet {target_sheet}"))?;
-                        let meta = target
-                            .entry("metadata")
-                            .or_insert_with(|| serde_json::json!({}))
-                            .as_object_mut()
-                            .ok_or("sheet metadata must be an object")?;
-                        let dims = meta
-                            .entry(super::dimensions::METADATA_KEY)
-                            .or_insert_with(|| serde_json::json!([]))
-                            .as_array_mut()
-                            .ok_or("drawing dimensions must be an array")?;
+                    // Preview-check clearance on a candidate copy so flat auto-dimensions never block PDF export.
+                    let mut candidate = self.doc.clone();
+                    let prev_len = if let Some(target) = candidate.file.sheets.get_mut(target_sheet)
+                        && let Some(meta) = target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut()
+                        && let Some(dims) = meta.entry(super::dimensions::METADATA_KEY).or_insert_with(|| serde_json::json!([])).as_array_mut()
+                    {
                         if rotation_changed {
                             dims.retain(|v| v.get("view").and_then(Value::as_str) != Some("flat") && v.get("view").is_some());
                         }
-                        dims.extend(values);
-                        Ok(())
-                    });
+                        let prev = dims.len();
+                        dims.extend(values.clone());
+                        Some(prev)
+                    } else {
+                        None
+                    };
+                    let blocked: BTreeSet<usize> = prev_len
+                        .and_then(|prev| {
+                            preview
+                                .render_with(&candidate, lookup)
+                                .ok()
+                                .and_then(|res| res.pages.into_iter().find(|p| p.name == target_name))
+                                .map(|p| super::automation::blocked_new_annotation_indices(&p, prev))
+                        })
+                        .unwrap_or_default();
+                    let base_prev = prev_len.unwrap_or(0);
+                    let kept_values: Vec<Value> =
+                        values.into_iter().enumerate().filter(|(k, _)| !blocked.contains(&(base_prev + k))).map(|(_, v)| v).collect();
+                    if !kept_values.is_empty() {
+                        let _ = self.edit(|doc| {
+                            let target = doc.file.sheets.get_mut(target_sheet).ok_or_else(|| format!("unknown drawing sheet {target_sheet}"))?;
+                            let meta = target
+                                .entry("metadata")
+                                .or_insert_with(|| serde_json::json!({}))
+                                .as_object_mut()
+                                .ok_or("sheet metadata must be an object")?;
+                            let dims = meta
+                                .entry(super::dimensions::METADATA_KEY)
+                                .or_insert_with(|| serde_json::json!([]))
+                                .as_array_mut()
+                                .ok_or("drawing dimensions must be an array")?;
+                            if rotation_changed {
+                                dims.retain(|v| v.get("view").and_then(Value::as_str) != Some("flat") && v.get("view").is_some());
+                            }
+                            dims.extend(kept_values);
+                            Ok(())
+                        });
+                    }
                 }
             }
         }
@@ -2284,10 +2343,12 @@ impl DrawingSession {
             let base_key = base_view.key();
             self.add_view(index, base_view, Some(&view_source))?;
 
-            // Add the aligned projection view (Right or Below) derived from the placed base view.
+            // Add the aligned projection view (Right or Below) derived from the placed base view,
+            // applying any planned `PartBreak`s for long extruded profiles.
             if let Ok(rendered_base) = preview.render_with(&self.doc, lookup)
                 && let Some(base_page) = rendered_base.pages.iter().find(|p| p.name == sheet_name)
-                && let Ok(child_view) = self.doc.projected_view(index, base_page, base_key, plan.projection_side)
+                && let Ok(child_view) =
+                    self.doc.projected_view_with_breaks(index, base_page, base_key, plan.projection_side, plan.projection_breaks.clone())
             {
                 let _ = self.add_view(index, child_view, None);
             }
