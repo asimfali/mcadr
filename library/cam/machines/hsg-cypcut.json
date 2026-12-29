@@ -1,0 +1,56 @@
+{
+  "id": "hsg-cypcut",
+  "name": "HSG Laser (CypCut / FSCUT)",
+  "machine_code": "HSG-CYPCUT",
+  "dialect": "cyp_cut_lxd",
+  "work_area": {
+    "max_x": 1250.0,
+    "max_y": 2500.0
+  },
+  "edge_margins": {
+    "left": 5.0,
+    "right": 5.0,
+    "bottom": 5.0,
+    "top": 5.0
+  },
+  "clamp_zones": [],
+  "capabilities": {
+    "use_circle_macro_g112": false,
+    "arc_format": "ij",
+    "kerf_mode": "software",
+    "micro_joint_mode": "native_tag",
+    "supports_engraving": false
+  },
+  "materials": [
+    {
+      "material": "Ocinkovka",
+      "thickness": 1.5,
+      "controller_table": "Ocinkovka-1.5-Air",
+      "kerf_width": 0.2,
+      "small_hole_max_diameter": 15.0,
+      "conditions": {
+        "inner_small": "1",
+        "inner_large": "1",
+        "outer": "1"
+      },
+      "inner_lead_in": {
+        "kind": "line",
+        "length": 2.0,
+        "angle_deg": 90.0,
+        "arc_radius": 1.0
+      },
+      "outer_lead_in": {
+        "kind": "line",
+        "length": 3.0,
+        "angle_deg": 90.0,
+        "arc_radius": 1.0
+      },
+      "lead_out": {
+        "kind": "line",
+        "length": 0.1,
+        "angle_deg": 90.0
+      },
+      "default_micro_joint_width": 0.6
+    }
+  ]
+}

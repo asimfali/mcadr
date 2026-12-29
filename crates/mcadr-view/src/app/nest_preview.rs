@@ -214,6 +214,8 @@ struct DragState {
     moved: bool,
 }
 
+type CamDryRunCache = ((usize, usize, u64), Result<mcadr_cam::DryRunTrace, String>);
+
 #[derive(Default)]
 pub(super) struct NestPreview {
     canvas: Canvas,
@@ -248,6 +250,9 @@ pub(super) struct NestPreview {
     edit_notice: Option<String>,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
+    // CAM Stage 2: visual Dry Run overlay.
+    cam_dry_run: bool,
+    cam_dry_run_cache: Option<CamDryRunCache>,
 }
 
 impl NestPreview {
@@ -748,6 +753,8 @@ impl NestPreview {
             legend_dot(ui, palette.inner, i18n.t("nest-preview-legend-inner", "Inner"));
             legend_dot(ui, palette.bend, i18n.t("nest-preview-legend-bend", "Bend"));
             legend_dot(ui, palette.bridge, i18n.t("nest-preview-legend-bridge", "Bridge"));
+            ui.separator();
+            ui.toggle_value(&mut self.cam_dry_run, "CAM Dry Run");
         });
 
         // Fixed-height selected part properties bar (always present so canvas rect never jumps).
@@ -1140,6 +1147,70 @@ impl NestPreview {
             }
         }
 
+        // CAM Stage 2: visual Dry Run overlay (rapids, frog-leaps, lead-ins, micro-joints, issues).
+        let mut dry_run_badge: Option<(String, egui::Color32)> = None;
+        if self.cam_dry_run {
+            let key = (self.group_index, self.sheet_index, self.compute_gen);
+            let needs_recompute = self.cam_dry_run_cache.as_ref().is_none_or(|(k, _)| *k != key);
+            if needs_recompute {
+                let res = compute_cam_dry_run(group, sheet, &active_profile);
+                self.cam_dry_run_cache = Some((key, res));
+            }
+            if let Some((_, res)) = &self.cam_dry_run_cache {
+                match res {
+                    Ok(trace) => {
+                        let rapid_color = egui::Color32::from_rgb(130, 145, 165);
+                        let frog_color = egui::Color32::from_rgb(255, 115, 40);
+                        let lead_color = egui::Color32::from_rgb(40, 210, 130);
+                        let mj_color = egui::Color32::from_rgb(255, 210, 40);
+                        for step in &trace.steps {
+                            let a = pt(step.from);
+                            let b = pt(step.to);
+                            match step.kind {
+                                mcadr_cam::DryRunStepKind::Rapid => {
+                                    crate::draw::dashed(&painter, &[a, b], egui::Stroke::new(1.0, rapid_color), 5.0, 5.0);
+                                }
+                                mcadr_cam::DryRunStepKind::FrogLeap => {
+                                    crate::draw::dashed(&painter, &[a, b], egui::Stroke::new(1.8, frog_color), 6.0, 3.0);
+                                    let mid = egui::pos2(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                                    painter.circle_filled(mid, 3.2, frog_color);
+                                }
+                                mcadr_cam::DryRunStepKind::LeadIn => {
+                                    painter.line_segment([a, b], egui::Stroke::new(1.8, lead_color));
+                                    painter.circle_filled(a, 2.8, lead_color);
+                                }
+                                mcadr_cam::DryRunStepKind::MicroJointGap => {
+                                    painter.line_segment([a, b], egui::Stroke::new(3.0, mj_color));
+                                    let mid = egui::pos2(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                                    painter.circle_stroke(mid, 4.0, egui::Stroke::new(1.4, mj_color));
+                                }
+                                _ => {}
+                            }
+                        }
+                        for issue in &trace.issues {
+                            if let Some(loc) = issue.location {
+                                let c = match issue.severity {
+                                    mcadr_cam::ValidationSeverity::Error => palette.overlap_stroke,
+                                    mcadr_cam::ValidationSeverity::Warning => frog_color,
+                                };
+                                painter.circle_stroke(pt(loc), 6.0, egui::Stroke::new(1.8, c));
+                            }
+                        }
+                        let st = &trace.stats;
+                        let msg = format!(
+                            "CAM Dry Run: cut {:.0} mm | rapid {:.0} mm | pierces {} | frog-leap {} | common {} | micro-joints {}",
+                            st.cut_length_mm, st.rapid_length_mm, st.pierce_count, st.frog_leap_count, st.common_cut_count, st.micro_joint_count
+                        );
+                        let badge_col = if st.frog_leap_count > 0 { frog_color } else { lead_color };
+                        dry_run_badge = Some((msg, badge_col));
+                    }
+                    Err(err) => {
+                        dry_run_badge = Some((format!("CAM Dry Run: {err}"), palette.overlap_stroke));
+                    }
+                }
+            }
+        }
+
         // Non-layout-shifting top-left status badges (overlap warning, bridge mode hint, edit notice).
         let mut badge_y = rect.top() + 8.0;
         let draw_badge = |y: &mut f32, text: &str, color: egui::Color32| {
@@ -1150,6 +1221,9 @@ impl NestPreview {
             painter.galley(pos, galley, color);
             *y += bg.height() + 4.0;
         };
+        if let Some((msg, col)) = &dry_run_badge {
+            draw_badge(&mut badge_y, msg, *col);
+        }
         if !self.overlaps.is_empty() {
             draw_badge(&mut badge_y, i18n.t("nest-preview-overlap-warn", "Parts overlap or extend outside sheet margins."), palette.overlap_stroke);
         }
@@ -1740,4 +1814,69 @@ fn export_groups(groups: &[NestPreviewGroup], profile: &NestProfile, folder: &Pa
     let report_path = folder.join("nest-report.json");
     std::fs::write(&report_path, json).map_err(|err| format!("cannot write `{}`: {err}", report_path.display()))?;
     Ok(())
+}
+
+/// Builds a preview `MachineProfile` for the active sheet and runs `mcadr-cam` Dry Run simulation.
+fn compute_cam_dry_run(group: &NestPreviewGroup, sheet: &SheetNest, profile: &NestProfile) -> Result<mcadr_cam::DryRunTrace, String> {
+    let mut conditions = BTreeMap::new();
+    conditions.insert(mcadr_cam::ContourClass::InnerSmall, "E002".into());
+    conditions.insert(mcadr_cam::ContourClass::InnerLarge, "E002".into());
+    conditions.insert(mcadr_cam::ContourClass::Outer, "E003".into());
+    let margin = profile.sheet.margin.min(5.0);
+    let machine = mcadr_cam::MachineProfile {
+        id: "preview-laser".into(),
+        name: "Preview Laser".into(),
+        machine_code: "PREVIEW".into(),
+        dialect: mcadr_cam::MachineDialect::AmadaNc,
+        work_area: mcadr_cam::WorkArea { max_x: profile.sheet.width.max(3070.0), max_y: profile.sheet.height.max(1550.0), g92_x: None, g92_y: None },
+        edge_margins: mcadr_cam::EdgeMargins { left: margin, right: margin, bottom: margin, top: margin },
+        clamp_zones: Vec::new(),
+        capabilities: mcadr_cam::MachineCapabilities {
+            use_circle_macro_g112: true,
+            arc_format: mcadr_cam::ArcFormat::Radius,
+            kerf_mode: mcadr_cam::KerfMode::Hardware,
+            micro_joint_mode: mcadr_cam::MicroJointMode::ContourSplit,
+            supports_engraving: false,
+        },
+        common_cut: mcadr_cam::CommonCutRules::default(),
+        tip_up: mcadr_cam::TipUpRules::default(),
+        materials: vec![mcadr_cam::MaterialTech {
+            material: group.material.clone(),
+            thickness: group.thickness.max(0.1),
+            controller_table: "PREVIEW".into(),
+            material_code: None,
+            kerf_width: profile.kerf.max(0.2),
+            small_hole_max_diameter: 15.0,
+            conditions,
+            inner_lead_in: mcadr_cam::LeadRule {
+                kind: mcadr_cam::LeadKind::Line,
+                length: 1.0,
+                min_length: Some(0.5),
+                angle_deg: 90.0,
+                arc_radius: None,
+            },
+            outer_lead_in: mcadr_cam::LeadRule {
+                kind: mcadr_cam::LeadKind::Line,
+                length: 2.0,
+                min_length: Some(0.8),
+                angle_deg: 90.0,
+                arc_radius: None,
+            },
+            lead_out: None,
+            default_micro_joint_width: profile.bridges.width.max(0.4),
+        }],
+    };
+    let input = mcadr_cam::PlanInput {
+        program_name: "PREVIEW",
+        parts: &group.parts,
+        sheets: std::slice::from_ref(sheet),
+        sheet_width: profile.sheet.width,
+        sheet_height: profile.sheet.height,
+        material: &group.material,
+        thickness: group.thickness.max(0.1),
+        source_hashes: BTreeMap::new(),
+    };
+    let program = mcadr_cam::plan_program(&input, &machine).map_err(|e| e.to_string())?;
+    let validated = mcadr_cam::validate_toolpath(program, &machine).map_err(|e| e.to_string())?;
+    mcadr_cam::simulate_sheet(&validated, 0).map_err(|e| e.to_string())
 }

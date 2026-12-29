@@ -1771,14 +1771,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcadr-cam"
+version = "0.6.5"
+dependencies = [
+ "blake3",
+ "libm",
+ "mcadr-math",
+ "mcadr-nest",
+ "mcadr-ops",
+ "rayon",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mcadr-cli"
 version = "0.6.5"
 dependencies = [
  "mcadr-brep",
+ "mcadr-cam",
  "mcadr-graph",
  "mcadr-math",
  "mcadr-mcp",
  "mcadr-model",
+ "mcadr-nest",
  "mcadr-view",
  "rayon",
  "serde_json",
@@ -1943,6 +1960,7 @@ dependencies = [
  "libm",
  "mcadr-bends",
  "mcadr-brep",
+ "mcadr-cam",
  "mcadr-drawing",
  "mcadr-graph",
  "mcadr-math",

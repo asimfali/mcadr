@@ -30,6 +30,8 @@ const USAGE: &str = "usage:
                                                         nesting of sheet-metal bodies or a folder of DXF files;
                                                         --profile-name: named profile from settings.json (empty = active);
                                                         --out: DXF directory; --counts: JSON object of counts
+  mcadr cam <model.json|dxf_dir> --machine <machine.json> --out <dir> [--nest-profile <nest.json>] [--program <name>] [--material <mat>] [--thickness <mm>]
+                                                        plan, validate and emit machine NC programs from nested blanks
   mcadr pdf <drawing.json|model.json>... --out <file.pdf> [--monochrome|--color] [--thin-lines|--standard-lines]
                                                         vector PDF, one row per drawing or legacy model
                                                         in the supplied top-to-bottom order;
@@ -110,6 +112,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some((cmd, rest)) if cmd == "extract-drawing" || cmd == "extract_drawing" => cmd_extract_drawing(rest),
         Some((cmd, rest)) if cmd == "dxf" => cmd_dxf(rest, level),
         Some((cmd, rest)) if cmd == "nest" => cmd_nest(rest, level),
+        Some((cmd, rest)) if cmd == "cam" => cmd_cam(rest, level),
         Some((cmd, rest)) if cmd == "determinism-check" => cmd_determinism(rest),
         Some((cmd, rest)) if cmd == "snapshot" => cmd_snapshot(rest, level),
         Some((cmd, rest)) if cmd == "bench-view" => cmd_bench_view(rest, level),
@@ -351,6 +354,131 @@ fn cmd_nest(args: &[String], level: Option<&str>) -> Result<(), String> {
     }
     let value = session.execute("nest", &serde_json::Value::Object(params))?;
     println!("{}", serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+/// Plan, validate and emit machine NC programs from a model or folder of DXF blanks.
+fn cmd_cam(args: &[String], level: Option<&str>) -> Result<(), String> {
+    let [source, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let (mut machine_path, mut out_dir, mut nest_profile_path, mut program_name, mut material_override, mut thickness_override) =
+        (None, None, None, None, None, None);
+    let mut index = 0;
+    while index < rest.len() {
+        let flag = rest[index].as_str();
+        let Some(value) = rest.get(index + 1) else {
+            return Err(USAGE.into());
+        };
+        match flag {
+            "--machine" if machine_path.is_none() => machine_path = Some(Path::new(value.as_str())),
+            "--out" if out_dir.is_none() => out_dir = Some(Path::new(value.as_str())),
+            "--nest-profile" if nest_profile_path.is_none() => nest_profile_path = Some(Path::new(value.as_str())),
+            "--program" if program_name.is_none() => program_name = Some(value.as_str()),
+            "--material" if material_override.is_none() => material_override = Some(value.as_str()),
+            "--thickness" if thickness_override.is_none() => {
+                let t: f64 = value.parse().map_err(|e| format!("--thickness: {e}"))?;
+                thickness_override = Some(t);
+            }
+            _ => return Err(USAGE.into()),
+        }
+        index += 2;
+    }
+    let machine_path = machine_path.ok_or(USAGE)?;
+    let out_dir = out_dir.ok_or(USAGE)?;
+
+    let machine = mcadr_cam::MachineProfile::load_from_file(machine_path).map_err(|e| e.to_string())?;
+    let nest_profile: mcadr_nest::NestProfile = match nest_profile_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        None => mcadr_nest::NestProfile {
+            sheet: mcadr_nest::SheetProfile {
+                width: machine.work_area.max_x.min(2500.0),
+                height: machine.work_area.max_y.min(1250.0),
+                margin: machine
+                    .edge_margins
+                    .left
+                    .max(machine.edge_margins.right)
+                    .max(machine.edge_margins.bottom)
+                    .max(machine.edge_margins.top)
+                    .max(10.0),
+            },
+            gap: 8.0,
+            kerf: 0.2,
+            bridges: mcadr_nest::BridgesProfile::default(),
+            rotation: mcadr_nest::RotationProfile::default(),
+            cassette: mcadr_nest::CassetteProfile::default(),
+            fill: mcadr_nest::FillMode::default(),
+            weights: mcadr_nest::Weights::default(),
+            dxf: mcadr_nest::DxfProfile::default(),
+        },
+    };
+
+    let mut source_hashes = std::collections::BTreeMap::new();
+    let default_mat = material_override.unwrap_or("ST37");
+    let default_thick = thickness_override.unwrap_or(0.8);
+    let (parts, counts): (Vec<mcadr_nest::PartBlank>, Vec<u32>) = if Path::new(source).is_dir() {
+        let loaded = mcadr_nest::load_dxf_folder(Path::new(source), default_mat, default_thick, "BEND")?;
+        let count = loaded.parts.len();
+        (loaded.parts, vec![1; count])
+    } else {
+        let g = load(Path::new(source), level)?;
+        let e = Evaluator::default().evaluate(&g);
+        let mut blanks = Vec::new();
+        for (node, res) in g.nodes().iter().zip(&e.results) {
+            if let Ok(val) = res
+                && let Some(flat) = val.flat()
+            {
+                source_hashes.insert(node.name.clone(), hex8(val.hash()));
+                blanks.push(mcadr_nest::PartBlank::from_flat(node.name.clone(), default_mat, default_thick, flat));
+            }
+        }
+        let count = blanks.len();
+        (blanks, vec![1; count])
+    };
+    if parts.is_empty() {
+        return Err(format!("{source}: no sheet-metal blanks found"));
+    }
+
+    let material = material_override.unwrap_or(parts[0].material.as_str());
+    let thickness = thickness_override.unwrap_or(parts[0].thickness);
+    let nested = mcadr_nest::nest(&parts, &counts, &nest_profile)?;
+    let prog_name = program_name.unwrap_or("MCADR-CAM");
+
+    let input = mcadr_cam::PlanInput {
+        program_name: prog_name,
+        parts: &parts,
+        sheets: &nested.sheets,
+        sheet_width: nest_profile.sheet.width,
+        sheet_height: nest_profile.sheet.height,
+        material,
+        thickness,
+        source_hashes,
+    };
+    let program = mcadr_cam::plan_program(&input, &machine).map_err(|e| e.to_string())?;
+    let validated = mcadr_cam::validate_toolpath(program, &machine).map_err(|e| e.to_string())?;
+
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let mut written = Vec::with_capacity(validated.program().sheets.len());
+    for sheet_idx in 0..validated.program().sheets.len() {
+        let nc = mcadr_cam::emit_sheet(&validated, sheet_idx, &machine).map_err(|e| e.to_string())?;
+        let filename = if validated.program().sheets.len() > 1 { format!("{prog_name}-{}.NC", sheet_idx + 1) } else { format!("{prog_name}.NC") };
+        let path = out_dir.join(filename);
+        std::fs::write(&path, nc).map_err(|e| format!("{}: {e}", path.display()))?;
+        written.push(path.display().to_string());
+    }
+
+    let summary = serde_json::json!({
+        "program_name": validated.program().program_name,
+        "machine_id": validated.program().machine_id,
+        "content_hash": validated.program().content_hash,
+        "sheets": validated.program().sheets.len(),
+        "warnings": validated.report().warning_count(),
+        "files": written,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
     Ok(())
 }
 
