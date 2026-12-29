@@ -760,8 +760,16 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
         let Some(occ) = analysis.occupancy.views.get(&plan.view) else { continue };
         let Some(geom) = page.dimension_views.get(&plan.view) else { continue };
 
-        let other_views: Vec<SheetRect> =
-            analysis.occupancy.views.iter().filter(|&(&v, _)| v != plan.view).map(|(_, o)| inflate_rect(o.rect, view_gap)).collect();
+        let other_views: Vec<SheetRect> = analysis
+            .occupancy
+            .views
+            .iter()
+            .filter(|&(&v, _)| v != plan.view)
+            .map(|(&v, o)| {
+                let extra = if v == DimensionView::Flat { view_gap + first_off + text_h * 2.0 } else { view_gap };
+                inflate_rect(o.rect, extra)
+            })
+            .collect();
 
         let (reference, note) = suffix_fields(item);
 

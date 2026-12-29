@@ -1619,16 +1619,15 @@ fn layout_sources(
                 &models.bending_config,
                 doc_props,
             );
-            let bend_dims = models
-                .bending_config
-                .auto_dimension_bends
-                .then(|| mcadr_bends::compute_flat_bend_dimensions(oriented_flat.as_ref(), &oriented_flat.bend_groups()));
+            let auto_dim_flat_bends = models.bending_config.auto_dimension_bends || flat_entry.rotated_90 || !flat_entry.breaks.is_empty();
+            let bend_dims =
+                auto_dim_flat_bends.then(|| mcadr_bends::compute_flat_bend_dimensions(oriented_flat.as_ref(), &oriented_flat.bend_groups()));
             pending_bend_marks = layout_flat(
                 oriented_flat.as_ref(),
                 Some(&resolved.bends),
                 &resolved.step_sequences,
                 bend_dims.as_deref().unwrap_or(&[]),
-                models.bending_config.auto_dimension_bends,
+                auto_dim_flat_bends,
                 page.view_area,
                 flat_entry.origin,
                 flat_entry.scale,
@@ -8539,6 +8538,9 @@ fn layout_flat(
     };
     let transform = resolved_breaks.as_ref().map_or_else(|| ViewTransform::affine([x, y], [0.; 2], scale), |r| r.transform.clone());
     let point = |p: Vec2| transform.paper(p.into());
+    // Effective paper width/height after any `PartBreak` collapse (used for dimensions and symmetry axes).
+    let w = (point(Vec2::new(flat.size.x, 0.0))[0] - x).max(1e-3);
+    let h = (point(Vec2::new(0.0, flat.size.y))[1] - y).max(1e-3);
     if let Some(resolved) = &resolved_breaks {
         let thin = template.resolved_layer(DrawingElement::Thin);
         for &[a, b] in &resolved.boundary_segs_paper {
@@ -8622,19 +8624,69 @@ fn layout_flat(
         let cl_layer = template.resolved_layer(DrawingElement::Centerline);
         let mid_x = flat.size.x * 0.5;
         let mid_y = flat.size.y * 0.5;
+        let overrun_model = 3.0 * scale;
         if auto.symmetry_axes_y
             && let Some(vx) = flat_sym.vertical_x
         {
-            let center = point(Vec2::new(vx, mid_y));
-            flat_paper_sym.vertical_x = Some(center[0]);
-            dimensions.masked_lines.push((centerline(center, h / 2.0, true, cl_layer.width_mm, cl_layer.dash_mm), None));
+            if let Some(resolved) = &resolved_breaks {
+                let mut any_seg = false;
+                let a = Vec2::new(vx, -overrun_model);
+                let b = Vec2::new(vx, flat.size.y + overrun_model);
+                for cell in &resolved.cells {
+                    for [pa, pb] in clip_segment_to_polys(a, b, &cell.clip_polys) {
+                        let p0 = cell.transform.paper(pa.into());
+                        let p1 = cell.transform.paper(pb.into());
+                        flat_paper_sym.vertical_x = Some(p0[0]);
+                        any_seg = true;
+                        dimensions.masked_lines.push((
+                            Stroke {
+                                element: DrawingElement::Centerline,
+                                geometry: Geometry::Line { from: p0, to: p1 },
+                                width_mm: cl_layer.width_mm,
+                                dash_mm: cl_layer.dash_mm,
+                                dash_phase_mm: 0.0,
+                                round_caps: false,
+                            },
+                            None,
+                        ));
+                    }
+                }
+                let _ = any_seg;
+            } else {
+                let center = point(Vec2::new(vx, mid_y));
+                flat_paper_sym.vertical_x = Some(center[0]);
+                dimensions.masked_lines.push((centerline(center, h / 2.0, true, cl_layer.width_mm, cl_layer.dash_mm), None));
+            }
         }
         if auto.symmetry_axes_x
             && let Some(hy) = flat_sym.horizontal_y
         {
-            let center = point(Vec2::new(mid_x, hy));
-            flat_paper_sym.horizontal_y = Some(center[1]);
-            dimensions.masked_lines.push((centerline(center, w / 2.0, false, cl_layer.width_mm, cl_layer.dash_mm), None));
+            if let Some(resolved) = &resolved_breaks {
+                let a = Vec2::new(-overrun_model, hy);
+                let b = Vec2::new(flat.size.x + overrun_model, hy);
+                for cell in &resolved.cells {
+                    for [pa, pb] in clip_segment_to_polys(a, b, &cell.clip_polys) {
+                        let p0 = cell.transform.paper(pa.into());
+                        let p1 = cell.transform.paper(pb.into());
+                        flat_paper_sym.horizontal_y = Some(p0[1]);
+                        dimensions.masked_lines.push((
+                            Stroke {
+                                element: DrawingElement::Centerline,
+                                geometry: Geometry::Line { from: p0, to: p1 },
+                                width_mm: cl_layer.width_mm,
+                                dash_mm: cl_layer.dash_mm,
+                                dash_phase_mm: 0.0,
+                                round_caps: false,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                let center = point(Vec2::new(mid_x, hy));
+                flat_paper_sym.horizontal_y = Some(center[1]);
+                dimensions.masked_lines.push((centerline(center, w / 2.0, false, cl_layer.width_mm, cl_layer.dash_mm), None));
+            }
         }
         if !flat_paper_sym.is_empty() {
             dimensions.symmetry_axes.insert(DimensionView::Flat, flat_paper_sym);
@@ -8649,17 +8701,35 @@ fn layout_flat(
     let bend_layer = |direction| if direction == BendDirection::Down { bend_down } else { bend_up };
     for center in &flat.bend_centers {
         let (element, layer) = bend_layer(center.direction);
-        dimensions.masked_lines.push((
-            Stroke {
-                element,
-                geometry: Geometry::Line { from: point(center.ends[0]), to: point(center.ends[1]) },
-                width_mm: layer.width_mm,
-                dash_mm: layer.dash_mm,
-                dash_phase_mm: 0.0,
-                round_caps: false,
-            },
-            Some(center.face),
-        ));
+        if let Some(resolved) = &resolved_breaks {
+            for cell in &resolved.cells {
+                for [pa, pb] in clip_segment_to_polys(center.ends[0], center.ends[1], &cell.clip_polys) {
+                    dimensions.masked_lines.push((
+                        Stroke {
+                            element,
+                            geometry: Geometry::Line { from: cell.transform.paper(pa.into()), to: cell.transform.paper(pb.into()) },
+                            width_mm: layer.width_mm,
+                            dash_mm: layer.dash_mm,
+                            dash_phase_mm: 0.0,
+                            round_caps: false,
+                        },
+                        Some(center.face),
+                    ));
+                }
+            }
+        } else {
+            dimensions.masked_lines.push((
+                Stroke {
+                    element,
+                    geometry: Geometry::Line { from: point(center.ends[0]), to: point(center.ends[1]) },
+                    width_mm: layer.width_mm,
+                    dash_mm: layer.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: false,
+                },
+                Some(center.face),
+            ));
+        }
     }
     for (index, (piece, &direction)) in flat.bend_curves.iter().zip(&flat.bend_curve_directions).enumerate() {
         let layer = bend_layer(direction);
