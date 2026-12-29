@@ -22,6 +22,8 @@ pub enum LinearMark {
     Plain,
     Square,
     Chamfer45,
+    /// Sheet-thickness dimension with GOST 2.309 "no material removal" symbols on both extension lines.
+    NoRemoval,
 }
 
 /// A resolved dimension. Positions are in sheet millimetres and the nominal is in model millimetres.
@@ -421,16 +423,48 @@ impl DimensionLine {
         };
 
         let overrun = style.extension(text_style.height_mm);
-        for ((anchor, tip), end) in anchors.into_iter().zip(tips).zip(ends) {
+        let mut no_removal_arcs: Vec<Stroke<'static>> = Vec::new();
+        for (ext_idx, ((anchor, tip), end)) in anchors.into_iter().zip(tips).zip(ends).enumerate() {
             if self.ordinate_origin.is_some() && matches!(end, DimensionEnd::SharedDot) {
                 continue;
             }
             let level = (tip[0] - anchor[0]) * normal[0] + (tip[1] - anchor[1]) * normal[1];
-            let end = if level < 0.0 { -overrun } else { overrun };
-            let end = offset(tip, 0.0, end);
-            let start = extension_start(anchor, end, style.extension_gap_mm);
-            line(start, end, DrawingElement::ExtensionLine);
-            extension_lines += usize::from(start != end);
+            let end_off = if level < 0.0 { -overrun } else { overrun };
+            let ext_end = offset(tip, 0.0, end_off);
+            let start = extension_start(anchor, ext_end, style.extension_gap_mm);
+            line(start, ext_end, DrawingElement::ExtensionLine);
+            extension_lines += usize::from(start != ext_end);
+
+            if self.mark == LinearMark::NoRemoval {
+                let ex = tip[0] - start[0];
+                let ey = tip[1] - start[1];
+                let ext_len = libm::hypot(ex, ey);
+                if ext_len >= 1.5 {
+                    let h = text_style.height_mm;
+                    let dist_from_tip = (2.8 * h).min(ext_len * 0.55);
+                    let apex = [tip[0] - ex * (dist_from_tip / ext_len), tip[1] - ey * (dist_from_tip / ext_len)];
+                    let u_up = if ext_idx == 0 { [-along[0], -along[1]] } else { along };
+                    let u_right = [u_up[1], -u_up[0]];
+                    const COS30: f64 = 0.866_025_403_784_438_6;
+                    const SIN30: f64 = 0.5;
+                    let l1 = 1.4 * h;
+                    let l2 = 3.0 * h;
+                    let short_end = [apex[0] + l1 * (COS30 * u_up[0] - SIN30 * u_right[0]), apex[1] + l1 * (COS30 * u_up[1] - SIN30 * u_right[1])];
+                    let long_end = [apex[0] + l2 * (COS30 * u_up[0] + SIN30 * u_right[0]), apex[1] + l2 * (COS30 * u_up[1] + SIN30 * u_right[1])];
+                    line(apex, short_end, DrawingElement::Thin);
+                    line(apex, long_end, DrawingElement::Thin);
+                    let r = 0.35 * h;
+                    let center = [apex[0] + 2.0 * r * u_up[0], apex[1] + 2.0 * r * u_up[1]];
+                    no_removal_arcs.push(Stroke {
+                        element: DrawingElement::Thin,
+                        geometry: Geometry::Arc { center, radius_mm: r, start_rad: 0.0, sweep_rad: std::f64::consts::TAU },
+                        width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: false,
+                    });
+                }
+            }
         }
 
         let length = style.arrow_length_mm;
@@ -449,6 +483,7 @@ impl DimensionLine {
                 }
             }
         }
+        strokes.extend(no_removal_arcs);
 
         let mut arrows = Vec::with_capacity(2);
         for ((end, tip), base) in ends.into_iter().zip(tips).zip(bases) {

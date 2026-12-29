@@ -77,6 +77,9 @@ pub struct DrawingDimension {
     /// Reference size of a closed chain (GOST 2.307-2011, 4.13); marked automatically.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference: bool,
+    /// Sheet-thickness dimension with GOST 2.309 "no material removal" symbols on both extension lines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_removal: bool,
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_offset: Option<f64>,
@@ -3207,7 +3210,11 @@ impl DimensionGeometry {
         if edge_supports {
             let (a0, a1) = (Vec2::from(a[0]), Vec2::from(a[1]));
             let (b0, b1) = (Vec2::from(b[0]), Vec2::from(b[1]));
-            if a0 == a1 || b0 == b1 || !parallel2d(a0, a1, b0, b1) {
+            let la = libm::hypot(a1.x - a0.x, a1.y - a0.y);
+            let lb = libm::hypot(b1.x - b0.x, b1.y - b0.y);
+            let cross = (a1.x - a0.x) * (b1.y - b0.y) - (a1.y - a0.y) * (b1.x - b0.x);
+            let is_parallel = parallel2d(a0, a1, b0, b1) || (la > 0.0 && lb > 0.0 && mcadr_math::within_rounding(cross, la * lb));
+            if a0 == a1 || b0 == b1 || !is_parallel {
                 return None;
             }
         }
@@ -3273,6 +3280,8 @@ impl DimensionGeometry {
                 LinearMark::Ordinate
             } else if dimension.square {
                 LinearMark::Square
+            } else if dimension.no_removal {
+                LinearMark::NoRemoval
             } else {
                 LinearMark::Plain
             },
@@ -4073,6 +4082,7 @@ mod hole_pattern_tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };

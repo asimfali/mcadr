@@ -553,7 +553,30 @@ fn empty_sheet_auto_layout_creates_3d_views_and_flat_sheet_with_bend_table() {
     assert_eq!(rendered.pages.len(), 2);
     assert!(rendered.pages[0].views.len() >= 2, "sheet 1 must have main + projected 3D views");
     assert!(rendered.pages[0].unresolved_dimensions.is_empty(), "sheet 1 dims must resolve: {:?}", rendered.pages[0].unresolved_dimensions);
+    assert!(
+        rendered.pages[0].annotations().iter().any(|a| matches!(a, DrawingAnnotation::Linear(d) if d.no_removal)),
+        "sheet 1 thickness dimension must carry GOST 2.309 no_removal extension marks"
+    );
     assert!(rendered.pages[1].bend_table_shown, "sheet 2 must render the bend table");
+    assert!(
+        rendered.pages[1].annotations().iter().filter(|a| a.view() == DimensionView::Flat).count() >= 6,
+        "sheet 2 must materialize editable flat overall + bend dimensions (got {}): {:?}",
+        rendered.pages[1].annotations().len(),
+        rendered.pages[1].annotations()
+    );
+    assert!(rendered.pages[1].unresolved_dimensions.is_empty(), "sheet 2 flat dims must resolve: {:?}", rendered.pages[1].unresolved_dimensions);
+
+    // Re-running with custom options updates sheet 1/2 formats and vertical flat orientation.
+    let opts = mcadr_model::drawing::AutoLayoutOptions {
+        flat_orientation: Some(mcadr_drawing::sheet::FlatViewOrientation::Vertical),
+        sheet1_format: Some("A3".into()),
+        sheet2_format: Some("A3".into()),
+        flat_placement: mcadr_model::drawing::FlatPlacementMode::Sheet2,
+    };
+    let (_, outcome2) = session.auto_layout_sheet_with_options(0, Some((&part_path, None)), &opts, &mut preview, &|_| None).unwrap();
+    assert_eq!(session.doc().sheets()[0]["format"], json!("A3"));
+    assert_eq!(session.doc().sheets()[1]["format"], json!("A3"));
+    assert!(!outcome2.unwrap().rotated_90, "tall flat blank stays unrotated under Vertical orientation");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

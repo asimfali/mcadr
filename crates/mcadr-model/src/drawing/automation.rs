@@ -309,8 +309,11 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             thickness_normal = Some(normal);
             thickness_faces = Some(pair);
         }
-    } else if let Some(t) = inferred_thickness {
-        thickness_faces = find_thickness_face_pair(body, t);
+    } else if let Some(t) = inferred_thickness
+        && let Some((normal, pair)) = find_thickness_face_pair(body, t)
+    {
+        thickness_normal = Some(normal);
+        thickness_faces = Some(pair);
     }
 
     let mut items = Vec::new();
@@ -1403,6 +1406,273 @@ pub fn plan_initial_sheet_views(body: &Body, area: SheetRect, template: &Standar
     Some(InitialViewsPlan { base_direction, scale, base_origin, projection_side })
 }
 
+/// Synthesizes editable [`DrawingAnnotation::Linear`] annotations on `DimensionView::Flat`
+/// for the flat pattern's overall extents and (when `auto_dimension_bends` is enabled) all bend
+/// backgauge distances (horizontal, vertical, and oblique), so every dimension on the flat view
+/// can be selected, dragged, edited, and deleted interactively.
+pub fn synthesize_flat_dimensions(
+    flat: &Flat,
+    page: &DrawingPage,
+    template: &StandardTemplate,
+    auto_dimension_bends: bool,
+) -> Vec<DrawingAnnotation> {
+    let Some(geom) = page.dimension_views.get(&DimensionView::Flat) else { return Vec::new() };
+    let Some([x, y, w, h]) = page.view_contour_rect(DimensionView::Flat) else { return Vec::new() };
+    let area = page.view_area;
+    let offset = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm.max(1.0);
+    let text_h = template.text.height_mm.max(2.5);
+    let pad_h = text_h * 1.1;
+
+    let mut added = Vec::new();
+    let mut placed_boxes: Vec<SheetRect> = Vec::new();
+    let rects_hit = |a: SheetRect, b: SheetRect| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    let inside_area =
+        |r: SheetRect| r.x >= area.x - 0.5 && r.y >= area.y - 0.5 && r.x + r.w <= area.x + area.w + 0.5 && r.y + r.h <= area.y + area.h + 0.5;
+    let contour_boxes: Vec<SheetRect> = page
+        .dimensions
+        .contour_views
+        .iter()
+        .find(|(v, _)| *v == DimensionView::Flat)
+        .map(|(_, range)| {
+            page.dimensions.contours[range.clone()]
+                .iter()
+                .filter_map(|(s, _)| {
+                    let mut lo = [f64::INFINITY; 2];
+                    let mut hi = [f64::NEG_INFINITY; 2];
+                    expand_stroke_bounds(s.geometry, &mut lo, &mut hi);
+                    lo[0].is_finite().then_some(SheetRect { x: lo[0], y: lo[1], w: (hi[0] - lo[0]).max(0.2), h: (hi[1] - lo[1]).max(0.2) })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let hits_contour = |r: SheetRect| contour_boxes.iter().any(|&c| rects_hit(r, c));
+
+    // 1. Overall horizontal extent (`flat.size.x`) above the view.
+    let h_targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(LinearDirection::Horizontal).map(|(id, k, pts)| (id, k, pts[0])).collect();
+    if let (Some(&(l_id, l_kind, _)), Some(&(r_id, r_kind, _))) = (
+        h_targets.iter().min_by(|a, b| a.2[0].total_cmp(&b.2[0]).then_with(|| a.0.cmp(&b.0))),
+        h_targets.iter().max_by(|a, b| a.2[0].total_cmp(&b.2[0]).then_with(|| b.0.cmp(&a.0))),
+    ) && (l_id, l_kind) != (r_id, r_kind)
+    {
+        let placement = [x + w * 0.5, y + h + offset];
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [Anchor { id: format!("{l_id:?}"), kind: l_kind }, Anchor { id: format!("{r_id:?}"), kind: r_kind }],
+            direction: LinearDirection::Horizontal,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: false,
+            no_removal: false,
+            label_offset: None,
+            note: None,
+        };
+        if geom.resolve(&dim).is_some() {
+            placed_boxes.push(SheetRect { x, y: placement[1] - pad_h, w: w.max(20.0), h: pad_h * 2.4 });
+            added.push(DrawingAnnotation::Linear(dim));
+        }
+    }
+
+    // 2. Overall vertical extent (`flat.size.y`) to the right of the view.
+    let v_targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(LinearDirection::Vertical).map(|(id, k, pts)| (id, k, pts[0])).collect();
+    if let (Some(&(b_id, b_kind, _)), Some(&(t_id, t_kind, _))) = (
+        v_targets.iter().min_by(|a, b| a.2[1].total_cmp(&b.2[1]).then_with(|| a.0.cmp(&b.0))),
+        v_targets.iter().max_by(|a, b| a.2[1].total_cmp(&b.2[1]).then_with(|| b.0.cmp(&a.0))),
+    ) && (b_id, b_kind) != (t_id, t_kind)
+    {
+        let placement = [x + w + offset, y + h * 0.5];
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [Anchor { id: format!("{b_id:?}"), kind: b_kind }, Anchor { id: format!("{t_id:?}"), kind: t_kind }],
+            direction: LinearDirection::Vertical,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: false,
+            no_removal: false,
+            label_offset: None,
+            note: None,
+        };
+        if geom.resolve(&dim).is_some() {
+            placed_boxes.push(SheetRect { x: placement[0] - pad_h, y, w: pad_h * 2.4, h: h.max(20.0) });
+            added.push(DrawingAnnotation::Linear(dim));
+        }
+    }
+
+    if !auto_dimension_bends {
+        return added;
+    }
+
+    let groups = flat.bend_groups();
+    let bend_dims = mcadr_bends::compute_flat_bend_dimensions(flat, &groups);
+    if bend_dims.is_empty() {
+        return added;
+    }
+
+    let edge_targets: Vec<(TopoId, [[f64; 2]; 2])> = geom.edge_targets().collect();
+    let point = |p: Vec2| geom.transform.paper(p.into());
+    let find_edge_anchor = |seg_model: [Vec2; 2], preferred_ids: &[TopoId]| -> Option<Anchor> {
+        let s0 = point(seg_model[0]);
+        let s1 = point(seg_model[1]);
+        let smid = [(s0[0] + s1[0]) * 0.5, (s0[1] + s1[1]) * 0.5];
+        let sdx = s1[0] - s0[0];
+        let sdy = s1[1] - s0[1];
+        let slen = libm::hypot(sdx, sdy).max(1e-6);
+        let (sux, suy) = (sdx / slen, sdy / slen);
+        let mut best: Option<(f64, TopoId)> = None;
+        for &(id, [e0, e1]) in &edge_targets {
+            let edx = e1[0] - e0[0];
+            let edy = e1[1] - e0[1];
+            let elen = libm::hypot(edx, edy);
+            if elen < 1e-4 {
+                continue;
+            }
+            let cross = ((edx / elen) * suy - (edy / elen) * sux).abs();
+            if cross > 0.02 {
+                continue;
+            }
+            let emid = [(e0[0] + e1[0]) * 0.5, (e0[1] + e1[1]) * 0.5];
+            let perp = ((emid[0] - s0[0]) * (-suy) + (emid[1] - s0[1]) * sux).abs();
+            if perp > 0.5 {
+                continue;
+            }
+            let d_mid = libm::hypot(emid[0] - smid[0], emid[1] - smid[1]);
+            let bonus = if preferred_ids.contains(&id) { -1000.0 } else { 0.0 };
+            let score = perp * 10.0 + d_mid + bonus;
+            if best.is_none_or(|(bs, bid)| score < bs - 1e-6 || ((score - bs).abs() <= 1e-6 && id < bid)) {
+                best = Some((score, id));
+            }
+        }
+        best.map(|(_, id)| Anchor { id: format!("{id:?}"), kind: AnchorKind::Edge })
+    };
+
+    let dim_box = |a: [f64; 2], b: [f64; 2], placement: [f64; 2], direction: LinearDirection| -> SheetRect {
+        match direction {
+            LinearDirection::Horizontal => {
+                let x0 = a[0].min(b[0]).min(placement[0] - 10.0);
+                let x1 = a[0].max(b[0]).max(placement[0] + 10.0);
+                SheetRect { x: x0, y: placement[1] - pad_h, w: (x1 - x0).max(20.0), h: pad_h * 2.2 }
+            }
+            LinearDirection::Vertical => {
+                let y0 = a[1].min(b[1]).min(placement[1] - 10.0);
+                let y1 = a[1].max(b[1]).max(placement[1] + 10.0);
+                SheetRect { x: placement[0] - pad_h, y: y0, w: pad_h * 2.2, h: (y1 - y0).max(20.0) }
+            }
+            LinearDirection::Aligned => {
+                let span = libm::hypot(b[0] - a[0], b[1] - a[1]).max(16.0);
+                let half = (span * 0.5).max(8.0);
+                SheetRect { x: placement[0] - half, y: placement[1] - half.min(pad_h * 1.4), w: half * 2.0, h: (half.min(pad_h * 1.4)) * 2.0 }
+            }
+        }
+    };
+
+    let mut vert_tier = 0usize;
+    let mut horiz_tier = 0usize;
+    for d in &bend_dims {
+        let Some(ref_anchor) = find_edge_anchor(d.reference_edge, &[]) else { continue };
+        let Some(bend_anchor) = find_edge_anchor(d.bend_ends, &d.faces) else { continue };
+        let vx = d.bend_ends[1].x - d.bend_ends[0].x;
+        let vy = d.bend_ends[1].y - d.bend_ends[0].y;
+        let len = libm::hypot(vx, vy);
+        if !len.is_finite() || len < 1e-3 {
+            continue;
+        }
+        let (direction, placement, bbox) = if vx.abs() <= 1e-3 * len {
+            let a =
+                if point(d.reference_edge[0])[1] <= point(d.reference_edge[1])[1] { point(d.reference_edge[0]) } else { point(d.reference_edge[1]) };
+            let b = if point(d.bend_ends[0])[1] <= point(d.bend_ends[1])[1] { point(d.bend_ends[0]) } else { point(d.bend_ends[1]) };
+            let default_y = y - offset - (vert_tier as f64) * step;
+            let local_y = a[1].min(b[1]) - offset;
+            let place_y = if a[1].min(b[1]) > y + offset * 1.5 {
+                let c_place = [(a[0] + b[0]) * 0.5, local_y];
+                let c_box = dim_box(a, b, c_place, LinearDirection::Horizontal);
+                if inside_area(c_box) && !hits_contour(c_box) && !placed_boxes.iter().any(|&r| rects_hit(c_box, r)) { local_y } else { default_y }
+            } else {
+                default_y
+            };
+            vert_tier += 1;
+            let p = [(a[0] + b[0]) * 0.5, place_y];
+            (LinearDirection::Horizontal, p, dim_box(a, b, p, LinearDirection::Horizontal))
+        } else if vy.abs() <= 1e-3 * len {
+            let a =
+                if point(d.reference_edge[0])[0] <= point(d.reference_edge[1])[0] { point(d.reference_edge[0]) } else { point(d.reference_edge[1]) };
+            let b = if point(d.bend_ends[0])[0] <= point(d.bend_ends[1])[0] { point(d.bend_ends[0]) } else { point(d.bend_ends[1]) };
+            let default_x = x - offset - (horiz_tier as f64) * step;
+            let local_x = a[0].min(b[0]) - offset;
+            let place_x = if a[0].min(b[0]) > x + offset * 1.5 {
+                let c_place = [local_x, (a[1] + b[1]) * 0.5];
+                let c_box = dim_box(a, b, c_place, LinearDirection::Vertical);
+                if inside_area(c_box) && !hits_contour(c_box) && !placed_boxes.iter().any(|&r| rects_hit(c_box, r)) { local_x } else { default_x }
+            } else {
+                default_x
+            };
+            horiz_tier += 1;
+            let p = [place_x, (a[1] + b[1]) * 0.5];
+            (LinearDirection::Vertical, p, dim_box(a, b, p, LinearDirection::Vertical))
+        } else {
+            let dir = Vec2::new(vx / len, vy / len);
+            let proj = |p: Vec2| p.x * dir.x + p.y * dir.y;
+            let ref_s0 = proj(d.reference_edge[0]);
+            let ref_s1 = proj(d.reference_edge[1]);
+            let (ref_s_min, ref_s_max) = (ref_s0.min(ref_s1), ref_s0.max(ref_s1));
+            let bend_s0 = proj(d.bend_ends[0]);
+            let bend_s1 = proj(d.bend_ends[1]);
+            let (bend_s_min, bend_s_max) = (bend_s0.min(bend_s1), bend_s0.max(bend_s1));
+            let point_on_line_at_s = |p0: Vec2, s: f64| {
+                let s0 = proj(p0);
+                Vec2::new(p0.x + dir.x * (s - s0), p0.y + dir.y * (s - s0))
+            };
+            let mut best: Option<(f64, [f64; 2], SheetRect)> = None;
+            for use_max_end in [false, true] {
+                let sign = if use_max_end { 1.0 } else { -1.0 };
+                let s_outer = if use_max_end { ref_s_max.max(bend_s_max) } else { ref_s_min.min(bend_s_min) };
+                let a_outer = point(point_on_line_at_s(d.reference_edge[0], s_outer));
+                let b_outer = point(point_on_line_at_s(d.bend_ends[0], s_outer));
+                let mid_outer = [(a_outer[0] + b_outer[0]) * 0.5, (a_outer[1] + b_outer[1]) * 0.5];
+                for tier in 0..3usize {
+                    let off = offset + (tier as f64) * step;
+                    let p = [mid_outer[0] + sign * dir.x * off, mid_outer[1] + sign * dir.y * off];
+                    let cand_box = dim_box(a_outer, b_outer, p, LinearDirection::Aligned);
+                    let mut penalty = (tier as f64) * 15.0;
+                    if !inside_area(cand_box) {
+                        penalty += 1000.0;
+                    }
+                    if hits_contour(cand_box) {
+                        penalty += 500.0;
+                    }
+                    let dim_hits = placed_boxes.iter().filter(|&&r| rects_hit(cand_box, r)).count();
+                    penalty += (dim_hits as f64) * 200.0;
+                    if best.is_none_or(|(bp, _, _)| penalty < bp - 1e-6) {
+                        best = Some((penalty, p, cand_box));
+                    }
+                }
+            }
+            let Some((_, p, b)) = best else { continue };
+            (LinearDirection::Aligned, p, b)
+        };
+
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [ref_anchor, bend_anchor],
+            direction,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: true,
+            no_removal: false,
+            label_offset: None,
+            note: None,
+        };
+        if geom.resolve(&dim).is_some() {
+            placed_boxes.push(bbox);
+            added.push(DrawingAnnotation::Linear(dim));
+        }
+    }
+
+    added
+}
+
 fn try_fit_flat_in_rect(
     flat: &Flat,
     rect: SheetRect,
@@ -1656,7 +1926,7 @@ fn detect_flat_sheet_thickness(body: &Body) -> Option<(f64, Vec3, [TopoId; 2])> 
     None
 }
 
-fn find_thickness_face_pair(body: &Body, thickness: f64) -> Option<[TopoId; 2]> {
+fn find_thickness_face_pair(body: &Body, thickness: f64) -> Option<(Vec3, [TopoId; 2])> {
     let mut planes: Vec<(f64, Ix, Vec3, Vec3)> = Vec::new();
     for (fi, face) in body.faces().iter().enumerate() {
         let Surface::Plane(p) = face.surface else { continue };
@@ -1669,7 +1939,7 @@ fn find_thickness_face_pair(body: &Body, thickness: f64) -> Option<[TopoId; 2]> 
             if ni.dot(nj) <= -0.999 && ((oi - oj).dot(ni).abs() - thickness).abs() <= 0.05 {
                 let mut pair = [body.faces()[fi as usize].id, body.faces()[fj as usize].id];
                 pair.sort();
-                return Some(pair);
+                return Some((canonical_unit(ni), pair));
             }
         }
     }
@@ -2119,6 +2389,7 @@ fn build_flange_dimension(
         square: false,
         from_zero: false,
         reference,
+        no_removal: false,
         label_offset: None,
         note,
     };
@@ -2337,8 +2608,24 @@ fn build_thickness_dimension(
     let (_, _, i, j) = best?;
     let (a_id, a_kind, a_pt) = targets[i];
     let (b_id, b_kind, b_pt) = targets[j];
-    let (placement, bbox) =
-        pick_linear_placement(page, view, side, rect, a_pt, b_pt, direction, first_off, step, max_tiers, text_h, side_tiers, occupied, other_views)?;
+    // Reserve enough extension-line length for the two GOST 2.309 "no material removal" symbols.
+    let thickness_off = (first_off + step * 1.2).max(16.0);
+    let (placement, bbox) = pick_linear_placement(
+        page,
+        view,
+        side,
+        rect,
+        a_pt,
+        b_pt,
+        direction,
+        thickness_off,
+        step,
+        max_tiers,
+        text_h,
+        side_tiers,
+        occupied,
+        other_views,
+    )?;
 
     let dim = DrawingDimension {
         view,
@@ -2348,6 +2635,7 @@ fn build_thickness_dimension(
         square: false,
         from_zero: false,
         reference,
+        no_removal: true,
         label_offset: None,
         note,
     };
@@ -2407,6 +2695,7 @@ fn build_overall_dimension(
         square: false,
         from_zero: false,
         reference,
+        no_removal: false,
         label_offset: None,
         note,
     };

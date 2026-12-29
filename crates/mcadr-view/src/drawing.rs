@@ -578,6 +578,9 @@ pub(crate) struct Standalone {
     flat_display: crate::settings::FlatDisplaySettings,
     /// Bending equipment/tooling catalog and rules from Part settings (passed to the render thread).
     bending_config: mcadr_bends::PartBendingConfig,
+    /// Per-run overrides shown in the quick panel next to the "Auto-layout sheet" button.
+    auto_layout_options: mcadr_model::drawing::AutoLayoutOptions,
+    auto_layout_opts_open: bool,
     pub(crate) isolation: Option<crate::app::Isolation>,
     /// A view to select once the rendered pages are ready: sheet name and root view.
     pending_link: Option<(String, DimensionView)>,
@@ -1493,6 +1496,8 @@ impl Standalone {
             preview: Arc::new(Mutex::new(DrawingPreview::default())),
             flat_display: crate::settings::FlatDisplaySettings::default(),
             bending_config: mcadr_bends::PartBendingConfig::default(),
+            auto_layout_options: mcadr_model::drawing::AutoLayoutOptions::default(),
+            auto_layout_opts_open: false,
             isolation: None,
             pending_link: None,
             relinked: false,
@@ -1610,7 +1615,9 @@ impl Standalone {
         let mut preview = DrawingPreview::default();
         preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
         preview.set_bending_config(bending_config);
-        let result = self.session_edit(|session| session.auto_layout_flat(sheet_index, &mut preview, &|path| sources.lookup(path)));
+        let options = self.auto_layout_options.clone();
+        let result =
+            self.session_edit(|session| session.auto_layout_flat_with_options(sheet_index, &options, &mut preview, &|path| sources.lookup(path)));
         if let Ok(outcome) = result {
             if outcome.created_new_sheet {
                 self.select_sheet(outcome.target_sheet);
@@ -1631,8 +1638,10 @@ impl Standalone {
         preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
         preview.set_bending_config(bending_config);
         let default_model = sources.default_model().map(|m| (m.path.as_path(), m.level.as_deref()));
-        let result = self
-            .session_edit(|session| session.auto_layout_sheet_with_default(sheet_index, default_model, &mut preview, &|path| sources.lookup(path)));
+        let options = self.auto_layout_options.clone();
+        let result = self.session_edit(|session| {
+            session.auto_layout_sheet_with_options(sheet_index, default_model, &options, &mut preview, &|path| sources.lookup(path))
+        });
         if let Ok((_, flat_outcome)) = result {
             if let Some(outcome) = flat_outcome
                 && outcome.created_new_sheet
@@ -2398,7 +2407,20 @@ impl Standalone {
         });
         let sheet = self.selected_sheet();
         let has_flat = self.doc().and_then(|d| d.sheet_flat(sheet).ok().flatten()).is_some();
-        if auto_layout_sheet_button(ui, lang) {
+        let mut run_auto_layout = false;
+        ui.horizontal(|ui| {
+            if auto_layout_sheet_button(ui, lang) {
+                run_auto_layout = true;
+            }
+            let opts_hint = lang.t("drawing-auto-layout-opts-hint", "Quick auto-layout options: flat orientation, sheet 1/2 formats, flat sheet");
+            if ui.selectable_label(self.auto_layout_opts_open, "⚙").on_hover_text(opts_hint).clicked() {
+                self.auto_layout_opts_open = !self.auto_layout_opts_open;
+            }
+        });
+        if self.auto_layout_opts_open {
+            self.auto_layout_options_panel(ui, lang);
+        }
+        if run_auto_layout {
             self.auto_layout_sheet(ui.ctx(), sources());
         }
         if has_flat && auto_layout_flat_button(ui, lang) {
@@ -2437,6 +2459,90 @@ impl Standalone {
         self.view_tools_panel(ui, lang, &mut pick, &mut sources);
         self.section_panel(ui, lang, &mut sources);
         self.auxiliary_local_edit_panel(ui, lang);
+    }
+
+    fn auto_layout_options_panel(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        use mcadr_drawing::sheet::FlatViewOrientation;
+        use mcadr_model::drawing::FlatPlacementMode;
+
+        const FORMATS: &[&str] = &["A4", "A3", "A2", "A1", "A0"];
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::Grid::new("drawing-auto-layout-options-grid").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
+                ui.label(lang.t("drawing-auto-opt-flat-ori", "Flat:"));
+                let ori_label = match self.auto_layout_options.flat_orientation {
+                    None => lang.t("drawing-auto-opt-auto", "Auto"),
+                    Some(FlatViewOrientation::Horizontal) => lang.t("drawing-auto-opt-horiz", "Horizontal"),
+                    Some(FlatViewOrientation::Vertical) => lang.t("drawing-auto-opt-vert", "Vertical"),
+                    Some(FlatViewOrientation::Model) => lang.t("drawing-auto-opt-model", "As in model"),
+                };
+                egui::ComboBox::from_id_salt("auto-layout-flat-ori").selected_text(ori_label).width(105.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.auto_layout_options.flat_orientation, None, lang.t("drawing-auto-opt-auto", "Auto"));
+                    ui.selectable_value(
+                        &mut self.auto_layout_options.flat_orientation,
+                        Some(FlatViewOrientation::Horizontal),
+                        lang.t("drawing-auto-opt-horiz", "Horizontal"),
+                    );
+                    ui.selectable_value(
+                        &mut self.auto_layout_options.flat_orientation,
+                        Some(FlatViewOrientation::Vertical),
+                        lang.t("drawing-auto-opt-vert", "Vertical"),
+                    );
+                    ui.selectable_value(
+                        &mut self.auto_layout_options.flat_orientation,
+                        Some(FlatViewOrientation::Model),
+                        lang.t("drawing-auto-opt-model", "As in model"),
+                    );
+                });
+                ui.end_row();
+
+                ui.label(lang.t("drawing-auto-opt-flat-place", "Flat sheet:"));
+                let place_label = match self.auto_layout_options.flat_placement {
+                    FlatPlacementMode::Auto => lang.t("drawing-auto-opt-auto", "Auto"),
+                    FlatPlacementMode::Sheet1 => lang.t("drawing-auto-opt-sheet1", "Sheet 1"),
+                    FlatPlacementMode::Sheet2 => lang.t("drawing-auto-opt-sheet2", "Sheet 2"),
+                };
+                egui::ComboBox::from_id_salt("auto-layout-flat-place").selected_text(place_label).width(105.0).show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.auto_layout_options.flat_placement,
+                        FlatPlacementMode::Auto,
+                        lang.t("drawing-auto-opt-auto", "Auto"),
+                    );
+                    ui.selectable_value(
+                        &mut self.auto_layout_options.flat_placement,
+                        FlatPlacementMode::Sheet1,
+                        lang.t("drawing-auto-opt-sheet1", "Sheet 1"),
+                    );
+                    ui.selectable_value(
+                        &mut self.auto_layout_options.flat_placement,
+                        FlatPlacementMode::Sheet2,
+                        lang.t("drawing-auto-opt-sheet2", "Sheet 2"),
+                    );
+                });
+                ui.end_row();
+
+                ui.label(lang.t("drawing-auto-opt-fmt1", "Sheet 1:"));
+                let fmt1_label = self.auto_layout_options.sheet1_format.as_deref().unwrap_or_else(|| lang.t("drawing-auto-opt-current", "Current"));
+                egui::ComboBox::from_id_salt("auto-layout-fmt1").selected_text(fmt1_label).width(105.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.auto_layout_options.sheet1_format, None, lang.t("drawing-auto-opt-current", "Current"));
+                    for &fmt in FORMATS {
+                        ui.selectable_value(&mut self.auto_layout_options.sheet1_format, Some(fmt.to_owned()), fmt);
+                    }
+                });
+                ui.end_row();
+
+                ui.label(lang.t("drawing-auto-opt-fmt2", "Sheet 2:"));
+                let fmt2_label =
+                    self.auto_layout_options.sheet2_format.as_deref().unwrap_or_else(|| lang.t("drawing-auto-opt-same-as-1", "Same as 1"));
+                egui::ComboBox::from_id_salt("auto-layout-fmt2").selected_text(fmt2_label).width(105.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.auto_layout_options.sheet2_format, None, lang.t("drawing-auto-opt-same-as-1", "Same as 1"));
+                    for &fmt in FORMATS {
+                        ui.selectable_value(&mut self.auto_layout_options.sheet2_format, Some(fmt.to_owned()), fmt);
+                    }
+                });
+                ui.end_row();
+            });
+        });
     }
 
     /// The "Decoration" section: per-sheet tables and decorations.

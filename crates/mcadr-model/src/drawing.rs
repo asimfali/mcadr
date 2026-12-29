@@ -40,8 +40,8 @@ pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatView, LocalFragment, Lookup, PreviewResult, RootSource,
-    SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
+    AutoLayoutOptions, DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatPlacementMode, FlatView, LocalFragment,
+    Lookup, PreviewResult, RootSource, SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 
 /// Render settings shared between drawing preview and PDF export (bend line types and bending rules).
@@ -1527,12 +1527,15 @@ fn layout_sources(
                         &spec,
                         page.sheet.frame,
                     );
+                    let has_explicit_flat_dims =
+                        dimensions.iter().any(|ann| ann.view() == DimensionView::Flat && matches!(ann, DrawingAnnotation::Linear(_)));
                     layout_flat(
                         flat,
                         Some(&resolved.bends),
                         &resolved.step_sequences,
                         bend_dims.as_deref().unwrap_or(&[]),
                         models.bending_config.auto_dimension_bends,
+                        !has_explicit_flat_dims,
                         flat_area,
                         None,
                         None,
@@ -1679,12 +1682,15 @@ fn layout_sources(
             } else {
                 page.view_area
             };
+            let has_explicit_flat_dims =
+                dimensions.iter().any(|ann| ann.view() == DimensionView::Flat && matches!(ann, DrawingAnnotation::Linear(_)));
             pending_bend_marks = layout_flat(
                 oriented_flat.as_ref(),
                 Some(&resolved.bends),
                 &resolved.step_sequences,
                 bend_dims.as_deref().unwrap_or(&[]),
                 auto_dim_flat_bends,
+                !has_explicit_flat_dims,
                 flat_area,
                 flat_entry.origin,
                 flat_entry.scale,
@@ -8513,6 +8519,7 @@ fn layout_flat(
     step_sequences: &[mcadr_bends::StepBendSequence],
     bend_dims: &[mcadr_bends::FlatBendDimension],
     auto_dimension_bends: bool,
+    emit_builtin_dims: bool,
     area: SheetRect,
     explicit_origin: Option<[f64; 2]>,
     explicit_scale: Option<f64>,
@@ -8857,39 +8864,41 @@ fn layout_flat(
         dimensions.masked_lines.extend(piece_strokes.drain(..).map(|stroke| (stroke, flat.bend_curve_id(index))));
     }
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
-    let [left, right, bottom, top] = dimension_anchors(&flat.pieces).ok_or("unfold has no outline")?.map(point);
-    dimensions.dimensions.extend(
-        [
-            LinearDimension {
-                anchors: [left, right],
-                direction: LinearDirection::Horizontal,
-                placement: [x, y + h + offset],
-                nominal_mm: flat.size.x,
-                mark: LinearMark::Plain,
-                reference: false,
-                label_offset: None,
-            },
-            LinearDimension {
-                anchors: [bottom, top],
-                direction: LinearDirection::Vertical,
-                placement: [x + w + offset, y],
-                nominal_mm: flat.size.y,
-                mark: LinearMark::Plain,
-                reference: false,
-                label_offset: None,
-            },
-        ]
-        .map(|dimension| PlacedDimension {
-            grid_pitch: None,
-            angular_pitch: None,
-            view: DimensionView::Flat,
-            placement: dimension.placement,
-            note: None,
-            geometry: PlacedGeometry::Linear(dimension, [None; 2]),
-        }),
-    );
-    dimensions.placed_annotations.extend([None, None]);
-    if auto_dimension_bends {
+    if emit_builtin_dims {
+        let [left, right, bottom, top] = dimension_anchors(&flat.pieces).ok_or("unfold has no outline")?.map(point);
+        dimensions.dimensions.extend(
+            [
+                LinearDimension {
+                    anchors: [left, right],
+                    direction: LinearDirection::Horizontal,
+                    placement: [x, y + h + offset],
+                    nominal_mm: flat.size.x,
+                    mark: LinearMark::Plain,
+                    reference: false,
+                    label_offset: None,
+                },
+                LinearDimension {
+                    anchors: [bottom, top],
+                    direction: LinearDirection::Vertical,
+                    placement: [x + w + offset, y],
+                    nominal_mm: flat.size.y,
+                    mark: LinearMark::Plain,
+                    reference: false,
+                    label_offset: None,
+                },
+            ]
+            .map(|dimension| PlacedDimension {
+                grid_pitch: None,
+                angular_pitch: None,
+                view: DimensionView::Flat,
+                placement: dimension.placement,
+                note: None,
+                geometry: PlacedGeometry::Linear(dimension, [None; 2]),
+            }),
+        );
+        dimensions.placed_annotations.extend([None, None]);
+    }
+    if emit_builtin_dims && auto_dimension_bends {
         let flat_contour_boxes: Vec<SheetRect> =
             dimensions.contours[contour_start..].iter().filter_map(|(s, _)| stroke_paper_rect(s.geometry)).collect();
         let pad_h = text_height * 1.1;
@@ -10780,6 +10789,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -10855,6 +10865,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -10944,6 +10955,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -11063,6 +11075,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -11656,6 +11669,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -12957,6 +12971,7 @@ mod tests {
                     from_zero: false,
                     square: false,
                     reference: false,
+                    no_removal: false,
                     label_offset: None,
                     note: None,
                 };
@@ -13917,6 +13932,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -14024,6 +14040,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -14435,6 +14452,7 @@ mod tests {
                 from_zero: false,
                 square: false,
                 reference: false,
+                no_removal: false,
                 label_offset: None,
                 note: None,
             }
@@ -14665,6 +14683,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -14732,6 +14751,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15025,6 +15045,7 @@ mod tests {
                     from_zero: false,
                     square: false,
                     reference: false,
+                    no_removal: false,
                     label_offset: None,
                     note: None,
                 })
@@ -15216,6 +15237,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15722,6 +15744,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15776,6 +15799,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15841,6 +15865,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15854,6 +15879,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -16577,6 +16603,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: true,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -17033,6 +17060,7 @@ mod tests {
             from_zero: true,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -17076,6 +17104,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -17168,6 +17197,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -17197,6 +17227,7 @@ mod tests {
                 from_zero: false,
                 square: false,
                 reference: false,
+                no_removal: false,
                 label_offset: None,
                 note: None,
             }),
@@ -17253,6 +17284,7 @@ mod tests {
                 from_zero: false,
                 square: false,
                 reference: false,
+                no_removal: false,
                 label_offset: None,
                 note: None,
             };
@@ -20019,6 +20051,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: Some("2 места".into()),
         });
@@ -20305,6 +20338,7 @@ mod tests {
             Some(&resolved),
             &step_seqs,
             &bend_dims,
+            true,
             true,
             area,
             None,
