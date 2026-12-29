@@ -1107,6 +1107,186 @@ impl PartBreakSettings {
     }
 }
 
+/// How bend flange lengths are dimensioned on 3D drawing views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendFlangeDimMode {
+    /// Outer flange envelope (outer face to outer face or theoretical sharp corner for non-90° bends).
+    #[default]
+    Outer,
+    /// Inner flange length between bend tangent/inner faces.
+    Inner,
+}
+
+/// Which bend angles are dimensioned automatically on 3D drawing views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendAngleDimMode {
+    /// Dimension non-90° bends and 90° bends on non-orthogonal (rotated) flanges.
+    #[default]
+    NonOrthogonalAndRotated,
+    /// Dimension only angles that differ from 90°.
+    NonOrthogonalOnly,
+    /// Dimension every bend angle.
+    All,
+    /// Do not add bend angles automatically.
+    None,
+}
+
+/// Which bend radii are dimensioned automatically on 3D drawing views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendRadiusDimMode {
+    /// Dimension bend radii at or above `bend_radius_min_mm` (e.g. rolling).
+    #[default]
+    AboveThreshold,
+    /// Dimension every bend radius.
+    All,
+    /// Do not add bend radii automatically (covered by TR / bend table).
+    None,
+}
+
+/// How a multi-bend flange chain is combined with an overall dimension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendChainMode {
+    /// Overall dimension plus an open flange chain (one closing flange omitted).
+    #[default]
+    OverallPlusOpenChain,
+    /// Overall dimension plus all flanges with the closing one marked as reference.
+    OverallPlusRefChain,
+    /// Flange chain only without an overall dimension.
+    ChainOnly,
+}
+
+/// Preferred orientation of a flat pattern view on a drawing sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatViewOrientation {
+    /// Longest side strictly horizontal (along X).
+    #[default]
+    Horizontal,
+    /// Longest side strictly vertical (along Y).
+    Vertical,
+    /// Keep the flat pattern orientation from the model.
+    Model,
+}
+
+/// Declarative drawing automation rules for symmetry axes, view bend dimensioning,
+/// cross-view density/deduplication, and flat pattern auto-layout (D502).
+///
+/// Reuses [`StandardTemplate::view_gap_mm`] for inter-view spacing and
+/// [`StandardTemplate::part_break`] for break line style and paper gap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DrawingAutomationSettings {
+    /// Automatically detect and draw symmetry axes on 3D views and flat patterns.
+    pub auto_symmetry_axes: bool,
+    /// Detect horizontal symmetry axis (mirror across Y).
+    pub symmetry_axes_x: bool,
+    /// Detect vertical symmetry axis (mirror across X).
+    pub symmetry_axes_y: bool,
+    /// Minimum view span on paper (mm) to place an automatic symmetry axis.
+    pub symmetry_min_view_mm: f64,
+    /// Omit the duplicate flange dimension when a symmetry axis covers both sides.
+    pub symmetry_suppress_duplicate_flange: bool,
+    /// Omit lateral offset dimensions for holes lying on a symmetry axis.
+    pub symmetry_suppress_axis_hole_offset: bool,
+
+    /// Outer vs inner flange dimensioning mode on 3D views.
+    pub bend_flange_mode: BendFlangeDimMode,
+    /// Policy for automatic bend angle dimensions on 3D views.
+    pub bend_angle_mode: BendAngleDimMode,
+    /// Policy for automatic bend radius dimensions on 3D views.
+    pub bend_radius_mode: BendRadiusDimMode,
+    /// Minimum inner bend radius (mm) dimensioned under [`BendRadiusDimMode::AboveThreshold`].
+    pub bend_radius_min_mm: f64,
+    /// Strategy for combining overall dimensions with bend flange chains.
+    pub bend_chain_mode: BendChainMode,
+    /// Place sheet thickness dimension on an edge/profile view.
+    pub auto_thickness_dim: bool,
+    /// Suffix appended to reference dimensions (overall profile, thickness, backgauge).
+    pub reference_suffix: String,
+    /// Suffix appended to controlled dimensions (controlled flanges and bend angles).
+    pub controlled_suffix: String,
+    /// Mark overall profile and thickness dimensions with `reference_suffix`.
+    pub mark_overall_reference: bool,
+    /// Mark bend angles with `controlled_suffix`.
+    pub mark_bend_angles_controlled: bool,
+
+    /// Maximum dimension tiers per side of a view before moving to another suitable view.
+    pub max_dim_tiers_per_side: u32,
+    /// Prefer placing a bend dimension on a less crowded view when cleanly visible there.
+    pub prefer_less_crowded_view: bool,
+    /// Suppress duplicate dimensions across all views of the same source document.
+    pub deduplicate_across_views: bool,
+
+    /// Orientation rule for flat pattern views on sheets.
+    pub flat_orientation: FlatViewOrientation,
+    /// Pick the largest standard ESKD scale along the short side that fits free sheet space.
+    pub flat_auto_scale_by_short_side: bool,
+    /// Insert automatic [`PartBreak`]s along the long side when the flat does not fit.
+    pub flat_auto_break: bool,
+    /// Minimum removed span on paper (mm) required to create an automatic break.
+    pub break_min_cut_mm: f64,
+    /// Minimum paper clearance (mm) between a break line and bends, holes, or cutouts.
+    pub break_feature_clearance_mm: f64,
+    /// Keep the symmetry axis and features on it unbroken (splitting into two breaks around it).
+    pub break_protect_symmetry_axis: bool,
+    /// Move the flat pattern to a continuation sheet when the primary sheet lacks free space.
+    pub flat_overflow_to_new_sheet: bool,
+}
+
+impl Default for DrawingAutomationSettings {
+    fn default() -> Self {
+        Self {
+            auto_symmetry_axes: true,
+            symmetry_axes_x: true,
+            symmetry_axes_y: true,
+            symmetry_min_view_mm: 10.0,
+            symmetry_suppress_duplicate_flange: true,
+            symmetry_suppress_axis_hole_offset: true,
+            bend_flange_mode: BendFlangeDimMode::Outer,
+            bend_angle_mode: BendAngleDimMode::NonOrthogonalAndRotated,
+            bend_radius_mode: BendRadiusDimMode::AboveThreshold,
+            bend_radius_min_mm: 10.0,
+            bend_chain_mode: BendChainMode::OverallPlusOpenChain,
+            auto_thickness_dim: true,
+            reference_suffix: "*".into(),
+            controlled_suffix: "**".into(),
+            mark_overall_reference: true,
+            mark_bend_angles_controlled: true,
+            max_dim_tiers_per_side: 3,
+            prefer_less_crowded_view: true,
+            deduplicate_across_views: true,
+            flat_orientation: FlatViewOrientation::Horizontal,
+            flat_auto_scale_by_short_side: true,
+            flat_auto_break: true,
+            break_min_cut_mm: 10.0,
+            break_feature_clearance_mm: 5.0,
+            break_protect_symmetry_axis: true,
+            flat_overflow_to_new_sheet: true,
+        }
+    }
+}
+
+impl DrawingAutomationSettings {
+    pub fn valid(&self) -> bool {
+        let valid_suffix = |s: &str| s.chars().count() <= 8 && !s.contains(['\n', '\r']);
+        self.symmetry_min_view_mm.is_finite()
+            && (1.0..=200.0).contains(&self.symmetry_min_view_mm)
+            && self.bend_radius_min_mm.is_finite()
+            && (0.1..=500.0).contains(&self.bend_radius_min_mm)
+            && (1..=10).contains(&self.max_dim_tiers_per_side)
+            && self.break_min_cut_mm.is_finite()
+            && (1.0..=500.0).contains(&self.break_min_cut_mm)
+            && self.break_feature_clearance_mm.is_finite()
+            && (0.5..=50.0).contains(&self.break_feature_clearance_mm)
+            && valid_suffix(&self.reference_suffix)
+            && valid_suffix(&self.controlled_suffix)
+    }
+}
+
 /// Built-in line types (dash patterns in sheet millimetres; empty means continuous solid line).
 pub const BUILTIN_LINE_TYPES: &[(&str, &[f64])] =
     &[("solid", &[]), ("dashed", &[3.0, 1.5]), ("dash_dot", &[5.0, 1.0, 1.0, 1.0]), ("dash_double_dot", &[6.0, 1.0, 0.8, 1.0, 0.8, 1.0])];
@@ -1325,6 +1505,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub part_break: PartBreakSettings,
     #[serde(default)]
+    pub automation: DrawingAutomationSettings,
+    #[serde(default)]
     pub table_pagination: TablePaginationRule,
     #[serde(default)]
     pub pdf: crate::pdf::PdfSettings,
@@ -1390,6 +1572,11 @@ impl StandardTemplate {
         if !self.part_break.valid() {
             return Err(SheetError::InvalidTemplate(
                 "invalid part break parameters: gap must be in 0.5..=20 mm and zigzag overrun in 2..=4 mm".into(),
+            ));
+        }
+        if !self.automation.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid drawing automation parameters: check ranges for symmetry, radius, tiers, break cut/clearance and suffixes".into(),
             ));
         }
         if !self.pdf.valid() {
@@ -2675,6 +2862,39 @@ mod tests {
         assert!(template.validate().is_err());
         template.view_gap_mm = 0.0;
         template.validate().unwrap();
+    }
+
+    #[test]
+    fn drawing_automation_defaults_roundtrip_and_validate() {
+        let mut value = crate::standard_files::built_in_eskd().unwrap();
+        value.as_object_mut().unwrap().remove("automation");
+        let legacy: StandardTemplate = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.automation, DrawingAutomationSettings::default());
+        legacy.validate().unwrap();
+
+        let mut custom = legacy;
+        custom.automation.bend_flange_mode = BendFlangeDimMode::Inner;
+        custom.automation.bend_angle_mode = BendAngleDimMode::All;
+        custom.automation.bend_radius_mode = BendRadiusDimMode::None;
+        custom.automation.bend_chain_mode = BendChainMode::OverallPlusRefChain;
+        custom.automation.flat_orientation = FlatViewOrientation::Vertical;
+        custom.automation.max_dim_tiers_per_side = 5;
+        custom.automation.reference_suffix = " (ref)".into();
+        let json = serde_json::to_string(&custom).unwrap();
+        let back = StandardTemplate::from_json(&json).unwrap();
+        assert_eq!(back.automation, custom.automation);
+
+        let mut bad = custom.clone();
+        bad.automation.max_dim_tiers_per_side = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad_clear = custom.clone();
+        bad_clear.automation.break_feature_clearance_mm = 0.1;
+        assert!(bad_clear.validate().is_err());
+
+        let mut bad_suffix = custom;
+        bad_suffix.automation.reference_suffix = "123456789".into();
+        assert!(bad_suffix.validate().is_err());
     }
 
     #[test]
