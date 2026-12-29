@@ -2996,6 +2996,7 @@ impl Standalone {
         }
         self.arrow_projection(ui);
         self.delete_selected_view_shortcut(ui);
+        self.sync_flat_part_break_tool();
         match &self.loaded {
             Some(Ok(drawing)) => {
                 let ready = self.preview_ready();
@@ -6013,6 +6014,87 @@ mod tests {
         wait_for_preview(&mut drawing);
         assert!(drawing.doc().unwrap().sheet_flat(0).unwrap().is_none(), "Delete should remove the flat view");
         assert_eq!(drawing.view.selected_view(), None, "selection should be cleared after deleting flat view");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_break_tool_edits_flat_view_breaks() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_flange_drawing("flat-part-break", true);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        let initial_flat = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat view present");
+        let saved_source = initial_flat.source.clone();
+        let initial_breaks = vec![PartBreak { axis: BreakAxis::Horizontal, start: 10.0, end: 25.0, gap_mm: Some(5.0), style: None, tilt_deg: 0.0 }];
+        drawing
+            .session_edit(|session| {
+                session.set_sheet_flat(
+                    0,
+                    Some(mcadr_model::drawing::FlatView {
+                        source: saved_source.clone(),
+                        origin: Some([60.0, 90.0]),
+                        scale: Some(0.5),
+                        rotated_90: true,
+                        breaks: initial_breaks.clone(),
+                    }),
+                )
+            })
+            .unwrap();
+        drawing.start_render(egui::Context::default(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        // Select flat view and open PartBreak tool.
+        drawing.select_view(0, DimensionView::Flat);
+        assert!(drawing.part_break_tool_ready(), "part break tool should be ready with a flat view");
+        drawing.toggle_view_tool(ViewToolKind::PartBreak);
+        assert!(drawing.view_tool_active(ViewToolKind::PartBreak));
+
+        // Verify panel loads existing FlatView.breaks and exposes them for editing/removal.
+        let lang = crate::i18n::I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([400.0, 600.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.views_section(ui, &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        assert!(h.query_by_label_contains("10.0 .. 25.0").is_some(), "panel should display existing flat break");
+
+        // Replace breaks via ToolCommit::SetPartBreaks (close: false keeps tool open and refreshes).
+        let updated_breaks = vec![PartBreak { axis: BreakAxis::Horizontal, start: 12.0, end: 30.0, gap_mm: Some(4.0), style: None, tilt_deg: 0.0 }];
+        h.state_mut().apply_view_tool_commit(view_tools::ToolCommit::SetPartBreaks {
+            sheet: 0,
+            view: DimensionView::Flat,
+            breaks: updated_breaks.clone(),
+            close: false,
+        });
+        assert!(h.state().view_tool_active(ViewToolKind::PartBreak), "close: false should keep PartBreakTool open");
+        let after_edit = h.state().doc().unwrap().sheet_flat(0).unwrap().expect("flat should remain after SetPartBreaks");
+        assert_eq!(after_edit.source, saved_source);
+        assert_eq!(after_edit.origin, Some([60.0, 90.0]));
+        assert_eq!(after_edit.scale, Some(0.5));
+        assert!(after_edit.rotated_90);
+        assert_eq!(after_edit.breaks, updated_breaks);
+        h.run();
+        assert!(h.query_by_label_contains("12.0 .. 30.0").is_some(), "panel should refresh to show updated flat break");
+
+        // Removing all breaks with close: true clears FlatView.breaks and closes the tool.
+        h.state_mut().apply_view_tool_commit(view_tools::ToolCommit::SetPartBreaks {
+            sheet: 0,
+            view: DimensionView::Flat,
+            breaks: Vec::new(),
+            close: true,
+        });
+        assert!(!h.state().view_tool_active(ViewToolKind::PartBreak), "close: true should close PartBreakTool");
+        let after_clear = h.state().doc().unwrap().sheet_flat(0).unwrap().expect("flat should remain after clearing breaks");
+        assert_eq!(after_clear.source, saved_source);
+        assert_eq!(after_clear.origin, Some([60.0, 90.0]));
+        assert_eq!(after_clear.scale, Some(0.5));
+        assert!(after_clear.rotated_90);
+        assert!(after_clear.breaks.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

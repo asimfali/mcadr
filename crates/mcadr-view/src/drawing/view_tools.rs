@@ -152,6 +152,14 @@ impl ViewTool {
         tab_pressed: bool,
         double_clicked: bool,
     ) -> Option<ToolCommit> {
+        if view_key == DimensionView::Flat {
+            return match self {
+                Self::PartBreak(tool) => {
+                    tool.preview_and_interact(page, view_key, painter, point, hover_paper, click_paper, enter_pressed, tab_pressed)
+                }
+                _ => None,
+            };
+        }
         let model_view = page.views.iter().find(|v| v.key() == view_key)?;
         match self {
             Self::Auxiliary(tool) => {
@@ -2268,6 +2276,45 @@ impl Default for PartBreakTool {
     }
 }
 
+fn view_bounds_for_break(page: &DrawingPage, view_key: DimensionView) -> Option<([f64; 2], [f64; 2])> {
+    if view_key == DimensionView::Flat {
+        let [x, y, w, h] = page.flat_rect()?;
+        let a = page.view_paper_to_local(DimensionView::Flat, [x, y])?;
+        let b = page.view_paper_to_local(DimensionView::Flat, [x + w, y + h])?;
+        return Some(([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]));
+    }
+    page.view_local_bounds(view_key)
+}
+
+fn view_scale_for_break(page: &DrawingPage, view_key: DimensionView, lo: [f64; 2], hi: [f64; 2]) -> f64 {
+    if let Some(view) = page.views.iter().find(|v| v.key() == view_key) {
+        return view.scale;
+    }
+    let dx = hi[0] - lo[0];
+    if dx > 0.0 {
+        let step = dx / 16.0;
+        let mut best: Option<f64> = None;
+        for i in 0..16 {
+            let x0 = lo[0] + i as f64 * step;
+            let x1 = x0 + step;
+            if let (Some(p0), Some(p1)) = (page.view_local_to_paper(view_key, [x0, lo[1]]), page.view_local_to_paper(view_key, [x1, lo[1]])) {
+                let dp = p1[0] - p0[0];
+                if dp > 1e-6 {
+                    let s = step / dp;
+                    best = Some(best.map_or(s, |b| b.min(s)));
+                }
+            }
+        }
+        if let Some(s) = best
+            && s.is_finite()
+            && s > 0.0
+        {
+            return s;
+        }
+    }
+    1.0
+}
+
 impl PartBreakTool {
     fn axis_index(axis: BreakAxis) -> usize {
         match axis {
@@ -2290,20 +2337,23 @@ impl PartBreakTool {
         self.pick_first = None;
     }
 
-    pub(super) fn sync_from(&mut self, page_index: usize, page: &DrawingPage, view: &ModelView, generation: u64) {
-        let key = view.key();
+    pub(super) fn sync_from_breaks(&mut self, page_index: usize, page: &DrawingPage, key: DimensionView, breaks: &[PartBreak], generation: u64) {
         if self.loaded_for == Some((page_index, key)) && self.loaded_gen == generation {
             return;
         }
         self.loaded_for = Some((page_index, key));
         self.loaded_gen = generation;
-        self.breaks = view.breaks.clone();
+        self.breaks = breaks.to_vec();
         self.editing = None;
         self.error = None;
         self.gap_override = None;
         self.style = None;
         self.tilt_deg = 0.0;
-        self.reset_interval_from_bounds(page.view_local_bounds(key));
+        self.reset_interval_from_bounds(view_bounds_for_break(page, key));
+    }
+
+    pub(super) fn sync_from(&mut self, page_index: usize, page: &DrawingPage, view: &ModelView, generation: u64) {
+        self.sync_from_breaks(page_index, page, view.key(), &view.breaks, generation);
     }
 
     fn draft_break(&self) -> Option<PartBreak> {
@@ -2356,7 +2406,7 @@ impl PartBreakTool {
         enter_pressed: bool,
         tab_pressed: bool,
     ) -> Option<ToolCommit> {
-        let (lo, hi) = page.view_local_bounds(view_key)?;
+        let (lo, hi) = view_bounds_for_break(page, view_key)?;
         if tab_pressed {
             self.axis = match self.axis {
                 BreakAxis::Horizontal => BreakAxis::Vertical,
@@ -2400,7 +2450,7 @@ impl PartBreakTool {
             }
         }
 
-        let scale = page.views.iter().find(|v| v.key() == view_key).map_or(1.0, |v| v.scale);
+        let scale = view_scale_for_break(page, view_key, lo, hi);
 
         for (i, b) in self.breaks.iter().enumerate() {
             if self.editing == Some(i) {
@@ -2931,6 +2981,34 @@ impl super::Standalone {
         self.preview_ready() && self.session.is_some() && self.pages().iter().any(|p| !p.views.is_empty())
     }
 
+    pub(crate) fn part_break_tool_ready(&self) -> bool {
+        self.preview_ready() && self.session.is_some() && self.pages().iter().any(|p| !p.views.is_empty() || p.has_flat_view)
+    }
+
+    pub(super) fn sync_flat_part_break_tool(&mut self) {
+        if !matches!(self.view.view_tool, Some(ViewTool::PartBreak(_))) {
+            return;
+        }
+        let Some((page_index, DimensionView::Flat)) = self.selection() else {
+            return;
+        };
+        let pages_generation = self.pages_generation;
+        let Some(breaks) = (|| {
+            let page = self.pages().get(page_index)?;
+            let sheet = self.doc()?.sheets().iter().position(|s| s["name"] == page.name)?;
+            let flat = self.doc()?.sheet_flat(sheet).ok().flatten()?;
+            Some(flat.breaks)
+        })() else {
+            return;
+        };
+        let Some(page) = self.loaded.as_ref().and_then(|l| l.as_ref().ok()).and_then(|l| l.preview.pages.get(page_index)) else {
+            return;
+        };
+        if let Some(ViewTool::PartBreak(tool)) = &mut self.view.view_tool {
+            tool.sync_from_breaks(page_index, page, DimensionView::Flat, &breaks, pages_generation);
+        }
+    }
+
     pub(crate) fn flat_tool_ready(&self) -> bool {
         self.preview_ready() && self.session.is_some() && !self.pages().is_empty()
     }
@@ -2983,7 +3061,17 @@ impl super::Standalone {
             }
             ToolCommit::DeleteView { sheet, view } => self.session_edit(|session| session.delete_view(sheet, view)),
             ToolCommit::SetCrop { sheet, view, crop } => self.session_edit(|session| session.set_view_crop(sheet, view, crop)),
-            ToolCommit::SetPartBreaks { sheet, view, breaks, .. } => self.session_edit(|session| session.set_view_breaks(sheet, view, breaks)),
+            ToolCommit::SetPartBreaks { sheet, view, breaks, .. } => {
+                if view == DimensionView::Flat {
+                    let Some(mut flat) = self.doc().and_then(|doc| doc.sheet_flat(sheet).ok().flatten()) else {
+                        return;
+                    };
+                    flat.breaks = breaks;
+                    self.session_edit(|session| session.set_sheet_flat(sheet, Some(flat)))
+                } else {
+                    self.session_edit(|session| session.set_view_breaks(sheet, view, breaks))
+                }
+            }
             ToolCommit::SetLocalSections { sheet, view, local_sections, .. } => {
                 self.session_edit(|session| session.set_view_local_sections(sheet, view, local_sections))
             }
@@ -3092,7 +3180,11 @@ impl super::Standalone {
             ),
         ] {
             let active = self.view_tool_active(kind);
-            let tile_enabled = if kind == ViewToolKind::Flat { self.flat_tool_ready() } else { enabled };
+            let tile_enabled = match kind {
+                ViewToolKind::Flat => self.flat_tool_ready(),
+                ViewToolKind::PartBreak => self.part_break_tool_ready(),
+                _ => enabled,
+            };
             let name = lang.t(name_key, name_en);
             let hint = lang.t(hint_key, hint_en);
             let resp = icons::tile(ui, name, hint, active, tile_enabled, paint_fn);
@@ -3133,6 +3225,36 @@ impl super::Standalone {
             egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
                 if let Some(ViewTool::Flat(tool)) = &mut self.view.view_tool {
                     commit = tool.panel(ui, lang, &drawing, sheet, existing.as_ref(), pick, sources);
+                }
+            });
+            if let Some(commit) = commit {
+                self.apply_view_tool_commit(commit);
+            }
+            return;
+        }
+        if tool_kind == ViewToolKind::PartBreak
+            && let Some((page_index, DimensionView::Flat)) = self.selection()
+        {
+            let pages_generation = self.pages_generation;
+            let flat_info = (|| {
+                let page = self.pages().get(page_index)?;
+                let sheet = self.doc()?.sheets().iter().position(|s| s["name"] == page.name)?;
+                let flat = self.doc()?.sheet_flat(sheet).ok().flatten()?;
+                let bounds = view_bounds_for_break(page, DimensionView::Flat);
+                Some((page_index, sheet, flat.breaks, bounds))
+            })();
+            let mut commit = None;
+            egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
+                let Some((page_index, sheet, breaks, bounds)) = flat_info else {
+                    ui.weak(lang.t("drawing-view-select", "Select a view on the sheet"));
+                    return;
+                };
+                let Some(page) = self.loaded.as_ref().and_then(|l| l.as_ref().ok()).and_then(|l| l.preview.pages.get(page_index)) else {
+                    return;
+                };
+                if let Some(ViewTool::PartBreak(t)) = &mut self.view.view_tool {
+                    t.sync_from_breaks(page_index, page, DimensionView::Flat, &breaks, pages_generation);
+                    commit = t.panel(ui, lang, page, sheet, DimensionView::Flat, bounds);
                 }
             });
             if let Some(commit) = commit {

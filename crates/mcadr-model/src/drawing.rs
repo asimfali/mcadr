@@ -1689,6 +1689,7 @@ fn layout_sources(
                     if let Ok(rect) = placed {
                         page.bend_table_shown = true;
                         page.bend_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
+                        page.dimensions.reserved_rects.push(rect);
                         page.dimensions.bend_table_texts = table_text_start..page.sheet.texts.len();
                         bend_table_rect = Some(rect);
                     }
@@ -8912,6 +8913,7 @@ fn layout_flat(
         offset,
         style,
         &dimensions.contours[contour_start..],
+        resolved_breaks.as_ref(),
     );
     sheet.append_texts(labels);
     Ok(pending_marks)
@@ -9049,7 +9051,32 @@ fn build_pending_flat_bend_marks(
     dim_offset: f64,
     style: TextStyle,
     contour_strokes: &[(Stroke<'static>, Option<TopoId>)],
+    resolved_breaks: Option<&ResolvedPartBreaks>,
 ) -> Option<PendingFlatBendMarks> {
+    let pick_visible_bend_segment = |ends: [Vec2; 2]| -> Option<([f64; 2], [f64; 2])> {
+        if let Some(resolved) = resolved_breaks {
+            let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+            for cell in &resolved.cells {
+                for [pa, pb] in clip_segment_to_polys(ends[0], ends[1], &cell.clip_polys) {
+                    let p0 = cell.transform.paper(pa.into());
+                    let p1 = cell.transform.paper(pb.into());
+                    let len = libm::hypot(p1[0] - p0[0], p1[1] - p0[1]);
+                    if len < 1.0 {
+                        continue;
+                    }
+                    // Prefer the longest visible segment (ties keep the earlier/leftmost cell, clear of the break gap).
+                    if best.is_none_or(|(bl, _, _)| len > bl + 1.0) {
+                        best = Some((len, p0, p1));
+                    }
+                }
+            }
+            best.map(|(_, p0, p1)| (p0, p1))
+        } else {
+            let p0 = point(ends[0]);
+            let p1 = point(ends[1]);
+            (libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0).then_some((p0, p1))
+        }
+    };
     let groups = flat.bend_groups();
     let suppressed_orders: BTreeSet<u32> =
         step_sequences.iter().flat_map(|seq| seq.orders.iter().copied().filter(|&o| o != seq.first_order)).collect();
@@ -9069,9 +9096,7 @@ fn build_pending_flat_bend_marks(
             if suppressed_orders.contains(&rb.order) {
                 continue;
             }
-            let p0 = point(group.representative_ends[0]);
-            let p1 = point(group.representative_ends[1]);
-            if libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0 {
+            if let Some((p0, p1)) = pick_visible_bend_segment(group.representative_ends) {
                 targets.push(BendMarkTarget { order: rb.order, faces: rb.faces.clone(), ends: [p0, p1] });
             }
         }
@@ -9084,9 +9109,7 @@ fn build_pending_flat_bend_marks(
             if suppressed_orders.contains(&group.order) {
                 continue;
             }
-            let p0 = point(group.representative_ends[0]);
-            let p1 = point(group.representative_ends[1]);
-            if libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0 {
+            if let Some((p0, p1)) = pick_visible_bend_segment(group.representative_ends) {
                 targets.push(BendMarkTarget { order: group.order, faces: group.faces.clone(), ends: [p0, p1] });
             }
         }
@@ -9200,6 +9223,14 @@ fn build_pending_flat_bend_marks(
                 if let Some(obs) = MarkObstacle::from_geometry(geom) {
                     contour_obstacles.push(obs);
                 }
+            }
+        }
+    }
+
+    if let Some(resolved) = resolved_breaks {
+        for &[a, b] in &resolved.boundary_segs_paper {
+            if let Some(obs) = MarkObstacle::from_geometry(Geometry::Line { from: a.into(), to: b.into() }) {
+                contour_obstacles.push(obs);
             }
         }
     }
@@ -19830,6 +19861,7 @@ mod tests {
             7.0,
             style,
             &[],
+            None,
         )
         .unwrap();
         // Degenerate zero-length curve skipped; non-degenerate standalone curve added.

@@ -16673,9 +16673,11 @@ impl Viewer {
                 | Act::DrawingViewDetail
                 | Act::DrawingViewCrop
                 | Act::DrawingViewLocalSection
-                | Act::DrawingViewPartBreak
                 | Act::DrawingViewComplexSection => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::view_tool_ready);
+                }
+                Act::DrawingViewPartBreak => {
+                    return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::part_break_tool_ready);
                 }
                 Act::DrawingViewFlat => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::flat_tool_ready);

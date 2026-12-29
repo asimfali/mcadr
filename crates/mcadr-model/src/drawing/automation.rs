@@ -1236,9 +1236,13 @@ pub fn plan_flat_auto_layout(flat: &Flat, page: &DrawingPage, template: &Standar
 fn flat_layout_gutter(template: &StandardTemplate) -> f64 {
     let text_height = template.text.height_mm;
     let offset = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm.max(1.0);
     let overrun = template.dimensions.extension(text_height);
     let text_gap = template.dimensions.text_gap(text_height);
-    (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm)
+    // Reserve enough paper margin on all sides for both overall dimensions (500 / 133,05)
+    // and backgauge bend dimensions (18,26*) to sit cleanly between arrows without leader shelves.
+    let base = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
+    (base + step * 1.5).max(22.0)
 }
 
 fn try_fit_flat_in_rect(
