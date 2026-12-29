@@ -2768,12 +2768,40 @@ impl DimensionGeometry {
         self.arc_targets().chain(centers)
     }
 
-    fn angular_lines(&self, edges: &[String; 2]) -> Option<[&ProjectedStraightEdge; 2]> {
-        let [a, b] = edges.each_ref().map(|id| {
-            let key = TopoId::parse(id)?;
-            self.data.straight_edges.get(&key).or_else(|| self.data.hole_patterns.axes.get(&key))
-        });
-        let (a, b) = (a?, b?);
+    fn angular_lines(&self, edges: &[String; 2]) -> Option<[std::borrow::Cow<'_, ProjectedStraightEdge>; 2]> {
+        let keys = [TopoId::parse(&edges[0])?, TopoId::parse(&edges[1])?];
+        let straight = |key: TopoId| self.data.straight_edges.get(&key).or_else(|| self.data.hole_patterns.axes.get(&key));
+        let tangent_for_arc = |arc: &ProjectedArc, line: &ProjectedStraightEdge| -> Option<ProjectedStraightEdge> {
+            let (s0, c0) = libm::sincos(arc.start);
+            let (s1, c1) = libm::sincos(arc.start + arc.sweep);
+            let p0 = Vec2::new(arc.center.x + arc.radius * c0, arc.center.y + arc.radius * s0);
+            let p1 = Vec2::new(arc.center.x + arc.radius * c1, arc.center.y + arc.radius * s1);
+            let dist_to_line = |p: Vec2| {
+                let [la, lb] = line.endpoints;
+                let d0 = libm::hypot(p.x - la.x, p.y - la.y);
+                let d1 = libm::hypot(p.x - lb.x, p.y - lb.y);
+                d0.min(d1)
+            };
+            let (junction, ang) = if dist_to_line(p0) <= dist_to_line(p1) { (p0, arc.start) } else { (p1, arc.start + arc.sweep) };
+            let (sa, ca) = libm::sincos(ang);
+            let tang = Vec2::new(-sa, ca);
+            let step = arc.radius.max(10.0);
+            let q = Vec2::new(junction.x + tang.x * step, junction.y + tang.y * step);
+            Some(ProjectedStraightEdge { endpoints: [junction, q], visible: vec![[junction, junction]] })
+        };
+        let (a, b): (std::borrow::Cow<'_, ProjectedStraightEdge>, std::borrow::Cow<'_, ProjectedStraightEdge>) =
+            match (straight(keys[0]), straight(keys[1])) {
+                (Some(sa), Some(sb)) => (std::borrow::Cow::Borrowed(sa), std::borrow::Cow::Borrowed(sb)),
+                (Some(sa), None) => {
+                    let arc = self.data.arcs.get(&keys[1])?;
+                    (std::borrow::Cow::Borrowed(sa), std::borrow::Cow::Owned(tangent_for_arc(arc, sa)?))
+                }
+                (None, Some(sb)) => {
+                    let arc = self.data.arcs.get(&keys[0])?;
+                    (std::borrow::Cow::Owned(tangent_for_arc(arc, sb)?), std::borrow::Cow::Borrowed(sb))
+                }
+                (None, None) => return None,
+            };
         let [p, q] = a.endpoints;
         let [r, s] = b.endpoints;
         (!parallel2d(p, q, r, s)).then_some([a, b])
@@ -2783,9 +2811,10 @@ impl DimensionGeometry {
         self.angular_lines(edges).is_some()
     }
 
-    fn angular_vertex(&self, edges: &[String; 2]) -> Option<(Vec2, [&ProjectedStraightEdge; 2])> {
+    fn angular_vertex(&self, edges: &[String; 2]) -> Option<(Vec2, [std::borrow::Cow<'_, ProjectedStraightEdge>; 2])> {
         let lines = self.angular_lines(edges)?;
-        let [[a, b], [c, d]] = lines.map(|edge| edge.endpoints);
+        let [a, b] = lines[0].endpoints;
+        let [c, d] = lines[1].endpoints;
         let side_a = orient2d_det(c, d, a);
         let side_b = orient2d_det(c, d, b);
         let at = side_a / (side_a - side_b);
@@ -2796,7 +2825,8 @@ impl DimensionGeometry {
     pub(super) fn resolve_angle(&self, dimension: &AngularDimension) -> Option<AngularLine> {
         use std::f64::consts::{PI, TAU};
 
-        let (center, edges) = self.angular_vertex(&dimension.edges)?;
+        let (center, edges_owned) = self.angular_vertex(&dimension.edges)?;
+        let edges: [&ProjectedStraightEdge; 2] = [edges_owned[0].as_ref(), edges_owned[1].as_ref()];
         let origin = self.transform.paper(center.into());
         let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - origin[i]);
         let radius_mm = libm::hypot(dx, dy);
@@ -2917,8 +2947,9 @@ impl DimensionGeometry {
         max_level: usize,
         out: &mut Vec<[f64; 2]>,
     ) {
-        let Some((center, edges)) = self.angular_vertex(&dimension.edges) else { return };
+        let Some((center, edges_owned)) = self.angular_vertex(&dimension.edges) else { return };
         let origin = self.transform.paper(center.into());
+        let edges: [&ProjectedStraightEdge; 2] = [edges_owned[0].as_ref(), edges_owned[1].as_ref()];
         let rays = angular_rays(&edges);
         let direction = cursor
             .and_then(|c| {

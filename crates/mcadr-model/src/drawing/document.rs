@@ -546,10 +546,10 @@ impl DrawingDocument {
         key: DimensionView,
         side: super::ProjectionSide,
     ) -> Result<DrawingView, String> {
-        self.projected_view_with_breaks(index, page, key, side, Vec::new())
+        self.projected_view_with_breaks(index, page, key, side, Vec::new(), None)
     }
 
-    /// Like [`Self::projected_view`], pre-attaching `breaks` so long broken profiles fit on the sheet.
+    /// Like [`Self::projected_view`], pre-attaching `breaks` and optional `min_gap_mm` so long broken profiles fit cleanly.
     pub fn projected_view_with_breaks(
         &self,
         index: usize,
@@ -557,6 +557,7 @@ impl DrawingDocument {
         key: DimensionView,
         side: super::ProjectionSide,
         breaks: Vec<super::PartBreak>,
+        min_gap_mm: Option<f64>,
     ) -> Result<DrawingView, String> {
         use super::ProjectionSide::*;
         let parent = page.views.iter().find(|v| v.key() == key).ok_or("missing parent view")?;
@@ -588,7 +589,7 @@ impl DrawingDocument {
             arrow_offset: None,
         };
         let template = self.sheet_standard(index)?;
-        let gap = template.view_gap_mm;
+        let gap = min_gap_mm.map_or(template.view_gap_mm, |g| template.view_gap_mm.max(g));
         let mut child = projection.view_size(&view);
         if has_breaks {
             for brk in &mut view.breaks {
@@ -2347,8 +2348,14 @@ impl DrawingSession {
             // applying any planned `PartBreak`s for long extruded profiles.
             if let Ok(rendered_base) = preview.render_with(&self.doc, lookup)
                 && let Some(base_page) = rendered_base.pages.iter().find(|p| p.name == sheet_name)
-                && let Ok(child_view) =
-                    self.doc.projected_view_with_breaks(index, base_page, base_key, plan.projection_side, plan.projection_breaks.clone())
+                && let Ok(child_view) = self.doc.projected_view_with_breaks(
+                    index,
+                    base_page,
+                    base_key,
+                    plan.projection_side,
+                    plan.projection_breaks.clone(),
+                    Some(plan.view_gap_mm),
+                )
             {
                 let _ = self.add_view(index, child_view, None);
             }

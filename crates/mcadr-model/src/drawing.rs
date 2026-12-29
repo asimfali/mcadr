@@ -1527,8 +1527,8 @@ fn layout_sources(
                         &spec,
                         page.sheet.frame,
                     );
-                    let has_explicit_flat_dims =
-                        dimensions.iter().any(|ann| ann.view() == DimensionView::Flat && matches!(ann, DrawingAnnotation::Linear(_)));
+                    let has_explicit_flat_dims = models.bending_config.auto_dimension_bends
+                        && dimensions.iter().any(|ann| ann.view() == DimensionView::Flat && matches!(ann, DrawingAnnotation::Linear(_)));
                     layout_flat(
                         flat,
                         Some(&resolved.bends),

@@ -136,14 +136,23 @@ fn example1_flange_u_channel_symmetry_asymmetry_and_flat_one_break() {
     let controlled_flanges = synth_sym.added.iter().filter(|a| matches!(a, DrawingAnnotation::Linear(_)) && a.note() == Some("**")).count();
     assert_eq!(controlled_flanges, 1, "symmetric U-channel must place exactly 1 controlled (**) flange dimension: {:?}", synth_sym.added);
 
-    // Long flat pattern (500 mm): horizontal with 1 central break (clear centre, like `Flange`).
+    // Long flat pattern (500 mm): with `break_protect_symmetry_axis = true` (default) -> 2 symmetric breaks
+    // preserving the central symmetry axis; with `break_protect_symmetry_axis = false` -> 1 central break.
     let long_src = sym_src.replace("\"z1\": 80", "\"z1\": 500");
     let flat = build_unfold_from_sheet(&long_src);
     let flat_h = if flat.size.y > flat.size.x { flat.rotated_90_ccw() } else { flat };
     let sym_flat = SymmetryAxes { vertical_x: Some(flat_h.size.x * 0.5), horizontal_y: Some(flat_h.size.y * 0.5) };
-    let breaks = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl).expect("long Flange must plan 1 central break");
-    assert_eq!(breaks.len(), 1, "clear centre on Flange must yield 1 central break");
-    assert!(breaks[0].start < flat_h.size.x * 0.5 && breaks[0].end > flat_h.size.x * 0.5);
+    let breaks_sym = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl)
+        .expect("long symmetric Flange must plan 2 breaks around symmetry axis");
+    assert_eq!(breaks_sym.len(), 2, "protected symmetry axis must yield 2 symmetric breaks");
+    assert!(breaks_sym[0].end < flat_h.size.x * 0.5 && breaks_sym[1].start > flat_h.size.x * 0.5);
+
+    let mut tpl_single = tpl.clone();
+    tpl_single.automation.break_protect_symmetry_axis = false;
+    let breaks_one = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl_single)
+        .expect("unprotected centre on Flange must plan 1 central break");
+    assert_eq!(breaks_one.len(), 1, "unprotected clear centre on Flange must yield 1 central break");
+    assert!(breaks_one[0].start < flat_h.size.x * 0.5 && breaks_one[0].end > flat_h.size.x * 0.5);
 
     // Asymmetric U-channel (legs 20 and 38): symmetry axis disappears and both legs are planned.
     let asym_src = r#"{
@@ -659,17 +668,25 @@ fn example6_rolled_fairing_obt() {
     let mut preview = mcadr_model::drawing::DrawingPreview::default();
     preview.set_bending_config(mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() });
     let (added, flat_outcome) = session.auto_layout_sheet_with_default(0, Some((&part_path, None)), &mut preview, &|_| None).unwrap();
-    assert!(added >= 5, "obt.mpt sheet 1 must synthesize profile bend, radius, thickness, and overall dimensions (got {added})");
+    assert!(added >= 9, "obt.mpt sheet 1 must synthesize profile flanges, angles, radius, thickness, and overall dimensions (got {added})");
     let flat_outcome = flat_outcome.expect("obt.mpt must create sheet 2 flat layout");
-    assert!(flat_outcome.breaks >= 1, "long 1000 mm flat blank must insert at least 1 PartBreak");
+    assert_eq!(flat_outcome.breaks, 2, "symmetric 1000 mm flat blank must insert 2 PartBreaks flanking the central symmetry axis");
 
     let rendered = preview.render(session.doc()).unwrap();
-    assert_eq!(rendered.pages.len(), 2);
-    assert_eq!(rendered.pages[0].views.len(), 2, "sheet 1 must have profile view + broken projection view");
-    assert!(rendered.pages[0].views.iter().any(|v| !v.breaks.is_empty()), "long 3D projection view must carry a PartBreak");
-    assert!(rendered.pages[0].annotations().iter().any(|a| matches!(a, DrawingAnnotation::Radius(r) if r.note.as_deref() == Some("**"))));
-    assert!(rendered.pages[1].bend_table_shown, "sheet 2 must render the bend table");
-    assert!(rendered.pages[1].annotations().iter().filter(|a| a.view() == DimensionView::Flat).count() >= 6);
+    let s1_anns = rendered.pages[0].annotations();
+    assert!(
+        s1_anns.iter().any(|a| matches!(a, DrawingAnnotation::Radius(r) if r.note.as_deref() == Some("**"))),
+        "sheet 1 must include rolled R(**)"
+    );
+    assert!(
+        s1_anns.iter().filter(|a| matches!(a, DrawingAnnotation::Angular(ang) if ang.note.as_deref() == Some("**"))).count() >= 2,
+        "sheet 1 must include both bend angles (149° and arc-to-flange angle)"
+    );
+    assert!(
+        s1_anns.iter().any(|a| matches!(a, DrawingAnnotation::Linear(d) if d.no_removal)),
+        "sheet 1 must include thickness dimension with GOST 2.309 no-removal marks"
+    );
+    assert!(rendered.pages[0].blocked_dimensions().is_empty(), "sheet 1 must have no blocked dimensions");
 
     session.save().unwrap();
     let pdf_path = dir.join("obt.pdf");
@@ -687,5 +704,10 @@ fn example6_rolled_fairing_obt() {
     )
     .unwrap();
     assert_eq!(pages_written, 2, "obt.mpt PDF export must cleanly write both sheets");
+    assert_eq!(rendered.pages.len(), 2);
+    assert_eq!(rendered.pages[0].views.len(), 2, "sheet 1 must have profile view + broken projection view");
+    assert!(rendered.pages[0].views.iter().any(|v| !v.breaks.is_empty()), "long 3D projection view must carry a PartBreak");
+    assert!(rendered.pages[1].bend_table_shown, "sheet 2 must render the bend table");
+    assert!(rendered.pages[1].annotations().iter().filter(|a| a.view() == DimensionView::Flat).count() >= 6);
     let _ = std::fs::remove_dir_all(&dir);
 }
