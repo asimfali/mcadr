@@ -192,6 +192,33 @@ struct FlatDrag {
     delta: [f64; 2],
 }
 
+struct BreakDrag {
+    page: usize,
+    view: DimensionView,
+    axis: BreakAxis,
+    start_model: f64,
+    end_model: f64,
+    rect: [f64; 4],
+    start_paper: [f64; 2],
+    delta_paper: [f64; 2],
+    scale: f64,
+}
+
+fn break_matches(a: BreakAxis, s0: f64, e0: f64, b: BreakAxis, s1: f64, e1: f64) -> bool {
+    a == b && (s0 - s1).abs() < 1e-6 && (e0 - e1).abs() < 1e-6
+}
+
+fn hit_break_on_page(page: &DrawingPage, pos: Pos2, point: impl Fn([f64; 2]) -> Pos2) -> Option<(DimensionView, BreakAxis, f64, f64, [f64; 4])> {
+    for view_key in page.views.iter().map(|v| v.key()).chain(page.has_flat_view.then_some(DimensionView::Flat)) {
+        for (axis, start, end, rect) in page.part_break_rects(view_key) {
+            if paper_rect_screen(rect, &point).contains(pos) {
+                return Some((view_key, axis, start, end, rect));
+            }
+        }
+    }
+    None
+}
+
 impl FlatDrag {
     fn clamped_delta(&self) -> [f64; 2] {
         let dx = if self.rect[2] <= self.frame.w {
@@ -332,6 +359,7 @@ fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index:
     let anchor_mm = [mark.anchor[0] + mark.width_mm * 0.5, mark.anchor[1]];
     view.selected_view = Some((page_index, view_key));
     view.highlighted_view_label = Some((page_index, view_key));
+    view.selected_break = None;
     view.selected_modifier = None;
     view.selected_dimension = None;
     view.label_context_menu = None;
@@ -355,6 +383,7 @@ fn open_inline_dimension_note(view: &mut DrawingView, page: &DrawingPage, page_i
     let anchor_mm = [mark.center[0], mark.center[1] - mark.height_mm * 0.5];
     view.selected_view = None;
     view.highlighted_view_label = None;
+    view.selected_break = None;
     view.selected_modifier = None;
     view.selected_edge = None;
     view.selected_dimension = Some((page_index, dim_index));
@@ -390,6 +419,7 @@ pub(crate) struct DrawingView {
     canvas: Canvas,
     selected_edge: Option<TopoId>,
     selected_view: Option<(usize, mcadr_model::drawing::dimensions::DimensionView)>,
+    selected_break: Option<(usize, DimensionView, BreakAxis, f64, f64)>,
     selected_modifier: Option<(usize, DimensionView, ViewModifierKind)>,
     selected_dimension: Option<(usize, usize)>,
     highlighted_view_label: Option<(usize, DimensionView)>,
@@ -416,6 +446,7 @@ pub(crate) struct DrawingView {
     dimension_drag: Option<DimensionDrag>,
     bend_table_drag: Option<BendTableDrag>,
     flat_drag: Option<FlatDrag>,
+    break_drag: Option<BreakDrag>,
     detail_shelf_drag: Option<DetailShelfDrag>,
     view_callout_drag: Option<ViewCalloutDrag>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
@@ -461,6 +492,12 @@ impl DrawingView {
     pub(crate) fn selected_modifier(&self) -> Option<(usize, DimensionView, ViewModifierKind)> {
         self.selected_modifier
     }
+
+    /// The part break selected on the drawing canvas: `(page, view, axis, start, end)`.
+    #[cfg(test)]
+    pub(crate) fn selected_break(&self) -> Option<(usize, DimensionView, BreakAxis, f64, f64)> {
+        self.selected_break
+    }
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -473,6 +510,8 @@ pub(crate) enum DrawingAction<'a> {
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
     MoveFlat { sheet_index: usize, origin: [f64; 2] },
+    EditPartBreak { page_index: usize, view: DimensionView, axis: BreakAxis, start: f64, end: f64 },
+    ShiftPartBreak { sheet_index: usize, view: DimensionView, axis: BreakAxis, old_start: f64, old_end: f64, delta_model: f64 },
     PlaceFragment(&'a DrawingPage, [f64; 2]),
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
     ViewTool(&'a DrawingPage, view_tools::ToolCommit),
@@ -1894,6 +1933,7 @@ impl Standalone {
         self.view.dimension_drag = None;
         self.view.bend_table_drag = None;
         self.view.flat_drag = None;
+        self.view.break_drag = None;
         self.view.inline_note_edit = None;
         self.view.label_context_menu = None;
         self.cancel_flat_placement();
@@ -2795,12 +2835,95 @@ impl Standalone {
         }
     }
 
+    fn open_part_break_editor(&mut self, page_index: usize, key: DimensionView, axis: BreakAxis, start: f64, end: f64) {
+        self.select_view(page_index, key);
+        self.view.selected_break = Some((page_index, key, axis, start, end));
+        self.begin_view_tool(ViewToolKind::PartBreak);
+        let generation = self.pages_generation;
+        let breaks_opt = if key == DimensionView::Flat {
+            let page_name = self.pages().get(page_index).map(|p| p.name.clone());
+            page_name
+                .and_then(|name| self.doc()?.sheets().iter().position(|s| s["name"] == name))
+                .and_then(|sheet| self.doc()?.sheet_flat(sheet).ok().flatten())
+                .map(|flat| flat.breaks)
+        } else {
+            self.pages().get(page_index).and_then(|page| page.views.iter().find(|v| v.key() == key).map(|v| v.breaks.clone()))
+        };
+        let Some(breaks) = breaks_opt else { return };
+        let edit_idx = breaks.iter().position(|b| break_matches(b.axis, b.start, b.end, axis, start, end));
+        let page_opt = self
+            .replacement
+            .as_ref()
+            .map(|r| &r.drawing)
+            .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+            .and_then(|d| d.preview.pages.get(page_index));
+        if let (Some(page), Some(view_tools::ViewTool::PartBreak(tool))) = (page_opt, self.view.view_tool.as_mut()) {
+            tool.sync_from_breaks(page_index, page, key, &breaks, generation);
+            if let Some(idx) = edit_idx {
+                tool.load_for_edit(idx);
+            }
+        }
+    }
+
+    fn shift_part_break(&mut self, page_index: usize, view_key: DimensionView, axis: BreakAxis, old_start: f64, old_end: f64, delta_model: f64) {
+        let Some(page) = self.pages().get(page_index) else { return };
+        let page_name = page.name.clone();
+        let bounds = view_tools::view_bounds_for_break(page, view_key);
+        let scale = bounds.map_or(1.0, |(lo, hi)| view_tools::view_scale_for_break(page, view_key, lo, hi));
+        let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|s| s["name"] == page_name)) else { return };
+        let mut breaks = if view_key == DimensionView::Flat {
+            let Some(flat) = self.doc().and_then(|doc| doc.sheet_flat(sheet).ok().flatten()) else { return };
+            flat.breaks
+        } else {
+            let Some(view) = self.pages().get(page_index).and_then(|p| p.views.iter().find(|v| v.key() == view_key)) else { return };
+            view.breaks.clone()
+        };
+        let Some(idx) = breaks.iter().position(|b| break_matches(b.axis, b.start, b.end, axis, old_start, old_end)) else { return };
+        let cur_start = breaks[idx].start;
+        let cur_end = breaks[idx].end;
+        let len = cur_end - cur_start;
+        let (new_start, new_end) = if let Some((lo, hi)) = bounds {
+            let a = usize::from(axis == BreakAxis::Vertical);
+            let span = hi[a] - lo[a];
+            let margin = (0.01 * scale).min((span - len).max(0.0) * 0.25).max(1e-4);
+            let mut min_s = lo[a] + margin;
+            let mut max_s = hi[a] - margin - len;
+            for (i, other) in breaks.iter().enumerate() {
+                if i == idx || other.axis != axis {
+                    continue;
+                }
+                if other.end <= cur_start {
+                    min_s = min_s.max(other.end + margin);
+                } else if other.start >= cur_end {
+                    max_s = max_s.min(other.start - margin - len);
+                }
+            }
+            if max_s < min_s {
+                return;
+            }
+            let s = (cur_start + delta_model).clamp(min_s, max_s);
+            (s, s + len)
+        } else {
+            (cur_start + delta_model, cur_end + delta_model)
+        };
+        if (new_start - cur_start).abs() < 1e-6 {
+            return;
+        }
+        breaks[idx].start = new_start;
+        breaks[idx].end = new_end;
+        self.apply_view_tool_commit(view_tools::ToolCommit::SetPartBreaks { sheet, view: view_key, breaks, close: true });
+        if self.error.is_none() {
+            self.view.selected_break = Some((page_index, view_key, axis, new_start, new_end));
+        }
+    }
+
     pub(crate) fn select_view(&mut self, index: usize, key: DimensionView) {
         if self.view.selected_view != Some((index, key)) {
             self.view.section_offset = None;
             self.view.section_letter = None;
             self.view.highlighted_view_label = None;
             self.view.selected_modifier = None;
+            self.view.selected_break = None;
         }
         self.view.selected_view = Some((index, key));
         self.view.selected_dimension = None;
@@ -2823,6 +2946,7 @@ impl Standalone {
         self.cancel_command();
         self.pending_link = None;
         self.view.selected_view = None;
+        self.view.selected_break = None;
         self.view.selected_modifier = None;
         self.view.selected_dimension = None;
         self.view.highlighted_view_label = None;
@@ -2933,6 +3057,32 @@ impl Standalone {
         {
             return;
         }
+        if let Some((page_index, view_key, axis, start, end)) = self.view.selected_break {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone()) else {
+                self.view.selected_break = None;
+                return;
+            };
+            let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == page_name)) else {
+                self.view.selected_break = None;
+                return;
+            };
+            let breaks_opt = if view_key == DimensionView::Flat {
+                self.doc().and_then(|doc| doc.sheet_flat(sheet).ok().flatten()).map(|flat| flat.breaks)
+            } else {
+                self.pages().get(page_index).and_then(|page| page.views.iter().find(|v| v.key() == view_key).map(|v| v.breaks.clone()))
+            };
+            if let Some(mut breaks) = breaks_opt
+                && let Some(idx) = breaks.iter().position(|b| break_matches(b.axis, b.start, b.end, axis, start, end))
+            {
+                breaks.remove(idx);
+                self.apply_view_tool_commit(view_tools::ToolCommit::SetPartBreaks { sheet, view: view_key, breaks, close: true });
+            }
+            self.view.selected_break = None;
+            return;
+        }
         if let Some((page_index, key)) = self.selection() {
             if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
                 return;
@@ -2986,6 +3136,7 @@ impl Standalone {
                 self.view.inline_note_edit = None;
                 self.view.label_context_menu = None;
             } else {
+                self.view.selected_break = None;
                 self.cancel_command();
             }
         }
@@ -3024,6 +3175,10 @@ impl Standalone {
                     self.set_sheet_bend_table_origin(sheet_index, origin, ui.ctx().clone(), sources());
                 } else if let Some(DrawingAction::MoveFlat { sheet_index, origin }) = action {
                     self.move_sheet_flat(sheet_index, origin, ui.ctx().clone(), sources());
+                } else if let Some(DrawingAction::EditPartBreak { page_index, view, axis, start, end }) = action {
+                    self.open_part_break_editor(page_index, view, axis, start, end);
+                } else if let Some(DrawingAction::ShiftPartBreak { sheet_index, view, axis, old_start, old_end, delta_model }) = action {
+                    self.shift_part_break(sheet_index, view, axis, old_start, old_end, delta_model);
                 } else if let Some(DrawingAction::Move(page, views)) = action {
                     let name = page.name.clone();
                     let old = page.views.clone();
@@ -3089,6 +3244,20 @@ impl Preview {
         Ok(Self { pages, fonts })
     }
 
+    fn hit_break_at(&self, view: &DrawingView, rect: Rect, pos: Pos2) -> Option<(usize, DimensionView, BreakAxis, f64, f64)> {
+        for (index, page) in self.pages.iter().enumerate() {
+            let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
+            let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
+            if !page_area(rect, paper).contains(pos) {
+                continue;
+            }
+            if let Some((view_key, axis, start, end, _)) = hit_break_on_page(page, pos, point) {
+                return Some((index, view_key, axis, start, end));
+            }
+        }
+        None
+    }
+
     fn hit_label_at(&self, view: &DrawingView, rect: Rect, pos: Pos2) -> Option<LabelHit> {
         for (index, page) in self.pages.iter().enumerate() {
             let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
@@ -3146,6 +3315,10 @@ impl Preview {
             view.flat_drag = None;
             ui.ctx().request_repaint();
         }
+        if view.break_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.break_drag = None;
+            ui.ctx().request_repaint();
+        }
         let view_tool_active = view.view_tool.is_some();
         let command_active = view.dimension.is_some()
             || view.creation.is_some()
@@ -3154,11 +3327,11 @@ impl Preview {
             || view.fragment_place.is_some()
             || view.sketch_place.is_some();
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
-        let double_click_label = (!command_active && response.double_clicked())
-            .then(|| response.interact_pointer_pos().or(latest_pointer))
-            .flatten()
-            .and_then(|pos| self.hit_label_at(view, rect, pos));
-        if double_click_label.is_none() && (!view.canvas.adjusted || !command_active && response.double_clicked()) {
+        let double_click_pos = (!command_active && response.double_clicked()).then(|| response.interact_pointer_pos().or(latest_pointer)).flatten();
+        let double_click_label = double_click_pos.and_then(|pos| self.hit_label_at(view, rect, pos));
+        let double_click_break =
+            if double_click_label.is_none() { double_click_pos.and_then(|pos| self.hit_break_at(view, rect, pos)) } else { None };
+        if double_click_label.is_none() && double_click_break.is_none() && (!view.canvas.adjusted || !command_active && response.double_clicked()) {
             view.canvas.fit(size, rect);
         }
         let fit = view.canvas.fit_scale;
@@ -3183,6 +3356,7 @@ impl Preview {
         let placing_sketch = view.sketch_place.is_some();
         if response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active {
             view.selected_view = None;
+            view.selected_break = None;
             view.selected_modifier = None;
             view.selected_dimension = None;
             view.highlighted_view_label = None;
@@ -3210,6 +3384,19 @@ impl Preview {
                     pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
                 }
             }
+        } else if let Some((page_index, view_key, axis, start, end)) = double_click_break {
+            if view.selected_view != Some((page_index, view_key)) {
+                view.section_offset = None;
+                view.section_letter = None;
+                view.selected_modifier = None;
+                view.selected_dimension = None;
+                view.highlighted_view_label = None;
+                view.selected_edge = None;
+            }
+            view.selected_view = Some((page_index, view_key));
+            view.selected_break = Some((page_index, view_key, axis, start, end));
+            pick = Some(DrawingAction::EditPartBreak { page_index, view: view_key, axis, start, end });
+            ui.ctx().request_repaint();
         }
         if !command_active
             && response.secondary_clicked()
@@ -3241,6 +3428,7 @@ impl Preview {
             view.view_callout_drag = None;
             view.bend_table_drag = None;
             view.flat_drag = None;
+            view.break_drag = None;
         }
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
@@ -3344,6 +3532,39 @@ impl Preview {
                     });
                     view.move_drag = None;
                     view.flat_drag = None;
+                    view.break_drag = None;
+                    break;
+                }
+                if let Some((view_key, axis, start_model, end_model, br_rect)) = hit_break_on_page(page, origin, point) {
+                    let bounds = view_tools::view_bounds_for_break(page, view_key);
+                    let scale = bounds.map_or(1.0, |(lo, hi)| view_tools::view_scale_for_break(page, view_key, lo, hi));
+                    if view.selected_view != Some((index, view_key)) {
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        view.selected_modifier = None;
+                        view.selected_dimension = None;
+                        view.highlighted_view_label = None;
+                    }
+                    view.selected_view = Some((index, view_key));
+                    view.selected_break = Some((index, view_key, axis, start_model, end_model));
+                    view.selected_edge = None;
+                    view.move_drag = None;
+                    view.flat_drag = None;
+                    view.dimension_drag = None;
+                    view.bend_table_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    view.break_drag = Some(BreakDrag {
+                        page: index,
+                        view: view_key,
+                        axis,
+                        start_model,
+                        end_model,
+                        rect: br_rect,
+                        start_paper: local,
+                        delta_paper: [0.0, 0.0],
+                        scale,
+                    });
                     break;
                 }
                 let under = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point).is_some_and(|rect| rect.expand(3.).contains(origin));
@@ -3366,8 +3587,10 @@ impl Preview {
                         view.selected_modifier = None;
                     }
                     view.selected_view = Some((index, key));
+                    view.selected_break = None;
                     view.selected_edge = None;
                     view.flat_drag = None;
+                    view.break_drag = None;
                     view.move_drag = Some(ViewMove {
                         page: index,
                         selected: key,
@@ -3389,12 +3612,14 @@ impl Preview {
                         view.highlighted_view_label = None;
                     }
                     view.selected_view = Some((index, DimensionView::Flat));
+                    view.selected_break = None;
                     view.selected_edge = None;
                     view.move_drag = None;
                     view.dimension_drag = None;
                     view.bend_table_drag = None;
                     view.detail_shelf_drag = None;
                     view.view_callout_drag = None;
+                    view.break_drag = None;
                     view.flat_drag = Some(FlatDrag {
                         page: index,
                         origin: flat_origin,
@@ -3512,6 +3737,38 @@ impl Preview {
                 pick = Some(DrawingAction::MoveFlat { sheet_index: drag.page, origin: [drag.origin[0] + delta[0], drag.origin[1] + delta[1]] });
             }
         }
+        if view.break_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.break_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.break_drag) {
+                    drag.delta_paper = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+                }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.break_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta_paper = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+            }
+            let axis_delta_paper = match drag.axis {
+                BreakAxis::Horizontal => drag.delta_paper[0],
+                BreakAxis::Vertical => drag.delta_paper[1],
+            };
+            if axis_delta_paper.abs() > 0.5 {
+                pick = Some(DrawingAction::ShiftPartBreak {
+                    sheet_index: drag.page,
+                    view: drag.view,
+                    axis: drag.axis,
+                    old_start: drag.start_model,
+                    old_end: drag.end_model,
+                    delta_model: axis_delta_paper * drag.scale,
+                });
+            }
+        }
         if view.dimension_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
             let page_index = view.dimension_drag.as_ref().map(|drag| drag.page);
             if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
@@ -3606,9 +3863,26 @@ impl Preview {
                 pick = Some(DrawingAction::PlaceSketchView(page, local));
             }
             let mut hit_view = false;
+            let mut hit_break = false;
+            if let Some(at) = select_pointer
+                && let Some((view_key, axis, start, end, _)) = hit_break_on_page(page, at, point)
+            {
+                hit_view = true;
+                hit_break = true;
+                if view.selected_view != Some((index, view_key)) {
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    view.selected_modifier = None;
+                    view.selected_dimension = None;
+                    view.highlighted_view_label = None;
+                    view.selected_edge = None;
+                }
+                view.selected_view = Some((index, view_key));
+                view.selected_break = Some((index, view_key, axis, start, end));
+            }
             if !page.views.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
-                if let Some(at) = select_pointer {
+                if !hit_break && let Some(at) = select_pointer {
                     let mut hits = page.views.iter().filter(|v| bounds(v).is_some_and(|rect| rect.expand(3.).contains(at)));
                     if let Some(v) = hits.next()
                         && hits.next().is_none()
@@ -3701,9 +3975,9 @@ impl Preview {
                 contour,
                 |id| selected(page, id) || contour.is_some() && view.selected_edge == Some(id),
             ) {
-                if contour.is_some() {
+                if !hit_break && contour.is_some() {
                     view.selected_edge = Some(id);
-                } else {
+                } else if !hit_break {
                     pick = Some(DrawingAction::Select(page, id));
                 }
             } else if !hit_view
@@ -3734,6 +4008,42 @@ impl Preview {
             if let Some(drag) = view.flat_drag.as_ref().filter(|d| d.page == index) {
                 let delta = drag.clamped_delta();
                 let preview_rect = paper_rect_screen([drag.rect[0] + delta[0], drag.rect[1] + delta[1], drag.rect[2], drag.rect[3]], point);
+                paint_drag_preview(&painter, preview_rect);
+            }
+            let no_active_drag = view.move_drag.is_none()
+                && view.flat_drag.is_none()
+                && view.break_drag.is_none()
+                && view.bend_table_drag.is_none()
+                && view.dimension_drag.is_none()
+                && view.detail_shelf_drag.is_none()
+                && view.view_callout_drag.is_none();
+            for view_key in page.views.iter().map(|v| v.key()).chain(page.has_flat_view.then_some(DimensionView::Flat)) {
+                for (axis, start, end, br) in page.part_break_rects(view_key) {
+                    let br_screen = paper_rect_screen(br, point);
+                    let is_selected = view
+                        .selected_break
+                        .is_some_and(|(sp, sv, sa, ss, se)| sp == index && sv == view_key && break_matches(sa, ss, se, axis, start, end));
+                    if is_selected {
+                        painter.rect_filled(br_screen, 0.0, SELECTED.gamma_multiply(0.12));
+                        painter.rect_stroke(br_screen, 0.0, Stroke::new(2.0, SELECTED), egui::StrokeKind::Outside);
+                    }
+                    if drag_enabled && no_active_drag && hover.is_some_and(|pos| br_screen.contains(pos)) {
+                        if !is_selected {
+                            painter.rect_stroke(br_screen, 0.0, Stroke::new(1.0, SELECTED.gamma_multiply(0.6)), egui::StrokeKind::Outside);
+                        }
+                        ui.ctx().set_cursor_icon(match axis {
+                            BreakAxis::Horizontal => egui::CursorIcon::ResizeHorizontal,
+                            BreakAxis::Vertical => egui::CursorIcon::ResizeVertical,
+                        });
+                    }
+                }
+            }
+            if let Some(drag) = view.break_drag.as_ref().filter(|d| d.page == index) {
+                let (dx, dy) = match drag.axis {
+                    BreakAxis::Horizontal => (drag.delta_paper[0], 0.0),
+                    BreakAxis::Vertical => (0.0, drag.delta_paper[1]),
+                };
+                let preview_rect = paper_rect_screen([drag.rect[0] + dx, drag.rect[1] + dy, drag.rect[2], drag.rect[3]], point);
                 paint_drag_preview(&painter, preview_rect);
             }
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
@@ -6095,6 +6405,152 @@ mod tests {
         assert_eq!(after_clear.scale, Some(0.5));
         assert!(after_clear.rotated_90);
         assert!(after_clear.breaks.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_break_click_drag_double_click_and_delete() {
+        let (dir, path) = make_sheet_flange_drawing("part-break-direct", true);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        let initial_flat = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat view present");
+        let saved_source = initial_flat.source.clone();
+        let initial_breaks = vec![PartBreak { axis: BreakAxis::Horizontal, start: 10.0, end: 25.0, gap_mm: Some(5.0), style: None, tilt_deg: 0.0 }];
+        drawing
+            .session_edit(|session| {
+                session.set_sheet_flat(
+                    0,
+                    Some(mcadr_model::drawing::FlatView {
+                        source: saved_source,
+                        origin: Some([60.0, 90.0]),
+                        scale: Some(1.0),
+                        rotated_90: false,
+                        breaks: initial_breaks,
+                    }),
+                )
+            })
+            .unwrap();
+        drawing.start_render(egui::Context::default(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        let canvas_ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 750.));
+        let colors = BTreeMap::new();
+        let lang = crate::i18n::I18n::of("en");
+        let run_canvas = |drawing: &mut Standalone, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut out = canvas_ctx.run_ui(input, |ui| {
+                drawing.show(ui, &colors, &lang, OpenModels::default);
+            });
+            out.textures_delta.clear();
+        };
+        run_canvas(&mut drawing, 0.0, Vec::new());
+
+        let break_center = |drawing: &Standalone| {
+            let page = &drawing.pages()[0];
+            let rects = page.part_break_rects(DimensionView::Flat);
+            let (_, s, e, r) = rects[0];
+            (s, e, [page.sheet.origin_x_mm + r[0] + r[2] * 0.5, r[1] + r[3] * 0.5])
+        };
+
+        // 1. Single click selects both the view and the break.
+        let (s0, e0, center0) = break_center(&drawing);
+        let p0 = drawing.view.canvas.screen(screen, center0);
+        run_canvas(
+            &mut drawing,
+            0.1,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton { pos: p0, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: p0, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
+        assert_eq!(drawing.view.selected_view(), Some((0, DimensionView::Flat)));
+        assert_eq!(drawing.view.selected_break(), Some((0, DimensionView::Flat, BreakAxis::Horizontal, s0, e0)));
+
+        // Escape clears selected_break.
+        run_canvas(
+            &mut drawing,
+            0.2,
+            vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        assert_eq!(drawing.view.selected_break(), None);
+
+        // 2. Dragging the break horizontally shifts start/end while preserving length.
+        let p_drag_end = drawing.view.canvas.screen(screen, [center0[0] + 10.0, center0[1]]);
+        run_canvas(
+            &mut drawing,
+            0.5,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton { pos: p0, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_canvas(&mut drawing, 0.6, vec![egui::Event::PointerMoved(p_drag_end)]);
+        run_canvas(
+            &mut drawing,
+            0.7,
+            vec![egui::Event::PointerButton { pos: p_drag_end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let shifted = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat should remain after break drag");
+        assert_eq!(shifted.breaks.len(), 1);
+        let b = &shifted.breaks[0];
+        assert!((b.start - s0).abs() > 1.0, "expected break start to shift from {s0}, got {}", b.start);
+        assert!(((b.end - b.start) - (e0 - s0)).abs() < 1e-6, "break length must stay unchanged");
+
+        // 3. Double-clicking the break opens ViewTool::PartBreak.
+        let (s1, e1, center1) = break_center(&drawing);
+        let p1 = drawing.view.canvas.screen(screen, center1);
+        run_canvas(
+            &mut drawing,
+            1.5,
+            vec![
+                egui::Event::PointerMoved(p1),
+                egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
+        run_canvas(
+            &mut drawing,
+            1.6,
+            vec![
+                egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
+        assert!(drawing.view_tool_active(ViewToolKind::PartBreak), "double-click on break should open PartBreak tool");
+        assert_eq!(drawing.view.selected_break(), Some((0, DimensionView::Flat, BreakAxis::Horizontal, s1, e1)));
+
+        // Close tool with Esc, re-select break by click, then Delete removes only the break (not the flat view).
+        run_canvas(
+            &mut drawing,
+            2.0,
+            vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        assert!(!drawing.view_tool_active(ViewToolKind::PartBreak));
+        run_canvas(
+            &mut drawing,
+            2.5,
+            vec![
+                egui::Event::PointerMoved(p1),
+                egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
+        assert_eq!(drawing.view.selected_break(), Some((0, DimensionView::Flat, BreakAxis::Horizontal, s1, e1)));
+        run_canvas(
+            &mut drawing,
+            2.6,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        wait_for_preview(&mut drawing);
+        let after_del = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("Delete on selected break must NOT delete the flat view");
+        assert!(after_del.breaks.is_empty(), "Delete on selected break should remove only that break");
+        assert_eq!(drawing.view.selected_break(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

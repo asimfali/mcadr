@@ -2276,7 +2276,7 @@ impl Default for PartBreakTool {
     }
 }
 
-fn view_bounds_for_break(page: &DrawingPage, view_key: DimensionView) -> Option<([f64; 2], [f64; 2])> {
+pub(super) fn view_bounds_for_break(page: &DrawingPage, view_key: DimensionView) -> Option<([f64; 2], [f64; 2])> {
     if view_key == DimensionView::Flat {
         let [x, y, w, h] = page.flat_rect()?;
         let a = page.view_paper_to_local(DimensionView::Flat, [x, y])?;
@@ -2286,7 +2286,7 @@ fn view_bounds_for_break(page: &DrawingPage, view_key: DimensionView) -> Option<
     page.view_local_bounds(view_key)
 }
 
-fn view_scale_for_break(page: &DrawingPage, view_key: DimensionView, lo: [f64; 2], hi: [f64; 2]) -> f64 {
+pub(super) fn view_scale_for_break(page: &DrawingPage, view_key: DimensionView, lo: [f64; 2], hi: [f64; 2]) -> f64 {
     if let Some(view) = page.views.iter().find(|v| v.key() == view_key) {
         return view.scale;
     }

@@ -766,7 +766,7 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
             .iter()
             .filter(|&(&v, _)| v != plan.view)
             .map(|(&v, o)| {
-                let extra = if v == DimensionView::Flat { view_gap + first_off + text_h * 2.0 } else { view_gap };
+                let extra = if v == DimensionView::Flat { view_gap + first_off + text_h * 3.5 } else { view_gap };
                 inflate_rect(o.rect, extra)
             })
             .collect();

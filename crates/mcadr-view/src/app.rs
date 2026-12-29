@@ -18017,7 +18017,9 @@ impl Viewer {
             Some(
                 crate::drawing::DrawingAction::SelectSheet(_)
                 | crate::drawing::DrawingAction::SetBendTableOrigin { .. }
-                | crate::drawing::DrawingAction::MoveFlat { .. },
+                | crate::drawing::DrawingAction::MoveFlat { .. }
+                | crate::drawing::DrawingAction::EditPartBreak { .. }
+                | crate::drawing::DrawingAction::ShiftPartBreak { .. },
             )
             | None => {}
         }

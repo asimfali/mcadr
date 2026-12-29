@@ -345,9 +345,9 @@ impl DrawingPage {
         self.dimensions.symmetry_axes.get(&view).copied()
     }
 
-    /// Paper-space bounding box `[x, y, w, h]` of the flat pattern view (`DimensionView::Flat`), if present.
-    pub fn flat_rect(&self) -> Option<[f64; 4]> {
-        let range = self.dimensions.contour_views.iter().find(|(v, _)| *v == DimensionView::Flat).map(|(_, r)| r.clone())?;
+    /// Paper-space bounding box `[x, y, w, h]` of any view's contours on the sheet.
+    pub fn view_contour_rect(&self, view: DimensionView) -> Option<[f64; 4]> {
+        let range = self.dimensions.contour_views.iter().find(|(v, _)| *v == view).map(|(_, r)| r.clone())?;
         let mut lo = [f64::INFINITY; 2];
         let mut hi = [f64::NEG_INFINITY; 2];
         for (stroke, _) in &self.dimensions.contours[range] {
@@ -377,6 +377,37 @@ impl DrawingPage {
             }
         }
         (lo[0].is_finite() && hi[0] > lo[0] && hi[1] > lo[1]).then_some([lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]])
+    }
+
+    /// Paper-space bounding box `[x, y, w, h]` of the flat pattern view (`DimensionView::Flat`), if present.
+    pub fn flat_rect(&self) -> Option<[f64; 4]> {
+        self.view_contour_rect(DimensionView::Flat)
+    }
+
+    /// Paper-space hit rectangles `(axis, start_model, end_model, [x, y, w, h])` for every active
+    /// `PartBreak` rendered on `view` (works for both 3D views and `DimensionView::Flat`).
+    pub fn part_break_rects(&self, view: DimensionView) -> Vec<(BreakAxis, f64, f64, [f64; 4])> {
+        let Some(geom) = self.dimension_views.get(&view) else {
+            return Vec::new();
+        };
+        let Some(breaks) = geom.transform.breaks.as_deref() else {
+            return Vec::new();
+        };
+        let Some([vx, vy, vw, vh]) = self.view_contour_rect(view) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for b in &breaks[0] {
+            let x0 = geom.transform.paper([b.start, 0.0])[0];
+            let pad = 1.5;
+            out.push((BreakAxis::Horizontal, b.start, b.end, [x0 - pad, vy, b.gap_mm.max(2.0) + 2.0 * pad, vh]));
+        }
+        for b in &breaks[1] {
+            let y0 = geom.transform.paper([0.0, b.start])[1];
+            let pad = 1.5;
+            out.push((BreakAxis::Vertical, b.start, b.end, [vx, y0 - pad, vw, b.gap_mm.max(2.0) + 2.0 * pad]));
+        }
+        out
     }
 
     /// Paper-space origin `[x, y]` of the flat pattern view (`DimensionView::Flat`), if present.
@@ -8899,9 +8930,14 @@ fn layout_flat(
     if sheet_scale.is_none() {
         *sheet_scale = Some(flat_scale_label.clone());
     }
-    if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
-        label(flat_scale_label, x + w / 2.0, y - 2.0 * text_height);
-    }
+    // GOST 2.316-2008: flat pattern designation (`\u{e001}` unfold glyph + optional `(scale)`) is placed ABOVE the view.
+    let unfold_title = if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
+        format!("\u{e001} ({flat_scale_label})")
+    } else {
+        "\u{e001}".to_owned()
+    };
+    let title_y = (y + h + offset + text_height * 2.4).min(area.y + area.h - text_height * 1.5);
+    label(unfold_title, x + w / 2.0, title_y);
     let pending_marks = build_pending_flat_bend_marks(
         flat,
         resolved_bends,
