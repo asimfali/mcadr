@@ -6,9 +6,10 @@ use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, GOST_HEIGHTS_MM, Slant};
 use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use mcadr_drawing::sheet::{
-    BUILTIN_LINE_TYPES, ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingElement, FormatSpec, HatchStyle, LayerAssignments,
-    LayerStyle, LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules,
-    StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
+    BUILTIN_LINE_TYPES, BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, ChainTightEnd, DefaultText, DimensionArrow,
+    DimensionStyle, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, FormatSpec, HatchStyle, LayerAssignments, LayerStyle,
+    LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, StandardTemplate,
+    Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -32,6 +33,7 @@ enum DrawingSettingsSection {
     Hatch,
     SectionMark,
     PartBreak,
+    Automation,
     TechReq,
     Tables,
     Pdf,
@@ -68,6 +70,7 @@ impl DrawingSettingsSection {
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
             Self::PartBreak => i18n.t("drawing-settings-sec-part-break", "Part breaks").to_owned(),
+            Self::Automation => i18n.t("drawing-settings-sec-automation", "Drawing automation").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
             Self::Tables => i18n.t("drawing-settings-sec-tables", "Tables").to_owned(),
             Self::Pdf => i18n.t("drawing-settings-sec-pdf", "PDF output").to_owned(),
@@ -216,6 +219,7 @@ impl DrawingSettings {
         let valid_hatch = state.draft.hatch.valid();
         let valid_section_mark = state.draft.section_mark.valid();
         let valid_part_break = state.draft.part_break.valid();
+        let valid_automation = state.draft.automation.valid();
         let valid_pagination = state.draft.valid_pagination();
         let valid_pdf = state.draft.pdf.valid();
         let valid_margins = state.draft.margins_mm.is_valid();
@@ -234,6 +238,7 @@ impl DrawingSettings {
             && valid_hatch
             && valid_section_mark
             && valid_part_break
+            && valid_automation
             && valid_pagination
             && valid_pdf
             && valid_margins
@@ -324,6 +329,15 @@ impl DrawingSettings {
                 i18n.t("drawing-settings-part-break-error", "Break gap must be 0.5–20 mm, and zigzag overrun must be 2–4 mm."),
             );
         }
+        if !valid_automation {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-automation-error",
+                    "Check drawing automation ranges: symmetry min 1–200 mm, bend radius 0.1–500 mm, tiers 1–10, break cut 1–500 mm, clearance 0.5–50 mm, suffixes up to 8 chars.",
+                ),
+            );
+        }
         if !valid_pagination {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -397,6 +411,11 @@ impl DrawingSettings {
                     }
                 });
                 ui.separator();
+                let auto_count = state.section_overrides_count(DrawingSettingsSection::Automation);
+                if !state.only_overridden || auto_count > 0 || state.section == DrawingSettingsSection::Automation {
+                    state.show_tree_item(ui, DrawingSettingsSection::Automation, auto_count, i18n);
+                }
+                ui.separator();
                 state.show_tree_item(ui, DrawingSettingsSection::ScreenColors, screen_colors.len(), i18n);
             });
         });
@@ -420,6 +439,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
                 DrawingSettingsSection::PartBreak => state.show_part_break_section(ui, i18n),
+                DrawingSettingsSection::Automation => state.show_automation_section(ui, i18n),
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
                 DrawingSettingsSection::Tables => state.show_tables_section(ui, i18n),
                 DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
@@ -624,6 +644,7 @@ impl DrawingSettings {
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
             DrawingSettingsSection::PartBreak => changed_fields("part_break", json!(d.part_break)),
+            DrawingSettingsSection::Automation => changed_fields("automation", json!(d.automation)),
             DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
             DrawingSettingsSection::Tables => {
                 let changed = d.tables.iter().filter(|(k, v)| prov.table_origin("tables", k, v) == ValueOrigin::Overridden).count();
@@ -2053,6 +2074,293 @@ impl DrawingSettings {
         }
     }
 
+    fn show_automation_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        fn edit_enum<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, variants: &[(T, &str)]) {
+            let selected = variants.iter().find(|(v, _)| v == value).map_or("", |(_, l)| *l);
+            egui::ComboBox::from_id_salt(id).selected_text(selected).show_ui(ui, |ui| {
+                for &(variant, label) in variants {
+                    ui.selectable_value(value, variant, label);
+                }
+            });
+        }
+        fn edit_suffix(ui: &mut egui::Ui, s: &mut String) {
+            ui.add(egui::TextEdit::singleline(s).desired_width(72.0).char_limit(8));
+        }
+
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "automation",
+            draft: &mut self.draft.automation,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.automation.clone()),
+            shown: false,
+        };
+        let drag_f64 = |ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64| {
+            ui.add(crate::number::drag(v).speed(0.5).range(lo..=hi).min_decimals(1).max_decimals(4));
+        };
+
+        ui.strong(i18n.t("drawing-settings-auto-grp-symmetry", "Symmetry axes"));
+        show_param_grid("drawing-auto-symmetry-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "auto_symmetry_axes",
+                i18n.t("drawing-settings-auto-sym-enable", "Automatic symmetry axes"),
+                |a| &mut a.auto_symmetry_axes,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "symmetry_axes_x",
+                i18n.t("drawing-settings-auto-sym-x", "Horizontal symmetry axis (X)"),
+                |a| &mut a.symmetry_axes_x,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "symmetry_axes_y",
+                i18n.t("drawing-settings-auto-sym-y", "Vertical symmetry axis (Y)"),
+                |a| &mut a.symmetry_axes_y,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "symmetry_min_view_mm",
+                i18n.t("drawing-settings-auto-sym-min", "Minimum view size, mm"),
+                |a| &mut a.symmetry_min_view_mm,
+                |ui, v| drag_f64(ui, v, 1.0, 200.0),
+            );
+            grid.row(
+                ui,
+                "symmetry_suppress_duplicate_flange",
+                i18n.t("drawing-settings-auto-sym-flange", "Omit symmetric duplicate flange"),
+                |a| &mut a.symmetry_suppress_duplicate_flange,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "symmetry_suppress_axis_hole_offset",
+                i18n.t("drawing-settings-auto-sym-hole", "Omit lateral offset for on-axis holes"),
+                |a| &mut a.symmetry_suppress_axis_hole_offset,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.strong(i18n.t("drawing-settings-auto-grp-bends", "Bends on 3D views"));
+        show_param_grid("drawing-auto-bends-grid", ui, i18n, |ui| {
+            let flange_variants = [
+                (BendFlangeDimMode::Outer, i18n.t("drawing-settings-auto-flange-outer", "Outer envelope / sharp corner")),
+                (BendFlangeDimMode::Inner, i18n.t("drawing-settings-auto-flange-inner", "Inner flange length")),
+            ];
+            grid.row(
+                ui,
+                "bend_flange_mode",
+                i18n.t("drawing-settings-auto-flange-mode", "Flange dimensioning"),
+                |a| &mut a.bend_flange_mode,
+                |ui, v| edit_enum(ui, "auto-flange-mode", v, &flange_variants),
+            );
+            let angle_variants = [
+                (BendAngleDimMode::NonOrthogonalAndRotated, i18n.t("drawing-settings-auto-angle-non-ortho-rot", "Non-90° and rotated 90°")),
+                (BendAngleDimMode::NonOrthogonalOnly, i18n.t("drawing-settings-auto-angle-non-ortho", "Non-90° only")),
+                (BendAngleDimMode::All, i18n.t("drawing-settings-auto-angle-all", "All angles")),
+                (BendAngleDimMode::None, i18n.t("drawing-settings-auto-angle-none", "None")),
+            ];
+            grid.row(
+                ui,
+                "bend_angle_mode",
+                i18n.t("drawing-settings-auto-angle-mode", "Bend angles"),
+                |a| &mut a.bend_angle_mode,
+                |ui, v| edit_enum(ui, "auto-angle-mode", v, &angle_variants),
+            );
+            let radius_variants = [
+                (BendRadiusDimMode::AboveThreshold, i18n.t("drawing-settings-auto-radius-threshold", "Above threshold")),
+                (BendRadiusDimMode::All, i18n.t("drawing-settings-auto-radius-all", "All radii")),
+                (BendRadiusDimMode::None, i18n.t("drawing-settings-auto-radius-none", "None")),
+            ];
+            grid.row(
+                ui,
+                "bend_radius_mode",
+                i18n.t("drawing-settings-auto-radius-mode", "Bend radii"),
+                |a| &mut a.bend_radius_mode,
+                |ui, v| edit_enum(ui, "auto-radius-mode", v, &radius_variants),
+            );
+            grid.row(
+                ui,
+                "bend_radius_min_mm",
+                i18n.t("drawing-settings-auto-radius-min", "Min dimensioned radius, mm"),
+                |a| &mut a.bend_radius_min_mm,
+                |ui, v| drag_f64(ui, v, 0.1, 500.0),
+            );
+            let chain_variants = [
+                (BendChainMode::OverallPlusOpenChain, i18n.t("drawing-settings-auto-chain-open", "Overall + open chain")),
+                (BendChainMode::OverallPlusRefChain, i18n.t("drawing-settings-auto-chain-ref", "Overall + closing with *")),
+                (BendChainMode::ChainOnly, i18n.t("drawing-settings-auto-chain-only", "Chain only")),
+            ];
+            grid.row(
+                ui,
+                "bend_chain_mode",
+                i18n.t("drawing-settings-auto-chain-mode", "Multi-bend chain"),
+                |a| &mut a.bend_chain_mode,
+                |ui, v| edit_enum(ui, "auto-chain-mode", v, &chain_variants),
+            );
+            grid.row(
+                ui,
+                "auto_thickness_dim",
+                i18n.t("drawing-settings-auto-thickness", "Auto sheet thickness"),
+                |a| &mut a.auto_thickness_dim,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "reference_suffix",
+                i18n.t("drawing-settings-auto-ref-suffix", "Reference suffix"),
+                |a| &mut a.reference_suffix,
+                edit_suffix,
+            );
+            grid.row(
+                ui,
+                "controlled_suffix",
+                i18n.t("drawing-settings-auto-ctrl-suffix", "Controlled suffix"),
+                |a| &mut a.controlled_suffix,
+                edit_suffix,
+            );
+            grid.row(
+                ui,
+                "mark_overall_reference",
+                i18n.t("drawing-settings-auto-mark-overall", "Mark overall & thickness as reference"),
+                |a| &mut a.mark_overall_reference,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "mark_bend_angles_controlled",
+                i18n.t("drawing-settings-auto-mark-angles", "Mark bend angles as controlled"),
+                |a| &mut a.mark_bend_angles_controlled,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.strong(i18n.t("drawing-settings-auto-grp-density", "Cross-view density & deduplication"));
+        show_param_grid("drawing-auto-density-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "max_dim_tiers_per_side",
+                i18n.t("drawing-settings-auto-max-tiers", "Max dimension tiers per side"),
+                |a| &mut a.max_dim_tiers_per_side,
+                |ui, v| {
+                    ui.add(egui::DragValue::new(v).range(1..=10));
+                },
+            );
+            grid.row(
+                ui,
+                "prefer_less_crowded_view",
+                i18n.t("drawing-settings-auto-less-crowded", "Prefer less crowded view"),
+                |a| &mut a.prefer_less_crowded_view,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "deduplicate_across_views",
+                i18n.t("drawing-settings-auto-dedup", "Deduplicate across views"),
+                |a| &mut a.deduplicate_across_views,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.strong(i18n.t("drawing-settings-auto-grp-flat", "Flat pattern & auto-breaks"));
+        show_param_grid("drawing-auto-flat-grid", ui, i18n, |ui| {
+            let orient_variants = [
+                (FlatViewOrientation::Horizontal, i18n.t("drawing-settings-auto-flat-horiz", "Strictly horizontal")),
+                (FlatViewOrientation::Vertical, i18n.t("drawing-settings-auto-flat-vert", "Strictly vertical")),
+                (FlatViewOrientation::Model, i18n.t("drawing-settings-auto-flat-model", "As in model")),
+            ];
+            grid.row(
+                ui,
+                "flat_orientation",
+                i18n.t("drawing-settings-auto-flat-orient", "Flat pattern orientation"),
+                |a| &mut a.flat_orientation,
+                |ui, v| edit_enum(ui, "auto-flat-orient", v, &orient_variants),
+            );
+            grid.row(
+                ui,
+                "flat_auto_scale_by_short_side",
+                i18n.t("drawing-settings-auto-flat-scale", "Fit scale by short side"),
+                |a| &mut a.flat_auto_scale_by_short_side,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "flat_auto_break",
+                i18n.t("drawing-settings-auto-flat-break", "Auto-break long flat pattern"),
+                |a| &mut a.flat_auto_break,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "break_min_cut_mm",
+                i18n.t("drawing-settings-auto-break-min-cut", "Min removed span on paper, mm"),
+                |a| &mut a.break_min_cut_mm,
+                |ui, v| drag_f64(ui, v, 1.0, 500.0),
+            );
+            grid.row(
+                ui,
+                "break_feature_clearance_mm",
+                i18n.t("drawing-settings-auto-break-clearance", "Clearance to bends & holes, mm"),
+                |a| &mut a.break_feature_clearance_mm,
+                |ui, v| drag_f64(ui, v, 0.5, 50.0),
+            );
+            grid.row(
+                ui,
+                "break_protect_symmetry_axis",
+                i18n.t("drawing-settings-auto-break-sym", "Protect symmetry axis (2 breaks)"),
+                |a| &mut a.break_protect_symmetry_axis,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "flat_overflow_to_new_sheet",
+                i18n.t("drawing-settings-auto-flat-sheet2", "Move flat to sheet 2 if tight"),
+                |a| &mut a.flat_overflow_to_new_sheet,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+        });
+
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+    }
+
     fn show_tech_req_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
         ui.horizontal_wrapped(|ui| {
             show_save_scope(ui, &mut self.save_scope, self.project.is_some(), i18n);
@@ -2977,6 +3285,7 @@ fn placeholder_template() -> StandardTemplate {
         hatch: HatchStyle::default(),
         section_mark: SectionMarkStyle::default(),
         part_break: PartBreakSettings::default(),
+        automation: DrawingAutomationSettings::default(),
         table_pagination: Default::default(),
         pdf: PdfSettings::default(),
         layers: default_layers(),
@@ -3220,6 +3529,8 @@ mod tests {
         stp.section_mark.excluded_letters = "IOQXZ".into();
         stp.part_break.gap_mm = 5.0;
         stp.part_break.default_style = PartBreakStyle::Zigzag;
+        stp.automation.bend_flange_mode = BendFlangeDimMode::Inner;
+        stp.automation.max_dim_tiers_per_side = 5;
         stp.smart_dimensions.direction_zone_deg = 25.0;
         stp.smart_dimensions.chamfer_before_linear = false;
         stp.table_pagination.max_body_rows = Some(16);
@@ -3240,6 +3551,7 @@ mod tests {
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Hatch), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SectionMark), 4);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::PartBreak), 2);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Automation), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tables), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Pdf), 2);
         assert!(settings.draft.pdf.monochrome);
@@ -3270,7 +3582,13 @@ mod tests {
         assert_eq!(placeholder_template().hatch, HatchStyle::default());
         assert_eq!(placeholder_template().section_mark, SectionMarkStyle::default());
         assert_eq!(placeholder_template().part_break, PartBreakSettings::default());
+        assert_eq!(placeholder_template().automation, DrawingAutomationSettings::default());
         assert_eq!(placeholder_template().smart_dimensions, SmartDimensionRules::default());
+        assert_eq!(settings.field_origin(&["automation", "max_dim_tiers_per_side"], &json!(5)), Some(ValueOrigin::Overridden));
+        assert!(matches!(
+            settings.field_origin(&["automation", "auto_symmetry_axes"], &json!(true)),
+            Some(ValueOrigin::Root(_) | ValueOrigin::Inherited(_))
+        ));
         assert_eq!(settings.draft.table_pagination.max_body_rows, Some(16));
         assert_eq!(settings.draft.view_gap_mm, 12.0);
 
@@ -3301,6 +3619,7 @@ mod tests {
             DrawingSettingsSection::Hatch,
             DrawingSettingsSection::SectionMark,
             DrawingSettingsSection::PartBreak,
+            DrawingSettingsSection::Automation,
             DrawingSettingsSection::TechReq,
             DrawingSettingsSection::Tables,
             DrawingSettingsSection::Pdf,
@@ -3313,6 +3632,7 @@ mod tests {
         render(DrawingSettingsSection::Hatch, true);
         render(DrawingSettingsSection::SectionMark, true);
         render(DrawingSettingsSection::PartBreak, true);
+        render(DrawingSettingsSection::Automation, true);
         render(DrawingSettingsSection::Tables, true);
         render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();

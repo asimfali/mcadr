@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::{library, workspace};
 
+pub mod automation;
 mod command;
 pub mod deletion;
 pub mod dimensions;
@@ -235,15 +236,32 @@ pub struct DrawingPage {
     /// Source topology per outline stroke. Annotation strokes have no source.
     pub sources: Vec<Option<TopoId>>,
     pub dimension_views: BTreeMap<DimensionView, DimensionGeometry>,
+    /// 3D orthonormal view frames `[x, y, z]` per orthographic/section view (model coordinates).
+    pub view_frames: BTreeMap<DimensionView, [Vec3; 3]>,
     /// Sheet positions of manual dimensions whose geometry no longer resolves.
     pub unresolved_dimensions: Vec<[f64; 2]>,
     pub technical_requirements: Vec<String>,
     dimensioned_arcs: BTreeSet<TopoId>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SymmetryAxes {
+    /// Horizontal symmetry axis (`y = horizontal_y`, reflection across Y).
+    pub horizontal_y: Option<f64>,
+    /// Vertical symmetry axis (`x = vertical_x`, reflection across X).
+    pub vertical_x: Option<f64>,
+}
+
+impl SymmetryAxes {
+    pub fn is_empty(self) -> bool {
+        self.horizontal_y.is_none() && self.vertical_x.is_none()
+    }
+}
+
 #[derive(Default)]
 struct DimensionLayers {
     top_row_axes: BTreeMap<DimensionView, f64>,
+    symmetry_axes: BTreeMap<DimensionView, SymmetryAxes>,
     dimensions: Vec<PlacedDimension>,
     /// Source annotation index for each placed dimension, in the same order (`None` for automatic flat dimensions).
     placed_annotations: Vec<Option<usize>>,
@@ -320,6 +338,11 @@ impl DimensionOverlay {
 impl DrawingPage {
     pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
         self.dimensions.lost_indices.iter().map(|&index| &self.dimensions.annotations[index])
+    }
+
+    /// Detected active symmetry axes on the sheet (paper millimetres) for a given view.
+    pub fn view_symmetry_axes(&self, view: DimensionView) -> Option<SymmetryAxes> {
+        self.dimensions.symmetry_axes.get(&view).copied()
     }
 
     /// Preview holes hidden by or intersected by `breaks`, and dimensions on `view` that lose a support.
@@ -1361,6 +1384,7 @@ fn layout_sources(
             unfold: None,
             sources: Vec::new(),
             dimension_views: BTreeMap::new(),
+            view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements,
             dimensioned_arcs: BTreeSet::new(),
@@ -2329,6 +2353,108 @@ fn scale_label(scale: f64) -> String {
 }
 
 // Require mirror symmetry of the visible contour as well as the hole pattern.
+fn detect_symmetry_axes(
+    bounds: (Vec2, Vec2),
+    lines: &[[Vec2; 2]],
+    arcs: &[(Vec2, f64, f64, f64)],
+    circles: &[(Vec2, f64)],
+    bends: &[([Vec2; 2], bool)],
+) -> SymmetryAxes {
+    let (lo, hi) = bounds;
+    let span_x = hi.x - lo.x;
+    let span_y = hi.y - lo.y;
+    if !span_x.is_finite() || !span_y.is_finite() || span_x <= 1e-6 || span_y <= 1e-6 {
+        return SymmetryAxes::default();
+    }
+    if lines.is_empty() && arcs.is_empty() && circles.is_empty() {
+        return SymmetryAxes::default();
+    }
+    let mid_x = f64::midpoint(lo.x, hi.x);
+    let mid_y = f64::midpoint(lo.y, hi.y);
+    let tol = (span_x.max(span_y) * 1e-5).max(1e-3);
+    let quant = |v: f64| -> i64 { (v / tol).round() as i64 };
+    let point_key = |p: Vec2, sx: f64, sy: f64| [quant(sx * (p.x - mid_x)), quant(sy * (p.y - mid_y))];
+
+    let arc_pt = |c: Vec2, r: f64, ang: f64| {
+        let (s, cs) = libm::sincos(ang);
+        Vec2::new(c.x + r * cs, c.y + r * s)
+    };
+
+    let is_symmetric = |sx: f64, sy: f64| -> bool {
+        let line_set = |flip: bool| {
+            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
+            lines
+                .iter()
+                .map(|&[a, b]| {
+                    let mut ends = [point_key(a, fx, fy), point_key(b, fx, fy)];
+                    ends.sort_unstable();
+                    ends
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        if line_set(false) != line_set(true) {
+            return false;
+        }
+        let circle_set = |flip: bool| {
+            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
+            circles.iter().map(|&(c, r)| (point_key(c, fx, fy), quant(r))).collect::<BTreeSet<_>>()
+        };
+        if circle_set(false) != circle_set(true) {
+            return false;
+        }
+        let arc_set = |flip: bool| {
+            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
+            arcs.iter()
+                .map(|&(c, r, start, sweep)| {
+                    let p0 = arc_pt(c, r, start);
+                    let p1 = arc_pt(c, r, start + sweep);
+                    let pm = arc_pt(c, r, start + sweep * 0.5);
+                    let mut ends = [point_key(p0, fx, fy), point_key(p1, fx, fy)];
+                    ends.sort_unstable();
+                    (point_key(c, fx, fy), quant(r), ends, point_key(pm, fx, fy))
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        if arc_set(false) != arc_set(true) {
+            return false;
+        }
+        let bend_set = |flip: bool| {
+            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
+            bends
+                .iter()
+                .map(|&([a, b], up)| {
+                    let mut ends = [point_key(a, fx, fy), point_key(b, fx, fy)];
+                    ends.sort_unstable();
+                    (ends, up)
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        bend_set(false) == bend_set(true)
+    };
+
+    SymmetryAxes { vertical_x: is_symmetric(-1.0, 1.0).then_some(mid_x), horizontal_y: is_symmetric(1.0, -1.0).then_some(mid_y) }
+}
+
+fn detect_flat_symmetry_axes(flat: &Flat) -> SymmetryAxes {
+    let mut lines = Vec::new();
+    let mut arcs = Vec::new();
+    let mut circles = Vec::new();
+    for piece in &flat.pieces {
+        match piece {
+            FlatPiece::Line(a, b) => lines.push([*a, *b]),
+            FlatPiece::Arc { center, radius, start, end } => arcs.push((*center, *radius, *start, *end - *start)),
+            FlatPiece::Circle { center, radius } => circles.push((*center, *radius)),
+            FlatPiece::Polyline(pts) | FlatPiece::Spline { control_points: pts, .. } => {
+                for seg in pts.windows(2) {
+                    lines.push([seg[0], seg[1]]);
+                }
+            }
+        }
+    }
+    let bends: Vec<([Vec2; 2], bool)> = flat.bend_centers.iter().map(|c| (c.ends, c.direction == BendDirection::Up)).collect();
+    detect_symmetry_axes((Vec2::new(0.0, 0.0), flat.size), &lines, &arcs, &circles, &bends)
+}
+
 fn vertical_row_axis(view: &mcadr_brep::OrthographicProjection, mid: f64) -> bool {
     if !view.arcs.is_empty()
         || !view.cylinders.is_empty()
@@ -3092,7 +3218,8 @@ struct ProjectionGeometry {
     arcs: Arc<Vec<ProjectedContourArc>>,
     targets: Arc<dimensions::ProjectionTargets>,
     holes: BTreeMap<TopoId, TopoId>,
-    symmetric: bool,
+    top_row_symmetric: bool,
+    symmetry: SymmetryAxes,
 }
 
 impl ProjectionGeometry {
@@ -3125,7 +3252,10 @@ impl ProjectionGeometry {
         } else {
             ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
         };
-        let symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
+        let top_row_symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
+        let sym_arcs: Vec<(Vec2, f64, f64, f64)> = projection.contour_arcs.iter().map(|a| (a.center, a.radius, a.start, a.sweep)).collect();
+        let sym_bounds = (Vec2::new(minimum[0], minimum[1]), Vec2::new(minimum[0] + size[0], minimum[1] + size[1]));
+        let symmetry = detect_symmetry_axes(sym_bounds, &projection.lines, &sym_arcs, &projection.circles, &[]);
         let targets =
             if with_targets { DimensionGeometry::projection_targets(&mut projection) } else { Arc::new(dimensions::ProjectionTargets::default()) };
         Self {
@@ -3138,7 +3268,8 @@ impl ProjectionGeometry {
             arcs: Arc::new(projection.contour_arcs),
             targets,
             holes: projection.hole_faces,
-            symmetric,
+            top_row_symmetric,
+            symmetry,
         }
     }
 
@@ -6457,18 +6588,42 @@ fn layout_body(
             (base_transform, base_geometry, all, projection.arcs.to_vec(), Vec::new())
         };
         let point = |p: Vec2| transform.paper(p.into());
-        let mid = f64::midpoint(lo.x, hi.x);
+        let mid_x = f64::midpoint(p_lo.x, p_hi.x);
+        let mid_y = f64::midpoint(p_lo.y, p_hi.y);
+        let proj_w = projection.size[0] / scale;
+        let proj_h = projection.size[1] / scale;
         let mut view_centerlines: Vec<Stroke<'static>> = Vec::new();
-        if placement.local.is_none() && projection.symmetric {
-            let center = point(Vec2::new(mid, f64::midpoint(lo.y, hi.y)));
-            page.dimensions.top_row_axes.insert(view, center[0]);
-            let axis = centerline(center, size.y / (2. * scale), true, centerline_layer.width_mm, centerline_layer.dash_mm);
-            view_centerlines.push(axis);
+        let mut paper_symmetry = SymmetryAxes::default();
+        if placement.local.is_none() && placement.auxiliary.is_none() {
+            let auto = &template.automation;
+            let min_span_paper = proj_w.min(proj_h);
+            let allow_auto = auto.auto_symmetry_axes && min_span_paper >= auto.symmetry_min_view_mm;
+            let show_v = (allow_auto && auto.symmetry_axes_y && projection.symmetry.vertical_x.is_some()) || projection.top_row_symmetric;
+            let show_h = allow_auto && auto.symmetry_axes_x && projection.symmetry.horizontal_y.is_some();
+            if show_v {
+                let vx = projection.symmetry.vertical_x.unwrap_or(mid_x);
+                let center = point(Vec2::new(vx, mid_y));
+                paper_symmetry.vertical_x = Some(center[0]);
+                if projection.top_row_symmetric {
+                    page.dimensions.top_row_axes.insert(view, center[0]);
+                }
+                let axis = centerline(center, proj_h / 2.0, true, centerline_layer.width_mm, centerline_layer.dash_mm);
+                view_centerlines.push(axis);
+            }
+            if show_h {
+                let hy = projection.symmetry.horizontal_y.unwrap_or(mid_y);
+                let center = point(Vec2::new(mid_x, hy));
+                paper_symmetry.horizontal_y = Some(center[1]);
+                let axis = centerline(center, proj_w / 2.0, false, centerline_layer.width_mm, centerline_layer.dash_mm);
+                view_centerlines.push(axis);
+            }
+            if !paper_symmetry.is_empty() {
+                page.dimensions.symmetry_axes.insert(view, paper_symmetry);
+            }
         }
         if placement.local.is_none() {
             let holes = geometry.hole_centers(&projection.holes);
-            let symmetry = page.dimensions.top_row_axes.get(&view).copied();
-            view_centerlines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry));
+            view_centerlines.extend(circle_centerlines(&geometry, holes, point, scale, paper_symmetry));
         }
 
         // Apply optional partial-view break (GOST 2.305-2008, cl. 9.2, 9.10).
@@ -6614,7 +6769,7 @@ fn layout_body(
                 let section_targets = DimensionGeometry::projection_targets(&mut ps.projection);
                 let section_geom = DimensionGeometry::orthographic(Arc::clone(&section_targets), transform.clone(), template, style.clone());
                 let sec_holes = section_geom.hole_centers(&hole_faces);
-                let symmetry = page.dimensions.top_row_axes.get(&view).copied();
+                let symmetry = page.dimensions.symmetry_axes.get(&view).copied().unwrap_or_default();
                 for stroke in circle_centerlines(&section_geom, sec_holes, point, scale, symmetry) {
                     if let Geometry::Line { from, to } = stroke.geometry {
                         for [pa, pb] in clip_segment_to_polygon(Vec2::from(from), Vec2::from(to), &ls_poly_paper) {
@@ -6838,6 +6993,7 @@ fn layout_body(
         };
         view_transforms.insert(view, active_transform.clone());
         page.dimension_views.insert(view, geometry);
+        page.view_frames.insert(view, projection.frame);
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
         if let Some(aux) = &placement.auxiliary {
             let inclined = matches!(placement.direction, ProjectionDirection::Inclined { .. });
@@ -8362,11 +8518,36 @@ fn layout_flat(
         flat_strokes(piece, point, scale, (DrawingElement::Contour, contour), &mut piece_strokes);
         dimensions.contours.extend(piece_strokes.drain(..).map(|stroke| (stroke, source_id)));
     }
+    let mut flat_paper_sym = SymmetryAxes::default();
+    let auto = &template.automation;
+    if auto.auto_symmetry_axes && w.min(h) >= auto.symmetry_min_view_mm {
+        let flat_sym = detect_flat_symmetry_axes(flat);
+        let cl_layer = template.resolved_layer(DrawingElement::Centerline);
+        let mid_x = flat.size.x * 0.5;
+        let mid_y = flat.size.y * 0.5;
+        if auto.symmetry_axes_y
+            && let Some(vx) = flat_sym.vertical_x
+        {
+            let center = point(Vec2::new(vx, mid_y));
+            flat_paper_sym.vertical_x = Some(center[0]);
+            dimensions.masked_lines.push((centerline(center, h / 2.0, true, cl_layer.width_mm, cl_layer.dash_mm), None));
+        }
+        if auto.symmetry_axes_x
+            && let Some(hy) = flat_sym.horizontal_y
+        {
+            let center = point(Vec2::new(mid_x, hy));
+            flat_paper_sym.horizontal_y = Some(center[1]);
+            dimensions.masked_lines.push((centerline(center, w / 2.0, false, cl_layer.width_mm, cl_layer.dash_mm), None));
+        }
+        if !flat_paper_sym.is_empty() {
+            dimensions.symmetry_axes.insert(DimensionView::Flat, flat_paper_sym);
+        }
+    }
     let holes = flat.pieces.iter().enumerate().filter_map(|(i, piece)| match piece {
         FlatPiece::Circle { center, .. } if !flat.outer.contains(&i) => Some((None, *center)),
         _ => None,
     });
-    dimensions.masked_lines.extend(circle_centerlines(&flat_geometry, holes, point, scale, None).map(|stroke| (stroke, None)));
+    dimensions.masked_lines.extend(circle_centerlines(&flat_geometry, holes, point, scale, flat_paper_sym).map(|stroke| (stroke, None)));
     dimensions.contour_views.push((DimensionView::Flat, contour_start..dimensions.contours.len()));
     let bend_layer = |direction| if direction == BendDirection::Down { bend_down } else { bend_up };
     for center in &flat.bend_centers {
@@ -9222,17 +9403,17 @@ fn circle_centerlines(
     holes: impl Iterator<Item = (Option<TopoId>, Vec2)>,
     point: impl Fn(Vec2) -> [f64; 2],
     scale: f64,
-    symmetry: Option<f64>,
+    symmetry: SymmetryAxes,
 ) -> impl Iterator<Item = Stroke<'static>> {
     let layer = geometry.centerline();
     let key = |p: Vec2| [p.x, p.y].map(coordinate_key);
     let mut marks = BTreeMap::new();
     for &(center, radius) in geometry.circles() {
-        let (outer, _) = marks.entry(key(center)).or_insert((radius, 0));
+        let (outer, _) = marks.entry(key(center)).or_insert((radius, [None; 2]));
         *outer = outer.max(radius);
     }
     let mut strokes = Vec::with_capacity(2 * marks.len());
-    for (&center, (radius, index)) in &mut marks {
+    for (&center, (radius, indices)) in &mut marks {
         let [x, y] = center.map(f64::from_bits);
         let p = point(Vec2::new(x, y));
         if let Some(angle) = geometry.radial_angle(&center) {
@@ -9244,8 +9425,16 @@ fn circle_centerlines(
             strokes.push(mark);
             continue;
         }
-        *index = strokes.len();
-        strokes.extend([false, true].map(|vertical| centerline(p, *radius / scale, vertical, layer.width_mm, layer.dash_mm)));
+        let on_h_sym = symmetry.horizontal_y.is_some_and(|sy| (p[1] - sy).abs() <= 1e-4);
+        let on_v_sym = symmetry.vertical_x.is_some_and(|sx| (p[0] - sx).abs() <= 1e-4);
+        if !on_h_sym {
+            indices[0] = Some(strokes.len());
+            strokes.push(centerline(p, *radius / scale, false, layer.width_mm, layer.dash_mm));
+        }
+        if !on_v_sym {
+            indices[1] = Some(strokes.len());
+            strokes.push(centerline(p, *radius / scale, true, layer.width_mm, layer.dash_mm));
+        }
     }
 
     // Link adjacent marks by face and centre coordinate only. Diameters and
@@ -9256,12 +9445,10 @@ fn circle_centerlines(
         if geometry.radial_angle(&coords).is_some() {
             continue;
         }
-        let Some(&(_, index)) = marks.get(&coords) else { continue };
+        let Some(&(_, indices)) = marks.get(&coords) else { continue };
         for axis in 0..2 {
-            let Geometry::Line { from, to } = strokes[index + axis].geometry else { unreachable!() };
-            if axis == 1 && symmetry == Some(from[0]) {
-                continue;
-            }
+            let Some(slot) = indices[axis] else { continue };
+            let Geometry::Line { from, to } = strokes[slot].geometry else { unreachable!() };
             rows.entry((face, axis, coords[1 - axis])).or_insert_with(Vec::new).push((from, to));
         }
     }
@@ -9709,9 +9896,11 @@ mod tests {
         let fonts = repo_fonts();
         let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
         let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
-        assert_eq!(page.strokes.len(), 12, "three rectangles without rear edges or triangle diagonals");
-        let lengths: Vec<_> = page
-            .strokes
+        let contours: Vec<_> = page.strokes.iter().filter(|s| s.element == DrawingElement::Contour).collect();
+        assert_eq!(contours.len(), 12, "three rectangles without rear edges or triangle diagonals");
+        let centerlines = page.strokes.iter().filter(|s| s.element == DrawingElement::Centerline).count();
+        assert_eq!(centerlines, 6, "two automatic symmetry axes on each of the three symmetric box views");
+        let lengths: Vec<_> = contours
             .iter()
             .map(|stroke| {
                 let Geometry::Line { from, to } = stroke.geometry else { panic!("expected a straight edge") };
@@ -10406,27 +10595,43 @@ mod tests {
         };
         let preview = page.preview_dimension(&dimension, &fonts).unwrap();
         assert!(preview.can_place(page));
-        let original_lines: Vec<_> = page.strokes.iter().filter(|stroke| stroke.dash_mm.len() == 4).collect();
-        assert_eq!(original_lines.len(), 2);
-        let axis_span = |strokes: &[Stroke<'_>]| {
+        let top_v_axis = |strokes: &[Stroke<'_>]| {
             strokes
                 .iter()
                 .filter_map(|stroke| match stroke.geometry {
-                    Geometry::Line { from, to } if stroke.dash_mm.len() == 4 && from[0] == to[0] => Some([from[1], to[1]]),
+                    Geometry::Line { from, to }
+                        if stroke.dash_mm.len() == 4
+                            && (from[0] - to[0]).abs() < 1e-6
+                            && (from[0] - center[0]).abs() < 1e-4
+                            && from[1].min(to[1]) <= center[1]
+                            && from[1].max(to[1]) >= center[1] =>
+                    {
+                        Some([from[1].min(to[1]), from[1].max(to[1])])
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let top_v_segments = |strokes: &[Stroke<'_>]| {
+            strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Line { from, to }
+                        if stroke.dash_mm.len() == 4 && (from[0] - to[0]).abs() < 1e-6 && (from[0] - center[0]).abs() < 1e-4 =>
+                    {
+                        Some([from[1].min(to[1]), from[1].max(to[1])])
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
         let preview_strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
-        let before = axis_span(&page.strokes);
-        let after = axis_span(&preview_strokes);
-        assert_eq!(before.len(), 1);
-        assert_eq!(after.len(), 1);
-        assert_eq!(before[0][0], after[0][0]);
+        let before = top_v_axis(&page.strokes);
+        let after = top_v_segments(&preview_strokes);
+        assert_eq!(before.len(), 1, "single vertical symmetry axis through the hole centre (no duplicate cross stroke)");
         assert!(
-            center[1] + 6.0 < after[0][1] && after[0][1] < before[0][1],
-            "center={center:?} before={before:?} after={after:?} placed={:?}",
-            preview.texts
+            after.iter().any(|&[lo, hi]| lo <= center[1] && hi < before[0][1] && hi > center[1] + 2.0),
+            "expected the dimension text to mask the vertical axis: center={center:?} before={before:?} after={after:?}"
         );
 
         graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
@@ -10434,6 +10639,80 @@ mod tests {
         let page = &annotated[0];
         let pdf = |strokes| mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes }], &fonts).unwrap();
         assert_eq!(pdf(&preview_strokes), pdf(&page.strokes));
+    }
+
+    #[test]
+    fn symmetry_axes_detects_u_profile_dual_plate_and_bend_directions() {
+        // 1. Symmetric U-profile with bend arcs: vertical axis only; asymmetric flange drops it.
+        let sym_lines = [
+            [Vec2::new(0.0, 20.8), Vec2::new(0.0, 2.0)],
+            [Vec2::new(2.0, 0.0), Vec2::new(100.0, 0.0)],
+            [Vec2::new(102.0, 2.0), Vec2::new(102.0, 20.8)],
+        ];
+        let sym_arcs = [
+            (Vec2::new(2.0, 2.0), 2.0, std::f64::consts::PI, std::f64::consts::FRAC_PI_2),
+            (Vec2::new(100.0, 2.0), 2.0, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
+        ];
+        let u_sym = detect_symmetry_axes((Vec2::new(0.0, 0.0), Vec2::new(102.0, 20.8)), &sym_lines, &sym_arcs, &[], &[]);
+        assert_eq!(u_sym.vertical_x, Some(51.0));
+        assert_eq!(u_sym.horizontal_y, None);
+
+        let asym_lines = [
+            [Vec2::new(0.0, 20.8), Vec2::new(0.0, 2.0)],
+            [Vec2::new(2.0, 0.0), Vec2::new(100.0, 0.0)],
+            [Vec2::new(102.0, 2.0), Vec2::new(102.0, 25.0)],
+        ];
+        let u_asym = detect_symmetry_axes((Vec2::new(0.0, 0.0), Vec2::new(102.0, 25.0)), &asym_lines, &sym_arcs, &[], &[]);
+        assert!(u_asym.is_empty());
+
+        // 2. Flat plate with 4 symmetric holes: both X and Y axes.
+        let rect = [
+            [Vec2::new(0.0, 0.0), Vec2::new(125.0, 0.0)],
+            [Vec2::new(125.0, 0.0), Vec2::new(125.0, 276.0)],
+            [Vec2::new(125.0, 276.0), Vec2::new(0.0, 276.0)],
+            [Vec2::new(0.0, 276.0), Vec2::new(0.0, 0.0)],
+        ];
+        let holes = [(Vec2::new(8.5, 5.8), 2.5), (Vec2::new(116.5, 5.8), 2.5), (Vec2::new(8.5, 270.2), 2.5), (Vec2::new(116.5, 270.2), 2.5)];
+        let plate_sym = detect_symmetry_axes((Vec2::new(0.0, 0.0), Vec2::new(125.0, 276.0)), &rect, &[], &holes, &[]);
+        assert_eq!(plate_sym.vertical_x, Some(62.5));
+        assert_eq!(plate_sym.horizontal_y, Some(138.0));
+
+        // 3. Flat bend directions: symmetric Up/Up keeps horizontal axis; opposite Up/Down breaks it.
+        let flat_rect = [
+            [Vec2::new(0.0, 0.0), Vec2::new(500.0, 0.0)],
+            [Vec2::new(500.0, 0.0), Vec2::new(500.0, 140.0)],
+            [Vec2::new(500.0, 140.0), Vec2::new(0.0, 140.0)],
+            [Vec2::new(0.0, 140.0), Vec2::new(0.0, 0.0)],
+        ];
+        let bends_same = [([Vec2::new(0.0, 20.0), Vec2::new(500.0, 20.0)], true), ([Vec2::new(0.0, 120.0), Vec2::new(500.0, 120.0)], true)];
+        let bends_opp = [([Vec2::new(0.0, 20.0), Vec2::new(500.0, 20.0)], true), ([Vec2::new(0.0, 120.0), Vec2::new(500.0, 120.0)], false)];
+        let sym_same = detect_symmetry_axes((Vec2::new(0.0, 0.0), Vec2::new(500.0, 140.0)), &flat_rect, &[], &[], &bends_same);
+        assert_eq!(sym_same.vertical_x, Some(250.0));
+        assert_eq!(sym_same.horizontal_y, Some(70.0));
+        let sym_opp = detect_symmetry_axes((Vec2::new(0.0, 0.0), Vec2::new(500.0, 140.0)), &flat_rect, &[], &[], &bends_opp);
+        assert_eq!(sym_opp.vertical_x, Some(250.0));
+        assert_eq!(sym_opp.horizontal_y, None);
+    }
+
+    #[test]
+    fn symmetry_axes_skip_thin_sheet_edge_view_and_respect_automation_flags() {
+        let source = r#"{
+          "format": "mcadr/1",
+          "features": [
+            {"name":"plate","op":"prism","polygon":[[0,0],[125,0],[125,276],[0,276]],"z0":0,"z1":0.7},
+            {"name":"drawing","op":"drawing_sheet","inputs":["plate"],"standard":"ESKD","format":"A4"}
+          ]
+        }"#;
+        let graph = crate::parse(source).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let fonts = repo_fonts();
+        let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+        let page = &pages[0];
+        // Top view (125x276) has both X and Y symmetry axes; thin edge views (0.7 mm) have none.
+        let top_sym = page.view_symmetry_axes(DimensionView::Top).expect("top view should have symmetry axes");
+        assert!(top_sym.vertical_x.is_some() && top_sym.horizontal_y.is_some());
+        assert!(page.view_symmetry_axes(DimensionView::Front).is_none(), "thin edge view must not get symmetry axes");
+        assert!(page.view_symmetry_axes(DimensionView::Left).is_none(), "thin edge view must not get symmetry axes");
     }
 
     fn drawing_flange() -> (Graph, Evaluation) {
@@ -19541,6 +19820,7 @@ mod tests {
             unfold: None,
             sources: Vec::new(),
             dimension_views: BTreeMap::new(),
+            view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements: Vec::new(),
             dimensioned_arcs: BTreeSet::new(),

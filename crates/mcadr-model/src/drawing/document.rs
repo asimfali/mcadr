@@ -3571,6 +3571,7 @@ mod tests {
             let mut lengths: Vec<f64> = result.pages[0]
                 .strokes
                 .iter()
+                .filter(|stroke| stroke.element != mcadr_drawing::sheet::DrawingElement::Centerline)
                 .filter_map(|stroke| match stroke.geometry {
                     Geometry::Line { from, to } => Some(libm::hypot(to[0] - from[0], to[1] - from[1])),
                     _ => None,
