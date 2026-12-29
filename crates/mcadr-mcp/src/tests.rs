@@ -590,3 +590,28 @@ fn extract_drawing_command_moves_embedded_sheets_and_is_listed() {
     assert_eq!(std::fs::read(dir.join("Деталь.mdw")).unwrap(), mdw);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn auto_dimension_bends_is_listed_and_adds_dimensions() {
+    let mut s = Server::default();
+    let tools = call(&mut s, 1, "tools/list", json!({}));
+    let tool_names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"execute") && tool_names.contains(&"list_commands"), "{tool_names:?}");
+
+    let commands = tool(&mut s, "list_commands", json!({})).1;
+    let command = commands["commands"].as_array().unwrap().iter().find(|c| c["name"] == "auto_dimension_bends").unwrap();
+    assert_eq!(command["params"]["type"], "object", "{command}");
+    assert_eq!(command["params"]["required"], json!(["sheet"]), "{command}");
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/drawing-flange.json");
+    let (err, opened) = tool(&mut s, "execute", json!({"command": "open", "params": {"path": fixture}}));
+    assert!(!err, "{opened}");
+    let before_model = tool(&mut s, "inspect_model", json!({})).1;
+    let before = feature(&before_model, "drawing")["metadata"]["drawing.dimensions"].as_array().map_or(0, Vec::len);
+
+    let (err, result) = tool(&mut s, "execute", json!({"command": "auto_dimension_bends", "params": {"sheet": "drawing"}}));
+    assert!(!err, "{result}");
+    let after_model = tool(&mut s, "inspect_model", json!({})).1;
+    let after = feature(&after_model, "drawing")["metadata"]["drawing.dimensions"].as_array().map_or(0, Vec::len);
+    assert!(after > before, "auto_dimension_bends must add dimensions (before={before}, after={after})");
+}

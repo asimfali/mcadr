@@ -5,18 +5,21 @@
 //! paper corridors around views. Shared by both normcontrol analysis and synthesis
 //! (stages 4–5).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, Ix, Surface, TopoId};
-use mcadr_drawing::dimension::LinearDirection;
+use mcadr_drawing::dimension::{LinearDirection, RadiusStyle, SpherePrefix};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::{
-    BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, SheetRect, StandardTemplate,
+    BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, FlatViewOrientation, SheetRect,
+    StandardTemplate,
 };
 use mcadr_math::{Vec2, Vec3};
+use mcadr_ops::{Flat, FlatPiece};
 
-use super::dimensions::{AnchorKind, DrawingAnnotation};
-use super::{DimensionView, DrawingPage, SymmetryAxes};
+use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, RadiusDimension};
+use super::{BreakAxis, DimensionView, DrawingPage, PartBreak, SCALE_DENOMINATORS, SymmetryAxes, detect_flat_symmetry_axes};
 
 /// Stable, origin-based identifier of a technological dimensioning requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -182,6 +185,14 @@ pub struct SheetBendAnalysis {
     pub planned: Vec<PlannedPlacement>,
 }
 
+/// Stage-4 synthesis result: new drawing annotations ready to append alongside the stage-3 analysis.
+/// Existing manual or automatic annotations on the sheet are never modified or overwritten.
+#[derive(Clone, Debug, Default)]
+pub struct BendDimensionSynthesis {
+    pub analysis: SheetBendAnalysis,
+    pub added: Vec<DrawingAnnotation>,
+}
+
 /// Extracts 3D sheet-metal bends, thickness, and technological requirements directly from `body` topology.
 pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSettings) -> SheetRequirements {
     let face_adj = build_face_adjacency(body);
@@ -189,11 +200,11 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
 
     for (fi, face) in body.faces().iter().enumerate() {
         let Surface::Cylinder(cyl) = face.surface else { continue };
-        let planar_neighbors = adjacent_planar_faces(body, &face_adj, fi as Ix);
+        let axis = canonical_unit(cyl.axis);
+        let planar_neighbors = adjacent_flange_faces(body, &face_adj, fi as Ix, axis);
         if planar_neighbors.len() < 2 {
             continue;
         }
-        let axis = canonical_unit(cyl.axis);
         let perp = cyl.origin - axis * cyl.origin.dot(axis);
         let key = (quant_vec3(axis, 1e-4), quant_vec3(perp, 1e-2));
         cyl_groups.entry(key).or_default().push(fi as Ix);
@@ -239,14 +250,15 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             inferred_thickness = Some(inferred_thickness.map_or(t, |prev: f64| prev.min(t)));
         }
 
+        let axis = canonical_unit(primary_cyl.axis);
         // Choose face for flange discovery according to outer/inner mode (falling back to primary).
         let flange_host = match settings.bend_flange_mode {
             BendFlangeDimMode::Outer => outer_ix.unwrap_or(primary_ix),
             BendFlangeDimMode::Inner => inner_ix.unwrap_or(primary_ix),
         };
-        let mut adj_planes = adjacent_planar_faces(body, &face_adj, flange_host);
+        let mut adj_planes = adjacent_flange_faces(body, &face_adj, flange_host, axis);
         if adj_planes.len() < 2 {
-            adj_planes = adjacent_planar_faces(body, &face_adj, primary_ix);
+            adj_planes = adjacent_flange_faces(body, &face_adj, primary_ix, axis);
         }
         if adj_planes.len() < 2 {
             continue;
@@ -260,14 +272,15 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             thickness_normal = Some(canonical_unit(p0.normal));
         }
 
-        let cos_n = p0.normal.dot(p1.normal).clamp(-1.0, 1.0);
-        let bend_sweep_deg = libm::acos(cos_n).to_degrees();
-        let angle_deg = (180.0 - bend_sweep_deg).clamp(0.0, 180.0);
-        let axis = canonical_unit(primary_cyl.axis);
         let orthogonal = is_world_aligned(p0.normal) && is_world_aligned(p1.normal);
 
-        let flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode);
-        let flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode);
+        let mut flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
+        let mut flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
+        let angle_deg = libm::acos(flange0.tangent_dir.dot(flange1.tangent_dir).clamp(-1.0, 1.0)).to_degrees().clamp(0.0, 180.0);
+        if (angle_deg - 90.0).abs() > 0.25 {
+            flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+            flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+        }
 
         bends.push(BendFeature3D {
             inner_face: body.faces()[primary_ix as usize].id,
@@ -298,10 +311,24 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
 
     let mut items = Vec::new();
     let ref_suffix = if settings.mark_overall_reference { settings.reference_suffix.clone() } else { String::new() };
-    let angle_suffix = if settings.mark_bend_angles_controlled { settings.controlled_suffix.clone() } else { String::new() };
+    let ctrl_suffix = if settings.mark_bend_angles_controlled { settings.controlled_suffix.clone() } else { String::new() };
+
+    // Count how many distinct bends touch each planar flange face.
+    // A face shared by >= 2 bends is an interior web (e.g. U-channel bottom wall between two bends),
+    // whose outer span is already governed by `OverallSpan` rather than a free flange length.
+    let mut flange_bend_count: BTreeMap<TopoId, usize> = BTreeMap::new();
+    for bend in &bends {
+        for flange in &bend.flanges {
+            *flange_bend_count.entry(flange.face_id).or_insert(0) += 1;
+        }
+    }
 
     for bend in &bends {
         for flange in &bend.flanges {
+            let is_interior_web = flange_bend_count.get(&flange.face_id).copied().unwrap_or(0) >= 2;
+            if is_interior_web && is_world_aligned(flange.tangent_dir) {
+                continue;
+            }
             if flange.length_mm > 0.1 {
                 let mut supports = vec![bend.inner_face, flange.face_id];
                 if let Some(edge_id) = flange.outer_edge_id {
@@ -313,8 +340,8 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                     profile_axis: Some(bend.axis),
                     measure_dir: Some(flange.tangent_dir),
                     support_ids: supports,
-                    suffix: ref_suffix.clone(),
-                    reference: settings.mark_overall_reference,
+                    suffix: ctrl_suffix.clone(),
+                    reference: false,
                 });
             }
         }
@@ -334,7 +361,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 profile_axis: Some(bend.axis),
                 measure_dir: None,
                 support_ids: vec![bend.inner_face, fpair[0], fpair[1]],
-                suffix: angle_suffix.clone(),
+                suffix: ctrl_suffix.clone(),
                 reference: false,
             });
         }
@@ -384,11 +411,22 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             if inferred_thickness.is_some_and(|t| (span - t).abs() <= 0.05) {
                 continue;
             }
+            // Skip an overall span along an axis when a flange length along that exact axis
+            // already equals the full overall span (e.g. U-channel leg height = overall height).
+            let dir = dirs[axis_index as usize];
+            let covered_by_flange = items.iter().any(|existing| {
+                matches!(existing.id, RequirementId::FlangeLength { .. })
+                    && existing.measure_dir.is_some_and(|d| d.dot(dir).abs() >= 0.995)
+                    && (existing.nominal - span).abs() <= 0.25
+            });
+            if covered_by_flange {
+                continue;
+            }
             items.push(SheetRequirement {
                 id: RequirementId::OverallSpan { axis_index },
                 nominal: span,
                 profile_axis: None,
-                measure_dir: Some(dirs[axis_index as usize]),
+                measure_dir: Some(dir),
                 support_ids: Vec::new(),
                 suffix: ref_suffix.clone(),
                 reference: settings.mark_overall_reference,
@@ -568,17 +606,30 @@ impl ViewOccupancyMap {
         settings: &DrawingAutomationSettings,
         extra_used: &BTreeMap<(DimensionView, ViewSide), u32>,
     ) -> Option<(DimensionView, ViewSide)> {
+        self.pick_best_view_and_side_with(candidates, settings, extra_used, |_| &ViewSide::ALL)
+    }
+
+    /// Picks the best `(view, side)` restricted to per-view allowed sides (e.g. Bottom/Top for horizontal dimensions).
+    pub fn pick_best_view_and_side_with<'a>(
+        &self,
+        candidates: &[ViewSuitability],
+        settings: &DrawingAutomationSettings,
+        extra_used: &BTreeMap<(DimensionView, ViewSide), u32>,
+        mut allowed_for_view: impl FnMut(DimensionView) -> &'a [ViewSide],
+    ) -> Option<(DimensionView, ViewSide)> {
         let mut best: Option<(i32, DimensionView, ViewSide)> = None;
         for cand in candidates {
             let Some(occ) = self.views.get(&cand.view) else { continue };
-            for side in ViewSide::ALL {
+            for &side in allowed_for_view(cand.view) {
                 let Some(side_occ) = occ.sides.get(&side) else { continue };
                 let extra = extra_used.get(&(cand.view, side)).copied().unwrap_or(0);
                 let rem = side_occ.remaining_tiers.saturating_sub(extra);
                 let space_bonus = if settings.prefer_less_crowded_view {
                     if rem > 0 { (rem as i32) * 15 + (side_occ.clearance_mm.min(40.0) as i32) } else { -100 }
+                } else if rem > 0 {
+                    5
                 } else {
-                    if rem > 0 { 5 } else { -20 }
+                    -20
                 };
                 let side_pref = match side {
                     ViewSide::Bottom => 4,
@@ -600,6 +651,23 @@ impl ViewOccupancyMap {
     }
 }
 
+const HORIZONTAL_SIDES: [ViewSide; 2] = [ViewSide::Bottom, ViewSide::Top];
+const VERTICAL_SIDES: [ViewSide; 2] = [ViewSide::Left, ViewSide::Right];
+
+fn allowed_sides_for_requirement(item: &SheetRequirement, page: &DrawingPage, view: DimensionView) -> &'static [ViewSide] {
+    let Some(dir) = item.measure_dir else { return &ViewSide::ALL };
+    let Some(frame) = page.view_frames.get(&view) else { return &ViewSide::ALL };
+    let dx = dir.dot(frame[0]).abs();
+    let dy = dir.dot(frame[1]).abs();
+    if dy <= 0.02 && dx > 0.02 {
+        &HORIZONTAL_SIDES
+    } else if dx <= 0.02 && dy > 0.02 {
+        &VERTICAL_SIDES
+    } else {
+        &ViewSide::ALL
+    }
+}
+
 /// Runs the full stage-3 analysis on a drawing page: extracts 3D requirements, checks suitability,
 /// detects cross-view coverage/duplicates, builds the occupancy map, and plans placements for open items.
 pub fn analyze_sheet_bends(body: &Body, page: &DrawingPage, template: &StandardTemplate) -> SheetBendAnalysis {
@@ -618,7 +686,9 @@ pub fn analyze_sheet_bends(body: &Body, page: &DrawingPage, template: &StandardT
             continue;
         }
         let Some(candidates) = suitability.get(&item.id) else { continue };
-        let Some((view, side)) = occupancy.pick_best_view_and_side(candidates, settings, &extra_used) else {
+        let Some((view, side)) =
+            occupancy.pick_best_view_and_side_with(candidates, settings, &extra_used, |v| allowed_sides_for_requirement(item, page, v))
+        else {
             continue;
         };
         // Avoid planning both twin flanges on a view that has an active symmetry axis.
@@ -636,6 +706,663 @@ pub fn analyze_sheet_bends(body: &Body, page: &DrawingPage, template: &StandardT
     }
 
     SheetBendAnalysis { requirements, suitability, coverage, occupancy, planned }
+}
+
+/// Stage-4 synthesis: converts every uncovered planned requirement into a valid, `TopoId`-anchored
+/// [`DrawingAnnotation`] with configured `*`/`**` suffixes and collision-free tier layout.
+/// Never modifies or removes existing manual/automatic annotations on `page`.
+pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, template: &StandardTemplate) -> BendDimensionSynthesis {
+    let analysis = analyze_sheet_bends(body, page, template);
+    let req_map: BTreeMap<RequirementId, &SheetRequirement> = analysis.requirements.items.iter().map(|r| (r.id, r)).collect();
+    let bend_map: BTreeMap<TopoId, &BendFeature3D> = analysis.requirements.bends.iter().map(|b| (b.inner_face, b)).collect();
+
+    // Sort planned items deterministically: by (view, side), then short dimensions before overall spans
+    // (GOST 2.307: inner tiers carry shorter chains, outer tiers carry overall dimensions).
+    let mut ordered = analysis.planned.clone();
+    ordered.sort_by(|a, b| {
+        let ra = req_map.get(&a.requirement);
+        let rb = req_map.get(&b.requirement);
+        let rank = |id: RequirementId| -> u8 {
+            match id {
+                RequirementId::SheetThickness { .. } => 0,
+                RequirementId::FlangeLength { .. } => 1,
+                RequirementId::BendAngle { .. } => 2,
+                RequirementId::BendRadius { .. } => 3,
+                RequirementId::OverallSpan { .. } => 4,
+            }
+        };
+        let na = ra.map_or(0.0, |r| r.nominal);
+        let nb = rb.map_or(0.0, |r| r.nominal);
+        (a.view, a.side, rank(a.requirement))
+            .cmp(&(b.view, b.side, rank(b.requirement)))
+            .then_with(|| na.total_cmp(&nb))
+            .then_with(|| a.requirement.cmp(&b.requirement))
+    });
+
+    let first_off = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm.max(1.0);
+    let max_tiers = template.automation.max_dim_tiers_per_side.max(1);
+    let text_h = page.dimension_views.values().next().map_or(3.5, |g| g.text_style().height_mm).max(2.5);
+    let view_gap = template.view_gap_mm;
+
+    // Seed occupied paper boxes from reserved sheet regions (title block, notes, tables) and existing annotations.
+    let mut occupied: Vec<SheetRect> = page.dimensions.reserved_rects.clone();
+    for ann in &page.dimensions.annotations {
+        let [px, py] = ann.placement();
+        occupied.push(SheetRect { x: px - 8.0, y: py - text_h, w: 16.0, h: text_h * 2.0 });
+    }
+
+    let mut side_tiers: BTreeMap<(DimensionView, ViewSide), u32> = BTreeMap::new();
+    let mut added = Vec::new();
+
+    for plan in &ordered {
+        let Some(&item) = req_map.get(&plan.requirement) else { continue };
+        let Some(occ) = analysis.occupancy.views.get(&plan.view) else { continue };
+        let Some(geom) = page.dimension_views.get(&plan.view) else { continue };
+
+        let other_views: Vec<SheetRect> = analysis
+            .occupancy
+            .views
+            .iter()
+            .filter(|&(&v, _)| v != plan.view)
+            .map(|(&v, o)| {
+                let extra = if v == DimensionView::Flat { view_gap + first_off + text_h * 3.5 } else { view_gap };
+                inflate_rect(o.rect, extra)
+            })
+            .collect();
+
+        let (reference, note) = suffix_fields(item);
+
+        let built = match item.id {
+            RequirementId::FlangeLength { bend_face, flange_face } => {
+                let Some(&bend) = bend_map.get(&bend_face) else { continue };
+                let Some(flange) = bend.flanges.iter().find(|f| f.face_id == flange_face) else { continue };
+                build_flange_dimension(
+                    body,
+                    page,
+                    plan.view,
+                    plan.side,
+                    occ.rect,
+                    geom,
+                    bend,
+                    flange,
+                    item,
+                    reference,
+                    note,
+                    first_off,
+                    step,
+                    max_tiers,
+                    text_h,
+                    &mut side_tiers,
+                    &occupied,
+                    &other_views,
+                )
+            }
+            RequirementId::BendAngle { bend_face, flange_faces } => {
+                let Some(&bend) = bend_map.get(&bend_face) else { continue };
+                build_angle_dimension(
+                    body,
+                    page,
+                    plan.view,
+                    geom,
+                    bend,
+                    flange_faces,
+                    reference,
+                    note,
+                    first_off,
+                    step,
+                    text_h,
+                    &occupied,
+                    &other_views,
+                )
+            }
+            RequirementId::BendRadius { bend_face } => {
+                let Some(&bend) = bend_map.get(&bend_face) else { continue };
+                build_radius_dimension(body, page, plan.view, occ.rect, geom, bend, note, first_off, step, text_h, &occupied, &other_views)
+            }
+            RequirementId::SheetThickness { faces } => build_thickness_dimension(
+                body,
+                page,
+                plan.view,
+                plan.side,
+                occ.rect,
+                geom,
+                faces,
+                item,
+                reference,
+                note,
+                first_off,
+                step,
+                max_tiers,
+                text_h,
+                &mut side_tiers,
+                &occupied,
+                &other_views,
+            ),
+            RequirementId::OverallSpan { axis_index } => build_overall_dimension(
+                page,
+                plan.view,
+                plan.side,
+                occ.rect,
+                geom,
+                axis_index,
+                item,
+                reference,
+                note,
+                first_off,
+                step,
+                max_tiers,
+                text_h,
+                &mut side_tiers,
+                &occupied,
+                &other_views,
+            ),
+        };
+
+        if let Some((mut ann, bbox)) = built
+            && page.dimension_resolves(&ann)
+        {
+            if page.annotation_closes_chain(&ann) && ann.note().is_none_or(|n| !n.trim_start().starts_with('*')) {
+                ann.set_reference(true);
+            }
+            occupied.push(bbox);
+            added.push(ann);
+        }
+    }
+
+    BendDimensionSynthesis { analysis, added }
+}
+
+/// Identifies newly added annotations (`idx >= prev_len`) corresponding to any blocked dimension
+/// numbers reported by `page.blocked_dimensions()`, so auto-dimensioning never blocks PDF export.
+pub(crate) fn blocked_new_annotation_indices(page: &DrawingPage, prev_len: usize) -> BTreeSet<usize> {
+    let mut blocked = BTreeSet::new();
+    let anns = page.annotations();
+    for &[bx, by] in page.blocked_dimensions() {
+        let nearest = anns
+            .iter()
+            .enumerate()
+            .skip(prev_len)
+            .min_by(|(ia, a), (ib, b)| {
+                let [ax, ay] = a.placement();
+                let [cx, cy] = b.placement();
+                let da = libm::hypot(ax - bx, ay - by);
+                let db = libm::hypot(cx - bx, cy - by);
+                da.total_cmp(&db).then_with(|| ia.cmp(ib))
+            })
+            .map(|(i, _)| i);
+        if let Some(i) = nearest {
+            blocked.insert(i);
+        }
+    }
+    blocked
+}
+
+// ---------------------------------------------------------------------------
+// Stage-5 flat pattern auto-layout (orientation, free zone, ESKD scale, PartBreak, sheet-2 overflow)
+// ---------------------------------------------------------------------------
+
+/// Result of stage-5 flat pattern auto-layout planning.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatAutoLayoutPlan {
+    /// Whether the flat blank must be rotated 90° CCW to satisfy `flat_orientation`.
+    pub rotated_90: bool,
+    /// Free sheet rectangle used to fit the flat pattern (on the primary sheet or sheet 2).
+    pub free_rect: SheetRect,
+    /// Chosen standard ESKD scale denominator (model mm per paper mm).
+    pub scale: f64,
+    /// Recommended bottom-left origin of the flat view in sheet mm.
+    pub origin: [f64; 2],
+    /// Deterministic automatic breaks along the long axis (0, 1, or 2 breaks).
+    pub breaks: Vec<PartBreak>,
+    /// True when the primary sheet lacked free space and the flat should be placed on a new sheet.
+    pub overflow_to_new_sheet: bool,
+}
+
+/// Applies the configured [`FlatViewOrientation`] rule to `flat`, returning the oriented blank
+/// and whether a 90° CCW rotation was applied.
+pub fn orient_flat_for_drawing<'a>(flat: &'a Flat, mode: FlatViewOrientation) -> (Cow<'a, Flat>, bool) {
+    let rotate = match mode {
+        FlatViewOrientation::Model => false,
+        FlatViewOrientation::Horizontal => flat.size.y > flat.size.x + 1e-4,
+        FlatViewOrientation::Vertical => flat.size.x > flat.size.y + 1e-4,
+    };
+    if rotate { (Cow::Owned(flat.rotated_90_ccw()), true) } else { (Cow::Borrowed(flat), false) }
+}
+
+/// Finds the largest axis-aligned free rectangle inside `page.view_area` avoiding all existing
+/// non-flat views (inflated by `view_gap_mm`) and `reserved_rects` (stamp, notes, bend table).
+pub fn compute_free_flat_zone(page: &DrawingPage, template: &StandardTemplate) -> SheetRect {
+    let area = page.view_area;
+    let gap = template.view_gap_mm;
+    let mut obstacles: Vec<SheetRect> = Vec::new();
+    for (view, range) in &page.dimensions.contour_views {
+        if *view == DimensionView::Flat {
+            continue;
+        }
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for (stroke, _) in &page.dimensions.contours[range.clone()] {
+            expand_stroke_bounds(stroke.geometry, &mut lo, &mut hi);
+        }
+        if lo[0].is_finite() && hi[0] > lo[0] && hi[1] > lo[1] {
+            obstacles.push(inflate_rect(SheetRect { x: lo[0], y: lo[1], w: hi[0] - lo[0], h: hi[1] - lo[1] }, gap));
+        }
+    }
+    for r in page.dimensions.reserved_rects.iter().copied().chain(page.bend_table_rect.map(|[x, y, w, h]| SheetRect { x, y, w, h })) {
+        obstacles.push(inflate_rect(r, gap * 0.5));
+    }
+
+    if obstacles.is_empty() {
+        return area;
+    }
+
+    let mut xs = vec![area.x, area.x + area.w];
+    let mut ys = vec![area.y, area.y + area.h];
+    for obs in &obstacles {
+        let x0 = obs.x.clamp(area.x, area.x + area.w);
+        let x1 = (obs.x + obs.w).clamp(area.x, area.x + area.w);
+        let y0 = obs.y.clamp(area.y, area.y + area.h);
+        let y1 = (obs.y + obs.h).clamp(area.y, area.y + area.h);
+        xs.push(x0);
+        xs.push(x1);
+        ys.push(y0);
+        ys.push(y1);
+    }
+    dedup_sorted(&mut xs, 1e-3);
+    dedup_sorted(&mut ys, 1e-3);
+
+    let nx = xs.len().saturating_sub(1);
+    let ny = ys.len().saturating_sub(1);
+    if nx == 0 || ny == 0 {
+        return SheetRect { x: area.x, y: area.y, w: 0.0, h: 0.0 };
+    }
+
+    // Build free cell grid (true = free cell).
+    let mut free = vec![vec![true; nx]; ny];
+    for (j, row) in free.iter_mut().enumerate() {
+        let cy = 0.5 * (ys[j] + ys[j + 1]);
+        for (i, cell) in row.iter_mut().enumerate() {
+            let cx = 0.5 * (xs[i] + xs[i + 1]);
+            *cell = !obstacles.iter().any(|o| cx > o.x && cx < o.x + o.w && cy > o.y && cy < o.y + o.h);
+        }
+    }
+
+    // Enumerate maximal free rectangles deterministically (small grid: typically < 20×20).
+    let mut best = SheetRect { x: area.x, y: area.y, w: 0.0, h: 0.0 };
+    let mut best_area = 0.0_f64;
+    for j0 in 0..ny {
+        let mut col_ok = vec![true; nx];
+        for j1 in j0..ny {
+            for i in 0..nx {
+                col_ok[i] &= free[j1][i];
+            }
+            let h = ys[j1 + 1] - ys[j0];
+            let mut i = 0;
+            while i < nx {
+                if !col_ok[i] {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < nx && col_ok[i] {
+                    i += 1;
+                }
+                let w = xs[i] - xs[start];
+                let a = w * h;
+                if a > best_area + 1e-4 {
+                    best_area = a;
+                    best = SheetRect { x: xs[start], y: ys[j0], w, h };
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Deterministic automatic break planner for a flat pattern along `axis`:
+/// projects bends, holes, cutouts, contour steps, and (when enabled) the symmetry axis zone,
+/// then inserts 1 break (if the centre is clear) or 2 breaks flanking the symmetry axis / central features
+/// until the flat fits cleanly within `avail_paper_mm`.
+pub fn plan_flat_auto_breaks(
+    flat: &Flat,
+    axis: BreakAxis,
+    scale: f64,
+    avail_paper_mm: f64,
+    symmetry: SymmetryAxes,
+    template: &StandardTemplate,
+) -> Option<Vec<PartBreak>> {
+    let settings = &template.automation;
+    let long_span = match axis {
+        BreakAxis::Horizontal => flat.size.x,
+        BreakAxis::Vertical => flat.size.y,
+    };
+    if long_span <= 1e-3 || scale <= 0.0 || avail_paper_mm <= 1e-3 {
+        return None;
+    }
+    if long_span / scale <= avail_paper_mm + 1e-6 {
+        return Some(Vec::new());
+    }
+
+    let gap_mm = template.part_break.gap_mm;
+    let style = Some(template.part_break.default_style);
+    let clearance = settings.break_feature_clearance_mm * scale;
+    let min_cut = settings.break_min_cut_mm * scale;
+
+    let coord = |p: Vec2| match axis {
+        BreakAxis::Horizontal => p.x,
+        BreakAxis::Vertical => p.y,
+    };
+
+    // Collect forbidden model-space intervals along `axis`.
+    let mut forbidden: Vec<(f64, f64)> = vec![(0.0, clearance), (long_span - clearance, long_span)];
+
+    // 1. Bend lines & bend centers (protect any bend whose projection is bounded or intersects a break).
+    for &[a, b] in &flat.bends {
+        let lo = coord(a).min(coord(b));
+        let hi = coord(a).max(coord(b));
+        // A bend line perpendicular to the break axis has lo ≈ hi; protect it with clearance.
+        // A bend line spanning the full blank parallel to the break axis (e.g. longitudinal U-channel bend)
+        // is allowed to be cut across by a break, just like the outer edges.
+        if hi - lo < long_span * 0.75 {
+            forbidden.push((lo - clearance, hi + clearance));
+        }
+    }
+    for bc in &flat.bend_centers {
+        let lo = coord(bc.ends[0]).min(coord(bc.ends[1]));
+        let hi = coord(bc.ends[0]).max(coord(bc.ends[1]));
+        if hi - lo < long_span * 0.75 {
+            forbidden.push((lo - clearance, hi + clearance));
+        }
+    }
+
+    // 2. Internal features (holes, slots, cutouts: pieces outside `flat.outer`).
+    for (idx, piece) in flat.pieces.iter().enumerate() {
+        if flat.outer.contains(&idx) {
+            continue;
+        }
+        if let Some((lo, hi)) = flat_piece_axis_span(piece, axis) {
+            forbidden.push((lo - clearance, hi + clearance));
+        }
+    }
+
+    // 3. Outer contour steps / notches (vertices strictly inside (0, long_span) that are not endpoints of full-span edges).
+    for idx in flat.outer.clone() {
+        if let Some(piece) = flat.pieces.get(idx) {
+            match piece {
+                FlatPiece::Line(a, b) => {
+                    let ca = coord(*a);
+                    let cb = coord(*b);
+                    if (ca - cb).abs() < long_span * 0.5 {
+                        let lo = ca.min(cb);
+                        let hi = ca.max(cb);
+                        if lo > clearance * 0.5 && hi < long_span - clearance * 0.5 {
+                            forbidden.push((lo - clearance, hi + clearance));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some((lo, hi)) = flat_piece_axis_span(piece, axis)
+                        && hi - lo < long_span * 0.5
+                        && lo > clearance * 0.5
+                        && hi < long_span - clearance * 0.5
+                    {
+                        forbidden.push((lo - clearance, hi + clearance));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Protected symmetry axis zone: if the centre holds a feature (hole, cutout, transverse bend)
+    // near the symmetry axis, expand a symmetric forbidden zone around the axis so the planner splits
+    // cleanly into two symmetric breaks flanking the axis; if the centre is completely clear (like a
+    // plain U-channel `Flange`), a single central break is allowed.
+    let has_sym = match axis {
+        BreakAxis::Horizontal => symmetry.vertical_x.is_some(),
+        BreakAxis::Vertical => symmetry.horizontal_y.is_some(),
+    };
+    let mid = 0.5 * long_span;
+    let centre_has_feature = forbidden
+        .iter()
+        .skip(2) // skip outer end clearances
+        .any(|&(lo, hi)| lo <= mid + clearance && hi >= mid - clearance);
+    let protect_sym_centre = settings.break_protect_symmetry_axis && has_sym && centre_has_feature;
+    if protect_sym_centre {
+        forbidden.push((mid - clearance, mid + clearance));
+    }
+
+    let empty = invert_intervals(forbidden, 0.0, long_span, min_cut);
+    if empty.is_empty() {
+        return None;
+    }
+
+    let try_single = || -> Option<Vec<PartBreak>> {
+        let needed_1 = long_span - (avail_paper_mm - gap_mm).max(1.0) * scale;
+        if needed_1 < min_cut {
+            return None;
+        }
+        let mut single_candidates: Vec<(f64, f64, f64)> =
+            empty.iter().filter(|&&(a, b)| b - a >= needed_1).map(|&(a, b)| (b - a, (0.5 * (a + b) - mid).abs(), a)).collect();
+        single_candidates.sort_by(|x, y| x.1.total_cmp(&y.1).then_with(|| y.0.total_cmp(&x.0)).then_with(|| x.2.total_cmp(&y.2)));
+        let &(_, _, a) = single_candidates.first()?;
+        let &(iv_a, iv_b) = empty.iter().find(|&&(x, _)| (x - a).abs() < 1e-6)?;
+        let center = 0.5 * (iv_a + iv_b);
+        let start = (center - 0.5 * needed_1).clamp(iv_a, iv_b - needed_1);
+        Some(vec![PartBreak { axis, start, end: start + needed_1, gap_mm: Some(gap_mm), style, tilt_deg: 0.0 }])
+    };
+
+    let try_pair = || -> Option<Vec<PartBreak>> {
+        let needed_2 = long_span - (avail_paper_mm - 2.0 * gap_mm).max(1.0) * scale;
+        if needed_2 < 2.0 * min_cut || empty.len() < 2 {
+            return None;
+        }
+        let mut best_pair: Option<(f64, usize, usize)> = None;
+        for i in 0..empty.len() {
+            let (a0, b0) = empty[i];
+            let len0 = b0 - a0;
+            for (j, &(a1, b1)) in empty.iter().enumerate().skip(i + 1) {
+                let len1 = b1 - a1;
+                if len0 + len1 < needed_2 {
+                    continue;
+                }
+                let c0 = 0.5 * (a0 + b0);
+                let c1 = 0.5 * (a1 + b1);
+                let straddles = c0 < mid && c1 > mid;
+                let asym = ((mid - c0) - (c1 - mid)).abs() + if straddles { 0.0 } else { 1000.0 };
+                let better = match best_pair {
+                    None => true,
+                    Some((ba, bi, bj)) => asym < ba - 1e-4 || ((asym - ba).abs() <= 1e-4 && (i, j) < (bi, bj)),
+                };
+                if better {
+                    best_pair = Some((asym, i, j));
+                }
+            }
+        }
+        let (_, i, j) = best_pair?;
+        let (a0, b0) = empty[i];
+        let (a1, b1) = empty[j];
+        let len0 = b0 - a0;
+        let len1 = b1 - a1;
+        let half = 0.5 * needed_2;
+        let (cut0, cut1) = if len0 >= half && len1 >= half {
+            (half, half)
+        } else if len0 < half {
+            let c0 = len0.max(min_cut);
+            (c0, (needed_2 - c0).min(len1))
+        } else {
+            let c1 = len1.max(min_cut);
+            ((needed_2 - c1).min(len0), c1)
+        };
+        if cut0 >= min_cut - 1e-6 && cut1 >= min_cut - 1e-6 && cut0 + cut1 >= needed_2 - 1e-4 {
+            let s0 = (0.5 * (a0 + b0) - 0.5 * cut0).clamp(a0, b0 - cut0);
+            let s1 = (0.5 * (a1 + b1) - 0.5 * cut1).clamp(a1, b1 - cut1);
+            Some(vec![
+                PartBreak { axis, start: s0, end: s0 + cut0, gap_mm: Some(gap_mm), style, tilt_deg: 0.0 },
+                PartBreak { axis, start: s1, end: s1 + cut1, gap_mm: Some(gap_mm), style, tilt_deg: 0.0 },
+            ])
+        } else {
+            None
+        }
+    };
+
+    if protect_sym_centre { try_pair().or_else(try_single) } else { try_single().or_else(try_pair) }
+}
+
+/// Plans orientation, free-zone placement, largest standard ESKD scale by short side,
+/// automatic `PartBreak`s along the long side, and optional overflow to a second sheet.
+pub fn plan_flat_auto_layout(flat: &Flat, page: &DrawingPage, template: &StandardTemplate) -> Option<FlatAutoLayoutPlan> {
+    let settings = &template.automation;
+    let (oriented, rotated_90) = orient_flat_for_drawing(flat, settings.flat_orientation);
+    let symmetry = if settings.auto_symmetry_axes { detect_flat_symmetry_axes(&oriented) } else { SymmetryAxes::default() };
+
+    let free_rect = compute_free_flat_zone(page, template);
+    let gutter = flat_layout_gutter(template);
+
+    if let Some((scale, origin, breaks)) = try_fit_flat_in_rect(&oriented, free_rect, gutter, symmetry, template) {
+        return Some(FlatAutoLayoutPlan { rotated_90, free_rect, scale, origin, breaks, overflow_to_new_sheet: false });
+    }
+
+    if settings.flat_overflow_to_new_sheet {
+        let full_rect = page.view_area;
+        if let Some((scale, origin, breaks)) = try_fit_flat_in_rect(&oriented, full_rect, gutter, symmetry, template) {
+            return Some(FlatAutoLayoutPlan { rotated_90, free_rect: full_rect, scale, origin, breaks, overflow_to_new_sheet: true });
+        }
+    }
+
+    None
+}
+
+fn flat_layout_gutter(template: &StandardTemplate) -> f64 {
+    let text_height = template.text.height_mm;
+    let offset = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm.max(1.0);
+    let overrun = template.dimensions.extension(text_height);
+    let text_gap = template.dimensions.text_gap(text_height);
+    // Reserve enough paper margin on all sides for both overall dimensions (500 / 133,05)
+    // and backgauge bend dimensions (18,26*) to sit cleanly between arrows without leader shelves.
+    let base = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
+    (base + step * 1.5).max(22.0)
+}
+
+fn try_fit_flat_in_rect(
+    flat: &Flat,
+    rect: SheetRect,
+    gutter: f64,
+    symmetry: SymmetryAxes,
+    template: &StandardTemplate,
+) -> Option<(f64, [f64; 2], Vec<PartBreak>)> {
+    let avail_w = rect.w - 2.0 * gutter;
+    let avail_h = rect.h - 2.0 * gutter;
+    if avail_w < 15.0 || avail_h < 15.0 {
+        return None;
+    }
+
+    let settings = &template.automation;
+    let horizontal_long = flat.size.x >= flat.size.y;
+    let long_axis = if horizontal_long { BreakAxis::Horizontal } else { BreakAxis::Vertical };
+    let (short_model, avail_short, avail_long) = if horizontal_long { (flat.size.y, avail_h, avail_w) } else { (flat.size.x, avail_w, avail_h) };
+
+    if settings.flat_auto_scale_by_short_side {
+        for &scale in &SCALE_DENOMINATORS {
+            if short_model / scale > avail_short + 1e-6 {
+                continue;
+            }
+            if flat.size.x / scale <= avail_w + 1e-6 && flat.size.y / scale <= avail_h + 1e-6 {
+                let w_mm = flat.size.x / scale;
+                let h_mm = flat.size.y / scale;
+                let origin = [rect.x + 0.5 * (rect.w - w_mm), rect.y + 0.5 * (rect.h - h_mm)];
+                return Some((scale, origin, Vec::new()));
+            }
+            if settings.flat_auto_break
+                && let Some(breaks) = plan_flat_auto_breaks(flat, long_axis, scale, avail_long, symmetry, template)
+            {
+                let cut_model: f64 = breaks.iter().map(|b| (b.end - b.start).max(0.0)).sum();
+                let gaps_mm: f64 = breaks.iter().map(|b| b.gap_mm.unwrap_or(template.part_break.gap_mm)).sum();
+                let w_mm = if horizontal_long { (flat.size.x - cut_model) / scale + gaps_mm } else { flat.size.x / scale };
+                let h_mm = if horizontal_long { flat.size.y / scale } else { (flat.size.y - cut_model) / scale + gaps_mm };
+                let origin = [rect.x + 0.5 * (rect.w - w_mm), rect.y + 0.5 * (rect.h - h_mm)];
+                return Some((scale, origin, breaks));
+            }
+        }
+    }
+
+    // Fallback: standard fit without breaks.
+    let scale = SCALE_DENOMINATORS.iter().copied().find(|&d| flat.size.x / d <= avail_w + 1e-6 && flat.size.y / d <= avail_h + 1e-6)?;
+    let w_mm = flat.size.x / scale;
+    let h_mm = flat.size.y / scale;
+    let origin = [rect.x + 0.5 * (rect.w - w_mm), rect.y + 0.5 * (rect.h - h_mm)];
+    Some((scale, origin, Vec::new()))
+}
+
+fn flat_piece_axis_span(piece: &FlatPiece, axis: BreakAxis) -> Option<(f64, f64)> {
+    let c = |p: Vec2| match axis {
+        BreakAxis::Horizontal => p.x,
+        BreakAxis::Vertical => p.y,
+    };
+    match piece {
+        FlatPiece::Line(a, b) => Some((c(*a).min(c(*b)), c(*a).max(c(*b)))),
+        FlatPiece::Circle { center, radius } => {
+            let m = c(*center);
+            Some((m - *radius, m + *radius))
+        }
+        FlatPiece::Arc { center, radius, .. } => {
+            let m = c(*center);
+            Some((m - *radius, m + *radius))
+        }
+        FlatPiece::Polyline(pts) | FlatPiece::Spline { control_points: pts, .. } => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &p in pts {
+                let v = c(p);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            lo.is_finite().then_some((lo, hi))
+        }
+    }
+}
+
+fn dedup_sorted(vals: &mut Vec<f64>, tol: f64) {
+    vals.sort_by(f64::total_cmp);
+    let mut out: Vec<f64> = Vec::with_capacity(vals.len());
+    for v in vals.drain(..) {
+        if out.last().is_none_or(|&prev| (v - prev).abs() > tol) {
+            out.push(v);
+        }
+    }
+    *vals = out;
+}
+
+fn invert_intervals(mut forbidden: Vec<(f64, f64)>, lo: f64, hi: f64, min_len: f64) -> Vec<(f64, f64)> {
+    forbidden.retain(|(a, b)| b > a);
+    for (a, b) in &mut forbidden {
+        *a = a.clamp(lo, hi);
+        *b = b.clamp(lo, hi);
+    }
+    forbidden.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in forbidden {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1 + 1e-6
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    let mut empty = Vec::new();
+    let mut cursor = lo;
+    for (a, b) in merged {
+        if a - cursor >= min_len {
+            empty.push((cursor, a));
+        }
+        cursor = cursor.max(b);
+    }
+    if hi - cursor >= min_len {
+        empty.push((cursor, hi));
+    }
+    empty
 }
 
 // ---------------------------------------------------------------------------
@@ -657,17 +1384,20 @@ fn build_face_adjacency(body: &Body) -> BTreeMap<Ix, BTreeSet<Ix>> {
     adj
 }
 
-fn adjacent_planar_faces(body: &Body, adj: &BTreeMap<Ix, BTreeSet<Ix>>, face_ix: Ix) -> Vec<(Ix, Vec3)> {
+fn adjacent_flange_faces(body: &Body, adj: &BTreeMap<Ix, BTreeSet<Ix>>, face_ix: Ix, bend_axis: Vec3) -> Vec<(Ix, Vec3)> {
     let Some(neighbors) = adj.get(&face_ix) else { return Vec::new() };
     let mut out = Vec::new();
     for &n in neighbors {
-        if let Surface::Plane(plane) = body.faces()[n as usize].surface {
+        if let Surface::Plane(plane) = body.faces()[n as usize].surface
+            && plane.normal.dot(bend_axis).abs() <= 1e-3
+        {
             out.push((n, plane.normal));
         }
     }
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_flange_info(
     body: &Body,
     face_ix: Ix,
@@ -676,6 +1406,7 @@ fn build_flange_info(
     outer_r: f64,
     inner_r: f64,
     mode: BendFlangeDimMode,
+    angle_deg: f64,
 ) -> FlangeFace3D {
     let face = &body.faces()[face_ix as usize];
     let normal = face.surface.plane().map_or(Vec3::new(0.0, 0.0, 1.0), |p| p.normal);
@@ -728,10 +1459,13 @@ fn build_flange_info(
         }
     }
 
-    // Add outer bend radius for Outer envelope mode (or inner radius for Inner mode).
+    // Distance from bend axis to theoretical sharp vertex: R * tan((180° - angle) / 2).
+    // Equals R for 90° bends and matches the theoretical intersection for obtuse/acute bends.
+    let half_sweep_rad = ((180.0 - angle_deg).clamp(1.0, 179.0) * 0.5).to_radians();
+    let tan_half = libm::tan(half_sweep_rad);
     let rad_add = match mode {
-        BendFlangeDimMode::Outer => outer_r,
-        BendFlangeDimMode::Inner => inner_r,
+        BendFlangeDimMode::Outer => outer_r * tan_half,
+        BendFlangeDimMode::Inner => inner_r * tan_half,
     };
     let length_mm = if max_proj > 1e-4 { max_proj + rad_add } else { 0.0 };
 
@@ -913,6 +1647,627 @@ fn count_dims_on_side(page: &DrawingPage, view: DimensionView, rect: SheetRect, 
         .count()
 }
 
+// ---------------------------------------------------------------------------
+// Stage-4 synthesis helpers (TopoId anchoring + collision-free tier layout)
+// ---------------------------------------------------------------------------
+
+fn suffix_fields(item: &SheetRequirement) -> (bool, Option<String>) {
+    let s = item.suffix.trim();
+    if s == "*" {
+        (true, None)
+    } else if !s.is_empty() {
+        (false, Some(s.to_owned()))
+    } else {
+        (item.reference, None)
+    }
+}
+
+fn inflate_rect(r: SheetRect, margin: f64) -> SheetRect {
+    SheetRect { x: r.x - margin, y: r.y - margin, w: r.w + 2.0 * margin, h: r.h + 2.0 * margin }
+}
+
+fn rects_overlap(a: SheetRect, b: SheetRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn rect_inside(inner: SheetRect, outer: SheetRect) -> bool {
+    inner.x >= outer.x - 0.5
+        && inner.y >= outer.y - 0.5
+        && inner.x + inner.w <= outer.x + outer.w + 0.5
+        && inner.y + inner.h <= outer.y + outer.h + 0.5
+}
+
+fn rect_hits_view_contours(rect: SheetRect, page: &DrawingPage, view: DimensionView) -> bool {
+    let Some((_, range)) = page.dimensions.contour_views.iter().find(|(v, _)| *v == view) else {
+        return false;
+    };
+    for (stroke, _) in &page.dimensions.contours[range.clone()] {
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        expand_stroke_bounds(stroke.geometry, &mut lo, &mut hi);
+        if lo[0].is_finite() {
+            let sr = SheetRect { x: lo[0], y: lo[1], w: (hi[0] - lo[0]).max(0.2), h: (hi[1] - lo[1]).max(0.2) };
+            if rects_overlap(rect, sr) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn face_topo_ids(body: &Body, face_id: TopoId) -> BTreeSet<TopoId> {
+    let mut ids = BTreeSet::new();
+    ids.insert(face_id);
+    let Some((fi, _)) = body.faces().iter().enumerate().find(|(_, f)| f.id == face_id) else {
+        return ids;
+    };
+    for l in body.face_loops(fi as Ix) {
+        for he_ix in body.loop_half_edges(l) {
+            let he = &body.half_edges()[he_ix as usize];
+            ids.insert(body.edges()[he.edge as usize].id);
+            ids.insert(body.vertices()[he.origin as usize].id);
+        }
+    }
+    ids
+}
+
+fn linear_direction_for_vec3(dir: Vec3, frame: [Vec3; 3]) -> (LinearDirection, Vec2) {
+    let dx = dir.dot(frame[0]);
+    let dy = dir.dot(frame[1]);
+    let len = libm::hypot(dx, dy);
+    let u = if len > 1e-9 { Vec2::new(dx / len, dy / len) } else { Vec2::new(1.0, 0.0) };
+    let direction = if u.y.abs() <= 0.02 {
+        LinearDirection::Horizontal
+    } else if u.x.abs() <= 0.02 {
+        LinearDirection::Vertical
+    } else {
+        LinearDirection::Aligned
+    };
+    (direction, u)
+}
+
+fn linear_span_mm(a: [f64; 2], b: [f64; 2], direction: LinearDirection, scale: f64) -> f64 {
+    let d = match direction {
+        LinearDirection::Horizontal => (b[0] - a[0]).abs(),
+        LinearDirection::Vertical => (b[1] - a[1]).abs(),
+        LinearDirection::Aligned => libm::hypot(b[0] - a[0], b[1] - a[1]),
+    };
+    d * scale
+}
+
+fn linear_dim_bbox(a: [f64; 2], b: [f64; 2], placement: [f64; 2], direction: LinearDirection, text_h: f64) -> SheetRect {
+    let pad = text_h * 1.1;
+    match direction {
+        LinearDirection::Horizontal => {
+            let x0 = a[0].min(b[0]).min(placement[0] - 13.0);
+            let x1 = a[0].max(b[0]).max(placement[0] + 13.0);
+            SheetRect { x: x0, y: placement[1] - pad, w: (x1 - x0).max(26.0), h: pad * 2.4 }
+        }
+        LinearDirection::Vertical => {
+            let y0 = a[1].min(b[1]).min(placement[1] - 13.0);
+            let y1 = a[1].max(b[1]).max(placement[1] + 13.0);
+            SheetRect { x: placement[0] - pad, y: y0, w: pad * 2.4, h: (y1 - y0).max(26.0) }
+        }
+        LinearDirection::Aligned => SheetRect { x: placement[0] - 13.0, y: placement[1] - pad, w: 26.0, h: pad * 2.4 },
+    }
+}
+
+fn opposite_side(side: ViewSide) -> ViewSide {
+    match side {
+        ViewSide::Bottom => ViewSide::Top,
+        ViewSide::Top => ViewSide::Bottom,
+        ViewSide::Left => ViewSide::Right,
+        ViewSide::Right => ViewSide::Left,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_linear_placement(
+    page: &DrawingPage,
+    view: DimensionView,
+    preferred_side: ViewSide,
+    rect: SheetRect,
+    a: [f64; 2],
+    b: [f64; 2],
+    direction: LinearDirection,
+    first_off: f64,
+    step: f64,
+    max_tiers: u32,
+    text_h: f64,
+    side_tiers: &mut BTreeMap<(DimensionView, ViewSide), u32>,
+    occupied: &[SheetRect],
+    other_views: &[SheetRect],
+) -> Option<([f64; 2], SheetRect)> {
+    let mid_x = 0.5 * (a[0] + b[0]);
+    let mid_y = 0.5 * (a[1] + b[1]);
+
+    if direction == LinearDirection::Aligned {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = libm::hypot(dx, dy);
+        if len <= 1e-6 {
+            return None;
+        }
+        let nx = -dy / len;
+        let ny = dx / len;
+        let view_cx = rect.x + 0.5 * rect.w;
+        let view_cy = rect.y + 0.5 * rect.h;
+        let sign = if (mid_x - view_cx) * nx + (mid_y - view_cy) * ny >= 0.0 { 1.0 } else { -1.0 };
+        for s in [sign, -sign] {
+            for tier in 0..max_tiers.saturating_add(4) {
+                let off = first_off + (tier as f64) * step;
+                let placement = [mid_x + s * nx * off, mid_y + s * ny * off];
+                let bbox = linear_dim_bbox(a, b, placement, direction, text_h);
+                if rect_inside(bbox, page.view_area)
+                    && !rect_hits_view_contours(inflate_rect(bbox, 1.5), page, view)
+                    && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                    && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+                {
+                    return Some((placement, bbox));
+                }
+            }
+        }
+        let placement = [mid_x + sign * nx * first_off, mid_y + sign * ny * first_off];
+        return Some((placement, linear_dim_bbox(a, b, placement, direction, text_h)));
+    }
+
+    let sides = match direction {
+        LinearDirection::Horizontal => {
+            let p = if matches!(preferred_side, ViewSide::Bottom | ViewSide::Top) { preferred_side } else { ViewSide::Bottom };
+            [p, opposite_side(p)]
+        }
+        LinearDirection::Vertical => {
+            let p = if matches!(preferred_side, ViewSide::Left | ViewSide::Right) { preferred_side } else { ViewSide::Left };
+            [p, opposite_side(p)]
+        }
+        LinearDirection::Aligned => unreachable!(),
+    };
+
+    for side in sides {
+        let start_tier = side_tiers.get(&(view, side)).copied().unwrap_or(0);
+        for tier in start_tier..max_tiers.saturating_add(2) {
+            let off = first_off + (tier as f64) * step;
+            let placement = match side {
+                ViewSide::Bottom => [mid_x, rect.y - off],
+                ViewSide::Top => [mid_x, rect.y + rect.h + off],
+                ViewSide::Left => [rect.x - off, mid_y],
+                ViewSide::Right => [rect.x + rect.w + off, mid_y],
+            };
+            let bbox = linear_dim_bbox(a, b, placement, direction, text_h);
+            if rect_inside(bbox, page.view_area)
+                && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+            {
+                side_tiers.insert((view, side), tier + 1);
+                return Some((placement, bbox));
+            }
+        }
+    }
+
+    // Fallback on preferred side even if tight, keeping deterministic ordering.
+    let side = sides[0];
+    let tier = side_tiers.get(&(view, side)).copied().unwrap_or(0);
+    let off = first_off + (tier as f64) * step;
+    let placement = match side {
+        ViewSide::Bottom => [mid_x, rect.y - off],
+        ViewSide::Top => [mid_x, rect.y + rect.h + off],
+        ViewSide::Left => [rect.x - off, mid_y],
+        ViewSide::Right => [rect.x + rect.w + off, mid_y],
+    };
+    side_tiers.insert((view, side), tier + 1);
+    Some((placement, linear_dim_bbox(a, b, placement, direction, text_h)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flange_dimension(
+    body: &Body,
+    page: &DrawingPage,
+    view: DimensionView,
+    side: ViewSide,
+    rect: SheetRect,
+    geom: &super::dimensions::DimensionGeometry,
+    bend: &BendFeature3D,
+    flange: &FlangeFace3D,
+    item: &SheetRequirement,
+    reference: bool,
+    note: Option<String>,
+    first_off: f64,
+    step: f64,
+    max_tiers: u32,
+    text_h: f64,
+    side_tiers: &mut BTreeMap<(DimensionView, ViewSide), u32>,
+    occupied: &[SheetRect],
+    other_views: &[SheetRect],
+) -> Option<(DrawingAnnotation, SheetRect)> {
+    let frame = *page.view_frames.get(&view)?;
+    let (direction, dir2) = linear_direction_for_vec3(flange.tangent_dir, frame);
+    let targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(direction).map(|(id, kind, pts)| (id, kind, pts[0])).collect();
+    if targets.len() < 2 {
+        return None;
+    }
+
+    let flange_ids = face_topo_ids(body, flange.face_id);
+    let mut bend_ids = face_topo_ids(body, bend.inner_face);
+    if let Some(outer) = bend.outer_face {
+        bend_ids.extend(face_topo_ids(body, outer));
+    }
+
+    let proj = |p: [f64; 2]| p[0] * dir2.x + p[1] * dir2.y;
+
+    // Pick outer anchor on the flange's far edge.
+    let mut outer_candidates: Vec<(i32, f64, usize)> = Vec::new();
+    for (i, &(tid, kind, pt)) in targets.iter().enumerate() {
+        let bonus = if flange.outer_edge_id == Some(tid) {
+            100
+        } else if flange_ids.contains(&tid) {
+            50
+        } else {
+            continue;
+        };
+        let kind_bonus = match kind {
+            AnchorKind::Vertex | AnchorKind::Start | AnchorKind::End => 10,
+            AnchorKind::Edge => 5,
+            _ => 0,
+        };
+        outer_candidates.push((bonus + kind_bonus, proj(pt), i));
+    }
+    outer_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    let &(_, _, outer_ix) = outer_candidates.first()?;
+    let (a_id, a_kind, a_pt) = targets[outer_ix];
+
+    // Pick bend-side anchor (preferring theoretical corner `RoundedCorner`, then bend tangencies/faces).
+    let mut best_b: Option<(i32, f64, usize)> = None;
+    for (j, &(tid, kind, pt)) in targets.iter().enumerate() {
+        if j == outer_ix {
+            continue;
+        }
+        // Must lie in the -dir2 direction from the outer flange tip.
+        if proj(a_pt) - proj(pt) <= 1e-3 {
+            continue;
+        }
+        let span = linear_span_mm(a_pt, pt, direction, geom.transform.scale);
+        let err = (span - item.nominal).abs();
+        if err > 0.35 {
+            continue;
+        }
+        let prio = if kind == AnchorKind::RoundedCorner {
+            120
+        } else if bend_ids.contains(&tid) {
+            90
+        } else if matches!(kind, AnchorKind::TangentLeft | AnchorKind::TangentRight | AnchorKind::TangentBottom | AnchorKind::TangentTop) {
+            70
+        } else {
+            30
+        };
+        let better = match best_b {
+            None => true,
+            Some((bp, be, bj)) => prio > bp || (prio == bp && (err < be - 1e-4 || ((err - be).abs() <= 1e-4 && j < bj))),
+        };
+        if better {
+            best_b = Some((prio, err, j));
+        }
+    }
+    let (_, _, b_ix) = best_b?;
+    let (b_id, b_kind, b_pt) = targets[b_ix];
+
+    let (placement, bbox) =
+        pick_linear_placement(page, view, side, rect, a_pt, b_pt, direction, first_off, step, max_tiers, text_h, side_tiers, occupied, other_views)?;
+
+    let dim = DrawingDimension {
+        view,
+        anchors: [Anchor { id: format!("{a_id:?}"), kind: a_kind }, Anchor { id: format!("{b_id:?}"), kind: b_kind }],
+        direction,
+        placement,
+        square: false,
+        from_zero: false,
+        reference,
+        label_offset: None,
+        note,
+    };
+    geom.resolve(&dim)?;
+    Some((DrawingAnnotation::Linear(dim), bbox))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_angle_dimension(
+    body: &Body,
+    page: &DrawingPage,
+    view: DimensionView,
+    geom: &super::dimensions::DimensionGeometry,
+    bend: &BendFeature3D,
+    flange_faces: [TopoId; 2],
+    reference: bool,
+    note: Option<String>,
+    first_off: f64,
+    step: f64,
+    text_h: f64,
+    occupied: &[SheetRect],
+    other_views: &[SheetRect],
+) -> Option<(DrawingAnnotation, SheetRect)> {
+    let ids0 = face_topo_ids(body, flange_faces[0]);
+    let ids1 = face_topo_ids(body, flange_faces[1]);
+    let edges = geom.straight_edges_map();
+
+    let mut e0_list: Vec<TopoId> = edges.keys().copied().filter(|id| ids0.contains(id)).collect();
+    let mut e1_list: Vec<TopoId> = edges.keys().copied().filter(|id| ids1.contains(id)).collect();
+
+    if (e0_list.is_empty() || e1_list.is_empty())
+        && let Some(&frame) = page.view_frames.get(&view)
+    {
+        let (_, dir0) = linear_direction_for_vec3(bend.flanges[0].tangent_dir, frame);
+        let (_, dir1) = linear_direction_for_vec3(bend.flanges[1].tangent_dir, frame);
+        let matching_dir = |dir: Vec2| -> Vec<TopoId> {
+            edges
+                .iter()
+                .filter_map(|(&id, seg)| {
+                    let dx = seg.endpoints[1].x - seg.endpoints[0].x;
+                    let dy = seg.endpoints[1].y - seg.endpoints[0].y;
+                    let len = libm::hypot(dx, dy);
+                    if len <= 1e-6 {
+                        return None;
+                    }
+                    let dot = ((dx * dir.x + dy * dir.y) / len).abs();
+                    (dot >= 0.995).then_some(id)
+                })
+                .collect()
+        };
+        if e0_list.is_empty() {
+            e0_list = matching_dir(dir0);
+        }
+        if e1_list.is_empty() {
+            e1_list = matching_dir(dir1);
+        }
+    }
+
+    for e0 in &e0_list {
+        for e1 in &e1_list {
+            if e0 == e1 {
+                continue;
+            }
+            let pair = [format!("{e0:?}"), format!("{e1:?}")];
+            if !geom.angular_pair(&pair) {
+                continue;
+            }
+            let seg0 = &edges[e0];
+            let seg1 = &edges[e1];
+            let Some(center_model) = line_intersection_2d(seg0.endpoints[0], seg0.endpoints[1], seg1.endpoints[0], seg1.endpoints[1]) else {
+                continue;
+            };
+            let origin = geom.transform.paper(center_model.into());
+
+            // Sample 8 evenly spaced directions around the intersection vertex to find a clear sector matching `bend.angle_deg`.
+            for tier in 0..8u32 {
+                let radius = first_off + (tier as f64) * step;
+                for k in 0..8usize {
+                    let ang_rad = (k as f64) * std::f64::consts::FRAC_PI_4 + 0.17;
+                    let (s, c) = libm::sincos(ang_rad);
+                    let placement = [origin[0] + c * radius, origin[1] + s * radius];
+                    let dim = AngularDimension { view, edges: pair.clone(), placement, from_zero: false, reference, note: note.clone() };
+                    let Some(line) = geom.resolve_angle(&dim) else { continue };
+                    if (line.sweep_rad.to_degrees() - bend.angle_deg).abs() > 0.6 {
+                        continue;
+                    }
+                    let mid_ang = line.start_rad + 0.5 * line.sweep_rad;
+                    let (ms, mc) = libm::sincos(mid_ang);
+                    let label_pt = [origin[0] + mc * radius, origin[1] + ms * radius];
+                    let bbox = SheetRect { x: label_pt[0] - 9.0, y: label_pt[1] - text_h, w: 18.0, h: text_h * 2.2 };
+                    if rect_inside(bbox, page.view_area)
+                        && !rect_hits_view_contours(inflate_rect(bbox, 1.5), page, view)
+                        && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                        && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+                    {
+                        return Some((DrawingAnnotation::Angular(dim), bbox));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_radius_dimension(
+    body: &Body,
+    page: &DrawingPage,
+    view: DimensionView,
+    rect: SheetRect,
+    geom: &super::dimensions::DimensionGeometry,
+    bend: &BendFeature3D,
+    note: Option<String>,
+    first_off: f64,
+    step: f64,
+    text_h: f64,
+    occupied: &[SheetRect],
+    other_views: &[SheetRect],
+) -> Option<(DrawingAnnotation, SheetRect)> {
+    let bend_ids = face_topo_ids(body, bend.inner_face);
+    let arcs = geom.arcs_map();
+    let (&arc_id, arc) =
+        arcs.iter().find(|(id, _)| bend_ids.contains(id)).or_else(|| arcs.iter().find(|(_, a)| (a.radius - bend.inner_radius_mm).abs() <= 0.15))?;
+
+    let mid_angle = arc.start + 0.5 * arc.sweep;
+    let (s, c) = libm::sincos(mid_angle);
+    let center = geom.transform.paper(arc.center.into());
+    let r_paper = arc.radius / geom.transform.scale;
+    let _ = rect;
+
+    for tier in 0..4u32 {
+        let dist = r_paper + first_off + (tier as f64) * step;
+        let placement = [center[0] + c * dist, center[1] + s * dist];
+        let dim = RadiusDimension {
+            view,
+            arc: format!("{arc_id:?}"),
+            fraction: 0.5,
+            placement,
+            line_style: RadiusStyle::Short,
+            shared_arcs: Vec::new(),
+            sphere: SpherePrefix::None,
+            note: note.clone(),
+        };
+        if geom.resolve_radius(&dim).is_none() {
+            continue;
+        }
+        let bbox = SheetRect { x: placement[0] - 8.0, y: placement[1] - text_h, w: 16.0, h: text_h * 2.0 };
+        if rect_inside(bbox, page.view_area)
+            && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+            && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+        {
+            return Some((DrawingAnnotation::Radius(dim), bbox));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thickness_dimension(
+    body: &Body,
+    page: &DrawingPage,
+    view: DimensionView,
+    side: ViewSide,
+    rect: SheetRect,
+    geom: &super::dimensions::DimensionGeometry,
+    faces: [TopoId; 2],
+    item: &SheetRequirement,
+    reference: bool,
+    note: Option<String>,
+    first_off: f64,
+    step: f64,
+    max_tiers: u32,
+    text_h: f64,
+    side_tiers: &mut BTreeMap<(DimensionView, ViewSide), u32>,
+    occupied: &[SheetRect],
+    other_views: &[SheetRect],
+) -> Option<(DrawingAnnotation, SheetRect)> {
+    let frame = *page.view_frames.get(&view)?;
+    let dir = item.measure_dir?;
+    let (direction, _) = linear_direction_for_vec3(dir, frame);
+    let targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(direction).map(|(id, kind, pts)| (id, kind, pts[0])).collect();
+    if targets.len() < 2 {
+        return None;
+    }
+
+    let ids0 = face_topo_ids(body, faces[0]);
+    let ids1 = face_topo_ids(body, faces[1]);
+
+    let mut best: Option<(i32, f64, usize, usize)> = None;
+    for i in 0..targets.len() {
+        let (id_a, _, pt_a) = targets[i];
+        let in0_a = ids0.contains(&id_a);
+        let in1_a = ids1.contains(&id_a);
+        for (j, &(id_b, _, pt_b)) in targets.iter().enumerate().skip(i + 1) {
+            let span = linear_span_mm(pt_a, pt_b, direction, geom.transform.scale);
+            if (span - item.nominal).abs() > 0.08 {
+                continue;
+            }
+            let cross = match direction {
+                LinearDirection::Horizontal => (pt_a[1] - pt_b[1]).abs(),
+                LinearDirection::Vertical => (pt_a[0] - pt_b[0]).abs(),
+                LinearDirection::Aligned => 0.0,
+            };
+            let matched = (in0_a && ids1.contains(&id_b)) || (in1_a && ids0.contains(&id_b));
+            let prio = if matched { 100 } else { 20 };
+            let better = match best {
+                None => true,
+                Some((bp, bc, bi, bj)) => prio > bp || (prio == bp && (cross < bc - 1e-4 || ((cross - bc).abs() <= 1e-4 && (i, j) < (bi, bj)))),
+            };
+            if better {
+                best = Some((prio, cross, i, j));
+            }
+        }
+    }
+
+    let (_, _, i, j) = best?;
+    let (a_id, a_kind, a_pt) = targets[i];
+    let (b_id, b_kind, b_pt) = targets[j];
+    let (placement, bbox) =
+        pick_linear_placement(page, view, side, rect, a_pt, b_pt, direction, first_off, step, max_tiers, text_h, side_tiers, occupied, other_views)?;
+
+    let dim = DrawingDimension {
+        view,
+        anchors: [Anchor { id: format!("{a_id:?}"), kind: a_kind }, Anchor { id: format!("{b_id:?}"), kind: b_kind }],
+        direction,
+        placement,
+        square: false,
+        from_zero: false,
+        reference,
+        label_offset: None,
+        note,
+    };
+    geom.resolve(&dim)?;
+    Some((DrawingAnnotation::Linear(dim), bbox))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_overall_dimension(
+    page: &DrawingPage,
+    view: DimensionView,
+    side: ViewSide,
+    rect: SheetRect,
+    geom: &super::dimensions::DimensionGeometry,
+    axis_index: u8,
+    item: &SheetRequirement,
+    reference: bool,
+    note: Option<String>,
+    first_off: f64,
+    step: f64,
+    max_tiers: u32,
+    text_h: f64,
+    side_tiers: &mut BTreeMap<(DimensionView, ViewSide), u32>,
+    occupied: &[SheetRect],
+    other_views: &[SheetRect],
+) -> Option<(DrawingAnnotation, SheetRect)> {
+    let frame = *page.view_frames.get(&view)?;
+    let axis_vec = match axis_index {
+        0 => Vec3::new(1.0, 0.0, 0.0),
+        1 => Vec3::new(0.0, 1.0, 0.0),
+        _ => Vec3::new(0.0, 0.0, 1.0),
+    };
+    let (direction, _) = linear_direction_for_vec3(axis_vec, frame);
+    if direction == LinearDirection::Aligned {
+        return None;
+    }
+    let targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(direction).map(|(id, kind, pts)| (id, kind, pts[0])).collect();
+    if targets.len() < 2 {
+        return None;
+    }
+    let coord = |p: [f64; 2]| if direction == LinearDirection::Horizontal { p[0] } else { p[1] };
+    let &(a_id, a_kind, a_pt) = targets.iter().min_by(|a, b| coord(a.2).total_cmp(&coord(b.2)).then_with(|| a.0.cmp(&b.0)))?;
+    let &(b_id, b_kind, b_pt) = targets.iter().max_by(|a, b| coord(a.2).total_cmp(&coord(b.2)).then_with(|| a.0.cmp(&b.0)))?;
+    let span = linear_span_mm(a_pt, b_pt, direction, geom.transform.scale);
+    if (span - item.nominal).abs() > 0.35 {
+        return None;
+    }
+
+    let (placement, bbox) =
+        pick_linear_placement(page, view, side, rect, a_pt, b_pt, direction, first_off, step, max_tiers, text_h, side_tiers, occupied, other_views)?;
+
+    let dim = DrawingDimension {
+        view,
+        anchors: [Anchor { id: format!("{a_id:?}"), kind: a_kind }, Anchor { id: format!("{b_id:?}"), kind: b_kind }],
+        direction,
+        placement,
+        square: false,
+        from_zero: false,
+        reference,
+        label_offset: None,
+        note,
+    };
+    geom.resolve(&dim)?;
+    Some((DrawingAnnotation::Linear(dim), bbox))
+}
+
+fn line_intersection_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2> {
+    let ab = Vec2::new(b.x - a.x, b.y - a.y);
+    let cd = Vec2::new(d.x - c.x, d.y - c.y);
+    let denom = ab.x * cd.y - ab.y * cd.x;
+    if denom.abs() <= 1e-9 {
+        return None;
+    }
+    let ac = Vec2::new(c.x - a.x, c.y - a.y);
+    let t = (ac.x * cd.y - ac.y * cd.x) / denom;
+    Some(Vec2::new(a.x + t * ab.x, a.y + t * ab.y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +2347,272 @@ mod tests {
         let settings = DrawingAutomationSettings::default();
         let picked = map.pick_best_view_and_side(&candidates, &settings, &BTreeMap::new()).unwrap();
         assert_eq!(picked.0, DimensionView::Left, "must move dimension to less crowded view");
+    }
+
+    #[test]
+    fn synthesizes_resolving_dimensions_for_flat_plate_without_duplicates() {
+        let source = r#"{
+          "format": "mcadr/1",
+          "features": [
+            {"name":"plate","op":"prism","polygon":[[0,0],[125,0],[125,276],[0,276]],"z0":0,"z1":0.7},
+            {"name":"drawing","op":"drawing_sheet","inputs":["plate"],"standard":"ESKD","format":"A4"}
+          ]
+        }"#;
+        let graph = crate::parse(source).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).expect("plate body");
+        let fonts = repo_fonts();
+        let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+        let page = &pages[0];
+        let tpl: StandardTemplate = serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap();
+
+        let synth1 = synthesize_sheet_bend_dimensions(body, page, &tpl);
+        let synth2 = synthesize_sheet_bend_dimensions(body, page, &tpl);
+        assert_eq!(serde_json::to_value(&synth1.added).unwrap(), serde_json::to_value(&synth2.added).unwrap(), "synthesis must be deterministic");
+        assert!(!synth1.added.is_empty(), "must synthesize dimensions for flat plate");
+        for ann in &synth1.added {
+            assert!(page.dimension_resolves(ann), "every synthesized annotation must resolve cleanly: {ann:?}");
+        }
+        // Thickness must be placed on an edge view (Front/Left), not Top.
+        assert!(
+            synth1.added.iter().any(|ann| matches!(ann, DrawingAnnotation::Linear(_)) && ann.view() != DimensionView::Top),
+            "expected thickness dimension on an edge view"
+        );
+    }
+
+    #[test]
+    fn synthesizes_bend_dimensions_on_flange_and_preserves_manual_ones() {
+        let source = include_str!("../../../../tests/models/drawing-flange.json");
+        let graph = crate::parse(source).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).expect("flange body");
+        let fonts = repo_fonts();
+        let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+        let page = &pages[0];
+        let tpl: StandardTemplate = serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap();
+
+        let synth = synthesize_sheet_bend_dimensions(body, page, &tpl);
+        assert!(!synth.added.is_empty(), "drawing-flange must yield synthesized dimensions");
+        for ann in &synth.added {
+            assert!(page.dimension_resolves(ann), "every synthesized flange annotation must resolve: {ann:?}");
+        }
+        // Re-running after adding synthesized annotations into a fresh page must not duplicate them.
+        let mut graph2 = graph.clone();
+        let sheet_ix = graph2.nodes().iter().position(|n| matches!(n.op, mcadr_ops::Op::DrawingSheet { .. })).expect("drawing sheet node")
+            as mcadr_graph::NodeIx;
+        let mut meta = graph2.nodes()[sheet_ix as usize].metadata.clone();
+        meta.insert(super::super::dimensions::METADATA_KEY.into(), serde_json::to_value(&synth.added).unwrap());
+        graph2.set_metadata(sheet_ix, meta);
+        let eval2 = Evaluator::default().evaluate(&graph2);
+        let pages2 = layout_graph_sheets(&graph2, &eval2, None, &BTreeMap::new(), &fonts).unwrap();
+        let synth2 = synthesize_sheet_bend_dimensions(body, &pages2[0], &tpl);
+        assert!(
+            synth2.added.len() < synth.added.len(),
+            "existing dimensions must be recognized as covered (first={}, second={})",
+            synth.added.len(),
+            synth2.added.len()
+        );
+    }
+
+    #[test]
+    fn session_auto_dimension_bends_appends_dimensions_without_overwriting_manual() {
+        let model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/drawing-flange.json");
+        let mut session = crate::Session::default();
+        session.execute("open", &serde_json::json!({"path": model.display().to_string()})).unwrap();
+        let before = session.drawing_pages().unwrap().0[0].annotations().len();
+        session.execute("auto_dimension_bends", &serde_json::json!({"sheet": "drawing"})).unwrap();
+        let pages_after = session.drawing_pages().unwrap().0;
+        let after = pages_after[0].annotations().len();
+        assert!(after > before, "auto_dimension_bends must add dimensions (before={before}, after={after})");
+        for ann in pages_after[0].annotations() {
+            assert!(pages_after[0].dimension_resolves(ann), "added annotation must resolve on rebuilt page");
+        }
+    }
+
+    #[test]
+    fn non_orthogonal_bend_synthesizes_angle_with_controlled_suffix() {
+        let source = r#"{
+          "format": "mcadr/1",
+          "features": [
+            {
+              "name": "path",
+              "op": "sketch",
+              "sketch": {
+                "points": { "a": [0, 0], "b": [40, 0], "c": [66, 15] },
+                "lines": { "ab": { "from": "a", "to": "b" }, "bc": { "from": "b", "to": "c" } }
+              }
+            },
+            {
+              "name": "sheet",
+              "op": "sheet",
+              "inputs": ["path"],
+              "thickness": 1.5,
+              "radius": 2.0,
+              "side": "left",
+              "z0": 0,
+              "z1": 40
+            },
+            {
+              "name": "drawing",
+              "op": "drawing_sheet",
+              "inputs": ["sheet"],
+              "standard": "ESKD",
+              "format": "A4"
+            }
+          ]
+        }"#;
+        let graph = crate::parse(source).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).expect("bent sheet body");
+        let fonts = repo_fonts();
+        let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+        let tpl: StandardTemplate = serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap();
+        let synth = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
+        let angle = synth.added.iter().find(|a| matches!(a, DrawingAnnotation::Angular(_)));
+        assert!(
+            angle.is_some(),
+            "non-orthogonal ~150 deg bend must synthesize an angular dimension; reqs={:?}, planned={:?}, added={:?}",
+            synth.analysis.requirements.items,
+            synth.analysis.planned,
+            synth.added
+        );
+        assert_eq!(angle.unwrap().note(), Some("**"), "controlled angle must carry ** suffix");
+        assert!(
+            synth.added.iter().any(|a| matches!(a, DrawingAnnotation::Linear(d) if d.direction == LinearDirection::Aligned)),
+            "sloped flange must synthesize an Aligned linear dimension"
+        );
+        for ann in &synth.added {
+            assert!(pages[0].dimension_resolves(ann), "every synthesized annotation must resolve cleanly: {ann:?}");
+        }
+    }
+
+    fn synthetic_flat(w: f64, h: f64, center_hole: bool) -> Flat {
+        // Build a real U-channel sheet unfold with width `w` (extruded length) and unfolded height ~`h`.
+        let leg = (h * 0.25).max(15.0);
+        let web = (h - 2.0 * leg).max(20.0);
+        let sheet_src = format!(
+            r#"{{
+              "format": "mcadr/1",
+              "features": [
+                {{
+                  "name": "path",
+                  "op": "sketch",
+                  "sketch": {{
+                    "points": {{ "a": [0, {leg}], "b": [0, 0], "c": [{web}, 0], "d": [{web}, {leg}] }},
+                    "lines": {{
+                      "ab": {{ "from": "a", "to": "b" }},
+                      "bc": {{ "from": "b", "to": "c" }},
+                      "cd": {{ "from": "c", "to": "d" }}
+                    }}
+                  }}
+                }},
+                {{ "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 1.0, "radius": 1.5, "side": "left", "z0": 0, "z1": {w} }}
+              ]
+            }}"#
+        );
+        let sheet_graph = crate::parse(&sheet_src).unwrap();
+        let sheet_eval = Evaluator::default().evaluate(&sheet_graph);
+        let body = sheet_eval.final_values(&sheet_graph).into_iter().find_map(|v| v.body()).expect("sheet body");
+        let face_id = body
+            .faces()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| matches!(f.surface, Surface::Plane(_)))
+            .max_by(|(i, _), (j, _)| body.face_area(*i as Ix).abs().total_cmp(&body.face_area(*j as Ix).abs()))
+            .map(|(_, f)| f.id)
+            .expect("planar sheet face");
+        let unfold_src = format!(
+            r#"{{
+              "format": "mcadr/1",
+              "features": [
+                {{
+                  "name": "path",
+                  "op": "sketch",
+                  "sketch": {{
+                    "points": {{ "a": [0, {leg}], "b": [0, 0], "c": [{web}, 0], "d": [{web}, {leg}] }},
+                    "lines": {{
+                      "ab": {{ "from": "a", "to": "b" }},
+                      "bc": {{ "from": "b", "to": "c" }},
+                      "cd": {{ "from": "c", "to": "d" }}
+                    }}
+                  }}
+                }},
+                {{ "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 1.0, "radius": 1.5, "side": "left", "z0": 0, "z1": {w} }},
+                {{ "name": "u", "op": "unfold", "inputs": ["s"], "face": "{face_id:?}", "k_factor": 0.4 }}
+              ]
+            }}"#
+        );
+        let graph = crate::parse(&unfold_src).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let base = eval.final_values(&graph).into_iter().find_map(|v| v.flat().cloned()).expect("unfolded flat");
+        // Ensure requested orientation (w × h) by rotating if needed.
+        let mut flat = if (w >= h) != (base.size.x >= base.size.y) { base.rotated_90_ccw() } else { base };
+        if center_hole {
+            flat.pieces.push(FlatPiece::Circle { center: Vec2::new(flat.size.x * 0.5, flat.size.y * 0.5), radius: 3.0 });
+        }
+        flat
+    }
+
+    #[test]
+    fn flat_orientation_enforces_horizontal_and_rotates_tall_blanks() {
+        let tall = synthetic_flat(100.0, 500.0, false);
+        assert!(tall.size.y > tall.size.x);
+        let (oriented, rotated) = orient_flat_for_drawing(&tall, FlatViewOrientation::Horizontal);
+        assert!(rotated, "tall blank must rotate 90 deg for Horizontal orientation");
+        assert!((oriented.size.x - tall.size.y).abs() < 1e-6);
+        assert!((oriented.size.y - tall.size.x).abs() < 1e-6);
+
+        let (kept, rot_model) = orient_flat_for_drawing(&tall, FlatViewOrientation::Model);
+        assert!(!rot_model);
+        assert!((kept.size.x - tall.size.x).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flat_auto_break_uses_one_central_break_when_centre_is_clear_and_two_around_centre_hole() {
+        let tpl: StandardTemplate = serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap();
+
+        // 1. Plain long U-channel (like `Flange`: 500×140 at 1:2 in 140 mm free width) -> 1 central break.
+        let plain = synthetic_flat(500.0, 140.0, false);
+        let sym_plain = detect_flat_symmetry_axes(&plain);
+        let breaks1 = plan_flat_auto_breaks(&plain, BreakAxis::Horizontal, 2.0, 140.0, sym_plain, &tpl).expect("plain long flange must plan 1 break");
+        assert_eq!(breaks1.len(), 1, "clear centre must produce a single break: {breaks1:?}");
+        assert!(breaks1[0].start > 50.0 && breaks1[0].end < 450.0);
+
+        // 2. Long blank with a central hole on the symmetry axis (like `Язык`/`Обтекатель`) -> 2 symmetric breaks.
+        let with_hole = synthetic_flat(500.0, 140.0, true);
+        let sym_hole = detect_flat_symmetry_axes(&with_hole);
+        let breaks2 =
+            plan_flat_auto_breaks(&with_hole, BreakAxis::Horizontal, 2.0, 140.0, sym_hole, &tpl).expect("blank with centre hole must plan 2 breaks");
+        assert_eq!(breaks2.len(), 2, "central hole on symmetry axis must split into 2 breaks: {breaks2:?}");
+        assert!(breaks2[0].end < 247.0, "left break must stay clear of central hole: {:?}", breaks2[0]);
+        assert!(breaks2[1].start > 253.0, "right break must stay clear of central hole: {:?}", breaks2[1]);
+    }
+
+    #[test]
+    fn flat_auto_layout_fits_on_sheet1_when_free_space_exists_and_overflows_when_crowded() {
+        let source = r#"{
+          "format": "mcadr/1",
+          "features": [
+            {"name":"plate","op":"prism","polygon":[[0,0],[80,0],[80,25],[0,25]],"z0":0,"z1":1.0},
+            {"name":"drawing","op":"drawing_sheet","inputs":["plate"],"standard":"ESKD","format":"A4"}
+          ]
+        }"#;
+        let graph = crate::parse(source).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let fonts = repo_fonts();
+        let mut pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+        let tpl: StandardTemplate = serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap();
+
+        // Free space available on sheet 1 -> fits on sheet 1 with 1 break (like `Flange`).
+        let flat = synthetic_flat(500.0, 120.0, false);
+        let plan1 = plan_flat_auto_layout(&flat, &pages[0], &tpl).expect("must plan flat on sheet 1");
+        assert!(!plan1.overflow_to_new_sheet, "must stay on sheet 1 when free zone is sufficient: {plan1:?}");
+        assert!(!plan1.rotated_90);
+
+        // Crowd almost the entire view area of sheet 1 -> overflows to sheet 2.
+        let area = pages[0].view_area;
+        pages[0].dimensions.reserved_rects.push(SheetRect { x: area.x, y: area.y, w: area.w, h: area.h - 5.0 });
+        let plan2 = plan_flat_auto_layout(&flat, &pages[0], &tpl).expect("must overflow to sheet 2");
+        assert!(plan2.overflow_to_new_sheet, "crowded sheet 1 must trigger sheet-2 overflow");
     }
 }

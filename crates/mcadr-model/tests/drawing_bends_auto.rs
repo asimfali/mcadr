@@ -1,0 +1,336 @@
+//! End-to-end integration tests for the 4 author reference examples from
+//! `status/drawing-bends-auto.md` (stage 6):
+//! 1. Symmetric & asymmetric U-channel (`Flange`) with 1 central flat break on sheet 1.
+//! 2. Flat plate (`Заглушка` / `Экран межблочный`) with 2 symmetry axes and edge thickness.
+//! 3. Asymmetric profile with sloped flange (`Язык`): 170°** and rotated 90°**, 2 symmetric flat breaks & sheet-2 overflow.
+//! 4. Trapezoid profile (`Стенка задняя`): 150°** angles, short flanges, thickness, PDF determinism across 1/4/16 threads.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use mcadr_brep::{Ix, Surface};
+use mcadr_drawing::dimension::LinearDirection;
+use mcadr_drawing::font::FontStore;
+use mcadr_drawing::sheet::StandardTemplate;
+use mcadr_graph::Evaluator;
+use mcadr_math::Vec2;
+use mcadr_model::Session;
+use mcadr_model::drawing::automation::{plan_flat_auto_breaks, plan_flat_auto_layout, synthesize_sheet_bend_dimensions};
+use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation};
+use mcadr_model::drawing::{BreakAxis, SymmetryAxes, layout_graph_sheets};
+use mcadr_ops::{Flat, FlatPiece};
+use serde_json::json;
+
+fn repo_fonts() -> FontStore {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+    FontStore::load_dirs(&[root.join("fonts")]).unwrap()
+}
+
+fn eskd_template() -> StandardTemplate {
+    serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap()
+}
+
+/// Runs `auto_dimension_bends` + `export_pdf` on 1, 4, and 16 Rayon threads and asserts
+/// byte-identical PDF output (`%PDF-` header + identical bytes across all thread counts)
+/// and zero unresolved dimensions on the rebuilt sheet.
+fn assert_auto_dim_pdf_deterministic(model_json: &str, sheet: &str, tag: &str) -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!("mcadr-stage6-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model_path = dir.join("model.json");
+    std::fs::write(&model_path, model_json).unwrap();
+
+    let mut outputs: Vec<Vec<u8>> = Vec::new();
+    for threads in [1usize, 4, 16] {
+        let pdf_path = dir.join(format!("out-{threads}.pdf"));
+        let bytes = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            let mut session = Session::default();
+            session.execute("open", &json!({"path": model_path.display().to_string()})).unwrap();
+            session.execute("auto_dimension_bends", &json!({"sheet": sheet})).unwrap();
+            let pages = session.drawing_pages().unwrap().0;
+            assert!(!pages[0].annotations().is_empty(), "{tag}: auto_dimension_bends must add dimensions");
+            assert!(
+                pages[0].unresolved_dimensions.is_empty(),
+                "{tag}: all synthesized dimensions must resolve cleanly: {:?}",
+                pages[0].unresolved_dimensions
+            );
+            let res = session.execute("export_pdf", &json!({"path": pdf_path.display().to_string()})).unwrap();
+            assert!(res["pages"].as_u64().unwrap_or(0) >= 1, "PDF export must produce at least 1 page");
+            std::fs::read(&pdf_path).unwrap()
+        });
+        assert!(bytes.starts_with(b"%PDF-"), "valid PDF header expected for {tag} ({threads} threads)");
+        outputs.push(bytes);
+    }
+
+    assert_eq!(outputs[0], outputs[1], "PDF must be byte-identical between 1 and 4 threads for {tag}");
+    assert_eq!(outputs[0], outputs[2], "PDF must be byte-identical between 1 and 16 threads for {tag}");
+    let _ = std::fs::remove_dir_all(&dir);
+    outputs.remove(0)
+}
+
+fn build_unfold_from_sheet(sheet_json: &str) -> Flat {
+    let graph = mcadr_model::parse(sheet_json).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).expect("sheet body");
+    let face_id = body
+        .faces()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.surface, Surface::Plane(_)))
+        .max_by(|(i, _), (j, _)| body.face_area(*i as Ix).abs().total_cmp(&body.face_area(*j as Ix).abs()))
+        .map(|(_, f)| f.id)
+        .expect("planar sheet face");
+    let mut value: serde_json::Value = serde_json::from_str(sheet_json).unwrap();
+    value["features"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "u", "op": "unfold", "inputs": ["s"], "face": format!("{face_id:?}"), "k_factor": 0.4}));
+    let unfold_graph = mcadr_model::parse(&serde_json::to_string(&value).unwrap()).unwrap();
+    let unfold_eval = Evaluator::default().evaluate(&unfold_graph);
+    unfold_eval.final_values(&unfold_graph).into_iter().find_map(|v| v.flat().cloned()).expect("unfolded flat")
+}
+
+#[test]
+fn example1_flange_u_channel_symmetry_asymmetry_and_flat_one_break() {
+    // Symmetric U-channel (`Flange`: width 102, legs 20.8, length 500, thickness 0.8).
+    let sym_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "path",
+          "op": "sketch",
+          "sketch": {
+            "points": { "a": [0, 20.8], "b": [0, 0], "c": [102, 0], "d": [102, 20.8] },
+            "lines": {
+              "ab": { "from": "a", "to": "b" },
+              "bc": { "from": "b", "to": "c" },
+              "cd": { "from": "c", "to": "d" }
+            }
+          }
+        },
+        { "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 0.8, "radius": 1.5, "side": "left", "z0": 0, "z1": 80 },
+        { "name": "drawing", "op": "drawing_sheet", "inputs": ["s"], "standard": "ESKD", "format": "A3" }
+      ]
+    }"#;
+    let graph = mcadr_model::parse(sym_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let fonts = repo_fonts();
+    let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+    let tpl = eskd_template();
+
+    assert!(
+        pages[0].view_symmetry_axes(DimensionView::Top).is_some_and(|s| s.vertical_x.is_some()),
+        "1:1 U-channel Top profile view must have a vertical symmetry axis; bounds={:?}, front={:?}, top={:?}, left={:?}",
+        body.bounds(),
+        pages[0].view_symmetry_axes(DimensionView::Front),
+        pages[0].view_symmetry_axes(DimensionView::Top),
+        pages[0].view_symmetry_axes(DimensionView::Left)
+    );
+    let synth_sym = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
+    assert!(!synth_sym.added.is_empty(), "symmetric U-channel must generate dimensions");
+    // Symmetric U-channel must NOT duplicate the leg height (only 1 controlled `**` flange, no duplicate OverallSpan)
+    // and must NOT emit an interior web span (96*) under the outer overall span (102*).
+    let controlled_flanges = synth_sym.added.iter().filter(|a| matches!(a, DrawingAnnotation::Linear(_)) && a.note() == Some("**")).count();
+    assert_eq!(controlled_flanges, 1, "symmetric U-channel must place exactly 1 controlled (**) flange dimension: {:?}", synth_sym.added);
+
+    // Long flat pattern (500 mm): horizontal with 1 central break (clear centre, like `Flange`).
+    let long_src = sym_src.replace("\"z1\": 80", "\"z1\": 500");
+    let flat = build_unfold_from_sheet(&long_src);
+    let flat_h = if flat.size.y > flat.size.x { flat.rotated_90_ccw() } else { flat };
+    let sym_flat = SymmetryAxes { vertical_x: Some(flat_h.size.x * 0.5), horizontal_y: Some(flat_h.size.y * 0.5) };
+    let breaks = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl).expect("long Flange must plan 1 central break");
+    assert_eq!(breaks.len(), 1, "clear centre on Flange must yield 1 central break");
+    assert!(breaks[0].start < flat_h.size.x * 0.5 && breaks[0].end > flat_h.size.x * 0.5);
+
+    // Asymmetric U-channel (legs 20 and 38): symmetry axis disappears and both legs are planned.
+    let asym_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "path",
+          "op": "sketch",
+          "sketch": {
+            "points": { "a": [0, 20], "b": [0, 0], "c": [102, 0], "d": [102, 38] },
+            "lines": {
+              "ab": { "from": "a", "to": "b" },
+              "bc": { "from": "b", "to": "c" },
+              "cd": { "from": "c", "to": "d" }
+            }
+          }
+        },
+        { "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 0.8, "radius": 1.5, "side": "left", "z0": 0, "z1": 120 },
+        { "name": "drawing", "op": "drawing_sheet", "inputs": ["s"], "standard": "ESKD", "format": "A4" }
+      ]
+    }"#;
+    let asym_graph = mcadr_model::parse(asym_src).unwrap();
+    let asym_eval = Evaluator::default().evaluate(&asym_graph);
+    let asym_body = asym_eval.final_values(&asym_graph).into_iter().find_map(|v| v.body()).unwrap();
+    let asym_pages = layout_graph_sheets(&asym_graph, &asym_eval, None, &BTreeMap::new(), &fonts).unwrap();
+    let synth_asym = synthesize_sheet_bend_dimensions(asym_body, &asym_pages[0], &tpl);
+    assert!(synth_asym.analysis.planned.len() >= synth_sym.analysis.planned.len(), "asymmetric U-channel must not suppress unequal leg");
+
+    // PDF determinism across 1 / 4 / 16 threads.
+    assert_auto_dim_pdf_deterministic(sym_src, "drawing", "flange");
+}
+
+#[test]
+fn example2_flat_plate_two_symmetry_axes_edge_thickness_and_pdf_determinism() {
+    let plate_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {"name":"plate","op":"prism","polygon":[[0,0],[125,0],[125,276],[0,276]],"z0":0,"z1":0.7},
+        {"name":"drawing","op":"drawing_sheet","inputs":["plate"],"standard":"ESKD","format":"A4"}
+      ]
+    }"#;
+    let graph = mcadr_model::parse(plate_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let fonts = repo_fonts();
+    let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+    let tpl = eskd_template();
+
+    // Top view must have both X and Y symmetry axes.
+    let top_sym = pages[0].view_symmetry_axes(DimensionView::Top).expect("Top view symmetry axes");
+    assert!(top_sym.vertical_x.is_some() && top_sym.horizontal_y.is_some(), "flat plate must have 2 symmetry axes: {top_sym:?}");
+
+    let synth = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
+    assert!(!synth.added.is_empty());
+    // Thickness must be placed on an edge view (Front/Left), not Top.
+    assert!(synth.added.iter().any(|a| a.view() != DimensionView::Top), "thickness must be placed on an edge view");
+
+    assert_auto_dim_pdf_deterministic(plate_src, "drawing", "flat-plate");
+}
+
+#[test]
+fn example3_sloped_profile_tongue_angles_two_flat_breaks_and_pdf_determinism() {
+    // Asymmetric profile (`Язык`): horizontal bottom 12 -> 90° -> vertical 42 -> 170° -> sloped 30 -> 90° -> rotated top 15.
+    let a170 = 80.0_f64.to_radians(); // 10° tilt from vertical (included angle 170°)
+    let x2 = 12.0 + 30.0 * libm::cos(a170);
+    let y2 = 42.0 + 30.0 * libm::sin(a170);
+    let x3 = x2 - 15.0 * libm::sin(a170);
+    let y3 = y2 + 15.0 * libm::cos(a170);
+    let tongue_src = format!(
+        r#"{{
+          "format": "mcadr/1",
+          "features": [
+            {{
+              "name": "path",
+              "op": "sketch",
+              "sketch": {{
+                "points": {{
+                  "p0": [0, 0],
+                  "p1": [12, 0],
+                  "p2": [12, 42],
+                  "p3": [{x2:.4}, {y2:.4}],
+                  "p4": [{x3:.4}, {y3:.4}]
+                }},
+                "lines": {{
+                  "l0": {{ "from": "p0", "to": "p1" }},
+                  "l1": {{ "from": "p1", "to": "p2" }},
+                  "l2": {{ "from": "p2", "to": "p3" }},
+                  "l3": {{ "from": "p3", "to": "p4" }}
+                }}
+              }}
+            }},
+            {{ "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 0.8, "radius": 1.5, "side": "left", "z0": 0, "z1": 420 }},
+            {{ "name": "drawing", "op": "drawing_sheet", "inputs": ["s"], "standard": "ESKD", "format": "A4" }}
+          ]
+        }}"#
+    );
+    let graph = mcadr_model::parse(&tongue_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let fonts = repo_fonts();
+    let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+    let tpl = eskd_template();
+
+    let synth = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
+    let angles: Vec<_> = synth.added.iter().filter(|a| matches!(a, DrawingAnnotation::Angular(_))).collect();
+    assert!(!angles.is_empty(), "sloped profile must synthesize controlled angles (170°** / rotated 90°**)");
+    for ang in &angles {
+        assert_eq!(ang.note(), Some("**"), "controlled bend angle must carry ** suffix");
+    }
+    assert!(
+        synth.added.iter().any(|a| matches!(a, DrawingAnnotation::Linear(d) if d.direction == LinearDirection::Aligned)),
+        "sloped flange must synthesize an Aligned linear dimension"
+    );
+
+    // Unfold with central hole on symmetry axis -> 2 symmetric breaks.
+    let mut flat = build_unfold_from_sheet(&tongue_src);
+    if flat.size.y > flat.size.x {
+        flat = flat.rotated_90_ccw();
+    }
+    flat.pieces.push(FlatPiece::Circle { center: Vec2::new(flat.size.x * 0.5, flat.size.y * 0.5), radius: 2.25 });
+    let sym = SymmetryAxes { vertical_x: Some(flat.size.x * 0.5), horizontal_y: None };
+    let breaks =
+        plan_flat_auto_breaks(&flat, BreakAxis::Horizontal, 2.0, 130.0, sym, &tpl).expect("central hole on symmetry axis must plan 2 breaks");
+    assert_eq!(breaks.len(), 2, "must split into 2 breaks flanking central hole/axis: {breaks:?}");
+
+    // Full flat layout planning succeeds deterministically.
+    let plan1 = plan_flat_auto_layout(&flat, &pages[0], &tpl).expect("flat auto layout plan");
+    let plan2 = plan_flat_auto_layout(&flat, &pages[0], &tpl).expect("flat auto layout plan");
+    assert_eq!(plan1, plan2, "flat auto layout plan must be deterministic");
+
+    assert_auto_dim_pdf_deterministic(&tongue_src, "drawing", "tongue");
+}
+
+#[test]
+fn example4_trapezoid_profile_150_deg_and_pdf_determinism() {
+    // Symmetric trapezoid (`Стенка задняя`): short flange 14 -> 150° -> sloped wall -> 150° -> back wall -> 150° -> sloped -> 150° -> short flange 14.
+    let dx = 30.0 * libm::cos(30.0_f64.to_radians());
+    let dy = 30.0 * libm::sin(30.0_f64.to_radians());
+    let trap_src = format!(
+        r#"{{
+          "format": "mcadr/1",
+          "features": [
+            {{
+              "name": "path",
+              "op": "sketch",
+              "sketch": {{
+                "points": {{
+                  "p0": [0, 0],
+                  "p1": [14, 0],
+                  "p2": [{:.4}, {:.4}],
+                  "p3": [{:.4}, {:.4}],
+                  "p4": [{:.4}, 0],
+                  "p5": [{:.4}, 0]
+                }},
+                "lines": {{
+                  "l0": {{ "from": "p0", "to": "p1" }},
+                  "l1": {{ "from": "p1", "to": "p2" }},
+                  "l2": {{ "from": "p2", "to": "p3" }},
+                  "l3": {{ "from": "p3", "to": "p4" }},
+                  "l4": {{ "from": "p4", "to": "p5" }}
+                }}
+              }}
+            }},
+            {{ "name": "s", "op": "sheet", "inputs": ["path"], "thickness": 0.7, "radius": 1.5, "side": "left", "z0": 0, "z1": 80 }},
+            {{ "name": "drawing", "op": "drawing_sheet", "inputs": ["s"], "standard": "ESKD", "format": "A4" }}
+          ]
+        }}"#,
+        14.0 + dx,
+        dy,
+        14.0 + dx + 80.0,
+        dy,
+        14.0 + 2.0 * dx + 80.0,
+        28.0 + 2.0 * dx + 80.0,
+    );
+    let graph = mcadr_model::parse(&trap_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let fonts = repo_fonts();
+    let pages = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap();
+    let tpl = eskd_template();
+
+    let synth = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
+    assert!(!synth.added.is_empty());
+    assert!(
+        synth.added.iter().any(|a| matches!(a, DrawingAnnotation::Angular(_)) && a.note() == Some("**")),
+        "trapezoid must synthesize 150°** controlled bend angle"
+    );
+
+    assert_auto_dim_pdf_deterministic(&trap_src, "drawing", "trapezoid");
+}

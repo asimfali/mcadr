@@ -393,6 +393,47 @@ pub struct Flat {
     pub orientation_warning: Option<String>,
 }
 
+impl Flat {
+    /// Returns a copy of the flat blank rotated 90° counter-clockwise into `[0, size.y] × [0, size.x]`,
+    /// preserving all `TopoId`s, bend directions, and CCW arc orientations.
+    pub fn rotated_90_ccw(&self) -> Self {
+        use std::f64::consts::FRAC_PI_2;
+        let h = self.size.y;
+        let rot_pt = |p: Vec2| Vec2::new(h - p.y, p.x);
+        let rot_piece = |piece: &FlatPiece| -> FlatPiece {
+            match piece {
+                FlatPiece::Line(a, b) => FlatPiece::Line(rot_pt(*a), rot_pt(*b)),
+                FlatPiece::Arc { center, radius, start, end } => {
+                    FlatPiece::Arc { center: rot_pt(*center), radius: *radius, start: start + FRAC_PI_2, end: end + FRAC_PI_2 }
+                }
+                FlatPiece::Circle { center, radius } => FlatPiece::Circle { center: rot_pt(*center), radius: *radius },
+                FlatPiece::Spline { degree, control_points, knots } => {
+                    FlatPiece::Spline { degree: *degree, control_points: control_points.iter().map(|&p| rot_pt(p)).collect(), knots: knots.clone() }
+                }
+                FlatPiece::Polyline(pts) => FlatPiece::Polyline(pts.iter().map(|&p| rot_pt(p)).collect()),
+            }
+        };
+        let mut out = self.clone();
+        out.size = Vec2::new(self.size.y, self.size.x);
+        out.pieces = self.pieces.iter().map(rot_piece).collect();
+        out.bends = self.bends.iter().map(|&[a, b]| [rot_pt(a), rot_pt(b)]).collect();
+        out.bend_centers = self.bend_centers.iter().map(|c| BendCenter { ends: [rot_pt(c.ends[0]), rot_pt(c.ends[1])], ..*c }).collect();
+        out.bend_curves = self.bend_curves.iter().map(rot_piece).collect();
+        out.bend_curve_refs = self.bend_curve_refs.iter().map(|&(id, [a, b])| (id, [rot_pt(a), rot_pt(b)])).collect();
+        out.ends = self.ends.iter().map(|&[a, b]| [rot_pt(a), rot_pt(b)]).collect();
+        out.overlaps = self
+            .overlaps
+            .iter()
+            .map(|&[lo, hi]| {
+                let p0 = rot_pt(lo);
+                let p1 = rot_pt(hi);
+                [Vec2::new(p0.x.min(p1.x), p0.y.min(p1.y)), Vec2::new(p0.x.max(p1.x), p0.y.max(p1.y))]
+            })
+            .collect();
+        out
+    }
+}
+
 /// A cut along a line of a sketch on sheet metal (D235): its ends in space, on the plane of normal
 /// `normal` the sketch lies on, and its width.
 #[derive(Clone, Copy, Debug, PartialEq)]

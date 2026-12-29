@@ -925,6 +925,15 @@ const COMMANDS: &[Command] = &[
         run: |s, p| s.place_drawing_dimension(text(p, "sheet")?, drawing_annotation(p, "dimension")?, None),
     },
     Command {
+        name: "auto_dimension_bends",
+        description: "Automatically generate and place missing 3D sheet-metal bend dimensions (flanges, angles, radii, sheet thickness, overall spans) on the views of a drawing sheet using its standard automation rules, without overwriting existing manual dimensions.",
+        params: || {
+            json!({"type": "object", "required": ["sheet"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}}})
+        },
+        run: |s, p| s.auto_dimension_bends(text(p, "sheet")?),
+    },
+    Command {
         name: "replace_drawing_dimension",
         description: "Repair an unresolved dimension. Supply the exact previous annotation and a valid replacement of the same kind on the same view.",
         params: || {
@@ -3350,6 +3359,62 @@ impl Session {
             dimensions.push(value);
         }
         self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn auto_dimension_bends(&mut self, sheet: &str) -> Result<Value, String> {
+        use crate::drawing::dimensions::METADATA_KEY;
+        let ix = self.find(sheet)?;
+        let node = &self.graph.nodes()[ix as usize];
+        let Op::DrawingSheet { standard, .. } = &node.op else {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        };
+        if node.metadata.contains_key(crate::drawing::TABLE_KEY) {
+            return Err("Cannot add dimensions to a linked table sheet".into());
+        }
+        let template = match node.metadata.get(crate::drawing::STANDARD_KEY) {
+            Some(snapshot) => crate::drawing::resolve_standard(snapshot)?,
+            None => crate::drawing::load_standard(standard, self.project().as_deref())?,
+        };
+        let page = self.drawing_page(sheet)?;
+        let eval = self.evaluator.evaluate(&self.graph);
+        let body = node
+            .inputs
+            .iter()
+            .rev()
+            .find_map(|&inp| eval.results.get(inp as usize).and_then(|r| r.as_ref().ok()).and_then(|v| v.body()))
+            .ok_or_else(|| format!("drawing sheet `{sheet}` has no 3D body source"))?;
+
+        let synth = crate::drawing::automation::synthesize_sheet_bend_dimensions(body, &page, &template);
+        if !synth.added.is_empty() {
+            let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+            let dimensions = metadata.entry(METADATA_KEY.to_owned()).or_insert_with(|| json!([]));
+            let dimensions = dimensions.as_array_mut().ok_or("drawing dimensions must be an array")?;
+            let prev_len = dimensions.len();
+            for ann in &synth.added {
+                dimensions.push(serde_json::to_value(ann).map_err(|e| e.to_string())?);
+            }
+            self.graph.set_metadata(ix, metadata);
+
+            // Drop any newly added auto-dimension that fails strict PDF number clearance,
+            // never touching pre-existing manual dimensions (< prev_len).
+            if let Ok(rebuilt_page) = self.drawing_page(sheet) {
+                let blocked = crate::drawing::automation::blocked_new_annotation_indices(&rebuilt_page, prev_len);
+                if !blocked.is_empty() {
+                    let mut cleaned = self.graph.nodes()[ix as usize].metadata.clone();
+                    if let Some(arr) = cleaned.get_mut(METADATA_KEY).and_then(Value::as_array_mut) {
+                        let mut kept = Vec::with_capacity(arr.len().saturating_sub(blocked.len()));
+                        for (idx, item) in arr.drain(..).enumerate() {
+                            if !blocked.contains(&idx) {
+                                kept.push(item);
+                            }
+                        }
+                        *arr = kept;
+                    }
+                    self.graph.set_metadata(ix, cleaned);
+                }
+            }
+        }
         Ok(self.rebuild())
     }
 

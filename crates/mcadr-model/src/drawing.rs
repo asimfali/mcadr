@@ -345,6 +345,76 @@ impl DrawingPage {
         self.dimensions.symmetry_axes.get(&view).copied()
     }
 
+    /// Paper-space bounding box `[x, y, w, h]` of any view's contours on the sheet.
+    pub fn view_contour_rect(&self, view: DimensionView) -> Option<[f64; 4]> {
+        let range = self.dimensions.contour_views.iter().find(|(v, _)| *v == view).map(|(_, r)| r.clone())?;
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for (stroke, _) in &self.dimensions.contours[range] {
+            match stroke.geometry {
+                Geometry::Line { from, to } => {
+                    for p in [from, to] {
+                        lo[0] = lo[0].min(p[0]);
+                        lo[1] = lo[1].min(p[1]);
+                        hi[0] = hi[0].max(p[0]);
+                        hi[1] = hi[1].max(p[1]);
+                    }
+                }
+                Geometry::Arc { center, radius_mm, .. } => {
+                    lo[0] = lo[0].min(center[0] - radius_mm);
+                    lo[1] = lo[1].min(center[1] - radius_mm);
+                    hi[0] = hi[0].max(center[0] + radius_mm);
+                    hi[1] = hi[1].max(center[1] + radius_mm);
+                }
+                Geometry::Triangle { points } => {
+                    for p in points {
+                        lo[0] = lo[0].min(p[0]);
+                        lo[1] = lo[1].min(p[1]);
+                        hi[0] = hi[0].max(p[0]);
+                        hi[1] = hi[1].max(p[1]);
+                    }
+                }
+            }
+        }
+        (lo[0].is_finite() && hi[0] > lo[0] && hi[1] > lo[1]).then_some([lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]])
+    }
+
+    /// Paper-space bounding box `[x, y, w, h]` of the flat pattern view (`DimensionView::Flat`), if present.
+    pub fn flat_rect(&self) -> Option<[f64; 4]> {
+        self.view_contour_rect(DimensionView::Flat)
+    }
+
+    /// Paper-space hit rectangles `(axis, start_model, end_model, [x, y, w, h])` for every active
+    /// `PartBreak` rendered on `view` (works for both 3D views and `DimensionView::Flat`).
+    pub fn part_break_rects(&self, view: DimensionView) -> Vec<(BreakAxis, f64, f64, [f64; 4])> {
+        let Some(geom) = self.dimension_views.get(&view) else {
+            return Vec::new();
+        };
+        let Some(breaks) = geom.transform.breaks.as_deref() else {
+            return Vec::new();
+        };
+        let Some([vx, vy, vw, vh]) = self.view_contour_rect(view) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for b in &breaks[0] {
+            let x0 = geom.transform.paper([b.start, 0.0])[0];
+            let pad = 1.5;
+            out.push((BreakAxis::Horizontal, b.start, b.end, [x0 - pad, vy, b.gap_mm.max(2.0) + 2.0 * pad, vh]));
+        }
+        for b in &breaks[1] {
+            let y0 = geom.transform.paper([0.0, b.start])[1];
+            let pad = 1.5;
+            out.push((BreakAxis::Vertical, b.start, b.end, [vx, y0 - pad, vw, b.gap_mm.max(2.0) + 2.0 * pad]));
+        }
+        out
+    }
+
+    /// Paper-space origin `[x, y]` of the flat pattern view (`DimensionView::Flat`), if present.
+    pub fn flat_origin(&self) -> Option<[f64; 2]> {
+        self.dimension_views.get(&DimensionView::Flat).map(|g| g.transform.origin)
+    }
+
     /// Preview holes hidden by or intersected by `breaks`, and dimensions on `view` that lose a support.
     pub fn part_break_impact(&self, view: DimensionView, breaks: &[PartBreak]) -> Option<PartBreakImpact> {
         let unbroken = self.unbroken_targets.get(&view)?;
@@ -1455,6 +1525,7 @@ fn layout_sources(
                         area,
                         None,
                         None,
+                        &[],
                         template,
                         fonts,
                         &mut page,
@@ -1562,6 +1633,11 @@ fn layout_sources(
             page.unfold = Some((source.name.clone(), body_name));
             let default_settings = crate::levels::FlatSettings::default();
             let settings = flat_entry.doc.flats.get(&source.name).unwrap_or(&default_settings);
+            let oriented_flat: std::borrow::Cow<'_, Flat> = if flat_entry.rotated_90 {
+                std::borrow::Cow::Owned(flat_entry.flat.rotated_90_ccw())
+            } else {
+                std::borrow::Cow::Borrowed(flat_entry.flat)
+            };
             let resolved = crate::session::resolve_flat_bends(
                 Some(flat_entry.doc),
                 flat_entry.level,
@@ -1569,24 +1645,24 @@ fn layout_sources(
                 flat_entry.graph,
                 flat_entry.evaluation,
                 Some(flat_entry.output),
-                flat_entry.flat,
+                oriented_flat.as_ref(),
                 settings,
                 &models.bending_config,
                 doc_props,
             );
-            let bend_dims = models
-                .bending_config
-                .auto_dimension_bends
-                .then(|| mcadr_bends::compute_flat_bend_dimensions(flat_entry.flat, &flat_entry.flat.bend_groups()));
+            let auto_dim_flat_bends = models.bending_config.auto_dimension_bends || flat_entry.rotated_90 || !flat_entry.breaks.is_empty();
+            let bend_dims =
+                auto_dim_flat_bends.then(|| mcadr_bends::compute_flat_bend_dimensions(oriented_flat.as_ref(), &oriented_flat.bend_groups()));
             pending_bend_marks = layout_flat(
-                flat_entry.flat,
+                oriented_flat.as_ref(),
                 Some(&resolved.bends),
                 &resolved.step_sequences,
                 bend_dims.as_deref().unwrap_or(&[]),
-                models.bending_config.auto_dimension_bends,
+                auto_dim_flat_bends,
                 page.view_area,
                 flat_entry.origin,
                 flat_entry.scale,
+                flat_entry.breaks,
                 template,
                 fonts,
                 &mut page,
@@ -1683,7 +1759,15 @@ fn layout_sources(
         {
             requirements.push(REFERENCE_NOTE.to_owned());
         }
-        let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, area.y, &req_style, req_face);
+        let req_x_min = page.sheet.frame.x + page.sheet.frame.w - title_width_mm;
+        let req_x_max = page.sheet.frame.x + page.sheet.frame.w;
+        let mut req_base_y = area.y;
+        for r in page.dimensions.reserved_rects.iter().copied().chain(bend_table_rect) {
+            if r.x < req_x_max && r.x + r.w > req_x_min && r.y <= req_base_y + 20.0 {
+                req_base_y = req_base_y.max(r.y + r.h + 2.0);
+            }
+        }
+        let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
         let req_start = page.sheet.texts.len();
         page.sheet.append_texts(req_texts);
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
@@ -2371,65 +2455,55 @@ fn detect_symmetry_axes(
     }
     let mid_x = f64::midpoint(lo.x, hi.x);
     let mid_y = f64::midpoint(lo.y, hi.y);
-    let tol = (span_x.max(span_y) * 1e-5).max(1e-3);
-    let quant = |v: f64| -> i64 { (v / tol).round() as i64 };
-    let point_key = |p: Vec2, sx: f64, sy: f64| [quant(sx * (p.x - mid_x)), quant(sy * (p.y - mid_y))];
+    let tol = (span_x.max(span_y) * 1e-4).max(1e-2);
+    let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol;
+    let mirror = |p: Vec2, sx: f64, sy: f64| Vec2::new(mid_x + sx * (p.x - mid_x), mid_y + sy * (p.y - mid_y));
 
     let arc_pt = |c: Vec2, r: f64, ang: f64| {
         let (s, cs) = libm::sincos(ang);
         Vec2::new(c.x + r * cs, c.y + r * s)
     };
+    let arc_samples: Vec<(Vec2, f64, Vec2, Vec2, Vec2)> = arcs
+        .iter()
+        .map(|&(c, r, start, sweep)| (c, r, arc_pt(c, r, start), arc_pt(c, r, start + sweep), arc_pt(c, r, start + sweep * 0.5)))
+        .collect();
 
     let is_symmetric = |sx: f64, sy: f64| -> bool {
-        let line_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            lines
-                .iter()
-                .map(|&[a, b]| {
-                    let mut ends = [point_key(a, fx, fy), point_key(b, fx, fy)];
-                    ends.sort_unstable();
-                    ends
-                })
-                .collect::<BTreeSet<_>>()
-        };
-        if line_set(false) != line_set(true) {
+        let lines_ok = lines.iter().all(|&[a, b]| {
+            let ma = mirror(a, sx, sy);
+            let mb = mirror(b, sx, sy);
+            lines.iter().any(|&[c, d]| (near(ma, c) && near(mb, d)) || (near(ma, d) && near(mb, c)))
+        });
+        if !lines_ok {
             return false;
         }
-        let circle_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            circles.iter().map(|&(c, r)| (point_key(c, fx, fy), quant(r))).collect::<BTreeSet<_>>()
-        };
-        if circle_set(false) != circle_set(true) {
+        let circles_ok = circles.iter().all(|&(c, r)| {
+            let mc = mirror(c, sx, sy);
+            circles.iter().any(|&(c2, r2)| near(mc, c2) && (r - r2).abs() <= tol)
+        });
+        if !circles_ok {
             return false;
         }
-        let arc_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            arcs.iter()
-                .map(|&(c, r, start, sweep)| {
-                    let p0 = arc_pt(c, r, start);
-                    let p1 = arc_pt(c, r, start + sweep);
-                    let pm = arc_pt(c, r, start + sweep * 0.5);
-                    let mut ends = [point_key(p0, fx, fy), point_key(p1, fx, fy)];
-                    ends.sort_unstable();
-                    (point_key(c, fx, fy), quant(r), ends, point_key(pm, fx, fy))
-                })
-                .collect::<BTreeSet<_>>()
+        let point_on_arc = |pt: Vec2, c: Vec2, start: f64, sweep: f64| -> bool {
+            use std::f64::consts::TAU;
+            let ang = libm::atan2(pt.y - c.y, pt.x - c.x);
+            let rel = (ang - start).rem_euclid(TAU);
+            let ang_tol = 1e-2;
+            rel <= sweep + ang_tol || rel >= TAU - ang_tol
         };
-        if arc_set(false) != arc_set(true) {
+        let arcs_ok = arc_samples.iter().all(|&(c, r, _, _, pm)| {
+            let mc = mirror(c, sx, sy);
+            let mpm = mirror(pm, sx, sy);
+            arcs.iter().any(|&(c2, r2, start2, sweep2)| near(mc, c2) && (r - r2).abs() <= tol && point_on_arc(mpm, c2, start2, sweep2))
+        });
+        if !arcs_ok {
             return false;
         }
-        let bend_set = |flip: bool| {
-            let (fx, fy) = if flip { (sx, sy) } else { (1.0, 1.0) };
-            bends
-                .iter()
-                .map(|&([a, b], up)| {
-                    let mut ends = [point_key(a, fx, fy), point_key(b, fx, fy)];
-                    ends.sort_unstable();
-                    (ends, up)
-                })
-                .collect::<BTreeSet<_>>()
-        };
-        bend_set(false) == bend_set(true)
+        bends.iter().all(|&([a, b], up)| {
+            let ma = mirror(a, sx, sy);
+            let mb = mirror(b, sx, sy);
+            bends.iter().any(|&([c, d], up2)| up == up2 && ((near(ma, c) && near(mb, d)) || (near(ma, d) && near(mb, c))))
+        })
     };
 
     SymmetryAxes { vertical_x: is_symmetric(-1.0, 1.0).then_some(mid_x), horizontal_y: is_symmetric(1.0, -1.0).then_some(mid_y) }
@@ -3253,9 +3327,10 @@ impl ProjectionGeometry {
             ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
         };
         let top_row_symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
+        let sym_lines = merge_visible_segments(&projection.lines);
         let sym_arcs: Vec<(Vec2, f64, f64, f64)> = projection.contour_arcs.iter().map(|a| (a.center, a.radius, a.start, a.sweep)).collect();
         let sym_bounds = (Vec2::new(minimum[0], minimum[1]), Vec2::new(minimum[0] + size[0], minimum[1] + size[1]));
-        let symmetry = detect_symmetry_axes(sym_bounds, &projection.lines, &sym_arcs, &projection.circles, &[]);
+        let symmetry = detect_symmetry_axes(sym_bounds, &sym_lines, &sym_arcs, &projection.circles, &[]);
         let targets =
             if with_targets { DimensionGeometry::projection_targets(&mut projection) } else { Arc::new(dimensions::ProjectionTargets::default()) };
         Self {
@@ -8353,6 +8428,7 @@ fn layout_flat(
     area: SheetRect,
     explicit_origin: Option<[f64; 2]>,
     explicit_scale: Option<f64>,
+    breaks: &[PartBreak],
     template: &StandardTemplate,
     fonts: &FontStore,
     page: &mut DrawingPage,
@@ -8474,8 +8550,44 @@ fn layout_flat(
         Some(_) => return Err("flat view origin must be finite".into()),
         None => [area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0],
     };
-    let transform = ViewTransform::affine([x, y], [0.; 2], scale);
+    let resolved_breaks = if !breaks.is_empty() {
+        let mut flat_segs: Vec<[Vec2; 2]> = Vec::new();
+        for piece in &flat.pieces {
+            match piece {
+                FlatPiece::Line(a, b) => flat_segs.push([*a, *b]),
+                FlatPiece::Polyline(pts) => {
+                    for pair in pts.windows(2) {
+                        flat_segs.push([pair[0], pair[1]]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        resolve_part_breaks(breaks, &flat_segs, &[], Vec2::new(0.0, 0.0), flat.size, [x, y], scale, &template.part_break).ok()
+    } else {
+        None
+    };
+    let transform = resolved_breaks.as_ref().map_or_else(|| ViewTransform::affine([x, y], [0.; 2], scale), |r| r.transform.clone());
     let point = |p: Vec2| transform.paper(p.into());
+    // Effective paper width/height after any `PartBreak` collapse (used for dimensions and symmetry axes).
+    let w = (point(Vec2::new(flat.size.x, 0.0))[0] - x).max(1e-3);
+    let h = (point(Vec2::new(0.0, flat.size.y))[1] - y).max(1e-3);
+    if let Some(resolved) = &resolved_breaks {
+        let thin = template.resolved_layer(DrawingElement::Thin);
+        for &[a, b] in &resolved.boundary_segs_paper {
+            dimensions.masked_lines.push((
+                Stroke {
+                    element: DrawingElement::Thin,
+                    geometry: Geometry::Line { from: a.into(), to: b.into() },
+                    width_mm: thin.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                },
+                None,
+            ));
+        }
+    }
     let style = view_text_style(template);
     let contour = template.resolved_layer(DrawingElement::Contour);
     let mut bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
@@ -8515,6 +8627,24 @@ fn layout_flat(
             }
             continue;
         }
+        if let (Some(resolved), &FlatPiece::Line(a, b)) = (&resolved_breaks, piece) {
+            for cell in &resolved.cells {
+                for [pa, pb] in clip_segment_to_polys(a, b, &cell.clip_polys) {
+                    dimensions.contours.push((
+                        Stroke {
+                            element: DrawingElement::Contour,
+                            geometry: Geometry::Line { from: cell.transform.paper(pa.into()), to: cell.transform.paper(pb.into()) },
+                            width_mm: contour.width_mm,
+                            dash_mm: contour.dash_mm,
+                            dash_phase_mm: 0.0,
+                            round_caps: contour.dash_mm.is_empty(),
+                        },
+                        source_id,
+                    ));
+                }
+            }
+            continue;
+        }
         flat_strokes(piece, point, scale, (DrawingElement::Contour, contour), &mut piece_strokes);
         dimensions.contours.extend(piece_strokes.drain(..).map(|stroke| (stroke, source_id)));
     }
@@ -8525,19 +8655,69 @@ fn layout_flat(
         let cl_layer = template.resolved_layer(DrawingElement::Centerline);
         let mid_x = flat.size.x * 0.5;
         let mid_y = flat.size.y * 0.5;
+        let overrun_model = 3.0 * scale;
         if auto.symmetry_axes_y
             && let Some(vx) = flat_sym.vertical_x
         {
-            let center = point(Vec2::new(vx, mid_y));
-            flat_paper_sym.vertical_x = Some(center[0]);
-            dimensions.masked_lines.push((centerline(center, h / 2.0, true, cl_layer.width_mm, cl_layer.dash_mm), None));
+            if let Some(resolved) = &resolved_breaks {
+                let mut any_seg = false;
+                let a = Vec2::new(vx, -overrun_model);
+                let b = Vec2::new(vx, flat.size.y + overrun_model);
+                for cell in &resolved.cells {
+                    for [pa, pb] in clip_segment_to_polys(a, b, &cell.clip_polys) {
+                        let p0 = cell.transform.paper(pa.into());
+                        let p1 = cell.transform.paper(pb.into());
+                        flat_paper_sym.vertical_x = Some(p0[0]);
+                        any_seg = true;
+                        dimensions.masked_lines.push((
+                            Stroke {
+                                element: DrawingElement::Centerline,
+                                geometry: Geometry::Line { from: p0, to: p1 },
+                                width_mm: cl_layer.width_mm,
+                                dash_mm: cl_layer.dash_mm,
+                                dash_phase_mm: 0.0,
+                                round_caps: false,
+                            },
+                            None,
+                        ));
+                    }
+                }
+                let _ = any_seg;
+            } else {
+                let center = point(Vec2::new(vx, mid_y));
+                flat_paper_sym.vertical_x = Some(center[0]);
+                dimensions.masked_lines.push((centerline(center, h / 2.0, true, cl_layer.width_mm, cl_layer.dash_mm), None));
+            }
         }
         if auto.symmetry_axes_x
             && let Some(hy) = flat_sym.horizontal_y
         {
-            let center = point(Vec2::new(mid_x, hy));
-            flat_paper_sym.horizontal_y = Some(center[1]);
-            dimensions.masked_lines.push((centerline(center, w / 2.0, false, cl_layer.width_mm, cl_layer.dash_mm), None));
+            if let Some(resolved) = &resolved_breaks {
+                let a = Vec2::new(-overrun_model, hy);
+                let b = Vec2::new(flat.size.x + overrun_model, hy);
+                for cell in &resolved.cells {
+                    for [pa, pb] in clip_segment_to_polys(a, b, &cell.clip_polys) {
+                        let p0 = cell.transform.paper(pa.into());
+                        let p1 = cell.transform.paper(pb.into());
+                        flat_paper_sym.horizontal_y = Some(p0[1]);
+                        dimensions.masked_lines.push((
+                            Stroke {
+                                element: DrawingElement::Centerline,
+                                geometry: Geometry::Line { from: p0, to: p1 },
+                                width_mm: cl_layer.width_mm,
+                                dash_mm: cl_layer.dash_mm,
+                                dash_phase_mm: 0.0,
+                                round_caps: false,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                let center = point(Vec2::new(mid_x, hy));
+                flat_paper_sym.horizontal_y = Some(center[1]);
+                dimensions.masked_lines.push((centerline(center, w / 2.0, false, cl_layer.width_mm, cl_layer.dash_mm), None));
+            }
         }
         if !flat_paper_sym.is_empty() {
             dimensions.symmetry_axes.insert(DimensionView::Flat, flat_paper_sym);
@@ -8552,17 +8732,35 @@ fn layout_flat(
     let bend_layer = |direction| if direction == BendDirection::Down { bend_down } else { bend_up };
     for center in &flat.bend_centers {
         let (element, layer) = bend_layer(center.direction);
-        dimensions.masked_lines.push((
-            Stroke {
-                element,
-                geometry: Geometry::Line { from: point(center.ends[0]), to: point(center.ends[1]) },
-                width_mm: layer.width_mm,
-                dash_mm: layer.dash_mm,
-                dash_phase_mm: 0.0,
-                round_caps: false,
-            },
-            Some(center.face),
-        ));
+        if let Some(resolved) = &resolved_breaks {
+            for cell in &resolved.cells {
+                for [pa, pb] in clip_segment_to_polys(center.ends[0], center.ends[1], &cell.clip_polys) {
+                    dimensions.masked_lines.push((
+                        Stroke {
+                            element,
+                            geometry: Geometry::Line { from: cell.transform.paper(pa.into()), to: cell.transform.paper(pb.into()) },
+                            width_mm: layer.width_mm,
+                            dash_mm: layer.dash_mm,
+                            dash_phase_mm: 0.0,
+                            round_caps: false,
+                        },
+                        Some(center.face),
+                    ));
+                }
+            }
+        } else {
+            dimensions.masked_lines.push((
+                Stroke {
+                    element,
+                    geometry: Geometry::Line { from: point(center.ends[0]), to: point(center.ends[1]) },
+                    width_mm: layer.width_mm,
+                    dash_mm: layer.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: false,
+                },
+                Some(center.face),
+            ));
+        }
     }
     for (index, (piece, &direction)) in flat.bend_curves.iter().zip(&flat.bend_curve_directions).enumerate() {
         let layer = bend_layer(direction);
@@ -8715,24 +8913,60 @@ fn layout_flat(
     dimension_views.insert(DimensionView::Flat, flat_geometry);
 
     let mut labels = Vec::new();
-    let mut label = |text: String, x: f64, y: f64| {
-        let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
-        labels.push(PlacedText {
-            element: DrawingElement::Text,
-            text,
-            anchor: [x - width_mm / 2.0, y],
-            width_mm,
-            style: style.clone(),
-            align: Align::Center,
-            compressed: false,
-        });
-    };
     let flat_scale_label = scale_label(scale);
     if sheet_scale.is_none() {
         *sheet_scale = Some(flat_scale_label.clone());
     }
-    if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
-        label(flat_scale_label, x + w / 2.0, y - 2.0 * text_height);
+    // GOST 2.316-2008: flat pattern designation (`\u{e001}` unfold glyph at 7 mm height + optional `(scale)`) is placed ABOVE the view.
+    let show_scale = !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str());
+    let glyph_style = TextStyle { height_mm: (text_height * 2.0).max(7.0), ..style.clone() };
+    let glyph_face = fonts.resolve_style(&glyph_style).map_err(|e| e.to_string())?;
+    let glyph_text = "\u{e001}".to_owned();
+    let glyph_w = glyph_face.measure_width_mm(&glyph_text, glyph_style.height_mm, glyph_style.width_factor);
+    let scale_text = format!("({flat_scale_label})");
+    let scale_w = if show_scale { face.measure_width_mm(&scale_text, style.height_mm, style.width_factor) } else { 0.0 };
+    let gap = text_height * 0.6;
+    let total_w = if show_scale { glyph_w + gap + scale_w } else { glyph_w };
+    let dim_top_y = y + h + offset + text_gap + text_height;
+    let preferred_y = dim_top_y + text_height * 1.5;
+    let (title_x, title_y) = if preferred_y + glyph_style.height_mm <= area.y + area.h + 0.5 {
+        (x + w * 0.5 - total_w * 0.5, preferred_y)
+    } else {
+        // When the blank fills the full sheet height, place the unfold mark above the left half
+        // so it never collides with the centred overall dimension number above the view.
+        let side_y = (y + h + offset + 1.5).min(area.y + area.h - glyph_style.height_mm);
+        let side_x = (x + 2.0).max(area.x + 2.0);
+        (side_x, side_y.max(y + h + 1.5))
+    };
+    if show_scale {
+        labels.push(PlacedText {
+            element: DrawingElement::Text,
+            text: glyph_text,
+            anchor: [title_x, title_y],
+            width_mm: glyph_w,
+            style: glyph_style,
+            align: Align::Left,
+            compressed: false,
+        });
+        labels.push(PlacedText {
+            element: DrawingElement::Text,
+            text: scale_text,
+            anchor: [title_x + glyph_w + gap, title_y + text_height * 0.35],
+            width_mm: scale_w,
+            style: style.clone(),
+            align: Align::Left,
+            compressed: false,
+        });
+    } else {
+        labels.push(PlacedText {
+            element: DrawingElement::Text,
+            text: glyph_text,
+            anchor: [title_x, title_y],
+            width_mm: glyph_w,
+            style: glyph_style,
+            align: Align::Left,
+            compressed: false,
+        });
     }
     let pending_marks = build_pending_flat_bend_marks(
         flat,
@@ -8745,6 +8979,7 @@ fn layout_flat(
         offset,
         style,
         &dimensions.contours[contour_start..],
+        resolved_breaks.as_ref(),
     );
     sheet.append_texts(labels);
     Ok(pending_marks)
@@ -8882,7 +9117,32 @@ fn build_pending_flat_bend_marks(
     dim_offset: f64,
     style: TextStyle,
     contour_strokes: &[(Stroke<'static>, Option<TopoId>)],
+    resolved_breaks: Option<&ResolvedPartBreaks>,
 ) -> Option<PendingFlatBendMarks> {
+    let pick_visible_bend_segment = |ends: [Vec2; 2]| -> Option<([f64; 2], [f64; 2])> {
+        if let Some(resolved) = resolved_breaks {
+            let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+            for cell in &resolved.cells {
+                for [pa, pb] in clip_segment_to_polys(ends[0], ends[1], &cell.clip_polys) {
+                    let p0 = cell.transform.paper(pa.into());
+                    let p1 = cell.transform.paper(pb.into());
+                    let len = libm::hypot(p1[0] - p0[0], p1[1] - p0[1]);
+                    if len < 1.0 {
+                        continue;
+                    }
+                    // Prefer the longest visible segment (ties keep the earlier/leftmost cell, clear of the break gap).
+                    if best.is_none_or(|(bl, _, _)| len > bl + 1.0) {
+                        best = Some((len, p0, p1));
+                    }
+                }
+            }
+            best.map(|(_, p0, p1)| (p0, p1))
+        } else {
+            let p0 = point(ends[0]);
+            let p1 = point(ends[1]);
+            (libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0).then_some((p0, p1))
+        }
+    };
     let groups = flat.bend_groups();
     let suppressed_orders: BTreeSet<u32> =
         step_sequences.iter().flat_map(|seq| seq.orders.iter().copied().filter(|&o| o != seq.first_order)).collect();
@@ -8902,9 +9162,7 @@ fn build_pending_flat_bend_marks(
             if suppressed_orders.contains(&rb.order) {
                 continue;
             }
-            let p0 = point(group.representative_ends[0]);
-            let p1 = point(group.representative_ends[1]);
-            if libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0 {
+            if let Some((p0, p1)) = pick_visible_bend_segment(group.representative_ends) {
                 targets.push(BendMarkTarget { order: rb.order, faces: rb.faces.clone(), ends: [p0, p1] });
             }
         }
@@ -8917,9 +9175,7 @@ fn build_pending_flat_bend_marks(
             if suppressed_orders.contains(&group.order) {
                 continue;
             }
-            let p0 = point(group.representative_ends[0]);
-            let p1 = point(group.representative_ends[1]);
-            if libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0 {
+            if let Some((p0, p1)) = pick_visible_bend_segment(group.representative_ends) {
                 targets.push(BendMarkTarget { order: group.order, faces: group.faces.clone(), ends: [p0, p1] });
             }
         }
@@ -9033,6 +9289,14 @@ fn build_pending_flat_bend_marks(
                 if let Some(obs) = MarkObstacle::from_geometry(geom) {
                     contour_obstacles.push(obs);
                 }
+            }
+        }
+    }
+
+    if let Some(resolved) = resolved_breaks {
+        for &[a, b] in &resolved.boundary_segs_paper {
+            if let Some(obs) = MarkObstacle::from_geometry(Geometry::Line { from: a.into(), to: b.into() }) {
+                contour_obstacles.push(obs);
             }
         }
     }
@@ -19663,6 +19927,7 @@ mod tests {
             7.0,
             style,
             &[],
+            None,
         )
         .unwrap();
         // Degenerate zero-length curve skipped; non-degenerate standalone curve added.
@@ -19835,6 +20100,7 @@ mod tests {
             area,
             None,
             None,
+            &[],
             &template,
             &fonts,
             &mut page,
