@@ -1630,7 +1630,9 @@ impl Standalone {
         let mut preview = DrawingPreview::default();
         preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
         preview.set_bending_config(bending_config);
-        let result = self.session_edit(|session| session.auto_layout_sheet(sheet_index, &mut preview, &|path| sources.lookup(path)));
+        let default_model = sources.default_model().map(|m| (m.path.as_path(), m.level.as_deref()));
+        let result = self
+            .session_edit(|session| session.auto_layout_sheet_with_default(sheet_index, default_model, &mut preview, &|path| sources.lookup(path)));
         if let Ok((_, flat_outcome)) = result {
             if let Some(outcome) = flat_outcome
                 && outcome.created_new_sheet

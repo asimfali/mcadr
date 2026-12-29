@@ -19,7 +19,10 @@ use mcadr_math::{Vec2, Vec3};
 use mcadr_ops::{Flat, FlatPiece};
 
 use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, RadiusDimension};
-use super::{BreakAxis, DimensionView, DrawingPage, PartBreak, SCALE_DENOMINATORS, SymmetryAxes, detect_flat_symmetry_axes};
+use super::{
+    BreakAxis, DimensionView, DrawingPage, PartBreak, ProjectionDirection, ProjectionSide, SCALE_DENOMINATORS, SymmetryAxes,
+    detect_flat_symmetry_axes,
+};
 
 /// Stable, origin-based identifier of a technological dimensioning requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1276,6 +1279,128 @@ fn flat_layout_gutter(template: &StandardTemplate) -> f64 {
     // and backgauge bend dimensions (18,26*) to sit cleanly between arrows without leader shelves.
     let base = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
     (base + step * 1.5).max(22.0)
+}
+
+/// Planned base + projection 3D views for an empty drawing sheet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InitialViewsPlan {
+    pub base_direction: ProjectionDirection,
+    pub scale: f64,
+    pub base_origin: [f64; 2],
+    pub projection_side: ProjectionSide,
+}
+
+/// Plans a minimal sufficient pair of 3D views (main view looking at the largest planar sheet face
+/// and one side projection view) at the largest standard ESKD scale that fits comfortably in `area`
+/// with room for bend/overall dimensions and technical requirements.
+pub fn plan_initial_sheet_views(body: &Body, area: SheetRect, template: &StandardTemplate) -> Option<InitialViewsPlan> {
+    // Choose the normal of the largest planar face so the main sheet face is shown in true size.
+    let mut best_plane: Option<(f64, TopoId, Vec3)> = None;
+    for (fi, face) in body.faces().iter().enumerate() {
+        let Surface::Plane(plane) = face.surface else { continue };
+        let area_mm2 = body.face_area(fi as Ix).abs();
+        let better = match best_plane {
+            None => true,
+            Some((best_a, best_id, _)) => area_mm2 > best_a + 1e-4 || ((area_mm2 - best_a).abs() <= 1e-4 && face.id < best_id),
+        };
+        if better {
+            best_plane = Some((area_mm2, face.id, plane.normal));
+        }
+    }
+
+    let base_direction = match best_plane {
+        Some((_, _, n)) => {
+            let u = canonical_unit(n);
+            if u.x.abs() >= 0.999 {
+                ProjectionDirection::Left
+            } else if u.y.abs() >= 0.999 {
+                ProjectionDirection::Front
+            } else if u.z.abs() >= 0.999 {
+                ProjectionDirection::Top
+            } else {
+                ProjectionDirection::from_normal(u)
+            }
+        }
+        None => ProjectionDirection::Front,
+    };
+
+    let [vx, vy] = base_direction.camera_frame().ok()?;
+    let vz = vx.cross(vy);
+    let (lo, hi) = body.bounds();
+    let corners = [
+        Vec3::new(lo.x, lo.y, lo.z),
+        Vec3::new(hi.x, lo.y, lo.z),
+        Vec3::new(lo.x, hi.y, lo.z),
+        Vec3::new(hi.x, hi.y, lo.z),
+        Vec3::new(lo.x, lo.y, hi.z),
+        Vec3::new(hi.x, lo.y, hi.z),
+        Vec3::new(lo.x, hi.y, hi.z),
+        Vec3::new(hi.x, hi.y, hi.z),
+    ];
+    let span_along = |axis: Vec3| -> f64 {
+        let mut mn = f64::INFINITY;
+        let mut mx = f64::NEG_INFINITY;
+        for c in corners {
+            let p = c.dot(axis);
+            mn = mn.min(p);
+            mx = mx.max(p);
+        }
+        (mx - mn).max(1e-3)
+    };
+    let main_w = span_along(vx);
+    let main_h = span_along(vy);
+    let depth = span_along(vz);
+
+    let first_off = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm.max(1.0);
+    let view_gap = template.view_gap_mm.max(first_off + step);
+    let gutter_x = (first_off + step * 1.5).max(18.0);
+    let gutter_top = (first_off + step * 1.5).max(18.0);
+    let gutter_bottom = (first_off + step * 2.0 + template.text.height_mm * 2.5).max(24.0);
+    let avail_w = area.w - 2.0 * gutter_x;
+    let avail_h = area.h - gutter_top - gutter_bottom;
+    if avail_w < 15.0 || avail_h < 15.0 {
+        return None;
+    }
+
+    let fit_side = |side: ProjectionSide| -> Option<(f64, [f64; 2])> {
+        let scale = SCALE_DENOMINATORS.iter().copied().find(|&d| match side {
+            ProjectionSide::Right => (main_w + depth) / d + view_gap <= avail_w + 1e-6 && main_h / d <= avail_h + 1e-6,
+            ProjectionSide::Below => main_w / d <= avail_w + 1e-6 && (main_h + depth) / d + view_gap <= avail_h + 1e-6,
+            _ => false,
+        })?;
+        let origin = match side {
+            ProjectionSide::Right => {
+                let total_w = (main_w + depth) / scale + view_gap;
+                let total_h = main_h / scale;
+                [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h)]
+            }
+            ProjectionSide::Below => {
+                let total_w = main_w / scale;
+                let total_h = (main_h + depth) / scale + view_gap;
+                [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h) + depth / scale + view_gap]
+            }
+            _ => return None,
+        };
+        Some((scale, origin))
+    };
+
+    let right = fit_side(ProjectionSide::Right);
+    let below = fit_side(ProjectionSide::Below);
+    let (projection_side, scale, base_origin) = match (right, below) {
+        (Some((sr, or)), Some((sb, ob))) => {
+            if sr <= sb + 1e-6 {
+                (ProjectionSide::Right, sr, or)
+            } else {
+                (ProjectionSide::Below, sb, ob)
+            }
+        }
+        (Some((sr, or)), None) => (ProjectionSide::Right, sr, or),
+        (None, Some((sb, ob))) => (ProjectionSide::Below, sb, ob),
+        (None, None) => return None,
+    };
+
+    Some(InitialViewsPlan { base_direction, scale, base_origin, projection_side })
 }
 
 fn try_fit_flat_in_rect(

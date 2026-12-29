@@ -467,3 +467,93 @@ fn example5_oblique_flange_flat_and_3d_bends() {
 
     assert_auto_dim_pdf_deterministic(&full_src, "sheet1", "oblique-flange");
 }
+
+#[test]
+fn empty_sheet_auto_layout_creates_3d_views_and_flat_sheet_with_bend_table() {
+    let dir = std::env::temp_dir().join(format!("mcadr-empty-auto-layout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("flange.mpt");
+    let drawing_path = dir.join("flange.mdw");
+
+    let part_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "sketch1",
+          "op": "sketch",
+          "plane": { "normal": [1.0, 0.0, 0.0], "origin": [0.0, 0.0, 0.0], "x_axis": [0.0, 1.0, 0.0] },
+          "sketch": {
+            "constraints": [
+              { "line": "l1", "type": "length", "value": 200.0 },
+              { "line": "l1", "type": "horizontal" },
+              { "points": ["origin", "p3"], "type": "vertical" }
+            ],
+            "lines": {
+              "l1": { "from": "origin", "to": "p1" },
+              "l2": { "from": "p1", "to": "p2" },
+              "l3": { "from": "p2", "to": "p3" },
+              "l4": { "from": "p3", "to": "origin" }
+            },
+            "points": {
+              "p1": [200.0, 0.0],
+              "p2": [339.7928902495638, 221.9244852253966],
+              "p3": [0.0, 250.5567697675958]
+            }
+          }
+        },
+        { "inputs": ["sketch1"], "name": "plate1", "op": "plate", "thickness": 2.0 },
+        {
+          "angle": 90.0,
+          "edges": [
+            "8a04bf8c008097bff07b34722ea237e6",
+            "ff9e217f2618fde5d524684e9d29ebeb",
+            "bf814cb83a0c09f5e6955c6289311e3a"
+          ],
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["plate1"],
+          "name": "flange1",
+          "op": "flange"
+        },
+        {
+          "angle": 90.0,
+          "edges": ["86d7ebd4945317cbb0598a1e4f268e92"],
+          "flip": true,
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["flange1"],
+          "name": "flange2",
+          "op": "flange"
+        }
+      ]
+    }"#;
+    let empty_drawing = r#"{
+      "format": "mcadr-drawing/1",
+      "sheets": [
+        { "name": "sheet", "op": "drawing_sheet", "standard": "ESKD", "format": "A4" }
+      ]
+    }"#;
+    std::fs::write(&part_path, part_src).unwrap();
+    std::fs::write(&drawing_path, empty_drawing).unwrap();
+
+    let mut session = mcadr_model::drawing::DrawingSession::open(&drawing_path).unwrap();
+    let mut preview = mcadr_model::drawing::DrawingPreview::default();
+    let cfg = mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() };
+    preview.set_bending_config(cfg);
+
+    let (added, flat_outcome) = session.auto_layout_sheet_with_default(0, Some((&part_path, None)), &mut preview, &|_| None).unwrap();
+    assert!(added > 0, "must synthesize 3D bend dimensions on sheet 1");
+    assert!(flat_outcome.is_some(), "must create and lay out flat pattern on sheet 2");
+    assert_eq!(session.doc().sheets().len(), 2, "must create sheet 2 for flat pattern");
+    assert!(session.doc().sheet_flat(1).unwrap().is_some(), "sheet 2 must contain flat view");
+    assert_eq!(session.sheet_bend_table(1), Some(true), "sheet 2 must enable bend table");
+
+    let rendered = preview.render(session.doc()).unwrap();
+    assert_eq!(rendered.pages.len(), 2);
+    assert!(rendered.pages[0].views.len() >= 2, "sheet 1 must have main + projected 3D views");
+    assert!(rendered.pages[0].unresolved_dimensions.is_empty(), "sheet 1 dims must resolve: {:?}", rendered.pages[0].unresolved_dimensions);
+    assert!(rendered.pages[1].bend_table_shown, "sheet 2 must render the bend table");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
