@@ -183,8 +183,46 @@ impl BendTableDrag {
     }
 }
 
-fn bend_table_screen_rect(rect_mm: [f64; 4], point: impl Fn([f64; 2]) -> Pos2) -> Rect {
+struct FlatDrag {
+    page: usize,
+    origin: [f64; 2],
+    rect: [f64; 4],
+    frame: mcadr_drawing::sheet::SheetRect,
+    start: [f64; 2],
+    delta: [f64; 2],
+}
+
+impl FlatDrag {
+    fn clamped_delta(&self) -> [f64; 2] {
+        let dx = if self.rect[2] <= self.frame.w {
+            let min_dx = self.frame.x - self.rect[0];
+            let max_dx = self.frame.x + self.frame.w - self.rect[2] - self.rect[0];
+            self.delta[0].clamp(min_dx, max_dx)
+        } else {
+            self.delta[0]
+        };
+        let dy = if self.rect[3] <= self.frame.h {
+            let min_dy = self.frame.y - self.rect[1];
+            let max_dy = self.frame.y + self.frame.h - self.rect[3] - self.rect[1];
+            self.delta[1].clamp(min_dy, max_dy)
+        } else {
+            self.delta[1]
+        };
+        [dx, dy]
+    }
+}
+
+fn paper_rect_screen(rect_mm: [f64; 4], point: impl Fn([f64; 2]) -> Pos2) -> Rect {
     Rect::from_two_pos(point([rect_mm[0], rect_mm[1]]), point([rect_mm[0] + rect_mm[2], rect_mm[1] + rect_mm[3]]))
+}
+
+fn paint_drag_preview(painter: &egui::Painter, preview_rect: Rect) {
+    let stroke = Stroke::new(1.5, SELECTED);
+    let corners = [preview_rect.left_top(), preview_rect.right_top(), preview_rect.right_bottom(), preview_rect.left_bottom()];
+    for i in 0..4 {
+        painter.add(egui::Shape::dashed_line(&[corners[i], corners[(i + 1) % 4]], stroke, 6.0, 4.0));
+    }
+    painter.rect_filled(preview_rect, 0.0, SELECTED.gamma_multiply(0.08));
 }
 
 const DETAIL_SHELF_HANDLE_HIT_PX: f32 = 8.0;
@@ -377,6 +415,7 @@ pub(crate) struct DrawingView {
     move_drag: Option<ViewMove>,
     dimension_drag: Option<DimensionDrag>,
     bend_table_drag: Option<BendTableDrag>,
+    flat_drag: Option<FlatDrag>,
     detail_shelf_drag: Option<DetailShelfDrag>,
     view_callout_drag: Option<ViewCalloutDrag>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
@@ -433,6 +472,7 @@ pub(crate) enum DrawingAction<'a> {
     AddDimension(&'a DrawingPage, DrawingAnnotation),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
+    MoveFlat { sheet_index: usize, origin: [f64; 2] },
     PlaceFragment(&'a DrawingPage, [f64; 2]),
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
     ViewTool(&'a DrawingPage, view_tools::ToolCommit),
@@ -674,6 +714,10 @@ fn format_specialized_view_label<'a>(
 }
 
 fn view_center_mm(page: &DrawingPage, key: DimensionView) -> Option<[f64; 2]> {
+    if key == DimensionView::Flat {
+        let [x, y, w, h] = page.flat_rect()?;
+        return Some([x + w * 0.5, y + h * 0.5]);
+    }
     let model_view = page.views.iter().find(|v| v.key() == key)?;
     let [w, h] = page.view_size(model_view)?;
     Some([model_view.origin[0] + w * 0.5, model_view.origin[1] + h * 0.5])
@@ -794,6 +838,7 @@ struct SheetRow {
     standard: String,
     format: String,
     page_index: Option<usize>,
+    has_flat: bool,
     views: Vec<ViewRow>,
     dimensions: Vec<DimensionRow>,
     requirements: Option<Vec<String>>,
@@ -1444,6 +1489,20 @@ impl Standalone {
         }
     }
 
+    /// Move the flat pattern view on `sheet_index` to `origin` in paper mm while preserving its
+    /// source, scale, rotation, and breaks, and trigger a re-render.
+    pub fn move_sheet_flat(&mut self, sheet_index: usize, origin: [f64; 2], ctx: egui::Context, sources: OpenModels) {
+        let Some(mut flat) = self.doc().and_then(|doc| doc.sheet_flat(sheet_index).ok().flatten()) else { return };
+        flat.origin = Some(origin);
+        if self.session_edit(|session| session.set_sheet_flat(sheet_index, Some(flat))).is_ok() {
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx, sources);
+            }
+        }
+    }
+
     /// Synthesize and append missing 3D bend dimensions on the selected sheet and trigger a re-render.
     pub fn auto_dimension_bends(&mut self, ctx: egui::Context, sources: OpenModels) {
         let sheet_index = self.selected_sheet();
@@ -1834,6 +1893,7 @@ impl Standalone {
         self.view.move_drag = None;
         self.view.dimension_drag = None;
         self.view.bend_table_drag = None;
+        self.view.flat_drag = None;
         self.view.inline_note_edit = None;
         self.view.label_context_menu = None;
         self.cancel_flat_placement();
@@ -1903,6 +1963,7 @@ impl Standalone {
         let mut sheet_click = None;
         let mut view_click = None;
         let mut view_double_click = None;
+        let mut flat_delete = None;
         let mut view_label_click = None;
         let mut view_label_double_click = None;
         let mut modifier_click = None;
@@ -1916,7 +1977,7 @@ impl Standalone {
                 if selectable_wrapped(ui, selected == index, &title).clicked() {
                     sheet_click = Some(index);
                 }
-                if row.views.is_empty() && row.dimensions.is_empty() && row.requirements.is_none() {
+                if row.views.is_empty() && !row.has_flat && row.dimensions.is_empty() && row.requirements.is_none() {
                     continue;
                 }
                 ui.indent(("drawing-sheet-details", index), |ui| {
@@ -1958,6 +2019,32 @@ impl Standalone {
                             });
                         }
                     }
+                    if row.has_flat {
+                        let on = row.page_index.is_some_and(|page| selected_view == Some((page, DimensionView::Flat)));
+                        let flat_label = dimensions::view_label(lang, DimensionView::Flat);
+                        let remove_label = lang.t("drawing-view-flat-remove", "Remove flat pattern");
+                        let mut deleted = false;
+                        let resp = ui
+                            .horizontal_wrapped(|ui| {
+                                let resp = selectable_wrapped(ui, on, &flat_label);
+                                if ui.small_button("×").on_hover_text(remove_label).clicked() {
+                                    deleted = true;
+                                }
+                                resp
+                            })
+                            .inner;
+                        resp.context_menu(|ui| {
+                            if ui.button(remove_label).clicked() {
+                                deleted = true;
+                                ui.close();
+                            }
+                        });
+                        if deleted {
+                            flat_delete = Some(index);
+                        } else if resp.clicked() {
+                            view_click = Some((index, row.page_index, DimensionView::Flat));
+                        }
+                    }
                     if !row.dimensions.is_empty() {
                         ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), row.dimensions.len()));
                         for dimension in &row.dimensions {
@@ -1981,6 +2068,12 @@ impl Standalone {
         });
         if let Some(index) = sheet_click {
             self.select_sheet(index);
+        }
+        if let Some(sheet) = flat_delete {
+            self.apply_view_tool_commit(view_tools::ToolCommit::SetSheetFlat { sheet, flat: None });
+            if self.view.selected_view.is_some_and(|(_, key)| key == DimensionView::Flat) {
+                self.view.selected_view = None;
+            }
         }
         if let Some((sheet, page_index, key)) = view_click.or(view_double_click) {
             let open_editor = view_double_click.is_some();
@@ -2239,6 +2332,7 @@ impl Standalone {
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.bend_table_drag = None;
+            self.view.flat_drag = None;
             self.view.fragment_place = None;
         }
         self.creation_panel(ui, lang, &mut pick, &mut sources);
@@ -2254,6 +2348,7 @@ impl Standalone {
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.bend_table_drag = None;
+            self.view.flat_drag = None;
             self.cancel_flat_placement();
         }
         self.view_tools_panel(ui, lang, &mut pick, &mut sources);
@@ -2743,11 +2838,13 @@ impl Standalone {
         let pages = self.pages();
         doc.sheets()
             .iter()
-            .map(|sheet| {
+            .enumerate()
+            .map(|(sheet_idx, sheet)| {
                 let name = sheet.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
                 let metadata = sheet.get("metadata");
                 let page_index = pages.iter().position(|page| page.name == name);
                 let page = page_index.and_then(|pi| pages.get(pi));
+                let has_flat = doc.sheet_flat(sheet_idx).ok().flatten().is_some();
                 let views = metadata.and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).filter(|views| !views.is_empty());
                 let views = match views {
                     Some(views) => nested_views(metadata_layout(views, page, lang)),
@@ -2758,6 +2855,7 @@ impl Standalone {
                     format: sheet.get("format").and_then(Value::as_str).unwrap_or_default().to_string(),
                     name,
                     page_index,
+                    has_flat,
                     views,
                     dimensions: dimension_rows(metadata, page, lang),
                     requirements: requirement_lines(metadata),
@@ -2847,6 +2945,9 @@ impl Standalone {
                 view_tools::ToolCommit::DeleteView { sheet, view: key }
             };
             self.apply_view_tool_commit(commit);
+            if key == DimensionView::Flat && self.doc().and_then(|doc| doc.sheet_flat(sheet).ok().flatten()).is_none() {
+                self.view.selected_view = None;
+            }
         } else if self.doc().is_some_and(|doc| doc.sheets().len() > 1)
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
         {
@@ -2920,6 +3021,8 @@ impl Standalone {
                     }
                 } else if let Some(DrawingAction::SetBendTableOrigin { sheet_index, origin }) = action {
                     self.set_sheet_bend_table_origin(sheet_index, origin, ui.ctx().clone(), sources());
+                } else if let Some(DrawingAction::MoveFlat { sheet_index, origin }) = action {
+                    self.move_sheet_flat(sheet_index, origin, ui.ctx().clone(), sources());
                 } else if let Some(DrawingAction::Move(page, views)) = action {
                     let name = page.name.clone();
                     let old = page.views.clone();
@@ -3003,7 +3106,7 @@ impl Preview {
                 }
             }
             if let Some(bt) = page.bend_table_rect
-                && bend_table_screen_rect(bt, point).contains(pos)
+                && paper_rect_screen(bt, point).contains(pos)
             {
                 return Some(LabelHit::BendTable { page_index: index });
             }
@@ -3036,6 +3139,10 @@ impl Preview {
         }
         if view.bend_table_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.bend_table_drag = None;
+            ui.ctx().request_repaint();
+        }
+        if view.flat_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.flat_drag = None;
             ui.ctx().request_repaint();
         }
         let view_tool_active = view.view_tool.is_some();
@@ -3132,6 +3239,7 @@ impl Preview {
             view.detail_shelf_drag = None;
             view.view_callout_drag = None;
             view.bend_table_drag = None;
+            view.flat_drag = None;
         }
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
@@ -3198,7 +3306,7 @@ impl Preview {
                 }
                 let local = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
                 if let Some(bt) = page.bend_table_rect
-                    && bend_table_screen_rect(bt, point).contains(origin)
+                    && paper_rect_screen(bt, point).contains(origin)
                 {
                     view.bend_table_drag = Some(BendTableDrag {
                         page: index,
@@ -3209,6 +3317,7 @@ impl Preview {
                         delta: [0.0, 0.0],
                     });
                     view.move_drag = None;
+                    view.flat_drag = None;
                     view.dimension_drag = None;
                     view.detail_shelf_drag = None;
                     view.view_callout_drag = None;
@@ -3233,6 +3342,7 @@ impl Preview {
                         initial_offset,
                     });
                     view.move_drag = None;
+                    view.flat_drag = None;
                     break;
                 }
                 let under = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point).is_some_and(|rect| rect.expand(3.).contains(origin));
@@ -3256,6 +3366,7 @@ impl Preview {
                     }
                     view.selected_view = Some((index, key));
                     view.selected_edge = None;
+                    view.flat_drag = None;
                     view.move_drag = Some(ViewMove {
                         page: index,
                         selected: key,
@@ -3264,6 +3375,32 @@ impl Preview {
                         delta: [0.0, 0.0],
                         all: ctrl,
                         axes,
+                    });
+                } else if let Some(flat_rect_mm) = page.flat_rect()
+                    && let Some(flat_origin) = page.flat_origin()
+                    && paper_rect_screen(flat_rect_mm, point).expand(3.).contains(origin)
+                {
+                    if view.selected_view != Some((index, DimensionView::Flat)) {
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        view.selected_modifier = None;
+                        view.selected_dimension = None;
+                        view.highlighted_view_label = None;
+                    }
+                    view.selected_view = Some((index, DimensionView::Flat));
+                    view.selected_edge = None;
+                    view.move_drag = None;
+                    view.dimension_drag = None;
+                    view.bend_table_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    view.flat_drag = Some(FlatDrag {
+                        page: index,
+                        origin: flat_origin,
+                        rect: flat_rect_mm,
+                        frame: page.sheet.frame,
+                        start: local,
+                        delta: [0.0, 0.0],
                     });
                 }
                 break;
@@ -3350,6 +3487,28 @@ impl Preview {
             }
             if libm::hypot(drag.delta[0], drag.delta[1]) > 0.1 {
                 pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: drag.page, origin: Some(drag.clamped_origin()) });
+            }
+        }
+        if view.flat_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.flat_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.flat_drag) {
+                    drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.flat_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+            }
+            let delta = drag.clamped_delta();
+            if libm::hypot(delta[0], delta[1]) > 0.1 {
+                pick = Some(DrawingAction::MoveFlat { sheet_index: drag.page, origin: [drag.origin[0] + delta[0], drag.origin[1] + delta[1]] });
             }
         }
         if view.dimension_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -3469,6 +3628,27 @@ impl Preview {
                     painter.rect_stroke(rect.expand(3.), 0., Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
                 }
             }
+            if let Some(flat_rect_mm) = page.flat_rect() {
+                let flat_screen = paper_rect_screen(flat_rect_mm, point);
+                if !hit_view
+                    && let Some(at) = select_pointer
+                    && flat_screen.expand(3.).contains(at)
+                {
+                    hit_view = true;
+                    if view.selected_view != Some((index, DimensionView::Flat)) {
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        view.selected_modifier = None;
+                        view.selected_dimension = None;
+                        view.highlighted_view_label = None;
+                        view.selected_edge = None;
+                    }
+                    view.selected_view = Some((index, DimensionView::Flat));
+                }
+                if view.selected_view == Some((index, DimensionView::Flat)) {
+                    painter.rect_stroke(flat_screen.expand(3.), 0., Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+                }
+            }
             let mut overlay = None;
             if let Some(tool) = &mut view.dimension
                 && view.repair.as_ref().is_none_or(|(name, _)| name == &page.name)
@@ -3533,18 +3713,14 @@ impl Preview {
                 pick = Some(DrawingAction::SelectSheet(page));
             }
             if let Some(bt) = page.bend_table_rect {
-                let bt_rect = bend_table_screen_rect(bt, point);
+                let bt_rect = paper_rect_screen(bt, point);
                 if let Some(drag) = view.bend_table_drag.as_ref().filter(|d| d.page == index) {
                     let preview_origin = drag.clamped_origin();
-                    let preview_rect = bend_table_screen_rect([preview_origin[0], preview_origin[1], drag.size[0], drag.size[1]], point);
-                    let stroke = Stroke::new(1.5, SELECTED);
-                    let corners = [preview_rect.left_top(), preview_rect.right_top(), preview_rect.right_bottom(), preview_rect.left_bottom()];
-                    for i in 0..4 {
-                        painter.add(egui::Shape::dashed_line(&[corners[i], corners[(i + 1) % 4]], stroke, 6.0, 4.0));
-                    }
-                    painter.rect_filled(preview_rect, 0.0, SELECTED.gamma_multiply(0.08));
+                    let preview_rect = paper_rect_screen([preview_origin[0], preview_origin[1], drag.size[0], drag.size[1]], point);
+                    paint_drag_preview(&painter, preview_rect);
                 } else if drag_enabled
                     && view.move_drag.is_none()
+                    && view.flat_drag.is_none()
                     && view.dimension_drag.is_none()
                     && view.detail_shelf_drag.is_none()
                     && view.view_callout_drag.is_none()
@@ -3553,6 +3729,11 @@ impl Preview {
                     painter.rect_stroke(bt_rect, 0.0, Stroke::new(1.0, SELECTED.gamma_multiply(0.6)), egui::StrokeKind::Outside);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
+            }
+            if let Some(drag) = view.flat_drag.as_ref().filter(|d| d.page == index) {
+                let delta = drag.clamped_delta();
+                let preview_rect = paper_rect_screen([drag.rect[0] + delta[0], drag.rect[1] + delta[1], drag.rect[2], drag.rect[3]], point);
+                paint_drag_preview(&painter, preview_rect);
             }
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
                 let keys = drag.keys();
@@ -5721,5 +5902,118 @@ mod tests {
         assert!(flat.origin.is_some(), "expected FlatView.origin to be set after auto-layout");
         assert!(h.state().is_modified());
         let _ = std::fs::remove_dir_all(&dir_flat);
+    }
+
+    #[test]
+    fn flat_view_select_drag_tree_and_delete() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = make_sheet_flange_drawing("flat-interactive", true);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        // Give the flat view explicit scale, rotation, and a break to confirm MoveFlat preserves them.
+        let initial_flat = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat view present");
+        let saved_source = initial_flat.source.clone();
+        let saved_breaks = vec![PartBreak { axis: BreakAxis::Horizontal, start: 10.0, end: 20.0, gap_mm: None, style: None, tilt_deg: 0.0 }];
+        drawing
+            .session_edit(|session| {
+                session.set_sheet_flat(
+                    0,
+                    Some(mcadr_model::drawing::FlatView {
+                        source: saved_source.clone(),
+                        origin: Some([60.0, 90.0]),
+                        scale: Some(0.5),
+                        rotated_90: true,
+                        breaks: saved_breaks.clone(),
+                    }),
+                )
+            })
+            .unwrap();
+        drawing.start_render(egui::Context::default(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        let page = &drawing.pages()[0];
+        let flat_rect = page.flat_rect().expect("flat_rect should be computed");
+        let flat_origin = page.flat_origin().expect("flat_origin should be computed");
+        let flat_center = [page.sheet.origin_x_mm + flat_rect[0] + flat_rect[2] * 0.5, flat_rect[1] + flat_rect[3] * 0.5];
+
+        // 1. Clicking inside flat_rect selects DimensionView::Flat.
+        let canvas_ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 750.));
+        let colors = BTreeMap::new();
+        let lang = crate::i18n::I18n::of("ru");
+        let run_canvas = |drawing: &mut Standalone, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = canvas_ctx.run_ui(input, |ui| {
+                drawing.show(ui, &colors, &lang, OpenModels::default);
+            });
+            out.textures_delta.clear();
+        };
+        run_canvas(&mut drawing, Vec::new());
+        let click_pos = drawing.view.canvas.screen(screen, flat_center);
+        run_canvas(
+            &mut drawing,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton { pos: click_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: click_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
+        assert_eq!(drawing.view.selected_view(), Some((0, DimensionView::Flat)), "clicking flat_rect should select DimensionView::Flat");
+
+        // 2. Dragging the flat view updates only origin while preserving source, scale, rotated_90, and breaks.
+        let target_pos = drawing.view.canvas.screen(screen, [flat_center[0] + 15.0, flat_center[1] + 10.0]);
+        run_canvas(
+            &mut drawing,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton { pos: click_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_canvas(&mut drawing, vec![egui::Event::PointerMoved(target_pos)]);
+        run_canvas(
+            &mut drawing,
+            vec![egui::Event::PointerButton { pos: target_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let moved = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat should remain after drag");
+        let moved_origin = moved.origin.expect("moved flat should have explicit origin");
+        assert!((moved_origin[0] - (flat_origin[0] + 15.0)).abs() < 1.5, "expected X shift ~15 mm, got {moved_origin:?} vs {flat_origin:?}");
+        assert!((moved_origin[1] - (flat_origin[1] + 10.0)).abs() < 1.5, "expected Y shift ~10 mm, got {moved_origin:?} vs {flat_origin:?}");
+        assert_eq!(moved.source, saved_source);
+        assert_eq!(moved.scale, Some(0.5));
+        assert!(moved.rotated_90);
+        assert_eq!(moved.breaks, saved_breaks);
+
+        // 3. Tree shows the flat row and clicking it selects DimensionView::Flat.
+        drawing.clear_selection();
+        assert_eq!(drawing.view.selected_view(), None);
+        let mut h = egui_kittest::Harness::builder().with_size([360.0, 600.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show_tree(ui, &lang);
+            },
+            drawing,
+        );
+        h.run();
+        let flat_row = h
+            .query_all_by_label("Развёртка")
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+            .expect("expected `Развёртка` row in drawing tree");
+        flat_row.click();
+        h.run();
+        assert_eq!(h.state().view.selected_view(), Some((0, DimensionView::Flat)), "clicking flat row in tree should select DimensionView::Flat");
+        let mut drawing = h.into_state();
+
+        // 4. Pressing Delete while DimensionView::Flat is selected removes the flat view and clears selection.
+        run_canvas(
+            &mut drawing,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        wait_for_preview(&mut drawing);
+        assert!(drawing.doc().unwrap().sheet_flat(0).unwrap().is_none(), "Delete should remove the flat view");
+        assert_eq!(drawing.view.selected_view(), None, "selection should be cleared after deleting flat view");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

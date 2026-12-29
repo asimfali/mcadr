@@ -345,6 +345,45 @@ impl DrawingPage {
         self.dimensions.symmetry_axes.get(&view).copied()
     }
 
+    /// Paper-space bounding box `[x, y, w, h]` of the flat pattern view (`DimensionView::Flat`), if present.
+    pub fn flat_rect(&self) -> Option<[f64; 4]> {
+        let range = self.dimensions.contour_views.iter().find(|(v, _)| *v == DimensionView::Flat).map(|(_, r)| r.clone())?;
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for (stroke, _) in &self.dimensions.contours[range] {
+            match stroke.geometry {
+                Geometry::Line { from, to } => {
+                    for p in [from, to] {
+                        lo[0] = lo[0].min(p[0]);
+                        lo[1] = lo[1].min(p[1]);
+                        hi[0] = hi[0].max(p[0]);
+                        hi[1] = hi[1].max(p[1]);
+                    }
+                }
+                Geometry::Arc { center, radius_mm, .. } => {
+                    lo[0] = lo[0].min(center[0] - radius_mm);
+                    lo[1] = lo[1].min(center[1] - radius_mm);
+                    hi[0] = hi[0].max(center[0] + radius_mm);
+                    hi[1] = hi[1].max(center[1] + radius_mm);
+                }
+                Geometry::Triangle { points } => {
+                    for p in points {
+                        lo[0] = lo[0].min(p[0]);
+                        lo[1] = lo[1].min(p[1]);
+                        hi[0] = hi[0].max(p[0]);
+                        hi[1] = hi[1].max(p[1]);
+                    }
+                }
+            }
+        }
+        (lo[0].is_finite() && hi[0] > lo[0] && hi[1] > lo[1]).then_some([lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]])
+    }
+
+    /// Paper-space origin `[x, y]` of the flat pattern view (`DimensionView::Flat`), if present.
+    pub fn flat_origin(&self) -> Option<[f64; 2]> {
+        self.dimension_views.get(&DimensionView::Flat).map(|g| g.transform.origin)
+    }
+
     /// Preview holes hidden by or intersected by `breaks`, and dimensions on `view` that lose a support.
     pub fn part_break_impact(&self, view: DimensionView, breaks: &[PartBreak]) -> Option<PartBreakImpact> {
         let unbroken = self.unbroken_targets.get(&view)?;
