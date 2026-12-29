@@ -31,6 +31,32 @@ pub(crate) use placement::{Control, DirectionPick};
 pub(crate) use view_tools::ViewToolKind;
 
 use mcadr_drawing::sheet::{DrawingElement, LayerAssignments};
+/// Shared button for triggering automatic 3D bend dimensioning on the current drawing sheet.
+pub(crate) fn auto_dimension_bends_button(ui: &mut egui::Ui, lang: &crate::i18n::I18n, enabled: bool) -> bool {
+    let label = lang.t("drawing-auto-dimension-bends", "Auto-dimension bends on views");
+    let hint = lang.t(
+        "drawing-auto-dimension-bends-hint",
+        "Automatically place missing bend, flange, angle, radius and thickness dimensions on 3D views of the sheet",
+    );
+    ui.horizontal_wrapped(|ui| {
+        let clicked = crate::icons::button(ui, crate::icons::Icon::Dimension, label, hint, enabled).clicked();
+        ui.add(egui::Label::new(label).wrap()).on_hover_text(hint);
+        clicked
+    })
+    .inner
+}
+
+fn auto_layout_flat_button(ui: &mut egui::Ui, lang: &crate::i18n::I18n) -> bool {
+    let label = lang.t("drawing-auto-layout-flat", "Auto-layout flat pattern");
+    let hint = lang.t("drawing-auto-layout-flat-hint", "Orient the flat pattern, pick a standard ESKD scale, add auto-breaks, or move to sheet 2");
+    ui.horizontal_wrapped(|ui| {
+        let clicked = crate::icons::button(ui, crate::icons::Icon::Flat, label, hint, true).clicked();
+        ui.add(egui::Label::new(label).wrap()).on_hover_text(hint);
+        clicked
+    })
+    .inner
+}
+
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
@@ -1407,6 +1433,46 @@ impl Standalone {
         }
     }
 
+    /// Synthesize and append missing 3D bend dimensions on the selected sheet and trigger a re-render.
+    pub fn auto_dimension_bends(&mut self, ctx: egui::Context, sources: OpenModels) {
+        let sheet_index = self.selected_sheet();
+        let flat_display = self.flat_display;
+        let bending_config = self.bending_config.clone();
+        let mut preview = DrawingPreview::default();
+        preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
+        preview.set_bending_config(bending_config);
+        let result = self.session_edit(|session| session.auto_dimension_bends(sheet_index, &mut preview, &|path| sources.lookup(path)));
+        if result.is_ok() {
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx, sources);
+            }
+        }
+    }
+
+    /// Automatically orient, scale, break, and place the flat pattern on the selected sheet,
+    /// switching to the new sheet when it overflows, and trigger a re-render.
+    pub fn auto_layout_flat(&mut self, ctx: &egui::Context, sources: OpenModels) {
+        let sheet_index = self.selected_sheet();
+        let flat_display = self.flat_display;
+        let bending_config = self.bending_config.clone();
+        let mut preview = DrawingPreview::default();
+        preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
+        preview.set_bending_config(bending_config);
+        let result = self.session_edit(|session| session.auto_layout_flat(sheet_index, &mut preview, &|path| sources.lookup(path)));
+        if let Ok(outcome) = result {
+            if outcome.created_new_sheet {
+                self.select_sheet(outcome.target_sheet);
+            }
+            if self.pending.is_some() {
+                self.render_needed = true;
+            } else {
+                self.start_render(ctx.clone(), sources);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         let doc = DrawingDocument::open(path)?;
@@ -2121,6 +2187,11 @@ impl Standalone {
             self.orientation_tiles(ui, lang, &mut sources);
             self.sketch_tool.button(ui, lang, &self.path, &mut sources);
         });
+        let sheet = self.selected_sheet();
+        let has_flat = self.doc().and_then(|d| d.sheet_flat(sheet).ok().flatten()).is_some();
+        if has_flat && auto_layout_flat_button(ui, lang) {
+            self.auto_layout_flat(ui.ctx(), sources());
+        }
         let template = self.sketch_tool.panel(ui, lang, &self.path, &mut pick, &mut sources);
         self.view.sketch_place = template;
         if self.sketch_tool.is_active() {
@@ -2185,9 +2256,18 @@ impl Standalone {
     }
 
     /// The "Dimensions" section: dimension tools and the active tool's parameters.
-    pub(crate) fn dimensions_section(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, keys: &crate::actions::Keys) {
+    pub(crate) fn dimensions_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: &crate::i18n::I18n,
+        keys: &crate::actions::Keys,
+        mut sources: impl FnMut() -> OpenModels,
+    ) {
         let ready = self.dimension_ready();
         ui.add_enabled_ui(ready, |ui| self.view.dimension_toolbar(ui, lang, keys));
+        if auto_dimension_bends_button(ui, lang, ready) {
+            self.auto_dimension_bends(ui.ctx().clone(), sources());
+        }
         if self.view.dimension.is_some() {
             self.view.creation = None;
             self.view.view_tool = None;
@@ -2343,7 +2423,7 @@ impl Standalone {
         let keys = crate::actions::Keys::default();
         self.sheet_controls(ui, lang);
         self.views_section(ui, lang, &mut pick, &mut sources);
-        self.dimensions_section(ui, lang, &keys);
+        self.dimensions_section(ui, lang, &keys, &mut sources);
         self.document_section(ui, lang, &mut pick, &mut sources);
     }
 
@@ -5447,5 +5527,163 @@ mod tests {
         assert_eq!(run(egui::Theme::Dark, false), (DARK_PASTEBOARD_FILL, (DARK_PAPER_FILL, DARK_PAPER_STROKE)));
         assert_eq!(run(egui::Theme::Dark, true), (DARK_PASTEBOARD_FILL, (Color32::WHITE, Color32::from_gray(128))));
         assert_eq!(run(egui::Theme::Light, false), (LIGHT_PASTEBOARD_FILL, (Color32::WHITE, Color32::from_gray(128))));
+    }
+
+    fn make_sheet_flange_drawing(name: &str, with_flat: bool) -> (PathBuf, PathBuf) {
+        use mcadr_model::drawing::{DrawingView as ModelDrawingView, FlatView, ViewSource};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_flange.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_flange.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let doc = mcadr_model::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+        let drawing_path = drawings.join("sheet_flange.drawing.json");
+
+        let choices = ViewSource::choices(&drawing_path, &model_path, &doc, None).unwrap();
+        let body_source = choices.outputs.iter().find(|(label, _, _)| label.contains("flanged")).or(choices.outputs.last()).unwrap().1.clone();
+
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        session
+            .add_view(
+                0,
+                ModelDrawingView {
+                    legacy_key: None,
+                    side: None,
+                    support: None,
+                    plane: None,
+                    parent: None,
+                    section: None,
+                    complex_section: None,
+                    auxiliary: None,
+                    local: None,
+                    detail: None,
+                    crop: None,
+                    local_sections: Vec::new(),
+                    breaks: Vec::new(),
+                    detached: false,
+                    id: Some(1),
+                    direction: ProjectionDirection::Front,
+                    origin: [80.0, 150.0],
+                    scale: 1.0,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
+                },
+                Some(&body_source),
+            )
+            .unwrap();
+        if with_flat {
+            let flat_choice = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+            session
+                .set_sheet_flat(0, Some(FlatView { source: flat_choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }))
+                .unwrap();
+        }
+        session.save().unwrap();
+        (dir, drawing_path)
+    }
+
+    #[test]
+    fn auto_dimension_bends_button_adds_dimensions_on_sheet() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = make_sheet_flange_drawing("auto-dim-bends", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let before =
+            drawing.doc().unwrap().sheets()[0].get("metadata").and_then(|m| m.get(METADATA_KEY)).and_then(Value::as_array).map_or(0, Vec::len);
+        assert_eq!(before, 0, "expected no initial dimensions on the sheet");
+
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                let keys = crate::actions::Keys::default();
+                drawing.dimensions_section(ui, &lang, &keys, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let button_label = "Образмерить гибы на видах";
+        let button = h
+            .query_all_by_label(button_label)
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+            .unwrap_or_else(|| panic!("expected `{button_label}` button in dimensions section"));
+        assert!(!button.accesskit_node().is_disabled(), "`{button_label}` button should be enabled");
+        button.click();
+        h.run();
+        wait_for_preview(h.state_mut());
+        h.run();
+
+        let dims = h.state().doc().unwrap().sheets()[0]
+            .get("metadata")
+            .and_then(|m| m.get(METADATA_KEY))
+            .and_then(Value::as_array)
+            .expect("expected metadata[\"drawing.dimensions\"] array after clicking auto-dimension bends");
+        assert!(!dims.is_empty(), "expected non-empty drawing.dimensions after auto-dimension bends");
+        assert!(h.state().is_modified());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_layout_flat_button_visibility_and_action() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let lang = crate::i18n::I18n::of("ru");
+        let button_label = "Автооформление развёртки";
+
+        // 1. Without FlatView on the current sheet, the button is hidden.
+        let (dir_no_flat, path_no_flat) = make_sheet_flange_drawing("auto-layout-no-flat", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path_no_flat, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.views_section(ui, &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        assert!(h.query_by_label(button_label).is_none(), "`{button_label}` must be hidden when the current sheet has no FlatView");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir_no_flat);
+
+        // 2. With FlatView on the current sheet, the button is shown and lays out the flat pattern.
+        let (dir_flat, path_flat) = make_sheet_flange_drawing("auto-layout-flat", true);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path_flat, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.doc().unwrap().sheet_flat(0).unwrap().is_some());
+        let mut h = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.views_section(ui, &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let button = h
+            .query_all_by_label(button_label)
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+            .unwrap_or_else(|| panic!("expected `{button_label}` button in views section when FlatView is present"));
+        assert!(!button.accesskit_node().is_disabled(), "`{button_label}` button should be enabled");
+        button.click();
+        h.run();
+        wait_for_preview(h.state_mut());
+        h.run();
+
+        let doc = h.state().doc().unwrap();
+        let target = if doc.sheets().len() > 1 { 1 } else { 0 };
+        if doc.sheets().len() > 1 {
+            assert_eq!(h.state().selected_sheet(), 1, "expected switch to sheet 2 when flat overflows");
+            assert!(doc.sheet_flat(0).unwrap().is_none(), "flat should have moved off sheet 1");
+        }
+        let flat = doc.sheet_flat(target).unwrap().expect("expected FlatView on target sheet after auto-layout");
+        assert!(flat.scale.is_some(), "expected FlatView.scale to be set after auto-layout");
+        assert!(flat.origin.is_some(), "expected FlatView.origin to be set after auto-layout");
+        assert!(h.state().is_modified());
+        let _ = std::fs::remove_dir_all(&dir_flat);
     }
 }

@@ -145,6 +145,12 @@ pub enum DrawingEdit {
         index: usize,
         flat: Option<super::FlatView>,
     },
+    AutoDimensionBends {
+        index: usize,
+    },
+    AutoLayoutFlat {
+        index: usize,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -235,6 +241,12 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             }
             DrawingEdit::SetSheetFlat { index, flat } => {
                 session.set_sheet_flat(*index, flat.clone())?;
+            }
+            DrawingEdit::AutoDimensionBends { index } => {
+                session.auto_dimension_bends(*index, &mut preview, &|_| None)?;
+            }
+            DrawingEdit::AutoLayoutFlat { index } => {
+                session.auto_layout_flat(*index, &mut preview, &|_| None)?;
             }
         }
     }
@@ -1021,7 +1033,12 @@ mod tests {
 
         let mut drawing_session = DrawingSession::new_empty(&drawing_path).unwrap();
         drawing_session.update_sheet_format(0, "A4", Some("landscape")).unwrap();
-        drawing_session.set_sheet_flat(0, Some(super::super::FlatView { source: choice.source, origin: None, scale: None })).unwrap();
+        drawing_session
+            .set_sheet_flat(
+                0,
+                Some(super::super::FlatView { source: choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }),
+            )
+            .unwrap();
         drawing_session.save().unwrap();
 
         let dashed_pattern = "[3 1.5] 0 d";

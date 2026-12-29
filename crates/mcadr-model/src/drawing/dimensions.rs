@@ -1960,6 +1960,14 @@ impl DimensionGeometry {
         &self.text_style
     }
 
+    pub(super) fn straight_edges_map(&self) -> &BTreeMap<TopoId, ProjectedStraightEdge> {
+        &self.data.straight_edges
+    }
+
+    pub(super) fn arcs_map(&self) -> &BTreeMap<TopoId, ProjectedArc> {
+        &self.data.arcs
+    }
+
     /// Smart dimension rules inherited from the sheet standard.
     pub fn smart_dimension_rules(&self) -> SmartDimensionRules {
         self.smart

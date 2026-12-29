@@ -355,7 +355,7 @@ impl FlatTool {
 
         click_paper.map(|origin| ToolCommit::SetSheetFlat {
             sheet: page_index,
-            flat: Some(FlatView { source: choice.source.clone(), origin: Some(origin), scale: self.scale }),
+            flat: Some(FlatView { source: choice.source.clone(), origin: Some(origin), scale: self.scale, rotated_90: false, breaks: Vec::new() }),
         })
     }
 
@@ -473,8 +473,10 @@ impl FlatTool {
             if ui.add_enabled(can_place, egui::Button::new(place_label)).clicked()
                 && let Some(choice) = self.choices.get(self.selected)
             {
-                commit =
-                    Some(ToolCommit::SetSheetFlat { sheet, flat: Some(FlatView { source: choice.source.clone(), origin: None, scale: self.scale }) });
+                commit = Some(ToolCommit::SetSheetFlat {
+                    sheet,
+                    flat: Some(FlatView { source: choice.source.clone(), origin: None, scale: self.scale, rotated_90: false, breaks: Vec::new() }),
+                });
             }
             if existing.is_some() {
                 let remove_label = lang.t("drawing-view-flat-remove", "Remove flat pattern");

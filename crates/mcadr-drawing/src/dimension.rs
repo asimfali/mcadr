@@ -317,7 +317,8 @@ impl DimensionLine {
         text_style: &TextStyle,
         face: &FontFace,
     ) -> DimensionNumber {
-        let text = append_note(format!("{}{}", style.format_length(value), if self.reference { "*" } else { "" }), note);
+        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
+        let text = append_note(format!("{}{star}", style.format_length(value)), note);
         let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let mut anchor = self.tips[end];
         let axis = usize::from(self.along[0] != 0.0);
@@ -466,7 +467,7 @@ impl DimensionLine {
             let number = self.ordinate_number_with_note(1 - origin, nominal_mm, note, style, text_style, face);
             return DimensionLayout { number, extension_lines, arrows };
         }
-        let star = if self.reference { "*" } else { "" };
+        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
         let text = if self.mark == LinearMark::Chamfer45 {
             format!("{}{star}", chamfer_text(style, nominal_mm))
         } else {
@@ -616,7 +617,8 @@ impl AngularLine {
             }
         }
         let arc = DimensionArc { center, radius_mm, start_rad, sweep_rad };
-        let text = append_note(format!("{prefix}{}{}", angle_text(sweep_rad), if self.reference { "*" } else { "" }), note);
+        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
+        let text = append_note(format!("{prefix}{}{star}", angle_text(sweep_rad)), note);
         arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text, extension_lines, arc_side: None }, [true, true])
     }
 
@@ -766,7 +768,7 @@ impl AngularLine {
         let arrows = if sweep_rad >= 0.0 { [false, true] } else { [true, false] };
         let mut layout =
             arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text: String::new(), extension_lines, arc_side: None }, arrows);
-        let star = if self.reference { "*" } else { "" };
+        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
         let text = append_note(format!("{prefix}{}{star}", angle_text(sweep.abs())), note);
         let measured = start_rad + sweep_rad;
         let (sin, cos) = libm::sincos(measured);
@@ -2063,7 +2065,9 @@ impl DimensionArc {
 
 fn append_note(mut text: String, note: Option<&str>) -> String {
     if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
-        text.push(' ');
+        if !note.starts_with('*') {
+            text.push(' ');
+        }
         text.push_str(note);
     }
     text

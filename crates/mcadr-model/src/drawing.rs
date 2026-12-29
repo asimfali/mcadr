@@ -1455,6 +1455,7 @@ fn layout_sources(
                         area,
                         None,
                         None,
+                        &[],
                         template,
                         fonts,
                         &mut page,
@@ -1562,6 +1563,11 @@ fn layout_sources(
             page.unfold = Some((source.name.clone(), body_name));
             let default_settings = crate::levels::FlatSettings::default();
             let settings = flat_entry.doc.flats.get(&source.name).unwrap_or(&default_settings);
+            let oriented_flat: std::borrow::Cow<'_, Flat> = if flat_entry.rotated_90 {
+                std::borrow::Cow::Owned(flat_entry.flat.rotated_90_ccw())
+            } else {
+                std::borrow::Cow::Borrowed(flat_entry.flat)
+            };
             let resolved = crate::session::resolve_flat_bends(
                 Some(flat_entry.doc),
                 flat_entry.level,
@@ -1569,7 +1575,7 @@ fn layout_sources(
                 flat_entry.graph,
                 flat_entry.evaluation,
                 Some(flat_entry.output),
-                flat_entry.flat,
+                oriented_flat.as_ref(),
                 settings,
                 &models.bending_config,
                 doc_props,
@@ -1577,9 +1583,9 @@ fn layout_sources(
             let bend_dims = models
                 .bending_config
                 .auto_dimension_bends
-                .then(|| mcadr_bends::compute_flat_bend_dimensions(flat_entry.flat, &flat_entry.flat.bend_groups()));
+                .then(|| mcadr_bends::compute_flat_bend_dimensions(oriented_flat.as_ref(), &oriented_flat.bend_groups()));
             pending_bend_marks = layout_flat(
-                flat_entry.flat,
+                oriented_flat.as_ref(),
                 Some(&resolved.bends),
                 &resolved.step_sequences,
                 bend_dims.as_deref().unwrap_or(&[]),
@@ -1587,6 +1593,7 @@ fn layout_sources(
                 page.view_area,
                 flat_entry.origin,
                 flat_entry.scale,
+                flat_entry.breaks,
                 template,
                 fonts,
                 &mut page,
@@ -8353,6 +8360,7 @@ fn layout_flat(
     area: SheetRect,
     explicit_origin: Option<[f64; 2]>,
     explicit_scale: Option<f64>,
+    breaks: &[PartBreak],
     template: &StandardTemplate,
     fonts: &FontStore,
     page: &mut DrawingPage,
@@ -8474,8 +8482,41 @@ fn layout_flat(
         Some(_) => return Err("flat view origin must be finite".into()),
         None => [area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0],
     };
-    let transform = ViewTransform::affine([x, y], [0.; 2], scale);
+    let resolved_breaks = if !breaks.is_empty() {
+        let mut flat_segs: Vec<[Vec2; 2]> = Vec::new();
+        for piece in &flat.pieces {
+            match piece {
+                FlatPiece::Line(a, b) => flat_segs.push([*a, *b]),
+                FlatPiece::Polyline(pts) => {
+                    for pair in pts.windows(2) {
+                        flat_segs.push([pair[0], pair[1]]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        resolve_part_breaks(breaks, &flat_segs, &[], Vec2::new(0.0, 0.0), flat.size, [x, y], scale, &template.part_break).ok()
+    } else {
+        None
+    };
+    let transform = resolved_breaks.as_ref().map_or_else(|| ViewTransform::affine([x, y], [0.; 2], scale), |r| r.transform.clone());
     let point = |p: Vec2| transform.paper(p.into());
+    if let Some(resolved) = &resolved_breaks {
+        let thin = template.resolved_layer(DrawingElement::Thin);
+        for &[a, b] in &resolved.boundary_segs_paper {
+            dimensions.masked_lines.push((
+                Stroke {
+                    element: DrawingElement::Thin,
+                    geometry: Geometry::Line { from: a.into(), to: b.into() },
+                    width_mm: thin.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                },
+                None,
+            ));
+        }
+    }
     let style = view_text_style(template);
     let contour = template.resolved_layer(DrawingElement::Contour);
     let mut bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
@@ -8512,6 +8553,24 @@ fn layout_flat(
                     },
                     source_id,
                 ));
+            }
+            continue;
+        }
+        if let (Some(resolved), &FlatPiece::Line(a, b)) = (&resolved_breaks, piece) {
+            for cell in &resolved.cells {
+                for [pa, pb] in clip_segment_to_polys(a, b, &cell.clip_polys) {
+                    dimensions.contours.push((
+                        Stroke {
+                            element: DrawingElement::Contour,
+                            geometry: Geometry::Line { from: cell.transform.paper(pa.into()), to: cell.transform.paper(pb.into()) },
+                            width_mm: contour.width_mm,
+                            dash_mm: contour.dash_mm,
+                            dash_phase_mm: 0.0,
+                            round_caps: contour.dash_mm.is_empty(),
+                        },
+                        source_id,
+                    ));
+                }
             }
             continue;
         }
@@ -19835,6 +19894,7 @@ mod tests {
             area,
             None,
             None,
+            &[],
             &template,
             &fonts,
             &mut page,

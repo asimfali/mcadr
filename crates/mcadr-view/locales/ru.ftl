@@ -1459,6 +1459,10 @@ drawing-dimension-smart-first = Щёлкните по геометрии чер�
 drawing-dimension-smart-second = Щёлкните по второй точке или геометрии.
 drawing-dimension-smart-place = Щёлкните по пустому месту, чтобы поставить размер; по другой геометрии — парный размер.
 drawing-dimension-smart-place-ambiguous = Щёлкните по пустому месту, чтобы поставить; по другой геометрии — парный размер; Tab переключает тип.
+drawing-auto-dimension-bends = Образмерить гибы на видах
+drawing-auto-dimension-bends-hint = Автоматически проставить недостающие размеры гибов, полок, углов, радиусов и толщины на 3D-видах листа
+drawing-auto-layout-flat = Автооформление развёртки
+drawing-auto-layout-flat-hint = Повернуть развёртку по правилу, подобрать стандартный масштаб ЕСКД, добавить авторазрывы или перенести на лист 2
 
 drawing-chamfer = Фаска 45°
 drawing-chamfer-first = Выберите видимое ребро фаски под 45° к горизонтали.

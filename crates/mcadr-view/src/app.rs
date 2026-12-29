@@ -8912,7 +8912,20 @@ impl Viewer {
         let active = self.active;
         let doc = &mut self.docs[active];
         doc.drawing_view.dimension_toolbar(ui, &self.i18n, &self.keys);
+        let auto_clicked = crate::drawing::auto_dimension_bends_button(ui, &self.i18n, true);
         doc.drawing_view.dimension_panel(ui, &self.i18n);
+        if auto_clicked
+            && let Some(result) = self.embedded_preview_result()
+            && let Ok(preview) = &*result
+        {
+            let sheet = selected_drawing_view(&self.docs[active].drawing_view, self.docs[active].drawing_pick, &preview.pages)
+                .map(|(page, _)| page)
+                .or(preview.pages.first())
+                .map(|page| page.name.clone());
+            if let Some(sheet) = sheet {
+                self.send(Request::Command("auto_dimension_bends", json!({"sheet": sheet})));
+            }
+        }
     }
 
     fn embedded_drawing_decoration_section(&mut self, ui: &mut egui::Ui) {
@@ -8975,10 +8988,11 @@ impl Viewer {
                 self.drawing_local_fragment_controls(ui);
             }
             Section::DrawingDimensions => {
+                let docs = &self.docs;
                 let i18n = &self.i18n;
                 let keys = &self.keys;
                 if let Some(drawing) = self.drawings.get_mut(index) {
-                    drawing.dimensions_section(ui, i18n, keys);
+                    drawing.dimensions_section(ui, i18n, keys, || OpenModels::capture(docs, active));
                 }
             }
             Section::DrawingDecoration => {

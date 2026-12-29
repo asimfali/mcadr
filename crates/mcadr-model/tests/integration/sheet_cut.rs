@@ -753,7 +753,12 @@ fn flat_bend_order_persists_and_draws_marks() {
     let flats = mcadr_model::drawing::ViewSource::flat_choices(&drawing_path, &path, &doc, None).unwrap();
     let choice = &flats[0];
     let mut drawing = mcadr_model::drawing::DrawingSession::new_empty(&drawing_path).unwrap();
-    drawing.set_sheet_flat(0, Some(mcadr_model::drawing::FlatView { source: choice.source.clone(), origin: None, scale: None })).unwrap();
+    drawing
+        .set_sheet_flat(
+            0,
+            Some(mcadr_model::drawing::FlatView { source: choice.source.clone(), origin: None, scale: None, rotated_90: false, breaks: Vec::new() }),
+        )
+        .unwrap();
     let mut preview = mcadr_model::drawing::DrawingPreview::default();
     let rendered = preview.render(drawing.doc()).unwrap();
     let has_mark_3 = rendered.pages[0].sheet.texts.iter().any(|t| t.text == "3");
