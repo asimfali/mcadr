@@ -272,7 +272,8 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             thickness_normal = Some(canonical_unit(p0.normal));
         }
 
-        let orthogonal = is_world_aligned(p0.normal) && is_world_aligned(p1.normal);
+        let orthogonal = (is_world_aligned(p0.normal) && is_world_aligned(p1.normal))
+            || (p0.normal.dot(p1.normal).abs() <= 1e-3 && (is_world_aligned(p0.normal) || is_world_aligned(p1.normal)));
 
         let mut flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
         let mut flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
@@ -313,20 +314,34 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
     let ref_suffix = if settings.mark_overall_reference { settings.reference_suffix.clone() } else { String::new() };
     let ctrl_suffix = if settings.mark_bend_angles_controlled { settings.controlled_suffix.clone() } else { String::new() };
 
-    // Count how many distinct bends touch each planar flange face.
-    // A face shared by >= 2 bends is an interior web (e.g. U-channel bottom wall between two bends),
-    // whose outer span is already governed by `OverallSpan` rather than a free flange length.
-    let mut flange_bend_count: BTreeMap<TopoId, usize> = BTreeMap::new();
+    // Count how many distinct bends touch each planar flange face and collect their bend axes.
+    // A face shared by >= 2 bends is an interior web (e.g. U-channel bottom wall between two bends);
+    // if those bends have non-parallel axes, it is a 2D base plate with perimeter flanges (never a linear flange).
+    let mut flange_bend_axes: BTreeMap<TopoId, Vec<Vec3>> = BTreeMap::new();
     for bend in &bends {
         for flange in &bend.flanges {
-            *flange_bend_count.entry(flange.face_id).or_insert(0) += 1;
+            flange_bend_axes.entry(flange.face_id).or_default().push(bend.axis);
         }
     }
+    let is_multi_axis_base = |face_id: TopoId| -> bool {
+        let Some(axes) = flange_bend_axes.get(&face_id) else { return false };
+        axes.len() >= 2 && axes.iter().skip(1).any(|a| a.dot(axes[0]).abs() < 0.995)
+    };
+
+    // Group perimeter flanges sharing a multi-axis base plate by `(base_face, signed_tangent_dir, nominal_height)`
+    // so equal-height flanges on the same side of a plate produce one clean height dimension, preferring an
+    // orthogonal (world-axis) bend for crisp side-view anchoring.
+    let mut seen_base_flange_groups: BTreeMap<(TopoId, [i64; 3], i64), (bool, usize)> = BTreeMap::new();
 
     for bend in &bends {
-        for flange in &bend.flanges {
-            let is_interior_web = flange_bend_count.get(&flange.face_id).copied().unwrap_or(0) >= 2;
-            if is_interior_web && is_world_aligned(flange.tangent_dir) {
+        let other_is_base = |flange_idx: usize| -> Option<TopoId> {
+            let other_id = bend.flanges[1 - flange_idx].face_id;
+            is_multi_axis_base(other_id).then_some(other_id)
+        };
+        for (fi, flange) in bend.flanges.iter().enumerate() {
+            let axes_count = flange_bend_axes.get(&flange.face_id).map_or(0, Vec::len);
+            let is_interior_web = axes_count >= 2;
+            if is_multi_axis_base(flange.face_id) || (is_interior_web && is_world_aligned(flange.tangent_dir)) {
                 continue;
             }
             if flange.length_mm > 0.1 {
@@ -334,7 +349,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 if let Some(edge_id) = flange.outer_edge_id {
                     supports.push(edge_id);
                 }
-                items.push(SheetRequirement {
+                let req = SheetRequirement {
                     id: RequirementId::FlangeLength { bend_face: bend.inner_face, flange_face: flange.face_id },
                     nominal: flange.length_mm,
                     profile_axis: Some(bend.axis),
@@ -342,7 +357,20 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                     support_ids: supports,
                     suffix: ctrl_suffix.clone(),
                     reference: false,
-                });
+                };
+                if let Some(base_id) = other_is_base(fi) {
+                    let key = (base_id, quant_vec3(flange.tangent_dir, 1e-2), (flange.length_mm * 20.0).round() as i64);
+                    let axis_world = is_world_aligned(bend.axis);
+                    if let Some(&(prev_world, prev_idx)) = seen_base_flange_groups.get(&key) {
+                        if axis_world && !prev_world {
+                            items[prev_idx] = req;
+                            seen_base_flange_groups.insert(key, (true, prev_idx));
+                        }
+                        continue;
+                    }
+                    seen_base_flange_groups.insert(key, (axis_world, items.len()));
+                }
+                items.push(req);
             }
         }
 
@@ -444,10 +472,15 @@ pub fn evaluate_view_suitability(reqs: &SheetRequirements, page: &DrawingPage) -
         let mut candidates = Vec::new();
         for (&view, frame) in &page.view_frames {
             let [vx, vy, vz] = *frame;
-            let true_size = match (item.profile_axis, item.measure_dir) {
-                (Some(axis), _) => axis.dot(vz).abs() >= 0.998,
-                (None, Some(dir)) => dir.dot(vz).abs() <= 0.02 && (dir.dot(vx).abs() > 0.02 || dir.dot(vy).abs() > 0.02),
-                (None, None) => true,
+            let (true_size, profile_bonus) = match (item.profile_axis, item.measure_dir) {
+                (Some(axis), Some(dir)) if matches!(item.id, RequirementId::FlangeLength { .. }) => {
+                    let axis_perp = axis.dot(vz).abs() >= 0.998;
+                    let dir_in_plane = dir.dot(vz).abs() <= 0.02 && (dir.dot(vx).abs() > 0.02 || dir.dot(vy).abs() > 0.02);
+                    (axis_perp || dir_in_plane, if axis_perp { 15 } else { 0 })
+                }
+                (Some(axis), _) => (axis.dot(vz).abs() >= 0.998, 0),
+                (None, Some(dir)) => (dir.dot(vz).abs() <= 0.02 && (dir.dot(vx).abs() > 0.02 || dir.dot(vy).abs() > 0.02), 0),
+                (None, None) => (true, 0),
             };
             if !true_size {
                 continue;
@@ -459,7 +492,7 @@ pub fn evaluate_view_suitability(reqs: &SheetRequirements, page: &DrawingPage) -
                 DimensionView::Instance(_) => 15,
                 _ => 5,
             };
-            let score = base + (visible_supports as i32) * 10;
+            let score = base + profile_bonus + (visible_supports as i32) * 10;
             candidates.push(ViewSuitability { view, true_size, visible_supports, score });
         }
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.view.cmp(&b.view)));

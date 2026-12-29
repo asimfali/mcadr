@@ -334,3 +334,136 @@ fn example4_trapezoid_profile_150_deg_and_pdf_determinism() {
 
     assert_auto_dim_pdf_deterministic(&trap_src, "drawing", "trapezoid");
 }
+
+#[test]
+fn example5_oblique_flange_flat_and_3d_bends() {
+    let flange_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "sketch1",
+          "op": "sketch",
+          "plane": {
+            "normal": [1.0, 0.0, 0.0],
+            "origin": [0.0, 0.0, 0.0],
+            "x_axis": [0.0, 1.0, 0.0]
+          },
+          "sketch": {
+            "constraints": [
+              { "line": "l1", "type": "length", "value": 200.0 },
+              { "line": "l1", "type": "horizontal" },
+              { "points": ["origin", "p3"], "type": "vertical" }
+            ],
+            "lines": {
+              "l1": { "from": "origin", "to": "p1" },
+              "l2": { "from": "p1", "to": "p2" },
+              "l3": { "from": "p2", "to": "p3" },
+              "l4": { "from": "p3", "to": "origin" }
+            },
+            "points": {
+              "p1": [200.0, 0.0],
+              "p2": [339.7928902495638, 221.9244852253966],
+              "p3": [0.0, 250.5567697675958]
+            }
+          }
+        },
+        { "inputs": ["sketch1"], "name": "plate1", "op": "plate", "thickness": 2.0 },
+        {
+          "angle": 90.0,
+          "edges": [
+            "8a04bf8c008097bff07b34722ea237e6",
+            "ff9e217f2618fde5d524684e9d29ebeb",
+            "bf814cb83a0c09f5e6955c6289311e3a"
+          ],
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["plate1"],
+          "name": "flange1",
+          "op": "flange"
+        },
+        {
+          "angle": 90.0,
+          "edges": ["86d7ebd4945317cbb0598a1e4f268e92"],
+          "flip": true,
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["flange1"],
+          "name": "flange2",
+          "op": "flange"
+        }
+      ],
+      "parts": {
+        "plate1": { "rule": "Лист 2 мм" }
+      }
+    }"#;
+
+    let graph = mcadr_model::parse(flange_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let face_id = body
+        .faces()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.surface, Surface::Plane(_)))
+        .max_by(|(i, _), (j, _)| body.face_area(*i as Ix).abs().total_cmp(&body.face_area(*j as Ix).abs()))
+        .map(|(_, f)| f.id)
+        .expect("base plate face");
+
+    let mut val: serde_json::Value = serde_json::from_str(flange_src).unwrap();
+    val["features"].as_array_mut().unwrap().push(json!({
+        "name": "unfold1",
+        "op": "unfold",
+        "inputs": ["flange2"],
+        "face": format!("{face_id:?}"),
+        "k_factor": 0.4
+    }));
+    val["features"].as_array_mut().unwrap().push(json!({
+        "name": "sheet1",
+        "op": "drawing_sheet",
+        "inputs": ["flange2"],
+        "standard": "ESKD",
+        "format": "A4"
+    }));
+    val["features"].as_array_mut().unwrap().push(json!({
+        "name": "sheet2",
+        "op": "drawing_sheet",
+        "inputs": ["unfold1"],
+        "standard": "ESKD",
+        "format": "A4"
+    }));
+    let full_src = serde_json::to_string_pretty(&val).unwrap();
+    let full_graph = mcadr_model::parse(&full_src).unwrap();
+    let full_eval = Evaluator::default().evaluate(&full_graph);
+    let flat = full_eval.final_values(&full_graph).into_iter().find_map(|v| v.flat().cloned()).expect("flat");
+    let groups = flat.bend_groups();
+    let bend_dims = mcadr_bends::compute_flat_bend_dimensions(&flat, &groups);
+    assert_eq!(groups.len(), 4, "flange.mpt must have 4 bend groups");
+    assert_eq!(bend_dims.len(), 4, "all 4 bends (including oblique) must have flat backgauge dimensions");
+    for d in &bend_dims {
+        assert!((d.distance_mm - 18.2).abs() < 0.2, "unexpected backgauge distance for bend {}: {}", d.order, d.distance_mm);
+    }
+
+    let fonts = repo_fonts();
+    let pages = layout_graph_sheets(&full_graph, &full_eval, None, &BTreeMap::new(), &fonts).unwrap();
+    let tpl = eskd_template();
+    let synth = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
+    let flange_reqs = synth
+        .analysis
+        .requirements
+        .items
+        .iter()
+        .filter(|r| matches!(r.id, mcadr_model::drawing::automation::RequirementId::FlangeLength { .. }))
+        .count();
+    let angle_reqs = synth
+        .analysis
+        .requirements
+        .items
+        .iter()
+        .filter(|r| matches!(r.id, mcadr_model::drawing::automation::RequirementId::BendAngle { .. }))
+        .count();
+    assert_eq!(flange_reqs, 2, "must deduplicate 3 equal +X flanges to 1 and keep opposite -X flange: {:?}", synth.analysis.requirements.items);
+    assert_eq!(angle_reqs, 0, "90-degree oblique flanges off a flat base plate must not emit 90° angle requirements");
+    assert!(!synth.added.is_empty(), "must synthesize 3D bend dimensions for flange.mpt");
+
+    assert_auto_dim_pdf_deterministic(&full_src, "sheet1", "oblique-flange");
+}
