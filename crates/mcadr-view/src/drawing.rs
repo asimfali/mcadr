@@ -192,16 +192,47 @@ struct FlatDrag {
     delta: [f64; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BreakDragMode {
+    Start,
+    End,
+    Both,
+}
+
 struct BreakDrag {
     page: usize,
     view: DimensionView,
     axis: BreakAxis,
+    mode: BreakDragMode,
     start_model: f64,
     end_model: f64,
     rect: [f64; 4],
     start_paper: [f64; 2],
     delta_paper: [f64; 2],
     scale: f64,
+}
+
+fn break_drag_edge(axis: BreakAxis, rect: [f64; 4], local: [f64; 2]) -> BreakDragMode {
+    match axis {
+        BreakAxis::Horizontal => {
+            let mid_x = rect[0] + rect[2] * 0.5;
+            if local[0] < mid_x { BreakDragMode::Start } else { BreakDragMode::End }
+        }
+        BreakAxis::Vertical => {
+            let mid_y = rect[1] + rect[3] * 0.5;
+            if local[1] < mid_y { BreakDragMode::Start } else { BreakDragMode::End }
+        }
+    }
+}
+
+fn break_edge_segment(axis: BreakAxis, rect: [f64; 4], mode: BreakDragMode) -> Option<[[f64; 2]; 2]> {
+    match (axis, mode) {
+        (BreakAxis::Horizontal, BreakDragMode::Start) => Some([[rect[0], rect[1]], [rect[0], rect[1] + rect[3]]]),
+        (BreakAxis::Horizontal, BreakDragMode::End) => Some([[rect[0] + rect[2], rect[1]], [rect[0] + rect[2], rect[1] + rect[3]]]),
+        (BreakAxis::Vertical, BreakDragMode::Start) => Some([[rect[0], rect[1]], [rect[0] + rect[2], rect[1]]]),
+        (BreakAxis::Vertical, BreakDragMode::End) => Some([[rect[0], rect[1] + rect[3]], [rect[0] + rect[2], rect[1] + rect[3]]]),
+        (_, BreakDragMode::Both) => None,
+    }
 }
 
 fn break_matches(a: BreakAxis, s0: f64, e0: f64, b: BreakAxis, s1: f64, e1: f64) -> bool {
@@ -511,7 +542,7 @@ pub(crate) enum DrawingAction<'a> {
     SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
     MoveFlat { sheet_index: usize, origin: [f64; 2] },
     EditPartBreak { page_index: usize, view: DimensionView, axis: BreakAxis, start: f64, end: f64 },
-    ShiftPartBreak { sheet_index: usize, view: DimensionView, axis: BreakAxis, old_start: f64, old_end: f64, delta_model: f64 },
+    ShiftPartBreak { sheet_index: usize, view: DimensionView, axis: BreakAxis, old_start: f64, old_end: f64, delta_model: f64, mode: BreakDragMode },
     PlaceFragment(&'a DrawingPage, [f64; 2]),
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
     ViewTool(&'a DrawingPage, view_tools::ToolCommit),
@@ -1428,6 +1459,16 @@ fn selectable_wrapped(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Re
 /// A weak label for the narrow side bar: wraps long text and shows it whole on hover.
 fn weak_wrapped(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap()).on_hover_text(text)
+}
+
+struct PartBreakShift {
+    page_index: usize,
+    view: DimensionView,
+    axis: BreakAxis,
+    old_start: f64,
+    old_end: f64,
+    delta_model: f64,
+    mode: BreakDragMode,
 }
 
 impl Standalone {
@@ -2865,12 +2906,17 @@ impl Standalone {
         }
     }
 
-    fn shift_part_break(&mut self, page_index: usize, view_key: DimensionView, axis: BreakAxis, old_start: f64, old_end: f64, delta_model: f64) {
+    fn shift_part_break(&mut self, shift: PartBreakShift) {
+        let PartBreakShift { page_index, view: view_key, axis, old_start, old_end, delta_model, mode } = shift;
         let Some(page) = self.pages().get(page_index) else { return };
         let page_name = page.name.clone();
         let bounds = view_tools::view_bounds_for_break(page, view_key);
         let scale = bounds.map_or(1.0, |(lo, hi)| view_tools::view_scale_for_break(page, view_key, lo, hi));
         let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|s| s["name"] == page_name)) else { return };
+        let default_gap = self
+            .doc()
+            .and_then(|doc| doc.sheet_standard(sheet).ok())
+            .map_or_else(|| mcadr_drawing::sheet::PartBreakSettings::default().gap_mm, |tpl| tpl.part_break.gap_mm);
         let mut breaks = if view_key == DimensionView::Flat {
             let Some(flat) = self.doc().and_then(|doc| doc.sheet_flat(sheet).ok().flatten()) else { return };
             flat.breaks
@@ -2882,31 +2928,57 @@ impl Standalone {
         let cur_start = breaks[idx].start;
         let cur_end = breaks[idx].end;
         let len = cur_end - cur_start;
+        let gap_mm = breaks[idx].gap_mm.unwrap_or(default_gap);
+        let min_width = gap_mm * scale + 1.0;
         let (new_start, new_end) = if let Some((lo, hi)) = bounds {
             let a = usize::from(axis == BreakAxis::Vertical);
-            let span = hi[a] - lo[a];
-            let margin = (0.01 * scale).min((span - len).max(0.0) * 0.25).max(1e-4);
-            let mut min_s = lo[a] + margin;
-            let mut max_s = hi[a] - margin - len;
+            let margin = 1.0;
+            let mut min_bound = lo[a] + margin;
+            let mut max_bound = hi[a] - margin;
             for (i, other) in breaks.iter().enumerate() {
                 if i == idx || other.axis != axis {
                     continue;
                 }
                 if other.end <= cur_start {
-                    min_s = min_s.max(other.end + margin);
+                    min_bound = min_bound.max(other.end + margin);
                 } else if other.start >= cur_end {
-                    max_s = max_s.min(other.start - margin - len);
+                    max_bound = max_bound.min(other.start - margin);
                 }
             }
-            if max_s < min_s {
-                return;
+            match mode {
+                BreakDragMode::Start => {
+                    let max_s = cur_end - min_width;
+                    if max_s < min_bound {
+                        return;
+                    }
+                    let s = (cur_start + delta_model).clamp(min_bound, max_s);
+                    (s, cur_end)
+                }
+                BreakDragMode::End => {
+                    let min_e = cur_start + min_width;
+                    if max_bound < min_e {
+                        return;
+                    }
+                    let e = (cur_end + delta_model).clamp(min_e, max_bound);
+                    (cur_start, e)
+                }
+                BreakDragMode::Both => {
+                    let max_s = max_bound - len;
+                    if max_s < min_bound {
+                        return;
+                    }
+                    let s = (cur_start + delta_model).clamp(min_bound, max_s);
+                    (s, s + len)
+                }
             }
-            let s = (cur_start + delta_model).clamp(min_s, max_s);
-            (s, s + len)
         } else {
-            (cur_start + delta_model, cur_end + delta_model)
+            match mode {
+                BreakDragMode::Start => ((cur_start + delta_model).min(cur_end - min_width), cur_end),
+                BreakDragMode::End => (cur_start, (cur_end + delta_model).max(cur_start + min_width)),
+                BreakDragMode::Both => (cur_start + delta_model, cur_end + delta_model),
+            }
         };
-        if (new_start - cur_start).abs() < 1e-6 {
+        if (new_start - cur_start).abs() < 1e-6 && (new_end - cur_end).abs() < 1e-6 {
             return;
         }
         breaks[idx].start = new_start;
@@ -3177,8 +3249,8 @@ impl Standalone {
                     self.move_sheet_flat(sheet_index, origin, ui.ctx().clone(), sources());
                 } else if let Some(DrawingAction::EditPartBreak { page_index, view, axis, start, end }) = action {
                     self.open_part_break_editor(page_index, view, axis, start, end);
-                } else if let Some(DrawingAction::ShiftPartBreak { sheet_index, view, axis, old_start, old_end, delta_model }) = action {
-                    self.shift_part_break(sheet_index, view, axis, old_start, old_end, delta_model);
+                } else if let Some(DrawingAction::ShiftPartBreak { sheet_index, view, axis, old_start, old_end, delta_model, mode }) = action {
+                    self.shift_part_break(PartBreakShift { page_index: sheet_index, view, axis, old_start, old_end, delta_model, mode });
                 } else if let Some(DrawingAction::Move(page, views)) = action {
                     let name = page.name.clone();
                     let old = page.views.clone();
@@ -3554,10 +3626,12 @@ impl Preview {
                     view.bend_table_drag = None;
                     view.detail_shelf_drag = None;
                     view.view_callout_drag = None;
+                    let mode = if shift { BreakDragMode::Both } else { break_drag_edge(axis, br_rect, local) };
                     view.break_drag = Some(BreakDrag {
                         page: index,
                         view: view_key,
                         axis,
+                        mode,
                         start_model,
                         end_model,
                         rect: br_rect,
@@ -3766,6 +3840,7 @@ impl Preview {
                     old_start: drag.start_model,
                     old_end: drag.end_model,
                     delta_model: axis_delta_paper * drag.scale,
+                    mode: drag.mode,
                 });
             }
         }
@@ -4027,13 +4102,22 @@ impl Preview {
                         painter.rect_filled(br_screen, 0.0, SELECTED.gamma_multiply(0.12));
                         painter.rect_stroke(br_screen, 0.0, Stroke::new(2.0, SELECTED), egui::StrokeKind::Outside);
                     }
-                    if drag_enabled && no_active_drag && hover.is_some_and(|pos| br_screen.contains(pos)) {
+                    if drag_enabled
+                        && no_active_drag
+                        && let Some(hover_pos) = hover.filter(|pos| br_screen.contains(*pos))
+                    {
+                        let local = view.canvas.local(rect, hover_pos, [page.sheet.origin_x_mm, 0.0]);
+                        let edge = if shift { BreakDragMode::Both } else { break_drag_edge(axis, br, local) };
                         if !is_selected {
                             painter.rect_stroke(br_screen, 0.0, Stroke::new(1.0, SELECTED.gamma_multiply(0.6)), egui::StrokeKind::Outside);
                         }
-                        ui.ctx().set_cursor_icon(match axis {
-                            BreakAxis::Horizontal => egui::CursorIcon::ResizeHorizontal,
-                            BreakAxis::Vertical => egui::CursorIcon::ResizeVertical,
+                        if let Some(seg) = break_edge_segment(axis, br, edge) {
+                            painter.line_segment(seg.map(&point), Stroke::new(3.0, SELECTED));
+                        }
+                        ui.ctx().set_cursor_icon(match (axis, edge) {
+                            (_, BreakDragMode::Both) => egui::CursorIcon::Grab,
+                            (BreakAxis::Horizontal, _) => egui::CursorIcon::ResizeHorizontal,
+                            (BreakAxis::Vertical, _) => egui::CursorIcon::ResizeVertical,
                         });
                     }
                 }
@@ -4043,8 +4127,13 @@ impl Preview {
                     BreakAxis::Horizontal => (drag.delta_paper[0], 0.0),
                     BreakAxis::Vertical => (0.0, drag.delta_paper[1]),
                 };
-                let preview_rect = paper_rect_screen([drag.rect[0] + dx, drag.rect[1] + dy, drag.rect[2], drag.rect[3]], point);
-                paint_drag_preview(&painter, preview_rect);
+                if let Some(seg) = break_edge_segment(drag.axis, drag.rect, drag.mode) {
+                    let moved = seg.map(|p| point([p[0] + dx, p[1] + dy]));
+                    painter.add(egui::Shape::dashed_line(&moved, Stroke::new(2.5, SELECTED), 6.0, 4.0));
+                } else {
+                    let preview_rect = paper_rect_screen([drag.rect[0] + dx, drag.rect[1] + dy, drag.rect[2], drag.rect[3]], point);
+                    paint_drag_preview(&painter, preview_rect);
+                }
             }
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
                 let keys = drag.keys();
@@ -6449,11 +6538,15 @@ mod tests {
         };
         run_canvas(&mut drawing, 0.0, Vec::new());
 
-        let break_center = |drawing: &Standalone| {
+        let break_info = |drawing: &Standalone| {
             let page = &drawing.pages()[0];
             let rects = page.part_break_rects(DimensionView::Flat);
             let (_, s, e, r) = rects[0];
-            (s, e, [page.sheet.origin_x_mm + r[0] + r[2] * 0.5, r[1] + r[3] * 0.5])
+            (s, e, page.sheet.origin_x_mm, r)
+        };
+        let break_center = |drawing: &Standalone| {
+            let (s, e, ox, r) = break_info(drawing);
+            (s, e, [ox + r[0] + r[2] * 0.5, r[1] + r[3] * 0.5])
         };
 
         // 1. Single click selects both the view and the break.
@@ -6479,28 +6572,62 @@ mod tests {
         );
         assert_eq!(drawing.view.selected_break(), None);
 
-        // 2. Dragging the break horizontally shifts start/end while preserving length.
-        let p_drag_end = drawing.view.canvas.screen(screen, [center0[0] + 10.0, center0[1]]);
+        // 2a. Dragging the left half left decreases `start` and widens the break cut.
+        let (s_left, e_left, ox_left, r_left) = break_info(&drawing);
+        let p_left_start = drawing.view.canvas.screen(screen, [ox_left + r_left[0] + r_left[2] * 0.25, r_left[1] + r_left[3] * 0.5]);
+        let p_left_end = drawing.view.canvas.screen(screen, [ox_left + r_left[0] + r_left[2] * 0.25 - 4.0, r_left[1] + r_left[3] * 0.5]);
         run_canvas(
             &mut drawing,
             0.5,
             vec![
-                egui::Event::PointerMoved(p0),
-                egui::Event::PointerButton { pos: p0, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerMoved(p_left_start),
+                egui::Event::PointerButton { pos: p_left_start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
             ],
         );
-        run_canvas(&mut drawing, 0.6, vec![egui::Event::PointerMoved(p_drag_end)]);
+        run_canvas(&mut drawing, 0.6, vec![egui::Event::PointerMoved(p_left_end)]);
         run_canvas(
             &mut drawing,
             0.7,
-            vec![egui::Event::PointerButton { pos: p_drag_end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            vec![egui::Event::PointerButton { pos: p_left_end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
         );
         wait_for_preview(&mut drawing);
-        let shifted = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat should remain after break drag");
-        assert_eq!(shifted.breaks.len(), 1);
-        let b = &shifted.breaks[0];
-        assert!((b.start - s0).abs() > 1.0, "expected break start to shift from {s0}, got {}", b.start);
-        assert!(((b.end - b.start) - (e0 - s0)).abs() < 1e-6, "break length must stay unchanged");
+        let after_left = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat should remain after left-edge break drag");
+        assert_eq!(after_left.breaks.len(), 1);
+        let bl = &after_left.breaks[0];
+        assert!(bl.start < s_left - 1.0, "expected left drag to decrease start from {s_left}, got {}", bl.start);
+        assert!((bl.end - e_left).abs() < 1e-6, "left-edge drag must keep end fixed (was {e_left}, got {})", bl.end);
+        assert!((bl.end - bl.start) > (e_left - s_left) + 1.0, "left-edge drag left must widen break interval");
+
+        // 2b. Dragging the right half right increases `end` and widens the break cut further.
+        let (s_right, e_right, ox_right, r_right) = break_info(&drawing);
+        let p_right_start = drawing.view.canvas.screen(screen, [ox_right + r_right[0] + r_right[2] * 0.75, r_right[1] + r_right[3] * 0.5]);
+        let p_right_end = drawing.view.canvas.screen(screen, [ox_right + r_right[0] + r_right[2] * 0.75 + 4.0, r_right[1] + r_right[3] * 0.5]);
+        run_canvas(
+            &mut drawing,
+            0.9,
+            vec![
+                egui::Event::PointerMoved(p_right_start),
+                egui::Event::PointerButton { pos: p_right_start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_canvas(&mut drawing, 1.0, vec![egui::Event::PointerMoved(p_right_end)]);
+        run_canvas(
+            &mut drawing,
+            1.1,
+            vec![egui::Event::PointerButton {
+                pos: p_right_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        wait_for_preview(&mut drawing);
+        let after_right = drawing.doc().unwrap().sheet_flat(0).unwrap().expect("flat should remain after right-edge break drag");
+        assert_eq!(after_right.breaks.len(), 1);
+        let br = &after_right.breaks[0];
+        assert!((br.start - s_right).abs() < 1e-6, "right-edge drag must keep start fixed (was {s_right}, got {})", br.start);
+        assert!(br.end > e_right + 1.0, "expected right drag to increase end from {e_right}, got {}", br.end);
+        assert!((br.end - br.start) > (e_right - s_right) + 1.0, "right-edge drag right must widen break interval");
 
         // 3. Double-clicking the break opens ViewTool::PartBreak.
         let (s1, e1, center1) = break_center(&drawing);

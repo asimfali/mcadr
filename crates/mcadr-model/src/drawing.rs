@@ -8914,30 +8914,53 @@ fn layout_flat(
     dimension_views.insert(DimensionView::Flat, flat_geometry);
 
     let mut labels = Vec::new();
-    let mut label = |text: String, x: f64, y: f64| {
-        let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
-        labels.push(PlacedText {
-            element: DrawingElement::Text,
-            text,
-            anchor: [x - width_mm / 2.0, y],
-            width_mm,
-            style: style.clone(),
-            align: Align::Center,
-            compressed: false,
-        });
-    };
     let flat_scale_label = scale_label(scale);
     if sheet_scale.is_none() {
         *sheet_scale = Some(flat_scale_label.clone());
     }
-    // GOST 2.316-2008: flat pattern designation (`\u{e001}` unfold glyph + optional `(scale)`) is placed ABOVE the view.
-    let unfold_title = if !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str()) {
-        format!("\u{e001} ({flat_scale_label})")
+    // GOST 2.316-2008: flat pattern designation (`\u{e001}` unfold glyph at 7 mm height + optional `(scale)`) is placed ABOVE the view.
+    let show_scale = !has_scale_cell || sheet_scale.as_deref() != Some(flat_scale_label.as_str());
+    let title_y = (y + h + offset + text_height * 2.4).min(area.y + area.h - text_height * 2.2);
+    let glyph_style = TextStyle { height_mm: (text_height * 2.0).max(7.0), ..style.clone() };
+    let glyph_face = fonts.resolve_style(&glyph_style).map_err(|e| e.to_string())?;
+    let glyph_text = "\u{e001}".to_owned();
+    let glyph_w = glyph_face.measure_width_mm(&glyph_text, glyph_style.height_mm, glyph_style.width_factor);
+    let center_x = x + w / 2.0;
+    if show_scale {
+        let scale_text = format!("({flat_scale_label})");
+        let scale_w = face.measure_width_mm(&scale_text, style.height_mm, style.width_factor);
+        let gap = text_height * 0.6;
+        let total_w = glyph_w + gap + scale_w;
+        let start_x = center_x - total_w * 0.5;
+        labels.push(PlacedText {
+            element: DrawingElement::Text,
+            text: glyph_text,
+            anchor: [start_x, title_y],
+            width_mm: glyph_w,
+            style: glyph_style,
+            align: Align::Left,
+            compressed: false,
+        });
+        labels.push(PlacedText {
+            element: DrawingElement::Text,
+            text: scale_text,
+            anchor: [start_x + glyph_w + gap, title_y + text_height * 0.35],
+            width_mm: scale_w,
+            style: style.clone(),
+            align: Align::Left,
+            compressed: false,
+        });
     } else {
-        "\u{e001}".to_owned()
-    };
-    let title_y = (y + h + offset + text_height * 2.4).min(area.y + area.h - text_height * 1.5);
-    label(unfold_title, x + w / 2.0, title_y);
+        labels.push(PlacedText {
+            element: DrawingElement::Text,
+            text: glyph_text,
+            anchor: [center_x, title_y],
+            width_mm: glyph_w,
+            style: glyph_style,
+            align: Align::Center,
+            compressed: false,
+        });
+    }
     let pending_marks = build_pending_flat_bend_marks(
         flat,
         resolved_bends,
