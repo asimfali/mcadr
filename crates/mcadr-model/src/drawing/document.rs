@@ -82,6 +82,31 @@ pub struct FlatAutoLayoutOutcome {
     pub breaks: usize,
 }
 
+/// Where to place the flat pattern during sheet auto-layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlatPlacementMode {
+    /// Follow standard rules: place on sheet 2 when populating an empty drawing, or overflow when tight.
+    #[default]
+    Auto,
+    /// Place the flat pattern on sheet 1 alongside 3D views (overflowing to sheet 2 only if it does not fit).
+    Sheet1,
+    /// Always place the flat pattern on a dedicated sheet 2 with the bend table.
+    Sheet2,
+}
+
+/// Per-run overrides for [`DrawingSession::auto_layout_sheet_with_options`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoLayoutOptions {
+    /// Override flat pattern orientation (`None` inherits `automation.flat_orientation`).
+    pub flat_orientation: Option<mcadr_drawing::sheet::FlatViewOrientation>,
+    /// Override sheet 1 format (e.g. `"A4"`, `"A3"`, `"A2"`, `"A1"`, `"A0"`). `None` keeps current format.
+    pub sheet1_format: Option<String>,
+    /// Override sheet 2 (flat sheet) format. `None` inherits sheet 1 format.
+    pub sheet2_format: Option<String>,
+    /// Where to place the flat pattern (`Auto`, `Sheet1`, or `Sheet2`).
+    pub flat_placement: FlatPlacementMode,
+}
+
 impl FlatView {
     fn validate(&self) -> Result<(), String> {
         if self.source.document.as_os_str().is_empty()
@@ -521,11 +546,25 @@ impl DrawingDocument {
         key: DimensionView,
         side: super::ProjectionSide,
     ) -> Result<DrawingView, String> {
+        self.projected_view_with_breaks(index, page, key, side, Vec::new(), None)
+    }
+
+    /// Like [`Self::projected_view`], pre-attaching `breaks` and optional `min_gap_mm` so long broken profiles fit cleanly.
+    pub fn projected_view_with_breaks(
+        &self,
+        index: usize,
+        page: &super::DrawingPage,
+        key: DimensionView,
+        side: super::ProjectionSide,
+        breaks: Vec<super::PartBreak>,
+        min_gap_mm: Option<f64>,
+    ) -> Result<DrawingView, String> {
         use super::ProjectionSide::*;
         let parent = page.views.iter().find(|v| v.key() == key).ok_or("missing parent view")?;
         let target = page.targets.get(&key).ok_or("missing parent output")?;
         let direction = parent.direction.projected(side)?;
         let projection = page.project_body(target.value.body().ok_or("missing body")?, direction)?;
+        let has_breaks = !breaks.is_empty();
         let mut view = DrawingView {
             id: Some(self.next_view_id(index)?),
             direction,
@@ -538,7 +577,7 @@ impl DrawingDocument {
             detail: None,
             crop: None,
             local_sections: Vec::new(),
-            breaks: Vec::new(),
+            breaks,
             side: Some(side),
             legacy_key: None,
             origin: parent.origin,
@@ -549,15 +588,32 @@ impl DrawingDocument {
             label_offset: None,
             arrow_offset: None,
         };
-        let gap = self.sheet_standard(index)?.view_gap_mm;
-        let child = projection.view_size(&view);
+        let template = self.sheet_standard(index)?;
+        let gap = min_gap_mm.map_or(template.view_gap_mm, |g| template.view_gap_mm.max(g));
+        let mut child = projection.view_size(&view);
+        if has_breaks {
+            for brk in &mut view.breaks {
+                let base_coord = match brk.axis {
+                    super::BreakAxis::Horizontal => projection.geometry.minimum[0],
+                    super::BreakAxis::Vertical => projection.geometry.minimum[1],
+                };
+                brk.start += base_coord;
+                brk.end += base_coord;
+                let cut_paper = (brk.end - brk.start).max(0.0) / view.scale;
+                let gap_mm = brk.gap_mm.unwrap_or(template.part_break.gap_mm);
+                match brk.axis {
+                    super::BreakAxis::Horizontal => child[0] = (child[0] - cut_paper + gap_mm).max(gap_mm),
+                    super::BreakAxis::Vertical => child[1] = (child[1] - cut_paper + gap_mm).max(gap_mm),
+                }
+            }
+        }
         match side {
             Above => view.origin[1] += target.size[1] + gap,
             Below => view.origin[1] -= gap + child[1],
             Right => view.origin[0] += target.size[0] + gap,
             Left => view.origin[0] -= gap + child[0],
         }
-        if !projection.fits_placement(page, &view) {
+        if !has_breaks && !projection.fits_placement(page, &view) {
             return Err("projected view does not fit on the sheet or overlaps another view".into());
         }
         Ok(view)
@@ -2062,12 +2118,27 @@ impl DrawingSession {
     /// and positions the flat pattern on sheet `index`, overflowing to a new sheet if configured
     /// and the current sheet lacks free space.
     pub fn auto_layout_flat(&mut self, index: usize, preview: &mut DrawingPreview, lookup: &Lookup<'_>) -> Result<FlatAutoLayoutOutcome, String> {
+        self.auto_layout_flat_with_options(index, &AutoLayoutOptions::default(), preview, lookup)
+    }
+
+    /// Like [`Self::auto_layout_flat`], applying per-run orientation / sheet-2 format overrides.
+    pub fn auto_layout_flat_with_options(
+        &mut self,
+        index: usize,
+        options: &AutoLayoutOptions,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<FlatAutoLayoutOutcome, String> {
         let flat_view = self.doc.sheet_flat(index)?.ok_or_else(|| format!("sheet {index} has no flat pattern to auto-layout"))?;
         let sheet = self.doc.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
         let sheet_name = sheet.get("name").and_then(Value::as_str).ok_or("missing sheet name")?.to_owned();
         let standard = sheet.get("standard").and_then(Value::as_str).unwrap_or("ESKD").to_owned();
         let format = sheet.get("format").and_then(Value::as_str).unwrap_or("A4").to_owned();
-        let template = self.doc.sheet_standard(index)?;
+        let overflow_format = options.sheet2_format.as_deref().unwrap_or(&format).to_owned();
+        let mut template = self.doc.sheet_standard(index)?;
+        if let Some(orient) = options.flat_orientation {
+            template.automation.flat_orientation = orient;
+        }
 
         let (_, models) = self.doc.clone().prepare_row(None, &preview.evaluator, None, lookup)?;
         let rendered = preview.render_with(&self.doc, lookup)?;
@@ -2085,33 +2156,271 @@ impl DrawingSession {
             breaks: plan.breaks,
         };
 
-        if plan.overflow_to_new_sheet {
-            let target_sheet = self.add_sheet(&standard, &format)?;
+        let (target_sheet, created_new_sheet) = if plan.overflow_to_new_sheet {
+            let target_sheet = self.add_sheet(&standard, &overflow_format)?;
             self.set_sheet_flat(target_sheet, Some(updated))?;
             self.set_sheet_flat(index, None)?;
-            Ok(FlatAutoLayoutOutcome { target_sheet, created_new_sheet: true, rotated_90: plan.rotated_90, scale: plan.scale, breaks: breaks_count })
+            self.set_sheet_bend_table(target_sheet, Some(true))?;
+            (target_sheet, true)
         } else {
             self.set_sheet_flat(index, Some(updated))?;
-            Ok(FlatAutoLayoutOutcome {
-                target_sheet: index,
-                created_new_sheet: false,
-                rotated_90: plan.rotated_90,
-                scale: plan.scale,
-                breaks: breaks_count,
-            })
+            (index, false)
+        };
+
+        // Materialize editable `DrawingAnnotation::Linear` dimensions on `DimensionView::Flat`
+        // so the user can select, drag, edit, and delete every overall and bend dimension on the flat sheet.
+        let target_name = self.doc.file.sheets[target_sheet].get("name").and_then(Value::as_str).unwrap_or(&sheet_name).to_owned();
+        if let Ok(rendered_flat) = preview.render_with(&self.doc, lookup)
+            && let Some(flat_page) = rendered_flat.pages.iter().find(|p| p.name == target_name)
+        {
+            let oriented_flat: std::borrow::Cow<'_, mcadr_ops::Flat> = if plan.rotated_90 {
+                std::borrow::Cow::Owned(flat_entry.flat.rotated_90_ccw())
+            } else {
+                std::borrow::Cow::Borrowed(&flat_entry.flat)
+            };
+            let existing_flat_dims = flat_page.annotations().iter().filter(|a| a.view() == DimensionView::Flat).count();
+            let rotation_changed = flat_view.rotated_90 != plan.rotated_90;
+            if existing_flat_dims == 0 || rotation_changed {
+                let synth_dims = super::automation::synthesize_flat_dimensions(oriented_flat.as_ref(), flat_page, &template, true);
+                if !synth_dims.is_empty()
+                    && let Ok(values) = synth_dims.iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()
+                {
+                    // Preview-check clearance on a candidate copy so flat auto-dimensions never block PDF export.
+                    let mut candidate = self.doc.clone();
+                    let prev_len = if let Some(target) = candidate.file.sheets.get_mut(target_sheet)
+                        && let Some(meta) = target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut()
+                        && let Some(dims) = meta.entry(super::dimensions::METADATA_KEY).or_insert_with(|| serde_json::json!([])).as_array_mut()
+                    {
+                        if rotation_changed {
+                            dims.retain(|v| v.get("view").and_then(Value::as_str) != Some("flat") && v.get("view").is_some());
+                        }
+                        let prev = dims.len();
+                        dims.extend(values.clone());
+                        Some(prev)
+                    } else {
+                        None
+                    };
+                    let blocked: BTreeSet<usize> = prev_len
+                        .and_then(|prev| {
+                            preview
+                                .render_with(&candidate, lookup)
+                                .ok()
+                                .and_then(|res| res.pages.into_iter().find(|p| p.name == target_name))
+                                .map(|p| super::automation::blocked_new_annotation_indices(&p, prev))
+                        })
+                        .unwrap_or_default();
+                    let base_prev = prev_len.unwrap_or(0);
+                    let kept_values: Vec<Value> =
+                        values.into_iter().enumerate().filter(|(k, _)| !blocked.contains(&(base_prev + k))).map(|(_, v)| v).collect();
+                    if !kept_values.is_empty() {
+                        let _ = self.edit(|doc| {
+                            let target = doc.file.sheets.get_mut(target_sheet).ok_or_else(|| format!("unknown drawing sheet {target_sheet}"))?;
+                            let meta = target
+                                .entry("metadata")
+                                .or_insert_with(|| serde_json::json!({}))
+                                .as_object_mut()
+                                .ok_or("sheet metadata must be an object")?;
+                            let dims = meta
+                                .entry(super::dimensions::METADATA_KEY)
+                                .or_insert_with(|| serde_json::json!([]))
+                                .as_array_mut()
+                                .ok_or("drawing dimensions must be an array")?;
+                            if rotation_changed {
+                                dims.retain(|v| v.get("view").and_then(Value::as_str) != Some("flat") && v.get("view").is_some());
+                            }
+                            dims.extend(kept_values);
+                            Ok(())
+                        });
+                    }
+                }
+            }
         }
+
+        Ok(FlatAutoLayoutOutcome { target_sheet, created_new_sheet, rotated_90: plan.rotated_90, scale: plan.scale, breaks: breaks_count })
     }
 
-    /// One-click sheet auto-layout: if the sheet has a flat pattern, lays it out (orientation,
-    /// ESKD scale, automatic `PartBreak`s, or sheet-2 overflow), then runs 3D bend auto-dimensioning
-    /// on the sheet's views. Returns `(added_dimensions, optional_flat_outcome)`.
+    /// One-click sheet auto-layout: if the sheet is empty and a part source is available
+    /// (`default_model` from split-view or the drawing's linked `source`), creates the main and
+    /// projected 3D views on this sheet, adds a second sheet with the flat pattern and bend table
+    /// (for sheet-metal parts), lays out the flat pattern, and dimensions 3D bends on this sheet.
     pub fn auto_layout_sheet(
         &mut self,
         index: usize,
         preview: &mut DrawingPreview,
         lookup: &Lookup<'_>,
     ) -> Result<(usize, Option<FlatAutoLayoutOutcome>), String> {
-        let flat_outcome = if self.doc.sheet_flat(index)?.is_some() { Some(self.auto_layout_flat(index, preview, lookup)?) } else { None };
+        self.auto_layout_sheet_with_options(index, None, &AutoLayoutOptions::default(), preview, lookup)
+    }
+
+    /// Like [`Self::auto_layout_sheet`], also accepting an open part `(path, level)` (e.g. the
+    /// active part tab in split 3D + drawing mode) to populate an empty sheet automatically.
+    pub fn auto_layout_sheet_with_default(
+        &mut self,
+        index: usize,
+        default_model: Option<(&Path, Option<&str>)>,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(usize, Option<FlatAutoLayoutOutcome>), String> {
+        self.auto_layout_sheet_with_options(index, default_model, &AutoLayoutOptions::default(), preview, lookup)
+    }
+
+    /// Full sheet auto-layout with optional open-part source and per-run overrides (flat orientation,
+    /// sheet 1 / sheet 2 formats, and flat placement on sheet 1 vs sheet 2).
+    pub fn auto_layout_sheet_with_options(
+        &mut self,
+        index: usize,
+        default_model: Option<(&Path, Option<&str>)>,
+        options: &AutoLayoutOptions,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(usize, Option<FlatAutoLayoutOutcome>), String> {
+        if let Some(ref fmt1) = options.sheet1_format {
+            let cur_fmt = self.doc.file.sheets.get(index).and_then(|s| s.get("format")).and_then(Value::as_str);
+            if cur_fmt != Some(fmt1.as_str()) {
+                self.update_sheet_format(index, fmt1, None)?;
+            }
+        }
+        let sheet = self.doc.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        let sheet_name = sheet.get("name").and_then(Value::as_str).ok_or("missing sheet name")?.to_owned();
+        let standard = sheet.get("standard").and_then(Value::as_str).unwrap_or("ESKD").to_owned();
+        let format = sheet.get("format").and_then(Value::as_str).unwrap_or("A4").to_owned();
+        let flat_sheet_format = options.sheet2_format.as_deref().unwrap_or(&format).to_owned();
+        let has_views = sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+            || sheet.get("inputs").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
+        let has_flat = self.doc.sheet_flat(index)?.is_some();
+
+        let mut flat_outcome: Option<FlatAutoLayoutOutcome> = None;
+
+        if !has_views && !has_flat {
+            let resolved_source: Option<(PathBuf, Option<String>)> = match default_model {
+                Some((path, level)) => Some((path.to_path_buf(), level.map(str::to_owned))),
+                None => self.doc.source_paths()?.into_iter().next().map(|p| (p, None)),
+            };
+            let (model_path, level) =
+                resolved_source.ok_or_else(|| format!("sheet `{sheet_name}` has no views and no open or linked part to auto-layout"))?;
+            let model_doc: std::borrow::Cow<'_, crate::levels::Doc> = if let Some(doc) = lookup(&model_path) {
+                std::borrow::Cow::Borrowed(doc)
+            } else {
+                let text = fs::read_to_string(&model_path).map_err(|e| format!("{}: {e}", model_path.display()))?;
+                std::borrow::Cow::Owned(crate::parse_doc(&text).map_err(|e| format!("{}: {e}", model_path.display()))?)
+            };
+            let choices = ViewSource::choices(self.doc.path(), &model_path, model_doc.as_ref(), level.as_deref())?;
+            let (_, view_source, value) = choices
+                .outputs
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("part `{}` has no 3D body to place on sheet `{sheet_name}`", model_path.display()))?;
+            let body = value.body().ok_or("expected 3D body output for initial sheet auto-layout")?;
+            let template = self.doc.sheet_standard(index)?;
+            let rendered = preview.render_with(&self.doc, lookup)?;
+            let page = rendered.pages.iter().find(|p| p.name == sheet_name).ok_or("missing drawing page")?;
+            let plan = super::automation::plan_initial_sheet_views(body, page.view_area, &template)
+                .ok_or_else(|| format!("part `{}` does not fit on sheet `{sheet_name}` at supported ESKD scales", model_path.display()))?;
+
+            let base_id = self.doc.next_view_id(index)?;
+            let base_view = DrawingView {
+                id: Some(base_id),
+                direction: plan.base_direction,
+                scale: plan.scale,
+                parent: None,
+                section: None,
+                complex_section: None,
+                auxiliary: None,
+                local: None,
+                detail: None,
+                crop: None,
+                local_sections: Vec::new(),
+                breaks: Vec::new(),
+                side: None,
+                legacy_key: None,
+                origin: plan.base_origin,
+                support: None,
+                plane: None,
+                detached: false,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
+            };
+            let base_key = base_view.key();
+            self.add_view(index, base_view, Some(&view_source))?;
+
+            // Add the aligned projection view (Right or Below) derived from the placed base view,
+            // applying any planned `PartBreak`s for long extruded profiles.
+            if let Ok(rendered_base) = preview.render_with(&self.doc, lookup)
+                && let Some(base_page) = rendered_base.pages.iter().find(|p| p.name == sheet_name)
+                && let Ok(child_view) = self.doc.projected_view_with_breaks(
+                    index,
+                    base_page,
+                    base_key,
+                    plan.projection_side,
+                    plan.projection_breaks.clone(),
+                    Some(plan.view_gap_mm),
+                )
+            {
+                let _ = self.add_view(index, child_view, None);
+            }
+
+            // If this is a sheet-metal part with a flat pattern and no sheet yet carries a flat,
+            // place it on sheet 1 or dedicated sheet 2 according to `options.flat_placement`.
+            let any_sheet_has_flat = (0..self.doc.file.sheets.len()).any(|si| self.doc.sheet_flat(si).ok().flatten().is_some());
+            if !any_sheet_has_flat
+                && let Ok(flats) = ViewSource::flat_choices(self.doc.path(), &model_path, model_doc.as_ref(), level.as_deref())
+                && let Some(flat_choice) = flats.into_iter().next()
+            {
+                let flat_view = FlatView { source: flat_choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() };
+                match options.flat_placement {
+                    FlatPlacementMode::Sheet1 => {
+                        self.set_sheet_flat(index, Some(flat_view))?;
+                        self.set_sheet_bend_table(index, Some(true))?;
+                        if let Ok(outcome) = self.auto_layout_flat_with_options(index, options, preview, lookup) {
+                            flat_outcome = Some(outcome);
+                        }
+                    }
+                    FlatPlacementMode::Auto | FlatPlacementMode::Sheet2 => {
+                        let flat_sheet = self.add_sheet(&standard, &flat_sheet_format)?;
+                        self.set_sheet_flat(flat_sheet, Some(flat_view))?;
+                        self.set_sheet_bend_table(flat_sheet, Some(true))?;
+                        if let Ok(mut outcome) = self.auto_layout_flat_with_options(flat_sheet, options, preview, lookup) {
+                            outcome.created_new_sheet = false;
+                            flat_outcome = Some(outcome);
+                        }
+                    }
+                }
+            }
+        } else if has_flat {
+            if options.flat_placement == FlatPlacementMode::Sheet2 && has_views {
+                let existing_flat = self.doc.sheet_flat(index)?.ok_or("missing flat")?;
+                let flat_sheet = self.add_sheet(&standard, &flat_sheet_format)?;
+                self.set_sheet_flat(flat_sheet, Some(existing_flat))?;
+                self.set_sheet_flat(index, None)?;
+                self.set_sheet_bend_table(flat_sheet, Some(true))?;
+                flat_outcome = Some(self.auto_layout_flat_with_options(flat_sheet, options, preview, lookup)?);
+            } else {
+                flat_outcome = Some(self.auto_layout_flat_with_options(index, options, preview, lookup)?);
+            }
+        } else if let Some(flat_sheet) = (0..self.doc.file.sheets.len()).find(|&si| si != index && self.doc.sheet_flat(si).ok().flatten().is_some()) {
+            // Re-layout an existing separate flat sheet when the user changes sheet 2 format or flat orientation.
+            if let Some(ref fmt2) = options.sheet2_format {
+                let cur_fmt2 = self.doc.file.sheets.get(flat_sheet).and_then(|s| s.get("format")).and_then(Value::as_str);
+                if cur_fmt2 != Some(fmt2.as_str()) {
+                    self.update_sheet_format(flat_sheet, fmt2, None)?;
+                }
+            }
+            if options.flat_placement == FlatPlacementMode::Sheet1 {
+                if let Some(existing_flat) = self.doc.sheet_flat(flat_sheet)? {
+                    self.set_sheet_flat(index, Some(existing_flat))?;
+                    self.set_sheet_flat(flat_sheet, None)?;
+                    self.set_sheet_bend_table(index, Some(true))?;
+                    if let Ok(outcome) = self.auto_layout_flat_with_options(index, options, preview, lookup) {
+                        flat_outcome = Some(outcome);
+                    }
+                }
+            } else if let Ok(mut outcome) = self.auto_layout_flat_with_options(flat_sheet, options, preview, lookup) {
+                outcome.created_new_sheet = false;
+                flat_outcome = Some(outcome);
+            }
+        }
+
         let added = match self.auto_dimension_bends(index, preview, lookup) {
             Ok(n) => n,
             Err(_) if flat_outcome.is_some() => 0,

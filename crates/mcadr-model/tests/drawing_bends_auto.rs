@@ -136,14 +136,23 @@ fn example1_flange_u_channel_symmetry_asymmetry_and_flat_one_break() {
     let controlled_flanges = synth_sym.added.iter().filter(|a| matches!(a, DrawingAnnotation::Linear(_)) && a.note() == Some("**")).count();
     assert_eq!(controlled_flanges, 1, "symmetric U-channel must place exactly 1 controlled (**) flange dimension: {:?}", synth_sym.added);
 
-    // Long flat pattern (500 mm): horizontal with 1 central break (clear centre, like `Flange`).
+    // Long flat pattern (500 mm): with `break_protect_symmetry_axis = true` (default) -> 2 symmetric breaks
+    // preserving the central symmetry axis; with `break_protect_symmetry_axis = false` -> 1 central break.
     let long_src = sym_src.replace("\"z1\": 80", "\"z1\": 500");
     let flat = build_unfold_from_sheet(&long_src);
     let flat_h = if flat.size.y > flat.size.x { flat.rotated_90_ccw() } else { flat };
     let sym_flat = SymmetryAxes { vertical_x: Some(flat_h.size.x * 0.5), horizontal_y: Some(flat_h.size.y * 0.5) };
-    let breaks = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl).expect("long Flange must plan 1 central break");
-    assert_eq!(breaks.len(), 1, "clear centre on Flange must yield 1 central break");
-    assert!(breaks[0].start < flat_h.size.x * 0.5 && breaks[0].end > flat_h.size.x * 0.5);
+    let breaks_sym = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl)
+        .expect("long symmetric Flange must plan 2 breaks around symmetry axis");
+    assert_eq!(breaks_sym.len(), 2, "protected symmetry axis must yield 2 symmetric breaks");
+    assert!(breaks_sym[0].end < flat_h.size.x * 0.5 && breaks_sym[1].start > flat_h.size.x * 0.5);
+
+    let mut tpl_single = tpl.clone();
+    tpl_single.automation.break_protect_symmetry_axis = false;
+    let breaks_one = plan_flat_auto_breaks(&flat_h, BreakAxis::Horizontal, 2.0, 140.0, sym_flat, &tpl_single)
+        .expect("unprotected centre on Flange must plan 1 central break");
+    assert_eq!(breaks_one.len(), 1, "unprotected clear centre on Flange must yield 1 central break");
+    assert!(breaks_one[0].start < flat_h.size.x * 0.5 && breaks_one[0].end > flat_h.size.x * 0.5);
 
     // Asymmetric U-channel (legs 20 and 38): symmetry axis disappears and both legs are planned.
     let asym_src = r#"{
@@ -333,4 +342,372 @@ fn example4_trapezoid_profile_150_deg_and_pdf_determinism() {
     );
 
     assert_auto_dim_pdf_deterministic(&trap_src, "drawing", "trapezoid");
+}
+
+#[test]
+fn example5_oblique_flange_flat_and_3d_bends() {
+    let flange_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "sketch1",
+          "op": "sketch",
+          "plane": {
+            "normal": [1.0, 0.0, 0.0],
+            "origin": [0.0, 0.0, 0.0],
+            "x_axis": [0.0, 1.0, 0.0]
+          },
+          "sketch": {
+            "constraints": [
+              { "line": "l1", "type": "length", "value": 200.0 },
+              { "line": "l1", "type": "horizontal" },
+              { "points": ["origin", "p3"], "type": "vertical" }
+            ],
+            "lines": {
+              "l1": { "from": "origin", "to": "p1" },
+              "l2": { "from": "p1", "to": "p2" },
+              "l3": { "from": "p2", "to": "p3" },
+              "l4": { "from": "p3", "to": "origin" }
+            },
+            "points": {
+              "p1": [200.0, 0.0],
+              "p2": [339.7928902495638, 221.9244852253966],
+              "p3": [0.0, 250.5567697675958]
+            }
+          }
+        },
+        { "inputs": ["sketch1"], "name": "plate1", "op": "plate", "thickness": 2.0 },
+        {
+          "angle": 90.0,
+          "edges": [
+            "8a04bf8c008097bff07b34722ea237e6",
+            "ff9e217f2618fde5d524684e9d29ebeb",
+            "bf814cb83a0c09f5e6955c6289311e3a"
+          ],
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["plate1"],
+          "name": "flange1",
+          "op": "flange"
+        },
+        {
+          "angle": 90.0,
+          "edges": ["86d7ebd4945317cbb0598a1e4f268e92"],
+          "flip": true,
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["flange1"],
+          "name": "flange2",
+          "op": "flange"
+        }
+      ],
+      "parts": {
+        "plate1": { "rule": "Лист 2 мм" }
+      }
+    }"#;
+
+    let graph = mcadr_model::parse(flange_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let face_id = body
+        .faces()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.surface, Surface::Plane(_)))
+        .max_by(|(i, _), (j, _)| body.face_area(*i as Ix).abs().total_cmp(&body.face_area(*j as Ix).abs()))
+        .map(|(_, f)| f.id)
+        .expect("base plate face");
+
+    let mut val: serde_json::Value = serde_json::from_str(flange_src).unwrap();
+    val["features"].as_array_mut().unwrap().push(json!({
+        "name": "unfold1",
+        "op": "unfold",
+        "inputs": ["flange2"],
+        "face": format!("{face_id:?}"),
+        "k_factor": 0.4
+    }));
+    val["features"].as_array_mut().unwrap().push(json!({
+        "name": "sheet1",
+        "op": "drawing_sheet",
+        "inputs": ["flange2"],
+        "standard": "ESKD",
+        "format": "A4"
+    }));
+    val["features"].as_array_mut().unwrap().push(json!({
+        "name": "sheet2",
+        "op": "drawing_sheet",
+        "inputs": ["unfold1"],
+        "standard": "ESKD",
+        "format": "A4"
+    }));
+    let full_src = serde_json::to_string_pretty(&val).unwrap();
+    let full_graph = mcadr_model::parse(&full_src).unwrap();
+    let full_eval = Evaluator::default().evaluate(&full_graph);
+    let flat = full_eval.final_values(&full_graph).into_iter().find_map(|v| v.flat().cloned()).expect("flat");
+    let groups = flat.bend_groups();
+    let bend_dims = mcadr_bends::compute_flat_bend_dimensions(&flat, &groups);
+    assert_eq!(groups.len(), 4, "flange.mpt must have 4 bend groups");
+    assert_eq!(bend_dims.len(), 4, "all 4 bends (including oblique) must have flat backgauge dimensions");
+    for d in &bend_dims {
+        assert!((d.distance_mm - 18.2).abs() < 0.2, "unexpected backgauge distance for bend {}: {}", d.order, d.distance_mm);
+    }
+
+    let fonts = repo_fonts();
+    let pages = layout_graph_sheets(&full_graph, &full_eval, None, &BTreeMap::new(), &fonts).unwrap();
+    let tpl = eskd_template();
+    let synth = synthesize_sheet_bend_dimensions(body, &pages[0], &tpl);
+    let flange_reqs = synth
+        .analysis
+        .requirements
+        .items
+        .iter()
+        .filter(|r| matches!(r.id, mcadr_model::drawing::automation::RequirementId::FlangeLength { .. }))
+        .count();
+    let angle_reqs = synth
+        .analysis
+        .requirements
+        .items
+        .iter()
+        .filter(|r| matches!(r.id, mcadr_model::drawing::automation::RequirementId::BendAngle { .. }))
+        .count();
+    assert_eq!(flange_reqs, 2, "must deduplicate 3 equal +X flanges to 1 and keep opposite -X flange: {:?}", synth.analysis.requirements.items);
+    assert_eq!(angle_reqs, 0, "90-degree oblique flanges off a flat base plate must not emit 90° angle requirements");
+    assert!(!synth.added.is_empty(), "must synthesize 3D bend dimensions for flange.mpt");
+
+    assert_auto_dim_pdf_deterministic(&full_src, "sheet1", "oblique-flange");
+}
+
+#[test]
+fn empty_sheet_auto_layout_creates_3d_views_and_flat_sheet_with_bend_table() {
+    let dir = std::env::temp_dir().join(format!("mcadr-empty-auto-layout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("flange.mpt");
+    let drawing_path = dir.join("flange.mdw");
+
+    let part_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "sketch1",
+          "op": "sketch",
+          "plane": { "normal": [1.0, 0.0, 0.0], "origin": [0.0, 0.0, 0.0], "x_axis": [0.0, 1.0, 0.0] },
+          "sketch": {
+            "constraints": [
+              { "line": "l1", "type": "length", "value": 200.0 },
+              { "line": "l1", "type": "horizontal" },
+              { "points": ["origin", "p3"], "type": "vertical" }
+            ],
+            "lines": {
+              "l1": { "from": "origin", "to": "p1" },
+              "l2": { "from": "p1", "to": "p2" },
+              "l3": { "from": "p2", "to": "p3" },
+              "l4": { "from": "p3", "to": "origin" }
+            },
+            "points": {
+              "p1": [200.0, 0.0],
+              "p2": [339.7928902495638, 221.9244852253966],
+              "p3": [0.0, 250.5567697675958]
+            }
+          }
+        },
+        { "inputs": ["sketch1"], "name": "plate1", "op": "plate", "thickness": 2.0 },
+        {
+          "angle": 90.0,
+          "edges": [
+            "8a04bf8c008097bff07b34722ea237e6",
+            "ff9e217f2618fde5d524684e9d29ebeb",
+            "bf814cb83a0c09f5e6955c6289311e3a"
+          ],
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["plate1"],
+          "name": "flange1",
+          "op": "flange"
+        },
+        {
+          "angle": 90.0,
+          "edges": ["86d7ebd4945317cbb0598a1e4f268e92"],
+          "flip": true,
+          "height": 20.0,
+          "radius": 2.0,
+          "inputs": ["flange1"],
+          "name": "flange2",
+          "op": "flange"
+        }
+      ]
+    }"#;
+    let empty_drawing = r#"{
+      "format": "mcadr-drawing/1",
+      "sheets": [
+        { "name": "sheet", "op": "drawing_sheet", "standard": "ESKD", "format": "A4" }
+      ]
+    }"#;
+    std::fs::write(&part_path, part_src).unwrap();
+    std::fs::write(&drawing_path, empty_drawing).unwrap();
+
+    let mut session = mcadr_model::drawing::DrawingSession::open(&drawing_path).unwrap();
+    let mut preview = mcadr_model::drawing::DrawingPreview::default();
+    let cfg = mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() };
+    preview.set_bending_config(cfg);
+
+    let (added, flat_outcome) = session.auto_layout_sheet_with_default(0, Some((&part_path, None)), &mut preview, &|_| None).unwrap();
+    assert!(added > 0, "must synthesize 3D bend dimensions on sheet 1");
+    assert!(flat_outcome.is_some(), "must create and lay out flat pattern on sheet 2");
+    assert_eq!(session.doc().sheets().len(), 2, "must create sheet 2 for flat pattern");
+    assert!(session.doc().sheet_flat(1).unwrap().is_some(), "sheet 2 must contain flat view");
+    assert_eq!(session.sheet_bend_table(1), Some(true), "sheet 2 must enable bend table");
+
+    let rendered = preview.render(session.doc()).unwrap();
+    assert_eq!(rendered.pages.len(), 2);
+    assert!(rendered.pages[0].views.len() >= 2, "sheet 1 must have main + projected 3D views");
+    assert!(rendered.pages[0].unresolved_dimensions.is_empty(), "sheet 1 dims must resolve: {:?}", rendered.pages[0].unresolved_dimensions);
+    assert!(
+        rendered.pages[0].annotations().iter().any(|a| matches!(a, DrawingAnnotation::Linear(d) if d.no_removal)),
+        "sheet 1 thickness dimension must carry GOST 2.309 no_removal extension marks"
+    );
+    assert!(rendered.pages[1].bend_table_shown, "sheet 2 must render the bend table");
+    assert!(
+        rendered.pages[1].annotations().iter().filter(|a| a.view() == DimensionView::Flat).count() >= 6,
+        "sheet 2 must materialize editable flat overall + bend dimensions (got {}): {:?}",
+        rendered.pages[1].annotations().len(),
+        rendered.pages[1].annotations()
+    );
+    assert!(rendered.pages[1].unresolved_dimensions.is_empty(), "sheet 2 flat dims must resolve: {:?}", rendered.pages[1].unresolved_dimensions);
+
+    // Re-running with custom options updates sheet 1/2 formats and vertical flat orientation.
+    let opts = mcadr_model::drawing::AutoLayoutOptions {
+        flat_orientation: Some(mcadr_drawing::sheet::FlatViewOrientation::Vertical),
+        sheet1_format: Some("A3".into()),
+        sheet2_format: Some("A3".into()),
+        flat_placement: mcadr_model::drawing::FlatPlacementMode::Sheet2,
+    };
+    let (_, outcome2) = session.auto_layout_sheet_with_options(0, Some((&part_path, None)), &opts, &mut preview, &|_| None).unwrap();
+    assert_eq!(session.doc().sheets()[0]["format"], json!("A3"));
+    assert_eq!(session.doc().sheets()[1]["format"], json!("A3"));
+    assert!(!outcome2.unwrap().rotated_90, "tall flat blank stays unrotated under Vertical orientation");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn example6_rolled_fairing_obt() {
+    let obt_src = r#"{
+      "format": "mcadr/1",
+      "features": [
+        {
+          "name": "sketch1",
+          "op": "sketch",
+          "plane": { "normal": [1.0, 0.0, 0.0], "origin": [0.0, 0.0, 0.0], "x_axis": [0.0, 1.0, 0.0] },
+          "sketch": {
+            "arcs": { "a1": { "center": "p5", "from": "p4", "to": "p3" } },
+            "constraints": [
+              { "line": "l1", "type": "length", "value": 20.0 },
+              { "line": "l1", "type": "horizontal" },
+              { "line": "l2", "type": "vertical" },
+              { "curves": ["l3", "a1"], "type": "tangent" }
+            ],
+            "lines": {
+              "l1": { "from": "origin", "to": "p1" },
+              "l2": { "from": "p1", "to": "p2" },
+              "l3": { "from": "p2", "to": "p3" },
+              "l4": { "from": "p4", "to": "p6" }
+            },
+            "points": {
+              "p1": [20.0, 0.0],
+              "p2": [20.0, 46.90325210325928],
+              "p3": [-10.981619843313638, 99.65213502857247],
+              "p4": [44.1832424526246, 166.49423094919834],
+              "p5": [28.791248775612765, 123.01240025683029],
+              "p6": [48.612537965437156, 176.96347488857347]
+            }
+          }
+        },
+        {
+          "inputs": ["sketch1"],
+          "name": "sheet1",
+          "op": "sheet",
+          "path": "l1",
+          "side": "left",
+          "start": "p6",
+          "thickness": 2.0,
+          "radius": 2.0,
+          "z0": 0.0,
+          "z1": 1000.0
+        }
+      ]
+    }"#;
+
+    let dir = std::env::temp_dir().join(format!("mcadr-obt-diag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("obt.mpt");
+    let drawing_path = dir.join("obt.mdw");
+    let empty_drawing = r#"{
+      "format": "mcadr-drawing/1",
+      "sheets": [
+        { "name": "sheet", "op": "drawing_sheet", "standard": "ESKD", "format": "A4" }
+      ]
+    }"#;
+    std::fs::write(&part_path, obt_src).unwrap();
+    std::fs::write(&drawing_path, empty_drawing).unwrap();
+
+    let graph = mcadr_model::parse(obt_src).unwrap();
+    let eval = Evaluator::default().evaluate(&graph);
+    let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+    let tpl = eskd_template();
+    let reqs = mcadr_model::drawing::automation::extract_sheet_requirements(body, &tpl.automation);
+    assert_eq!(reqs.bends.len(), 4, "obt.mpt must detect 2 sharp bends, 1 rolled arc, and 1 arc-to-flange bend");
+    assert!(reqs.thickness_mm.is_some_and(|t| (t - 2.0).abs() < 0.05), "obt.mpt sheet thickness must be 2.0 mm, got {:?}", reqs.thickness_mm);
+    assert!(
+        reqs.items.iter().any(|r| matches!(r.id, mcadr_model::drawing::automation::RequirementId::BendRadius { .. }) && r.suffix == "**"),
+        "rolled arc must emit controlled BendRadius (**)"
+    );
+
+    let mut session = mcadr_model::drawing::DrawingSession::open(&drawing_path).unwrap();
+    let mut preview = mcadr_model::drawing::DrawingPreview::default();
+    preview.set_bending_config(mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() });
+    let (added, flat_outcome) = session.auto_layout_sheet_with_default(0, Some((&part_path, None)), &mut preview, &|_| None).unwrap();
+    assert!(added >= 9, "obt.mpt sheet 1 must synthesize profile flanges, angles, radius, thickness, and overall dimensions (got {added})");
+    let flat_outcome = flat_outcome.expect("obt.mpt must create sheet 2 flat layout");
+    assert_eq!(flat_outcome.breaks, 2, "symmetric 1000 mm flat blank must insert 2 PartBreaks flanking the central symmetry axis");
+
+    let rendered = preview.render(session.doc()).unwrap();
+    let s1_anns = rendered.pages[0].annotations();
+    assert!(
+        s1_anns.iter().any(|a| matches!(a, DrawingAnnotation::Radius(r) if r.note.as_deref() == Some("**"))),
+        "sheet 1 must include rolled R(**)"
+    );
+    assert!(
+        s1_anns.iter().filter(|a| matches!(a, DrawingAnnotation::Angular(ang) if ang.note.as_deref() == Some("**"))).count() >= 2,
+        "sheet 1 must include both bend angles (149° and arc-to-flange angle)"
+    );
+    assert!(
+        s1_anns.iter().any(|a| matches!(a, DrawingAnnotation::Linear(d) if d.no_removal)),
+        "sheet 1 must include thickness dimension with GOST 2.309 no-removal marks"
+    );
+    assert!(rendered.pages[0].blocked_dimensions().is_empty(), "sheet 1 must have no blocked dimensions");
+
+    session.save().unwrap();
+    let pdf_path = dir.join("obt.pdf");
+    let settings = mcadr_model::drawing::DrawingRenderSettings {
+        flat_bend_line_types: None,
+        bending_config: mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() },
+    };
+    let pages_written = mcadr_model::drawing::write_pdf_files_with_settings(
+        [drawing_path.as_path()],
+        None,
+        None,
+        &pdf_path,
+        mcadr_model::drawing::PdfOverrides::default(),
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(pages_written, 2, "obt.mpt PDF export must cleanly write both sheets");
+    assert_eq!(rendered.pages.len(), 2);
+    assert_eq!(rendered.pages[0].views.len(), 2, "sheet 1 must have profile view + broken projection view");
+    assert!(rendered.pages[0].views.iter().any(|v| !v.breaks.is_empty()), "long 3D projection view must carry a PartBreak");
+    assert!(rendered.pages[1].bend_table_shown, "sheet 2 must render the bend table");
+    assert!(rendered.pages[1].annotations().iter().filter(|a| a.view() == DimensionView::Flat).count() >= 6);
+    let _ = std::fs::remove_dir_all(&dir);
 }

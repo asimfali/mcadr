@@ -19,7 +19,10 @@ use mcadr_math::{Vec2, Vec3};
 use mcadr_ops::{Flat, FlatPiece};
 
 use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, RadiusDimension};
-use super::{BreakAxis, DimensionView, DrawingPage, PartBreak, SCALE_DENOMINATORS, SymmetryAxes, detect_flat_symmetry_axes};
+use super::{
+    BreakAxis, DimensionView, DrawingPage, PartBreak, ProjectionDirection, ProjectionSide, SCALE_DENOMINATORS, SymmetryAxes,
+    detect_flat_symmetry_axes,
+};
 
 /// Stable, origin-based identifier of a technological dimensioning requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,6 +67,10 @@ pub struct BendFeature3D {
     pub angle_deg: f64,
     /// Whether both flanges are aligned with world principal axes.
     pub orthogonal: bool,
+    /// True for a rolled-arc cylinder (large radius) or an arc-to-flange bend with only 1 planar flange.
+    pub single_flange: bool,
+    /// Adjacent rolled-arc cylinder face when this sharp bend transitions directly from a rolled arc to a flange.
+    pub rolled_neighbor: Option<TopoId>,
     pub flanges: [FlangeFace3D; 2],
 }
 
@@ -202,7 +209,8 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
         let Surface::Cylinder(cyl) = face.surface else { continue };
         let axis = canonical_unit(cyl.axis);
         let planar_neighbors = adjacent_flange_faces(body, &face_adj, fi as Ix, axis);
-        if planar_neighbors.len() < 2 {
+        let cyl_neighbors = adjacent_parallel_cylinders(body, &face_adj, fi as Ix, axis);
+        if planar_neighbors.len() + cyl_neighbors.len() < 2 {
             continue;
         }
         let perp = cyl.origin - axis * cyl.origin.dot(axis);
@@ -258,75 +266,144 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
         };
         let mut adj_planes = adjacent_flange_faces(body, &face_adj, flange_host, axis);
         if adj_planes.len() < 2 {
-            adj_planes = adjacent_flange_faces(body, &face_adj, primary_ix, axis);
+            let primary_planes = adjacent_flange_faces(body, &face_adj, primary_ix, axis);
+            if primary_planes.len() > adj_planes.len() {
+                adj_planes = primary_planes;
+            }
         }
-        if adj_planes.len() < 2 {
-            continue;
-        }
-        adj_planes.sort_by_key(|&(f, _)| body.faces()[f as usize].id);
-        let (f0_ix, f1_ix) = (adj_planes[0].0, adj_planes[1].0);
-        let (Some(p0), Some(p1)) = (body.faces()[f0_ix as usize].surface.plane(), body.faces()[f1_ix as usize].surface.plane()) else {
-            continue;
-        };
-        if thickness_normal.is_none() {
-            thickness_normal = Some(canonical_unit(p0.normal));
-        }
+        if adj_planes.len() >= 2 {
+            adj_planes.sort_by_key(|&(f, _)| body.faces()[f as usize].id);
+            let (f0_ix, f1_ix) = (adj_planes[0].0, adj_planes[1].0);
+            let (Some(p0), Some(p1)) = (body.faces()[f0_ix as usize].surface.plane(), body.faces()[f1_ix as usize].surface.plane()) else {
+                continue;
+            };
+            if thickness_normal.is_none() {
+                thickness_normal = Some(canonical_unit(p0.normal));
+            }
 
-        let orthogonal = is_world_aligned(p0.normal) && is_world_aligned(p1.normal);
+            let orthogonal = (is_world_aligned(p0.normal) && is_world_aligned(p1.normal))
+                || (p0.normal.dot(p1.normal).abs() <= 1e-3 && (is_world_aligned(p0.normal) || is_world_aligned(p1.normal)));
 
-        let mut flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
-        let mut flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
-        let angle_deg = libm::acos(flange0.tangent_dir.dot(flange1.tangent_dir).clamp(-1.0, 1.0)).to_degrees().clamp(0.0, 180.0);
-        if (angle_deg - 90.0).abs() > 0.25 {
-            flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
-            flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+            let mut flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
+            let mut flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0);
+            let angle_deg = libm::acos(flange0.tangent_dir.dot(flange1.tangent_dir).clamp(-1.0, 1.0)).to_degrees().clamp(0.0, 180.0);
+            if (angle_deg - 90.0).abs() > 0.25 {
+                flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+                flange1 = build_flange_info(body, f1_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+            }
+
+            bends.push(BendFeature3D {
+                inner_face: body.faces()[primary_ix as usize].id,
+                outer_face: outer_ix.map(|ix| body.faces()[ix as usize].id),
+                axis,
+                origin: primary_cyl.origin,
+                inner_radius_mm: inner_r,
+                outer_radius_mm: outer_r,
+                angle_deg,
+                orthogonal,
+                single_flange: false,
+                rolled_neighbor: None,
+                flanges: [flange0, flange1],
+            });
+        } else if adj_planes.len() == 1 {
+            // Rolled arc (large radius) or bend between a rolled arc and a planar flange.
+            let adj_cyls = adjacent_parallel_cylinders(body, &face_adj, primary_ix, axis);
+            if adj_cyls.is_empty() {
+                continue;
+            }
+            let f0_ix = adj_planes[0].0;
+            let Some(p0) = body.faces()[f0_ix as usize].surface.plane() else { continue };
+            if thickness_normal.is_none() {
+                thickness_normal = Some(canonical_unit(p0.normal));
+            }
+            let is_rolled = inner_r >= settings.bend_radius_min_mm;
+            let rolled_neighbor =
+                if !is_rolled { adj_cyls.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|&(ix, _)| body.faces()[ix as usize].id) } else { None };
+            let flange0 = if is_rolled {
+                FlangeFace3D {
+                    face_id: body.faces()[f0_ix as usize].id,
+                    normal: p0.normal,
+                    tangent_dir: Vec3::new(0.0, 0.0, 0.0),
+                    outer_edge_id: None,
+                    length_mm: 0.0,
+                }
+            } else {
+                build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0)
+            };
+            bends.push(BendFeature3D {
+                inner_face: body.faces()[primary_ix as usize].id,
+                outer_face: outer_ix.map(|ix| body.faces()[ix as usize].id),
+                axis,
+                origin: primary_cyl.origin,
+                inner_radius_mm: inner_r,
+                outer_radius_mm: outer_r,
+                angle_deg: 90.0,
+                orthogonal: is_rolled || is_world_aligned(p0.normal),
+                single_flange: true,
+                rolled_neighbor,
+                flanges: [flange0.clone(), flange0],
+            });
         }
-
-        bends.push(BendFeature3D {
-            inner_face: body.faces()[primary_ix as usize].id,
-            outer_face: outer_ix.map(|ix| body.faces()[ix as usize].id),
-            axis,
-            origin: primary_cyl.origin,
-            inner_radius_mm: inner_r,
-            outer_radius_mm: outer_r,
-            angle_deg,
-            orthogonal,
-            flanges: [flange0, flange1],
-        });
     }
 
     bends.sort_by_key(|b| b.inner_face);
 
-    // Fallback thickness detection for flat plates without bends (largest parallel opposite planar pair).
+    // Fallback thickness detection for flat plates or sheets where cylinder-pair thickness lookup failed.
     let mut thickness_faces: Option<[TopoId; 2]> = None;
-    if inferred_thickness.is_none() {
-        if let Some((t, normal, pair)) = detect_flat_sheet_thickness(body) {
-            inferred_thickness = Some(t);
-            thickness_normal = Some(normal);
-            thickness_faces = Some(pair);
-        }
-    } else if let Some(t) = inferred_thickness {
-        thickness_faces = find_thickness_face_pair(body, t);
+    if let Some(t) = inferred_thickness
+        && let Some((normal, pair)) = find_thickness_face_pair(body, t)
+    {
+        thickness_normal = Some(normal);
+        thickness_faces = Some(pair);
+    }
+    if thickness_faces.is_none()
+        && let Some((t, normal, pair)) = detect_flat_sheet_thickness(body)
+    {
+        inferred_thickness = Some(t);
+        thickness_normal = Some(normal);
+        thickness_faces = Some(pair);
     }
 
     let mut items = Vec::new();
     let ref_suffix = if settings.mark_overall_reference { settings.reference_suffix.clone() } else { String::new() };
     let ctrl_suffix = if settings.mark_bend_angles_controlled { settings.controlled_suffix.clone() } else { String::new() };
 
-    // Count how many distinct bends touch each planar flange face.
-    // A face shared by >= 2 bends is an interior web (e.g. U-channel bottom wall between two bends),
-    // whose outer span is already governed by `OverallSpan` rather than a free flange length.
-    let mut flange_bend_count: BTreeMap<TopoId, usize> = BTreeMap::new();
+    // Count how many distinct bends touch each planar flange face and collect their bend axes.
+    // A face shared by >= 2 bends is an interior web (e.g. U-channel bottom wall between two bends);
+    // if those bends have non-parallel axes, it is a 2D base plate with perimeter flanges (never a linear flange).
+    let mut flange_bend_axes: BTreeMap<TopoId, Vec<Vec3>> = BTreeMap::new();
     for bend in &bends {
         for flange in &bend.flanges {
-            *flange_bend_count.entry(flange.face_id).or_insert(0) += 1;
+            flange_bend_axes.entry(flange.face_id).or_default().push(bend.axis);
         }
     }
+    let is_multi_axis_base = |face_id: TopoId| -> bool {
+        let Some(axes) = flange_bend_axes.get(&face_id) else { return false };
+        axes.len() >= 2 && axes.iter().skip(1).any(|a| a.dot(axes[0]).abs() < 0.995)
+    };
+
+    // Group perimeter flanges sharing a multi-axis base plate by `(base_face, signed_tangent_dir, nominal_height)`
+    // so equal-height flanges on the same side of a plate produce one clean height dimension, preferring an
+    // orthogonal (world-axis) bend for crisp side-view anchoring.
+    let mut seen_base_flange_groups: BTreeMap<(TopoId, [i64; 3], i64), (bool, usize)> = BTreeMap::new();
+
+    let (body_lo, body_hi) = body.bounds();
+    let body_spans = [body_hi.x - body_lo.x, body_hi.y - body_lo.y, body_hi.z - body_lo.z];
+    let web_tol = 4.0 * inferred_thickness.unwrap_or(2.0).max(2.0);
 
     for bend in &bends {
-        for flange in &bend.flanges {
-            let is_interior_web = flange_bend_count.get(&flange.face_id).copied().unwrap_or(0) >= 2;
-            if is_interior_web && is_world_aligned(flange.tangent_dir) {
+        let other_is_base = |flange_idx: usize| -> Option<TopoId> {
+            let other_id = bend.flanges[1 - flange_idx].face_id;
+            is_multi_axis_base(other_id).then_some(other_id)
+        };
+        let flange_count = if bend.single_flange { 1 } else { 2 };
+        for (fi, flange) in bend.flanges.iter().take(flange_count).enumerate() {
+            let axes_count = flange_bend_axes.get(&flange.face_id).map_or(0, Vec::len);
+            let is_interior_web = axes_count >= 2;
+            let t_dir = flange.tangent_dir;
+            let axis_span = body_spans[0] * t_dir.x.abs() + body_spans[1] * t_dir.y.abs() + body_spans[2] * t_dir.z.abs();
+            let web_matches_overall = is_interior_web && is_world_aligned(t_dir) && (flange.length_mm - axis_span).abs() <= web_tol;
+            if is_multi_axis_base(flange.face_id) || web_matches_overall {
                 continue;
             }
             if flange.length_mm > 0.1 {
@@ -334,7 +411,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 if let Some(edge_id) = flange.outer_edge_id {
                     supports.push(edge_id);
                 }
-                items.push(SheetRequirement {
+                let req = SheetRequirement {
                     id: RequirementId::FlangeLength { bend_face: bend.inner_face, flange_face: flange.face_id },
                     nominal: flange.length_mm,
                     profile_axis: Some(bend.axis),
@@ -342,18 +419,43 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                     support_ids: supports,
                     suffix: ctrl_suffix.clone(),
                     reference: false,
-                });
+                };
+                if let Some(base_id) = other_is_base(fi) {
+                    let key = (base_id, quant_vec3(flange.tangent_dir, 1e-2), (flange.length_mm * 20.0).round() as i64);
+                    let axis_world = is_world_aligned(bend.axis);
+                    if let Some(&(prev_world, prev_idx)) = seen_base_flange_groups.get(&key) {
+                        if axis_world && !prev_world {
+                            items[prev_idx] = req;
+                            seen_base_flange_groups.insert(key, (true, prev_idx));
+                        }
+                        continue;
+                    }
+                    seen_base_flange_groups.insert(key, (axis_world, items.len()));
+                }
+                items.push(req);
             }
         }
 
-        let need_angle = match settings.bend_angle_mode {
-            BendAngleDimMode::None => false,
-            BendAngleDimMode::All => true,
-            BendAngleDimMode::NonOrthogonalOnly => (bend.angle_deg - 90.0).abs() > 0.25,
-            BendAngleDimMode::NonOrthogonalAndRotated => (bend.angle_deg - 90.0).abs() > 0.25 || !bend.orthogonal,
+        let need_angle = if let Some(roll_face) = bend.rolled_neighbor {
+            matches!(
+                settings.bend_angle_mode,
+                BendAngleDimMode::All | BendAngleDimMode::NonOrthogonalOnly | BendAngleDimMode::NonOrthogonalAndRotated
+            ) && roll_face != bend.inner_face
+        } else {
+            !bend.single_flange
+                && match settings.bend_angle_mode {
+                    BendAngleDimMode::None => false,
+                    BendAngleDimMode::All => true,
+                    BendAngleDimMode::NonOrthogonalOnly => (bend.angle_deg - 90.0).abs() > 0.25,
+                    BendAngleDimMode::NonOrthogonalAndRotated => (bend.angle_deg - 90.0).abs() > 0.25 || !bend.orthogonal,
+                }
         };
         if need_angle {
-            let mut fpair = [bend.flanges[0].face_id, bend.flanges[1].face_id];
+            let mut fpair = if let Some(roll_face) = bend.rolled_neighbor {
+                [bend.flanges[0].face_id, roll_face]
+            } else {
+                [bend.flanges[0].face_id, bend.flanges[1].face_id]
+            };
             fpair.sort();
             items.push(SheetRequirement {
                 id: RequirementId::BendAngle { bend_face: bend.inner_face, flange_faces: fpair },
@@ -378,7 +480,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 profile_axis: Some(bend.axis),
                 measure_dir: None,
                 support_ids: vec![bend.inner_face],
-                suffix: String::new(),
+                suffix: ctrl_suffix.clone(),
                 reference: false,
             });
         }
@@ -444,10 +546,15 @@ pub fn evaluate_view_suitability(reqs: &SheetRequirements, page: &DrawingPage) -
         let mut candidates = Vec::new();
         for (&view, frame) in &page.view_frames {
             let [vx, vy, vz] = *frame;
-            let true_size = match (item.profile_axis, item.measure_dir) {
-                (Some(axis), _) => axis.dot(vz).abs() >= 0.998,
-                (None, Some(dir)) => dir.dot(vz).abs() <= 0.02 && (dir.dot(vx).abs() > 0.02 || dir.dot(vy).abs() > 0.02),
-                (None, None) => true,
+            let (true_size, profile_bonus) = match (item.profile_axis, item.measure_dir) {
+                (Some(axis), Some(dir)) if matches!(item.id, RequirementId::FlangeLength { .. }) => {
+                    let axis_perp = axis.dot(vz).abs() >= 0.998;
+                    let dir_in_plane = dir.dot(vz).abs() <= 0.02 && (dir.dot(vx).abs() > 0.02 || dir.dot(vy).abs() > 0.02);
+                    (axis_perp || dir_in_plane, if axis_perp { 15 } else { 0 })
+                }
+                (Some(axis), _) => (axis.dot(vz).abs() >= 0.998, 0),
+                (None, Some(dir)) => (dir.dot(vz).abs() <= 0.02 && (dir.dot(vx).abs() > 0.02 || dir.dot(vy).abs() > 0.02), 0),
+                (None, None) => (true, 0),
             };
             if !true_size {
                 continue;
@@ -459,7 +566,7 @@ pub fn evaluate_view_suitability(reqs: &SheetRequirements, page: &DrawingPage) -
                 DimensionView::Instance(_) => 15,
                 _ => 5,
             };
-            let score = base + (visible_supports as i32) * 10;
+            let score = base + profile_bonus + (visible_supports as i32) * 10;
             candidates.push(ViewSuitability { view, true_size, visible_supports, score });
         }
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.view.cmp(&b.view)));
@@ -733,8 +840,8 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
         };
         let na = ra.map_or(0.0, |r| r.nominal);
         let nb = rb.map_or(0.0, |r| r.nominal);
-        (a.view, a.side, rank(a.requirement))
-            .cmp(&(b.view, b.side, rank(b.requirement)))
+        (a.view, rank(a.requirement), a.side)
+            .cmp(&(b.view, rank(b.requirement), b.side))
             .then_with(|| na.total_cmp(&nb))
             .then_with(|| a.requirement.cmp(&b.requirement))
     });
@@ -820,25 +927,29 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
                 let Some(&bend) = bend_map.get(&bend_face) else { continue };
                 build_radius_dimension(body, page, plan.view, occ.rect, geom, bend, note, first_off, step, text_h, &occupied, &other_views)
             }
-            RequirementId::SheetThickness { faces } => build_thickness_dimension(
-                body,
-                page,
-                plan.view,
-                plan.side,
-                occ.rect,
-                geom,
-                faces,
-                item,
-                reference,
-                note,
-                first_off,
-                step,
-                max_tiers,
-                text_h,
-                &mut side_tiers,
-                &occupied,
-                &other_views,
-            ),
+            RequirementId::SheetThickness { faces } => {
+                let tight_other_views: Vec<SheetRect> =
+                    analysis.occupancy.views.iter().filter(|&(&v, _)| v != plan.view).map(|(_, o)| inflate_rect(o.rect, 3.0)).collect();
+                build_thickness_dimension(
+                    body,
+                    page,
+                    plan.view,
+                    plan.side,
+                    occ.rect,
+                    geom,
+                    faces,
+                    item,
+                    reference,
+                    note,
+                    first_off,
+                    step,
+                    max_tiers,
+                    text_h,
+                    &mut side_tiers,
+                    &occupied,
+                    &tight_other_views,
+                )
+            }
             RequirementId::OverallSpan { axis_index } => build_overall_dimension(
                 page,
                 plan.view,
@@ -1114,20 +1225,15 @@ pub fn plan_flat_auto_breaks(
         }
     }
 
-    // 4. Protected symmetry axis zone: if the centre holds a feature (hole, cutout, transverse bend)
-    // near the symmetry axis, expand a symmetric forbidden zone around the axis so the planner splits
-    // cleanly into two symmetric breaks flanking the axis; if the centre is completely clear (like a
-    // plain U-channel `Flange`), a single central break is allowed.
+    // 4. Protected symmetry axis zone: when `break_protect_symmetry_axis` is enabled and the view
+    // has a symmetry axis across the broken direction, protect the central symmetry axis so the
+    // planner splits cleanly into 2 symmetric breaks with the centerline preserved in between.
     let has_sym = match axis {
         BreakAxis::Horizontal => symmetry.vertical_x.is_some(),
         BreakAxis::Vertical => symmetry.horizontal_y.is_some(),
     };
     let mid = 0.5 * long_span;
-    let centre_has_feature = forbidden
-        .iter()
-        .skip(2) // skip outer end clearances
-        .any(|&(lo, hi)| lo <= mid + clearance && hi >= mid - clearance);
-    let protect_sym_centre = settings.break_protect_symmetry_axis && has_sym && centre_has_feature;
+    let protect_sym_centre = settings.break_protect_symmetry_axis && has_sym;
     if protect_sym_centre {
         forbidden.push((mid - clearance, mid + clearance));
     }
@@ -1243,6 +1349,498 @@ fn flat_layout_gutter(template: &StandardTemplate) -> f64 {
     // and backgauge bend dimensions (18,26*) to sit cleanly between arrows without leader shelves.
     let base = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
     (base + step * 1.5).max(22.0)
+}
+
+/// Planned base + projection 3D views for an empty drawing sheet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitialViewsPlan {
+    pub base_direction: ProjectionDirection,
+    pub scale: f64,
+    pub base_origin: [f64; 2],
+    pub projection_side: ProjectionSide,
+    /// Paper gap (mm) between base view and projection view.
+    pub view_gap_mm: f64,
+    /// Optional automatic `PartBreak`s applied to the projection view when a long profile
+    /// (e.g. 1000 mm rolled fairing) would otherwise force a tiny scale.
+    pub projection_breaks: Vec<PartBreak>,
+}
+
+/// Plans a minimal sufficient pair of 3D views (main view looking at the profile cross-section
+/// for extruded profiles, or at the largest planar sheet face for stamped/flanged plates,
+/// and one side projection view with automatic `PartBreak` for long profiles) at the largest
+/// standard ESKD scale that fits comfortably in `area`.
+pub fn plan_initial_sheet_views(body: &Body, area: SheetRect, template: &StandardTemplate) -> Option<InitialViewsPlan> {
+    let direction_for_axis = |u: Vec3| -> ProjectionDirection {
+        if u.x.abs() >= 0.999 {
+            ProjectionDirection::Left
+        } else if u.y.abs() >= 0.999 {
+            ProjectionDirection::Front
+        } else if u.z.abs() >= 0.999 {
+            ProjectionDirection::Top
+        } else {
+            ProjectionDirection::from_normal(u)
+        }
+    };
+
+    let mut cyl_axes: Vec<Vec3> = Vec::new();
+    for face in body.faces() {
+        if let Surface::Cylinder(c) = face.surface {
+            cyl_axes.push(canonical_unit(c.axis));
+        }
+    }
+    let common_profile_axis =
+        if !cyl_axes.is_empty() && cyl_axes.iter().skip(1).all(|a| a.dot(cyl_axes[0]).abs() >= 0.998) { Some(cyl_axes[0]) } else { None };
+
+    let base_direction = if let Some(axis) = common_profile_axis {
+        direction_for_axis(axis)
+    } else {
+        let mut best_plane: Option<(f64, TopoId, Vec3)> = None;
+        for (fi, face) in body.faces().iter().enumerate() {
+            let Surface::Plane(plane) = face.surface else { continue };
+            let area_mm2 = body.face_area(fi as Ix).abs();
+            let better = match best_plane {
+                None => true,
+                Some((best_a, best_id, _)) => area_mm2 > best_a + 1e-4 || ((area_mm2 - best_a).abs() <= 1e-4 && face.id < best_id),
+            };
+            if better {
+                best_plane = Some((area_mm2, face.id, plane.normal));
+            }
+        }
+        match best_plane {
+            Some((_, _, n)) => direction_for_axis(canonical_unit(n)),
+            None => ProjectionDirection::Front,
+        }
+    };
+
+    let [vx, vy] = base_direction.camera_frame().ok()?;
+    let vz = vx.cross(vy);
+    let (lo, hi) = body.bounds();
+    let corners = [
+        Vec3::new(lo.x, lo.y, lo.z),
+        Vec3::new(hi.x, lo.y, lo.z),
+        Vec3::new(lo.x, hi.y, lo.z),
+        Vec3::new(hi.x, hi.y, lo.z),
+        Vec3::new(lo.x, lo.y, hi.z),
+        Vec3::new(hi.x, lo.y, hi.z),
+        Vec3::new(lo.x, hi.y, hi.z),
+        Vec3::new(hi.x, hi.y, hi.z),
+    ];
+    let range_along = |axis: Vec3| -> (f64, f64) {
+        let mut mn = f64::INFINITY;
+        let mut mx = f64::NEG_INFINITY;
+        for c in corners {
+            let p = c.dot(axis);
+            mn = mn.min(p);
+            mx = mx.max(p);
+        }
+        (mn, mx)
+    };
+    let (vx_lo, vx_hi) = range_along(vx);
+    let (vy_lo, vy_hi) = range_along(vy);
+    let (vz_lo, vz_hi) = range_along(vz);
+    let main_w = (vx_hi - vx_lo).max(1e-3);
+    let main_h = (vy_hi - vy_lo).max(1e-3);
+    let depth = (vz_hi - vz_lo).max(1e-3);
+
+    let first_off = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm.max(1.0);
+    let view_gap =
+        if common_profile_axis.is_some() { template.view_gap_mm.max(first_off + step * 2.5) } else { template.view_gap_mm.max(first_off + step) };
+    let gutter_x = (first_off + step * 1.5).max(18.0);
+    let gutter_top = (first_off + step * 1.5).max(18.0);
+    let gutter_bottom = (first_off + step * 2.0 + template.text.height_mm * 2.5).max(24.0);
+    let avail_w = area.w - 2.0 * gutter_x;
+    let avail_h = area.h - gutter_top - gutter_bottom;
+    if avail_w < 15.0 || avail_h < 15.0 {
+        return None;
+    }
+
+    let fit_side = |side: ProjectionSide| -> Option<(f64, [f64; 2], Vec<PartBreak>)> {
+        let gap_mm = template.part_break.gap_mm;
+        let break_style = Some(template.part_break.default_style);
+        let min_cut_paper = template.automation.break_min_cut_mm;
+        let allow_break = common_profile_axis.is_some() && depth > 1.8 * main_w.max(main_h);
+
+        for &scale in &SCALE_DENOMINATORS {
+            match side {
+                ProjectionSide::Right => {
+                    if main_h / scale > avail_h + 1e-6 {
+                        continue;
+                    }
+                    let rem_w = avail_w - main_w / scale - view_gap;
+                    if depth / scale <= rem_w + 1e-6 {
+                        let total_w = (main_w + depth) / scale + view_gap;
+                        let total_h = main_h / scale;
+                        let origin = [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h)];
+                        return Some((scale, origin, Vec::new()));
+                    }
+                    if allow_break && rem_w >= 36.0 {
+                        let target_w = rem_w.min(60.0);
+                        let cut = depth - (target_w - gap_mm).max(12.0) * scale;
+                        if cut >= min_cut_paper * scale {
+                            let start = 0.5 * (depth - cut);
+                            let brk = PartBreak {
+                                axis: BreakAxis::Horizontal,
+                                start,
+                                end: start + cut,
+                                gap_mm: Some(gap_mm),
+                                style: break_style,
+                                tilt_deg: 0.0,
+                            };
+                            let total_w = main_w / scale + view_gap + target_w;
+                            let total_h = main_h / scale;
+                            let origin = [area.x + gutter_x + 0.5 * (avail_w - total_w), area.y + gutter_bottom + 0.5 * (avail_h - total_h)];
+                            return Some((scale, origin, vec![brk]));
+                        }
+                    }
+                }
+                ProjectionSide::Below => {
+                    if main_w / scale > avail_w + 1e-6 {
+                        continue;
+                    }
+                    let rem_h = avail_h - main_h / scale - view_gap;
+                    if depth / scale <= rem_h + 1e-6 {
+                        let total_w = main_w / scale;
+                        let total_h = (main_h + depth) / scale + view_gap;
+                        let origin = [
+                            area.x + gutter_x + 0.5 * (avail_w - total_w),
+                            area.y + gutter_bottom + 0.5 * (avail_h - total_h) + depth / scale + view_gap,
+                        ];
+                        return Some((scale, origin, Vec::new()));
+                    }
+                    if allow_break && rem_h >= 36.0 {
+                        let target_h = rem_h.min(60.0);
+                        let cut = depth - (target_h - gap_mm).max(12.0) * scale;
+                        if cut >= min_cut_paper * scale {
+                            let start = 0.5 * (depth - cut);
+                            let brk = PartBreak {
+                                axis: BreakAxis::Vertical,
+                                start,
+                                end: start + cut,
+                                gap_mm: Some(gap_mm),
+                                style: break_style,
+                                tilt_deg: 0.0,
+                            };
+                            let total_w = main_w / scale;
+                            let total_h = main_h / scale + view_gap + target_h;
+                            let origin = [
+                                area.x + gutter_x + 0.5 * (avail_w - total_w),
+                                area.y + gutter_bottom + 0.5 * (avail_h - total_h) + target_h + view_gap,
+                            ];
+                            return Some((scale, origin, vec![brk]));
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let right = fit_side(ProjectionSide::Right);
+    let below = fit_side(ProjectionSide::Below);
+    let (projection_side, scale, base_origin, projection_breaks) = match (right, below) {
+        (Some((sr, or, br)), Some((sb, ob, bb))) => {
+            if sr <= sb + 1e-6 {
+                (ProjectionSide::Right, sr, or, br)
+            } else {
+                (ProjectionSide::Below, sb, ob, bb)
+            }
+        }
+        (Some((sr, or, br)), None) => (ProjectionSide::Right, sr, or, br),
+        (None, Some((sb, ob, bb))) => (ProjectionSide::Below, sb, ob, bb),
+        (None, None) => return None,
+    };
+
+    Some(InitialViewsPlan { base_direction, scale, base_origin, projection_side, view_gap_mm: view_gap, projection_breaks })
+}
+
+/// Synthesizes editable [`DrawingAnnotation::Linear`] annotations on `DimensionView::Flat`
+/// for the flat pattern's overall extents and (when `auto_dimension_bends` is enabled) all bend
+/// backgauge distances (horizontal, vertical, and oblique), so every dimension on the flat view
+/// can be selected, dragged, edited, and deleted interactively.
+pub fn synthesize_flat_dimensions(
+    flat: &Flat,
+    page: &DrawingPage,
+    template: &StandardTemplate,
+    auto_dimension_bends: bool,
+) -> Vec<DrawingAnnotation> {
+    let Some(geom) = page.dimension_views.get(&DimensionView::Flat) else { return Vec::new() };
+    let Some([x, y, w, h]) = page.view_contour_rect(DimensionView::Flat) else { return Vec::new() };
+    let area = page.view_area;
+    let offset = template.dimensions.first_offset();
+    let step = template.dimensions.spacing_mm.max(1.0);
+    let text_h = template.text.height_mm.max(2.5);
+    let pad_h = text_h * 1.1;
+
+    let mut added = Vec::new();
+    let mut placed_boxes: Vec<SheetRect> = Vec::new();
+    let rects_hit = |a: SheetRect, b: SheetRect| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    let inside_area =
+        |r: SheetRect| r.x >= area.x - 0.5 && r.y >= area.y - 0.5 && r.x + r.w <= area.x + area.w + 0.5 && r.y + r.h <= area.y + area.h + 0.5;
+    let contour_boxes: Vec<SheetRect> = page
+        .dimensions
+        .contour_views
+        .iter()
+        .find(|(v, _)| *v == DimensionView::Flat)
+        .map(|(_, range)| {
+            page.dimensions.contours[range.clone()]
+                .iter()
+                .filter_map(|(s, _)| {
+                    let mut lo = [f64::INFINITY; 2];
+                    let mut hi = [f64::NEG_INFINITY; 2];
+                    expand_stroke_bounds(s.geometry, &mut lo, &mut hi);
+                    lo[0].is_finite().then_some(SheetRect { x: lo[0], y: lo[1], w: (hi[0] - lo[0]).max(0.2), h: (hi[1] - lo[1]).max(0.2) })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let hits_contour = |r: SheetRect| contour_boxes.iter().any(|&c| rects_hit(r, c));
+
+    // 1. Overall horizontal extent (`flat.size.x`) above the view.
+    let h_targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(LinearDirection::Horizontal).map(|(id, k, pts)| (id, k, pts[0])).collect();
+    if let (Some(&(l_id, l_kind, _)), Some(&(r_id, r_kind, _))) = (
+        h_targets.iter().min_by(|a, b| a.2[0].total_cmp(&b.2[0]).then_with(|| a.0.cmp(&b.0))),
+        h_targets.iter().max_by(|a, b| a.2[0].total_cmp(&b.2[0]).then_with(|| b.0.cmp(&a.0))),
+    ) && (l_id, l_kind) != (r_id, r_kind)
+    {
+        let placement = [x + w * 0.5, y + h + offset];
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [Anchor { id: format!("{l_id:?}"), kind: l_kind }, Anchor { id: format!("{r_id:?}"), kind: r_kind }],
+            direction: LinearDirection::Horizontal,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: false,
+            no_removal: false,
+            label_offset: None,
+            note: None,
+        };
+        if geom.resolve(&dim).is_some() {
+            placed_boxes.push(SheetRect { x, y: placement[1] - pad_h, w: w.max(20.0), h: pad_h * 2.4 });
+            added.push(DrawingAnnotation::Linear(dim));
+        }
+    }
+
+    // 2. Overall vertical extent (`flat.size.y`) to the right of the view.
+    let v_targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(LinearDirection::Vertical).map(|(id, k, pts)| (id, k, pts[0])).collect();
+    if let (Some(&(b_id, b_kind, _)), Some(&(t_id, t_kind, _))) = (
+        v_targets.iter().min_by(|a, b| a.2[1].total_cmp(&b.2[1]).then_with(|| a.0.cmp(&b.0))),
+        v_targets.iter().max_by(|a, b| a.2[1].total_cmp(&b.2[1]).then_with(|| b.0.cmp(&a.0))),
+    ) && (b_id, b_kind) != (t_id, t_kind)
+    {
+        let placement = [x + w + offset, y + h * 0.5];
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [Anchor { id: format!("{b_id:?}"), kind: b_kind }, Anchor { id: format!("{t_id:?}"), kind: t_kind }],
+            direction: LinearDirection::Vertical,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: false,
+            no_removal: false,
+            label_offset: None,
+            note: None,
+        };
+        if geom.resolve(&dim).is_some() {
+            placed_boxes.push(SheetRect { x: placement[0] - pad_h, y, w: pad_h * 2.4, h: h.max(20.0) });
+            added.push(DrawingAnnotation::Linear(dim));
+        }
+    }
+
+    if !auto_dimension_bends {
+        return added;
+    }
+
+    let groups = flat.bend_groups();
+    let mut bend_dims = mcadr_bends::compute_flat_bend_dimensions(flat, &groups);
+    if bend_dims.is_empty() {
+        return added;
+    }
+    bend_dims.sort_by(|a, b| a.distance_mm.total_cmp(&b.distance_mm).then_with(|| a.order.cmp(&b.order)));
+
+    let edge_targets: Vec<(TopoId, [[f64; 2]; 2])> = geom.edge_targets().collect();
+    let point = |p: Vec2| geom.transform.paper(p.into());
+    let find_edge_anchor = |seg_model: [Vec2; 2], preferred_ids: &[TopoId]| -> Option<Anchor> {
+        let s0 = point(seg_model[0]);
+        let s1 = point(seg_model[1]);
+        let smid = [(s0[0] + s1[0]) * 0.5, (s0[1] + s1[1]) * 0.5];
+        let sdx = s1[0] - s0[0];
+        let sdy = s1[1] - s0[1];
+        let slen = libm::hypot(sdx, sdy).max(1e-6);
+        let (sux, suy) = (sdx / slen, sdy / slen);
+        let mut best: Option<(f64, TopoId)> = None;
+        for &(id, [e0, e1]) in &edge_targets {
+            let edx = e1[0] - e0[0];
+            let edy = e1[1] - e0[1];
+            let elen = libm::hypot(edx, edy);
+            if elen < 1e-4 {
+                continue;
+            }
+            let cross = ((edx / elen) * suy - (edy / elen) * sux).abs();
+            if cross > 0.02 {
+                continue;
+            }
+            let emid = [(e0[0] + e1[0]) * 0.5, (e0[1] + e1[1]) * 0.5];
+            let perp = ((emid[0] - s0[0]) * (-suy) + (emid[1] - s0[1]) * sux).abs();
+            if perp > 0.5 {
+                continue;
+            }
+            let d_mid = libm::hypot(emid[0] - smid[0], emid[1] - smid[1]);
+            let bonus = if preferred_ids.contains(&id) { -1000.0 } else { 0.0 };
+            let score = perp * 10.0 + d_mid + bonus;
+            if best.is_none_or(|(bs, bid)| score < bs - 1e-6 || ((score - bs).abs() <= 1e-6 && id < bid)) {
+                best = Some((score, id));
+            }
+        }
+        best.map(|(_, id)| Anchor { id: format!("{id:?}"), kind: AnchorKind::Edge })
+    };
+
+    let dim_box = |a: [f64; 2], b: [f64; 2], placement: [f64; 2], direction: LinearDirection| -> SheetRect {
+        match direction {
+            LinearDirection::Horizontal => {
+                let x0 = a[0].min(b[0]).min(placement[0] - 10.0);
+                let x1 = a[0].max(b[0]).max(placement[0] + 10.0);
+                SheetRect { x: x0, y: placement[1] - pad_h, w: (x1 - x0).max(20.0), h: pad_h * 2.2 }
+            }
+            LinearDirection::Vertical => {
+                let y0 = a[1].min(b[1]).min(placement[1] - 10.0);
+                let y1 = a[1].max(b[1]).max(placement[1] + 10.0);
+                SheetRect { x: placement[0] - pad_h, y: y0, w: pad_h * 2.2, h: (y1 - y0).max(20.0) }
+            }
+            LinearDirection::Aligned => {
+                let span = libm::hypot(b[0] - a[0], b[1] - a[1]).max(16.0);
+                let half = (span * 0.5).max(8.0);
+                SheetRect { x: placement[0] - half, y: placement[1] - half.min(pad_h * 1.4), w: half * 2.0, h: (half.min(pad_h * 1.4)) * 2.0 }
+            }
+        }
+    };
+
+    let mut vert_left_tier = 0usize;
+    let mut vert_right_tier = 0usize;
+    let mut horiz_below_tier = 0usize;
+    let mut horiz_above_tier = 0usize;
+    for d in &bend_dims {
+        let Some(ref_anchor) = find_edge_anchor(d.reference_edge, &[]) else { continue };
+        let Some(bend_anchor) = find_edge_anchor(d.bend_ends, &d.faces) else { continue };
+        let vx = d.bend_ends[1].x - d.bend_ends[0].x;
+        let vy = d.bend_ends[1].y - d.bend_ends[0].y;
+        let len = libm::hypot(vx, vy);
+        if !len.is_finite() || len < 1e-3 {
+            continue;
+        }
+        let (direction, placement, bbox) = if vx.abs() <= 1e-3 * len {
+            let a =
+                if point(d.reference_edge[0])[1] <= point(d.reference_edge[1])[1] { point(d.reference_edge[0]) } else { point(d.reference_edge[1]) };
+            let b = if point(d.bend_ends[0])[1] <= point(d.bend_ends[1])[1] { point(d.bend_ends[0]) } else { point(d.bend_ends[1]) };
+            let ref_left = (d.reference_edge[0].x + d.reference_edge[1].x) < (d.bend_ends[0].x + d.bend_ends[1].x);
+            let tier = if ref_left {
+                let t = vert_left_tier;
+                vert_left_tier += 1;
+                t
+            } else {
+                let t = vert_right_tier;
+                vert_right_tier += 1;
+                t
+            };
+            let default_y = y - offset - (tier as f64) * step;
+            let local_y = a[1].min(b[1]) - offset - (tier as f64) * step;
+            let place_y = if a[1].min(b[1]) > y + offset * 1.5 {
+                let c_place = [(a[0] + b[0]) * 0.5, local_y];
+                let c_box = dim_box(a, b, c_place, LinearDirection::Horizontal);
+                if inside_area(c_box) && !hits_contour(c_box) && !placed_boxes.iter().any(|&r| rects_hit(c_box, r)) { local_y } else { default_y }
+            } else {
+                default_y
+            };
+            let p = [(a[0] + b[0]) * 0.5, place_y];
+            (LinearDirection::Horizontal, p, dim_box(a, b, p, LinearDirection::Horizontal))
+        } else if vy.abs() <= 1e-3 * len {
+            let a =
+                if point(d.reference_edge[0])[0] <= point(d.reference_edge[1])[0] { point(d.reference_edge[0]) } else { point(d.reference_edge[1]) };
+            let b = if point(d.bend_ends[0])[0] <= point(d.bend_ends[1])[0] { point(d.bend_ends[0]) } else { point(d.bend_ends[1]) };
+            let ref_below = (d.reference_edge[0].y + d.reference_edge[1].y) < (d.bend_ends[0].y + d.bend_ends[1].y);
+            let tier = if ref_below {
+                let t = horiz_below_tier;
+                horiz_below_tier += 1;
+                t
+            } else {
+                let t = horiz_above_tier;
+                horiz_above_tier += 1;
+                t
+            };
+            let default_x = x - offset - (tier as f64) * step;
+            let local_x = a[0].min(b[0]) - offset - (tier as f64) * step;
+            let place_x = if a[0].min(b[0]) > x + offset * 1.5 {
+                let c_place = [local_x, (a[1] + b[1]) * 0.5];
+                let c_box = dim_box(a, b, c_place, LinearDirection::Vertical);
+                if inside_area(c_box) && !hits_contour(c_box) && !placed_boxes.iter().any(|&r| rects_hit(c_box, r)) { local_x } else { default_x }
+            } else {
+                default_x
+            };
+            let p = [place_x, (a[1] + b[1]) * 0.5];
+            (LinearDirection::Vertical, p, dim_box(a, b, p, LinearDirection::Vertical))
+        } else {
+            let dir = Vec2::new(vx / len, vy / len);
+            let proj = |p: Vec2| p.x * dir.x + p.y * dir.y;
+            let ref_s0 = proj(d.reference_edge[0]);
+            let ref_s1 = proj(d.reference_edge[1]);
+            let (ref_s_min, ref_s_max) = (ref_s0.min(ref_s1), ref_s0.max(ref_s1));
+            let bend_s0 = proj(d.bend_ends[0]);
+            let bend_s1 = proj(d.bend_ends[1]);
+            let (bend_s_min, bend_s_max) = (bend_s0.min(bend_s1), bend_s0.max(bend_s1));
+            let point_on_line_at_s = |p0: Vec2, s: f64| {
+                let s0 = proj(p0);
+                Vec2::new(p0.x + dir.x * (s - s0), p0.y + dir.y * (s - s0))
+            };
+            let mut best: Option<(f64, [f64; 2], SheetRect)> = None;
+            for use_max_end in [false, true] {
+                let sign = if use_max_end { 1.0 } else { -1.0 };
+                let s_outer = if use_max_end { ref_s_max.max(bend_s_max) } else { ref_s_min.min(bend_s_min) };
+                let a_outer = point(point_on_line_at_s(d.reference_edge[0], s_outer));
+                let b_outer = point(point_on_line_at_s(d.bend_ends[0], s_outer));
+                let mid_outer = [(a_outer[0] + b_outer[0]) * 0.5, (a_outer[1] + b_outer[1]) * 0.5];
+                for tier in 0..3usize {
+                    let off = offset + (tier as f64) * step;
+                    let p = [mid_outer[0] + sign * dir.x * off, mid_outer[1] + sign * dir.y * off];
+                    let cand_box = dim_box(a_outer, b_outer, p, LinearDirection::Aligned);
+                    let mut penalty = (tier as f64) * 15.0;
+                    if !inside_area(cand_box) {
+                        penalty += 1000.0;
+                    }
+                    if hits_contour(cand_box) {
+                        penalty += 500.0;
+                    }
+                    let dim_hits = placed_boxes.iter().filter(|&&r| rects_hit(cand_box, r)).count();
+                    penalty += (dim_hits as f64) * 200.0;
+                    if best.is_none_or(|(bp, _, _)| penalty < bp - 1e-6) {
+                        best = Some((penalty, p, cand_box));
+                    }
+                }
+            }
+            let Some((_, p, b)) = best else { continue };
+            (LinearDirection::Aligned, p, b)
+        };
+
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [ref_anchor, bend_anchor],
+            direction,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: true,
+            no_removal: false,
+            label_offset: None,
+            note: None,
+        };
+        if geom.resolve(&dim).is_some() {
+            placed_boxes.push(bbox);
+            added.push(DrawingAnnotation::Linear(dim));
+        }
+    }
+
+    added
 }
 
 fn try_fit_flat_in_rect(
@@ -1397,6 +1995,19 @@ fn adjacent_flange_faces(body: &Body, adj: &BTreeMap<Ix, BTreeSet<Ix>>, face_ix:
     out
 }
 
+fn adjacent_parallel_cylinders(body: &Body, adj: &BTreeMap<Ix, BTreeSet<Ix>>, face_ix: Ix, bend_axis: Vec3) -> Vec<(Ix, f64)> {
+    let Some(neighbors) = adj.get(&face_ix) else { return Vec::new() };
+    let mut out = Vec::new();
+    for &n in neighbors {
+        if let Surface::Cylinder(cyl) = body.faces()[n as usize].surface
+            && canonical_unit(cyl.axis).dot(bend_axis).abs() >= 0.998
+        {
+            out.push((n, cyl.radius));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_flange_info(
     body: &Body,
@@ -1478,7 +2089,10 @@ fn detect_flat_sheet_thickness(body: &Body) -> Option<(f64, Vec3, [TopoId; 2])> 
         let Surface::Plane(p) = face.surface else { continue };
         let area = body.face_area(fi as Ix).abs();
         if area > 1e-3 {
-            planes.push((area, fi as Ix, p.normal, p.origin));
+            let n_len = vec3_len(p.normal);
+            if n_len > 1e-9 {
+                planes.push((area, fi as Ix, p.normal * (1.0 / n_len), p.origin));
+            }
         }
     }
     planes.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| body.faces()[a.1 as usize].id.cmp(&body.faces()[b.1 as usize].id)));
@@ -1498,24 +2112,35 @@ fn detect_flat_sheet_thickness(body: &Body) -> Option<(f64, Vec3, [TopoId; 2])> 
     None
 }
 
-fn find_thickness_face_pair(body: &Body, thickness: f64) -> Option<[TopoId; 2]> {
+fn all_thickness_face_pairs(body: &Body, thickness: f64) -> Vec<(Vec3, [TopoId; 2])> {
     let mut planes: Vec<(f64, Ix, Vec3, Vec3)> = Vec::new();
     for (fi, face) in body.faces().iter().enumerate() {
         let Surface::Plane(p) = face.surface else { continue };
-        planes.push((body.face_area(fi as Ix).abs(), fi as Ix, p.normal, p.origin));
+        let n_len = vec3_len(p.normal);
+        if n_len > 1e-9 {
+            planes.push((body.face_area(fi as Ix).abs(), fi as Ix, p.normal * (1.0 / n_len), p.origin));
+        }
     }
     planes.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| body.faces()[a.1 as usize].id.cmp(&body.faces()[b.1 as usize].id)));
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<[TopoId; 2]> = BTreeSet::new();
     for i in 0..planes.len() {
         let (_, fi, ni, oi) = planes[i];
         for &(_, fj, nj, oj) in &planes[i + 1..] {
-            if ni.dot(nj) <= -0.999 && ((oi - oj).dot(ni).abs() - thickness).abs() <= 0.05 {
+            if ni.dot(nj).abs() >= 0.999 && ((oi - oj).dot(ni).abs() - thickness).abs() <= 0.05 {
                 let mut pair = [body.faces()[fi as usize].id, body.faces()[fj as usize].id];
                 pair.sort();
-                return Some(pair);
+                if seen.insert(pair) {
+                    out.push((canonical_unit(ni), pair));
+                }
             }
         }
     }
-    None
+    out
+}
+
+fn find_thickness_face_pair(body: &Body, thickness: f64) -> Option<(Vec3, [TopoId; 2])> {
+    all_thickness_face_pairs(body, thickness).into_iter().next()
 }
 
 fn vec3_len(v: Vec3) -> f64 {
@@ -1793,6 +2418,17 @@ fn pick_linear_placement(
         let view_cx = rect.x + 0.5 * rect.w;
         let view_cy = rect.y + 0.5 * rect.h;
         let sign = if (mid_x - view_cx) * nx + (mid_y - view_cy) * ny >= 0.0 { 1.0 } else { -1.0 };
+        let mut bump_aligned_tier = |p: [f64; 2]| {
+            if p[1] > rect.y + rect.h {
+                *side_tiers.entry((view, ViewSide::Top)).or_insert(0) += 2;
+            } else if p[1] < rect.y {
+                *side_tiers.entry((view, ViewSide::Bottom)).or_insert(0) += 2;
+            } else if p[0] < rect.x {
+                *side_tiers.entry((view, ViewSide::Left)).or_insert(0) += 2;
+            } else if p[0] > rect.x + rect.w {
+                *side_tiers.entry((view, ViewSide::Right)).or_insert(0) += 2;
+            }
+        };
         for s in [sign, -sign] {
             for tier in 0..max_tiers.saturating_add(4) {
                 let off = first_off + (tier as f64) * step;
@@ -1803,11 +2439,13 @@ fn pick_linear_placement(
                     && !occupied.iter().any(|&o| rects_overlap(bbox, o))
                     && !other_views.iter().any(|&o| rects_overlap(bbox, o))
                 {
+                    bump_aligned_tier(placement);
                     return Some((placement, bbox));
                 }
             }
         }
         let placement = [mid_x + sign * nx * first_off, mid_y + sign * ny * first_off];
+        bump_aligned_tier(placement);
         return Some((placement, linear_dim_bbox(a, b, placement, direction, text_h)));
     }
 
@@ -1950,8 +2588,40 @@ fn build_flange_dimension(
     let (_, _, b_ix) = best_b?;
     let (b_id, b_kind, b_pt) = targets[b_ix];
 
-    let (placement, bbox) =
-        pick_linear_placement(page, view, side, rect, a_pt, b_pt, direction, first_off, step, max_tiers, text_h, side_tiers, occupied, other_views)?;
+    // Prefer the view side closest to the flange itself so extension lines never cut across the entire profile.
+    let nearest_side = match direction {
+        LinearDirection::Horizontal => {
+            if 0.5 * (a_pt[1] + b_pt[1]) < rect.y + 0.5 * rect.h {
+                ViewSide::Bottom
+            } else {
+                ViewSide::Top
+            }
+        }
+        LinearDirection::Vertical => {
+            if 0.5 * (a_pt[0] + b_pt[0]) < rect.x + 0.5 * rect.w {
+                ViewSide::Left
+            } else {
+                ViewSide::Right
+            }
+        }
+        LinearDirection::Aligned => side,
+    };
+    let (placement, bbox) = pick_linear_placement(
+        page,
+        view,
+        nearest_side,
+        rect,
+        a_pt,
+        b_pt,
+        direction,
+        first_off,
+        step,
+        max_tiers,
+        text_h,
+        side_tiers,
+        occupied,
+        other_views,
+    )?;
 
     let dim = DrawingDimension {
         view,
@@ -1961,6 +2631,7 @@ fn build_flange_dimension(
         square: false,
         from_zero: false,
         reference,
+        no_removal: false,
         label_offset: None,
         note,
     };
@@ -1987,6 +2658,70 @@ fn build_angle_dimension(
     let ids0 = face_topo_ids(body, flange_faces[0]);
     let ids1 = face_topo_ids(body, flange_faces[1]);
     let edges = geom.straight_edges_map();
+
+    // Arc-tangent to planar-flange bend (e.g. 110°** between rolled arc and upper flange).
+    if let Some(roll_face) = bend.rolled_neighbor {
+        let flange_face = if flange_faces[0] == roll_face { flange_faces[1] } else { flange_faces[0] };
+        let f_ids = face_topo_ids(body, flange_face);
+        let r_ids = face_topo_ids(body, roll_face);
+        let e_id = edges.keys().copied().find(|id| f_ids.contains(id))?;
+        let arcs = geom.arcs_map();
+        let (&arc_id, arc) = arcs.iter().find(|(id, _)| r_ids.contains(id))?;
+        let seg = &edges[&e_id];
+        let (s0, c0) = libm::sincos(arc.start);
+        let (s1, c1) = libm::sincos(arc.start + arc.sweep);
+        let p0 = Vec2::new(arc.center.x + arc.radius * c0, arc.center.y + arc.radius * s0);
+        let p1 = Vec2::new(arc.center.x + arc.radius * c1, arc.center.y + arc.radius * s1);
+        let d_seg = |p: Vec2| {
+            libm::hypot(p.x - seg.endpoints[0].x, p.y - seg.endpoints[0].y).min(libm::hypot(p.x - seg.endpoints[1].x, p.y - seg.endpoints[1].y))
+        };
+        let (jpt, jang) = if d_seg(p0) <= d_seg(p1) { (p0, arc.start) } else { (p1, arc.start + arc.sweep) };
+        let (js, jc) = libm::sincos(jang);
+        let t_arc = Vec2::new(-js, jc);
+        let j_paper = geom.transform.paper(jpt.into());
+        let f_dir = {
+            let dx = seg.endpoints[1].x - seg.endpoints[0].x;
+            let dy = seg.endpoints[1].y - seg.endpoints[0].y;
+            let l = libm::hypot(dx, dy).max(1e-6);
+            Vec2::new(dx / l, dy / l)
+        };
+        for sign_a in [1.0_f64, -1.0] {
+            for sign_f in [1.0_f64, -1.0] {
+                let bx = sign_a * t_arc.x + sign_f * f_dir.x;
+                let by = sign_a * t_arc.y + sign_f * f_dir.y;
+                let bl = libm::hypot(bx, by);
+                if bl <= 1e-4 {
+                    continue;
+                }
+                let (ux, uy) = (bx / bl, by / bl);
+                for tier in 0..3u32 {
+                    let r = first_off + (tier as f64) * step;
+                    let placement = [j_paper[0] + ux * r, j_paper[1] + uy * r];
+                    let dim = AngularDimension {
+                        view,
+                        edges: [format!("{e_id:?}"), format!("{arc_id:?}")],
+                        placement,
+                        from_zero: false,
+                        reference,
+                        note: note.clone(),
+                    };
+                    if let Some(resolved) = geom.resolve_angle(&dim) {
+                        let deg = resolved.sweep_rad.to_degrees().abs();
+                        if deg > 20.0 && deg < 175.0 {
+                            let bbox = SheetRect { x: placement[0] - 8.0, y: placement[1] - text_h, w: 16.0, h: text_h * 2.0 };
+                            if rect_inside(bbox, page.view_area)
+                                && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                                && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+                            {
+                                return Some((DrawingAnnotation::Angular(dim), bbox));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
 
     let mut e0_list: Vec<TopoId> = edges.keys().copied().filter(|id| ids0.contains(id)).collect();
     let mut e1_list: Vec<TopoId> = edges.keys().copied().filter(|id| ids1.contains(id)).collect();
@@ -2036,6 +2771,7 @@ fn build_angle_dimension(
             let origin = geom.transform.paper(center_model.into());
 
             // Sample 8 evenly spaced directions around the intersection vertex to find a clear sector matching `bend.angle_deg`.
+            let label_w = if (bend.angle_deg - bend.angle_deg.round()).abs() > 0.02 { 28.0 } else { 18.0 };
             for tier in 0..8u32 {
                 let radius = first_off + (tier as f64) * step;
                 for k in 0..8usize {
@@ -2050,7 +2786,16 @@ fn build_angle_dimension(
                     let mid_ang = line.start_rad + 0.5 * line.sweep_rad;
                     let (ms, mc) = libm::sincos(mid_ang);
                     let label_pt = [origin[0] + mc * radius, origin[1] + ms * radius];
-                    let bbox = SheetRect { x: label_pt[0] - 9.0, y: label_pt[1] - text_h, w: 18.0, h: text_h * 2.2 };
+                    // Extend the bounding box outward from the vertex along the bisector side so the
+                    // box doesn't falsely hit the bend walls behind `label_pt` while still guarding the shelf.
+                    let (x_min, x_max) = if mc < -0.25 {
+                        (label_pt[0] - label_w, label_pt[0] + 2.0)
+                    } else if mc > 0.25 {
+                        (label_pt[0] - 2.0, label_pt[0] + label_w)
+                    } else {
+                        (label_pt[0] - 0.5 * label_w, label_pt[0] + 0.5 * label_w)
+                    };
+                    let bbox = SheetRect { x: x_min, y: label_pt[1] - text_h, w: x_max - x_min, h: text_h * 2.2 };
                     if rect_inside(bbox, page.view_area)
                         && !rect_hits_view_contours(inflate_rect(bbox, 1.5), page, view)
                         && !occupied.iter().any(|&o| rects_overlap(bbox, o))
@@ -2085,34 +2830,47 @@ fn build_radius_dimension(
     let (&arc_id, arc) =
         arcs.iter().find(|(id, _)| bend_ids.contains(id)).or_else(|| arcs.iter().find(|(_, a)| (a.radius - bend.inner_radius_mm).abs() <= 0.15))?;
 
-    let mid_angle = arc.start + 0.5 * arc.sweep;
-    let (s, c) = libm::sincos(mid_angle);
     let center = geom.transform.paper(arc.center.into());
     let r_paper = arc.radius / geom.transform.scale;
     let _ = rect;
 
+    let mut candidate_dists: Vec<f64> = Vec::with_capacity(8);
+    if r_paper >= 12.0 {
+        // For large rolled arcs (like R44 / R80), try placing the radius label inside the arc
+        // or past the center on the concave side so it stays clear of adjacent projection views.
+        candidate_dists.push(-first_off);
+        candidate_dists.push(0.0);
+        candidate_dists.push(r_paper * 0.35);
+    }
     for tier in 0..4u32 {
-        let dist = r_paper + first_off + (tier as f64) * step;
-        let placement = [center[0] + c * dist, center[1] + s * dist];
-        let dim = RadiusDimension {
-            view,
-            arc: format!("{arc_id:?}"),
-            fraction: 0.5,
-            placement,
-            line_style: RadiusStyle::Short,
-            shared_arcs: Vec::new(),
-            sphere: SpherePrefix::None,
-            note: note.clone(),
-        };
-        if geom.resolve_radius(&dim).is_none() {
-            continue;
-        }
-        let bbox = SheetRect { x: placement[0] - 8.0, y: placement[1] - text_h, w: 16.0, h: text_h * 2.0 };
-        if rect_inside(bbox, page.view_area)
-            && !occupied.iter().any(|&o| rects_overlap(bbox, o))
-            && !other_views.iter().any(|&o| rects_overlap(bbox, o))
-        {
-            return Some((DrawingAnnotation::Radius(dim), bbox));
+        candidate_dists.push(r_paper + first_off + (tier as f64) * step);
+    }
+
+    for fraction in [0.5_f64, 0.3, 0.7] {
+        let ang = arc.start + fraction * arc.sweep;
+        let (sa, ca) = libm::sincos(ang);
+        for &dist in &candidate_dists {
+            let placement = [center[0] + ca * dist, center[1] + sa * dist];
+            let dim = RadiusDimension {
+                view,
+                arc: format!("{arc_id:?}"),
+                fraction,
+                placement,
+                line_style: RadiusStyle::Short,
+                shared_arcs: Vec::new(),
+                sphere: SpherePrefix::None,
+                note: note.clone(),
+            };
+            if geom.resolve_radius(&dim).is_none() {
+                continue;
+            }
+            let bbox = SheetRect { x: placement[0] - 8.0, y: placement[1] - text_h, w: 16.0, h: text_h * 2.0 };
+            if rect_inside(bbox, page.view_area)
+                && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+            {
+                return Some((DrawingAnnotation::Radius(dim), bbox));
+            }
         }
     }
     None
@@ -2139,16 +2897,191 @@ fn build_thickness_dimension(
     other_views: &[SheetRect],
 ) -> Option<(DrawingAnnotation, SheetRect)> {
     let frame = *page.view_frames.get(&view)?;
+    // Reserve enough extension-line length for the two GOST 2.309 "no material removal" symbols.
+    let thickness_off = (first_off + step * 1.2).max(16.0);
+
+    // Search all sheet walls (base plate + flanges) seen edge-on in this view for a true open
+    // metal exit ("выход металла"): a thickness end-face whose outward extension corridor is
+    // completely free of part contours.
+    let mut face_pairs = all_thickness_face_pairs(body, item.nominal);
+    if face_pairs.is_empty()
+        && let Some(dir) = item.measure_dir
+    {
+        face_pairs.push((dir, faces));
+    }
+
+    struct ExitCandidate {
+        score: i32,
+        a: (TopoId, AnchorKind),
+        b: (TopoId, AnchorKind),
+        direction: LinearDirection,
+        placement: [f64; 2],
+        bbox: SheetRect,
+        chosen_side: ViewSide,
+    }
+    let mut best_exit: Option<ExitCandidate> = None;
+
+    for (pair_normal, pair_faces) in &face_pairs {
+        if pair_normal.dot(frame[2]).abs() > 0.02 {
+            continue;
+        }
+        let (direction, _) = linear_direction_for_vec3(*pair_normal, frame);
+        if direction == LinearDirection::Aligned {
+            continue;
+        }
+        let targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(direction).map(|(id, kind, pts)| (id, kind, pts[0])).collect();
+        if targets.len() < 2 {
+            continue;
+        }
+        let ids0 = face_topo_ids(body, pair_faces[0]);
+        let ids1 = face_topo_ids(body, pair_faces[1]);
+
+        for i in 0..targets.len() {
+            let (id_a, kind_a, pt_a) = targets[i];
+            let in0_a = ids0.contains(&id_a);
+            let in1_a = ids1.contains(&id_a);
+            if !in0_a && !in1_a {
+                continue;
+            }
+            for &(id_b, kind_b, pt_b) in &targets[i + 1..] {
+                let matched = (in0_a && ids1.contains(&id_b)) || (in1_a && ids0.contains(&id_b));
+                if !matched {
+                    continue;
+                }
+                let span = linear_span_mm(pt_a, pt_b, direction, geom.transform.scale);
+                if (span - item.nominal).abs() > 0.08 {
+                    continue;
+                }
+                let cross = match direction {
+                    LinearDirection::Horizontal => (pt_a[1] - pt_b[1]).abs(),
+                    LinearDirection::Vertical => (pt_a[0] - pt_b[0]).abs(),
+                    LinearDirection::Aligned => 0.0,
+                };
+                if cross > 0.5 {
+                    continue;
+                }
+
+                // Test both outward exit directions perpendicular to `direction`.
+                let exit_sides = match direction {
+                    LinearDirection::Horizontal => [ViewSide::Bottom, ViewSide::Top],
+                    LinearDirection::Vertical => [ViewSide::Right, ViewSide::Left],
+                    LinearDirection::Aligned => continue,
+                };
+                for cand_side in exit_sides {
+                    let (probe, base_placement, on_outer_edge) = match cand_side {
+                        ViewSide::Bottom => {
+                            let y0 = pt_a[1].min(pt_b[1]);
+                            let x0 = pt_a[0].min(pt_b[0]);
+                            let x1 = pt_a[0].max(pt_b[0]);
+                            let probe = SheetRect { x: x0 - 0.8, y: y0 - thickness_off - 2.0, w: (x1 - x0) + 1.6, h: thickness_off + 1.0 };
+                            let p = [(x0 + x1) * 0.5, y0 - thickness_off];
+                            (probe, p, (y0 - rect.y).abs() <= 1.5)
+                        }
+                        ViewSide::Top => {
+                            let y1 = pt_a[1].max(pt_b[1]);
+                            let x0 = pt_a[0].min(pt_b[0]);
+                            let x1 = pt_a[0].max(pt_b[0]);
+                            let probe = SheetRect { x: x0 - 0.8, y: y1 + 1.0, w: (x1 - x0) + 1.6, h: thickness_off + 1.0 };
+                            let p = [(x0 + x1) * 0.5, y1 + thickness_off];
+                            (probe, p, (rect.y + rect.h - y1).abs() <= 1.5)
+                        }
+                        ViewSide::Right => {
+                            let x1 = pt_a[0].max(pt_b[0]);
+                            let y0 = pt_a[1].min(pt_b[1]);
+                            let y1 = pt_a[1].max(pt_b[1]);
+                            let probe = SheetRect { x: x1 + 1.0, y: y0 - 0.8, w: thickness_off + 1.0, h: (y1 - y0) + 1.6 };
+                            let p = [x1 + thickness_off, (y0 + y1) * 0.5];
+                            (probe, p, (rect.x + rect.w - x1).abs() <= 1.5)
+                        }
+                        ViewSide::Left => {
+                            let x0 = pt_a[0].min(pt_b[0]);
+                            let y0 = pt_a[1].min(pt_b[1]);
+                            let y1 = pt_a[1].max(pt_b[1]);
+                            let probe = SheetRect { x: x0 - thickness_off - 2.0, y: y0 - 0.8, w: thickness_off + 1.0, h: (y1 - y0) + 1.6 };
+                            let p = [x0 - thickness_off, (y0 + y1) * 0.5];
+                            (probe, p, (x0 - rect.x).abs() <= 1.5)
+                        }
+                    };
+
+                    // Reject any side whose corridor enters the part contour (not an open metal exit).
+                    if rect_hits_view_contours(probe, page, view) {
+                        continue;
+                    }
+
+                    // Try `tier = 0..max_tiers` along this exit direction so we clear other dimensions (e.g. overall span).
+                    for tier in 0..max_tiers.max(2) {
+                        let extra = (tier as f64) * step;
+                        let placement = match cand_side {
+                            ViewSide::Bottom => [base_placement[0], base_placement[1] - extra],
+                            ViewSide::Top => [base_placement[0], base_placement[1] + extra],
+                            ViewSide::Right => [base_placement[0] + extra, base_placement[1]],
+                            ViewSide::Left => [base_placement[0] - extra, base_placement[1]],
+                        };
+                        let bbox = linear_dim_bbox(pt_a, pt_b, placement, direction, text_h);
+                        if !rect_inside(bbox, page.view_area) {
+                            continue;
+                        }
+                        if other_views.iter().any(|&r| rects_overlap(bbox, r)) {
+                            continue;
+                        }
+                        let occ_hit = occupied.iter().any(|&r| rects_overlap(bbox, r));
+                        let mut score = if on_outer_edge { 200 } else { 100 };
+                        if !occ_hit {
+                            score += 100;
+                        }
+                        if cand_side == side {
+                            score += 10;
+                        }
+                        score -= (tier as i32) * 15;
+                        let better = match &best_exit {
+                            None => true,
+                            Some(prev) => score > prev.score || (score == prev.score && (id_a, id_b) < (prev.a.0, prev.b.0)),
+                        };
+                        if better {
+                            best_exit = Some(ExitCandidate {
+                                score,
+                                a: (id_a, kind_a),
+                                b: (id_b, kind_b),
+                                direction,
+                                placement,
+                                bbox,
+                                chosen_side: cand_side,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(exit) = best_exit {
+        let dim = DrawingDimension {
+            view,
+            anchors: [Anchor { id: format!("{:?}", exit.a.0), kind: exit.a.1 }, Anchor { id: format!("{:?}", exit.b.0), kind: exit.b.1 }],
+            direction: exit.direction,
+            placement: exit.placement,
+            square: false,
+            from_zero: false,
+            reference,
+            no_removal: true,
+            label_offset: None,
+            note: note.clone(),
+        };
+        if geom.resolve(&dim).is_some() {
+            *side_tiers.entry((view, exit.chosen_side)).or_insert(0) += 1;
+            return Some((DrawingAnnotation::Linear(dim), exit.bbox));
+        }
+    }
+
+    // Fallback: original single-pair placement if no open exit corridor was found.
     let dir = item.measure_dir?;
     let (direction, _) = linear_direction_for_vec3(dir, frame);
     let targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(direction).map(|(id, kind, pts)| (id, kind, pts[0])).collect();
     if targets.len() < 2 {
         return None;
     }
-
     let ids0 = face_topo_ids(body, faces[0]);
     let ids1 = face_topo_ids(body, faces[1]);
-
     let mut best: Option<(i32, f64, usize, usize)> = None;
     for i in 0..targets.len() {
         let (id_a, _, pt_a) = targets[i];
@@ -2175,12 +3108,25 @@ fn build_thickness_dimension(
             }
         }
     }
-
     let (_, _, i, j) = best?;
     let (a_id, a_kind, a_pt) = targets[i];
     let (b_id, b_kind, b_pt) = targets[j];
-    let (placement, bbox) =
-        pick_linear_placement(page, view, side, rect, a_pt, b_pt, direction, first_off, step, max_tiers, text_h, side_tiers, occupied, other_views)?;
+    let (placement, bbox) = pick_linear_placement(
+        page,
+        view,
+        side,
+        rect,
+        a_pt,
+        b_pt,
+        direction,
+        thickness_off,
+        step,
+        max_tiers,
+        text_h,
+        side_tiers,
+        occupied,
+        other_views,
+    )?;
 
     let dim = DrawingDimension {
         view,
@@ -2190,6 +3136,7 @@ fn build_thickness_dimension(
         square: false,
         from_zero: false,
         reference,
+        no_removal: true,
         label_offset: None,
         note,
     };
@@ -2233,13 +3180,57 @@ fn build_overall_dimension(
     let coord = |p: [f64; 2]| if direction == LinearDirection::Horizontal { p[0] } else { p[1] };
     let &(a_id, a_kind, a_pt) = targets.iter().min_by(|a, b| coord(a.2).total_cmp(&coord(b.2)).then_with(|| a.0.cmp(&b.0)))?;
     let &(b_id, b_kind, b_pt) = targets.iter().max_by(|a, b| coord(a.2).total_cmp(&coord(b.2)).then_with(|| a.0.cmp(&b.0)))?;
-    let span = linear_span_mm(a_pt, b_pt, direction, geom.transform.scale);
-    if (span - item.nominal).abs() > 0.35 {
-        return None;
+    if geom.transform.breaks.is_none() {
+        let span = linear_span_mm(a_pt, b_pt, direction, geom.transform.scale);
+        if (span - item.nominal).abs() > 0.35 {
+            return None;
+        }
     }
 
-    let (placement, bbox) =
-        pick_linear_placement(page, view, side, rect, a_pt, b_pt, direction, first_off, step, max_tiers, text_h, side_tiers, occupied, other_views)?;
+    // Prefer the side closest to the extreme anchors when they are clearly biased toward one half
+    // of the view, keeping extension lines short instead of slicing across the entire profile.
+    let preferred_side = match direction {
+        LinearDirection::Horizontal => {
+            let avg_y = 0.5 * (a_pt[1] + b_pt[1]);
+            let mid_y = rect.y + 0.5 * rect.h;
+            if avg_y > mid_y + 0.1 * rect.h {
+                ViewSide::Top
+            } else if avg_y < mid_y - 0.1 * rect.h {
+                ViewSide::Bottom
+            } else {
+                side
+            }
+        }
+        LinearDirection::Vertical => {
+            let avg_x = 0.5 * (a_pt[0] + b_pt[0]);
+            let mid_x = rect.x + 0.5 * rect.w;
+            if avg_x > mid_x + 0.1 * rect.w {
+                ViewSide::Right
+            } else if avg_x < mid_x - 0.1 * rect.w {
+                ViewSide::Left
+            } else {
+                side
+            }
+        }
+        LinearDirection::Aligned => side,
+    };
+
+    let (placement, bbox) = pick_linear_placement(
+        page,
+        view,
+        preferred_side,
+        rect,
+        a_pt,
+        b_pt,
+        direction,
+        first_off,
+        step,
+        max_tiers,
+        text_h,
+        side_tiers,
+        occupied,
+        other_views,
+    )?;
 
     let dim = DrawingDimension {
         view,
@@ -2249,10 +3240,14 @@ fn build_overall_dimension(
         square: false,
         from_zero: false,
         reference,
+        no_removal: false,
         label_offset: None,
         note,
     };
-    geom.resolve(&dim)?;
+    let resolved = geom.resolve(&dim)?;
+    if (resolved.nominal_mm - item.nominal).abs() > 0.35 {
+        return None;
+    }
     Some((DrawingAnnotation::Linear(dim), bbox))
 }
 
@@ -2568,17 +3563,27 @@ mod tests {
     }
 
     #[test]
-    fn flat_auto_break_uses_one_central_break_when_centre_is_clear_and_two_around_centre_hole() {
+    fn flat_auto_break_uses_two_breaks_around_symmetry_axis_and_one_when_unprotected() {
         let tpl: StandardTemplate = serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap();
 
-        // 1. Plain long U-channel (like `Flange`: 500×140 at 1:2 in 140 mm free width) -> 1 central break.
+        // 1. Plain long symmetric U-channel with default `break_protect_symmetry_axis = true` -> 2 symmetric breaks
+        // flanking the central symmetry axis.
         let plain = synthetic_flat(500.0, 140.0, false);
         let sym_plain = detect_flat_symmetry_axes(&plain);
-        let breaks1 = plan_flat_auto_breaks(&plain, BreakAxis::Horizontal, 2.0, 140.0, sym_plain, &tpl).expect("plain long flange must plan 1 break");
-        assert_eq!(breaks1.len(), 1, "clear centre must produce a single break: {breaks1:?}");
+        let breaks_sym = plan_flat_auto_breaks(&plain, BreakAxis::Horizontal, 2.0, 140.0, sym_plain, &tpl)
+            .expect("plain long symmetric flange must plan 2 breaks around symmetry axis");
+        assert_eq!(breaks_sym.len(), 2, "protected symmetry axis must split into 2 breaks: {breaks_sym:?}");
+        assert!(breaks_sym[0].end < 250.0 && breaks_sym[1].start > 250.0);
+
+        // 2. When `break_protect_symmetry_axis = false` and centre is clear -> 1 central break.
+        let mut tpl_unprotected = tpl.clone();
+        tpl_unprotected.automation.break_protect_symmetry_axis = false;
+        let breaks1 = plan_flat_auto_breaks(&plain, BreakAxis::Horizontal, 2.0, 140.0, sym_plain, &tpl_unprotected)
+            .expect("unprotected plain long flange must plan 1 break");
+        assert_eq!(breaks1.len(), 1, "unprotected clear centre must produce a single break: {breaks1:?}");
         assert!(breaks1[0].start > 50.0 && breaks1[0].end < 450.0);
 
-        // 2. Long blank with a central hole on the symmetry axis (like `Язык`/`Обтекатель`) -> 2 symmetric breaks.
+        // 3. Long blank with a central hole on the symmetry axis (like `Язык`/`Обтекатель`) -> 2 symmetric breaks.
         let with_hole = synthetic_flat(500.0, 140.0, true);
         let sym_hole = detect_flat_symmetry_axes(&with_hole);
         let breaks2 =

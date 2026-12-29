@@ -40,8 +40,8 @@ pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatView, LocalFragment, Lookup, PreviewResult, RootSource,
-    SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
+    AutoLayoutOptions, DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatPlacementMode, FlatView, LocalFragment,
+    Lookup, PreviewResult, RootSource, SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 
 /// Render settings shared between drawing preview and PDF export (bend line types and bending rules).
@@ -1516,13 +1516,27 @@ fn layout_sources(
                     );
                     let bend_dims =
                         models.bending_config.auto_dimension_bends.then(|| mcadr_bends::compute_flat_bend_dimensions(flat, &flat.bend_groups()));
+                    let flat_area = flat_area_above_bend_table(
+                        area,
+                        &resolved.bends,
+                        &resolved.step_sequences,
+                        node,
+                        &models.bending_config,
+                        models.bending_config.auto_dimension_bends,
+                        template,
+                        &spec,
+                        page.sheet.frame,
+                    );
+                    let has_explicit_flat_dims = models.bending_config.auto_dimension_bends
+                        && dimensions.iter().any(|ann| ann.view() == DimensionView::Flat && matches!(ann, DrawingAnnotation::Linear(_)));
                     layout_flat(
                         flat,
                         Some(&resolved.bends),
                         &resolved.step_sequences,
                         bend_dims.as_deref().unwrap_or(&[]),
                         models.bending_config.auto_dimension_bends,
-                        area,
+                        !has_explicit_flat_dims,
+                        flat_area,
                         None,
                         None,
                         &[],
@@ -1653,13 +1667,31 @@ fn layout_sources(
             let auto_dim_flat_bends = models.bending_config.auto_dimension_bends || flat_entry.rotated_90 || !flat_entry.breaks.is_empty();
             let bend_dims =
                 auto_dim_flat_bends.then(|| mcadr_bends::compute_flat_bend_dimensions(oriented_flat.as_ref(), &oriented_flat.bend_groups()));
+            let flat_area = if flat_entry.origin.is_none() {
+                flat_area_above_bend_table(
+                    page.view_area,
+                    &resolved.bends,
+                    &resolved.step_sequences,
+                    node,
+                    &models.bending_config,
+                    auto_dim_flat_bends,
+                    template,
+                    &spec,
+                    page.sheet.frame,
+                )
+            } else {
+                page.view_area
+            };
+            let has_explicit_flat_dims =
+                dimensions.iter().any(|ann| ann.view() == DimensionView::Flat && matches!(ann, DrawingAnnotation::Linear(_)));
             pending_bend_marks = layout_flat(
                 oriented_flat.as_ref(),
                 Some(&resolved.bends),
                 &resolved.step_sequences,
                 bend_dims.as_deref().unwrap_or(&[]),
                 auto_dim_flat_bends,
-                page.view_area,
+                !has_explicit_flat_dims,
+                flat_area,
                 flat_entry.origin,
                 flat_entry.scale,
                 flat_entry.breaks,
@@ -8418,6 +8450,68 @@ fn emit_detail_callout_mark(
     page.detail_callouts.insert(view, DetailCalloutMark { center, radius_mm, start, knee, shelf_end, letter: letter.to_owned() });
 }
 
+/// Shrinks `area` above the default bend table (plus tech-requirement clearance) when the sheet
+/// will automatically render a bend table above the title block.
+#[allow(clippy::too_many_arguments)]
+fn flat_area_above_bend_table(
+    area: SheetRect,
+    resolved: &[mcadr_bends::ResolvedBend],
+    step_sequences: &[mcadr_bends::StepBendSequence],
+    node: &mcadr_graph::Node,
+    bending_config: &mcadr_bends::PartBendingConfig,
+    auto_dimension_bends: bool,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    frame: SheetRect,
+) -> SheetRect {
+    if resolved.is_empty() || !auto_dimension_bends {
+        return area;
+    }
+    let override_val = node.metadata.get(BEND_TABLE_KEY).and_then(Value::as_bool);
+    let should_show = override_val.unwrap_or(bending_config.auto_insert_bend_table);
+    let has_custom_origin = node.metadata.get(BEND_TABLE_ORIGIN_KEY).and_then(Value::as_array).is_some_and(|arr| arr.len() == 2);
+    if !should_show || has_custom_origin {
+        return area;
+    }
+    let target_w = title_block_width_mm(template, spec, frame);
+    let tpl = bend_table_to_drawing_template(&bending_config.active_table_template_resolved(), target_w);
+    let linked_tpl = LinkedTable { template: tpl, source: TableSource::Bends, overrides: BTreeMap::new() };
+    let collapsed = mcadr_bends::collapse_step_bend_rows(resolved, step_sequences);
+    let Ok(filled) = linked_tpl.fill(&bend_rows_from_resolved(&collapsed)) else {
+        return area;
+    };
+    let tb = mcadr_drawing::sheet::title_block_rect(template, spec, frame);
+    let y_bottom = tb.map_or(frame.y, |r| r.y + r.h);
+    let table_top = y_bottom + filled.total_height_mm();
+    // `layout_flat` already reserves `gutter` (~14 mm) below `area.y`; when bend dimensions are
+    // enabled we also need room above the bend table for the `* Размеры для справок.` note,
+    // whereas without bottom bend dimensions `table_top - 6 mm` keeps the contour clear of the table.
+    let min_y = if auto_dimension_bends { table_top + template.text.height_mm * 2.0 } else { table_top - 6.0 };
+    if min_y > area.y && area.y + area.h - min_y >= 40.0 { SheetRect { x: area.x, y: min_y, w: area.w, h: area.y + area.h - min_y } } else { area }
+}
+
+fn stroke_paper_rect(geometry: Geometry) -> Option<SheetRect> {
+    match geometry {
+        Geometry::Line { from, to } => {
+            let x0 = from[0].min(to[0]);
+            let y0 = from[1].min(to[1]);
+            let x1 = from[0].max(to[0]);
+            let y1 = from[1].max(to[1]);
+            Some(SheetRect { x: x0, y: y0, w: (x1 - x0).max(0.2), h: (y1 - y0).max(0.2) })
+        }
+        Geometry::Arc { center, radius_mm, .. } => {
+            Some(SheetRect { x: center[0] - radius_mm, y: center[1] - radius_mm, w: radius_mm * 2.0, h: radius_mm * 2.0 })
+        }
+        Geometry::Triangle { points } => {
+            let x0 = points[0][0].min(points[1][0]).min(points[2][0]);
+            let y0 = points[0][1].min(points[1][1]).min(points[2][1]);
+            let x1 = points[0][0].max(points[1][0]).max(points[2][0]);
+            let y1 = points[0][1].max(points[1][1]).max(points[2][1]);
+            Some(SheetRect { x: x0, y: y0, w: (x1 - x0).max(0.2), h: (y1 - y0).max(0.2) })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_flat(
     flat: &Flat,
@@ -8425,6 +8519,7 @@ fn layout_flat(
     step_sequences: &[mcadr_bends::StepBendSequence],
     bend_dims: &[mcadr_bends::FlatBendDimension],
     auto_dimension_bends: bool,
+    emit_builtin_dims: bool,
     area: SheetRect,
     explicit_origin: Option<[f64; 2]>,
     explicit_scale: Option<f64>,
@@ -8530,7 +8625,8 @@ fn layout_flat(
     let seq_horiz_tiers = seq_horiz.len() * 2;
     let max_vert_tier = seq_vert_tiers + vert_left.len().max(vert_right.len());
     let max_horiz_tier = seq_horiz_tiers + horiz_below.len().max(horiz_above.len());
-    let max_tier = max_vert_tier.max(max_horiz_tier);
+    let max_inclined_tier = if !inclined.is_empty() || !seq_inclined.is_empty() { 1 + seq_inclined.len() * 2 } else { 0 };
+    let max_tier = max_vert_tier.max(max_horiz_tier).max(max_inclined_tier);
     let extra_gutter = if auto_dimension_bends && max_tier > 0 { (max_tier as f64) * step } else { 0.0 };
 
     let gutter = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm) + extra_gutter;
@@ -8768,45 +8864,81 @@ fn layout_flat(
         dimensions.masked_lines.extend(piece_strokes.drain(..).map(|stroke| (stroke, flat.bend_curve_id(index))));
     }
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
-    let [left, right, bottom, top] = dimension_anchors(&flat.pieces).ok_or("unfold has no outline")?.map(point);
-    dimensions.dimensions.extend(
-        [
-            LinearDimension {
-                anchors: [left, right],
-                direction: LinearDirection::Horizontal,
-                placement: [x, y + h + offset],
-                nominal_mm: flat.size.x,
-                mark: LinearMark::Plain,
-                reference: false,
-                label_offset: None,
-            },
-            LinearDimension {
-                anchors: [bottom, top],
-                direction: LinearDirection::Vertical,
-                placement: [x + w + offset, y],
-                nominal_mm: flat.size.y,
-                mark: LinearMark::Plain,
-                reference: false,
-                label_offset: None,
-            },
-        ]
-        .map(|dimension| PlacedDimension {
-            grid_pitch: None,
-            angular_pitch: None,
-            view: DimensionView::Flat,
-            placement: dimension.placement,
-            note: None,
-            geometry: PlacedGeometry::Linear(dimension, [None; 2]),
-        }),
-    );
-    dimensions.placed_annotations.extend([None, None]);
-    if auto_dimension_bends {
-        let mut push_bend_dim = |anchors: [[f64; 2]; 2],
+    if emit_builtin_dims {
+        let [left, right, bottom, top] = dimension_anchors(&flat.pieces).ok_or("unfold has no outline")?.map(point);
+        dimensions.dimensions.extend(
+            [
+                LinearDimension {
+                    anchors: [left, right],
+                    direction: LinearDirection::Horizontal,
+                    placement: [x, y + h + offset],
+                    nominal_mm: flat.size.x,
+                    mark: LinearMark::Plain,
+                    reference: false,
+                    label_offset: None,
+                },
+                LinearDimension {
+                    anchors: [bottom, top],
+                    direction: LinearDirection::Vertical,
+                    placement: [x + w + offset, y],
+                    nominal_mm: flat.size.y,
+                    mark: LinearMark::Plain,
+                    reference: false,
+                    label_offset: None,
+                },
+            ]
+            .map(|dimension| PlacedDimension {
+                grid_pitch: None,
+                angular_pitch: None,
+                view: DimensionView::Flat,
+                placement: dimension.placement,
+                note: None,
+                geometry: PlacedGeometry::Linear(dimension, [None; 2]),
+            }),
+        );
+        dimensions.placed_annotations.extend([None, None]);
+    }
+    if emit_builtin_dims && auto_dimension_bends {
+        let flat_contour_boxes: Vec<SheetRect> =
+            dimensions.contours[contour_start..].iter().filter_map(|(s, _)| stroke_paper_rect(s.geometry)).collect();
+        let pad_h = text_height * 1.1;
+        let mut placed_dim_boxes: Vec<SheetRect> = vec![
+            // Top overall horizontal dimension (`flat.size.x`).
+            SheetRect { x, y: y + h + offset - pad_h, w: w.max(20.0), h: pad_h * 2.4 },
+            // Right overall vertical dimension (`flat.size.y`).
+            SheetRect { x: x + w + offset - pad_h, y, w: pad_h * 2.4, h: h.max(20.0) },
+        ];
+        let rects_hit = |a: SheetRect, b: SheetRect| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+        let inside_area =
+            |r: SheetRect| r.x >= area.x - 0.5 && r.y >= area.y - 0.5 && r.x + r.w <= area.x + area.w + 0.5 && r.y + r.h <= area.y + area.h + 0.5;
+        let hits_contour = |r: SheetRect| flat_contour_boxes.iter().any(|&c| rects_hit(r, c));
+        let dim_box = |a: [f64; 2], b: [f64; 2], placement: [f64; 2], direction: LinearDirection| -> SheetRect {
+            match direction {
+                LinearDirection::Horizontal => {
+                    let x0 = a[0].min(b[0]).min(placement[0] - 10.0);
+                    let x1 = a[0].max(b[0]).max(placement[0] + 10.0);
+                    SheetRect { x: x0, y: placement[1] - pad_h, w: (x1 - x0).max(20.0), h: pad_h * 2.2 }
+                }
+                LinearDirection::Vertical => {
+                    let y0 = a[1].min(b[1]).min(placement[1] - 10.0);
+                    let y1 = a[1].max(b[1]).max(placement[1] + 10.0);
+                    SheetRect { x: placement[0] - pad_h, y: y0, w: pad_h * 2.2, h: (y1 - y0).max(20.0) }
+                }
+                LinearDirection::Aligned => {
+                    let span = libm::hypot(b[0] - a[0], b[1] - a[1]).max(16.0);
+                    let half = (span * 0.5).max(8.0);
+                    SheetRect { x: placement[0] - half, y: placement[1] - half.min(pad_h * 1.4), w: half * 2.0, h: (half.min(pad_h * 1.4)) * 2.0 }
+                }
+            }
+        };
+        let mut push_bend_dim = |placed_boxes: &mut Vec<SheetRect>,
+                                 anchors: [[f64; 2]; 2],
                                  direction: LinearDirection,
                                  placement: [f64; 2],
                                  nominal_mm: f64,
                                  reference: bool,
                                  grid_pitch: Option<(usize, f64)>| {
+            placed_boxes.push(dim_box(anchors[0], anchors[1], placement, direction));
             dimensions.dimensions.push(PlacedDimension {
                 grid_pitch,
                 angular_pitch: None,
@@ -8836,8 +8968,9 @@ fn layout_flat(
             let c = pick_min_y(seq.last_ends);
             let pitch_y = y - offset - ((seq_idx * 2) as f64) * step;
             let span_y = y - offset - ((seq_idx * 2 + 1) as f64) * step;
-            push_bend_dim([a, b], LinearDirection::Horizontal, [(a[0] + b[0]) * 0.5, pitch_y], seq.pitch_mm, true, None);
+            push_bend_dim(&mut placed_dim_boxes, [a, b], LinearDirection::Horizontal, [(a[0] + b[0]) * 0.5, pitch_y], seq.pitch_mm, true, None);
             push_bend_dim(
+                &mut placed_dim_boxes,
                 [a, c],
                 LinearDirection::Horizontal,
                 [(a[0] + c[0]) * 0.5, span_y],
@@ -8850,8 +8983,20 @@ fn layout_flat(
             for (tier, d) in side.iter().enumerate() {
                 let a = pick_min_y(d.reference_edge);
                 let b = pick_min_y(d.bend_ends);
-                let place_y = y - offset - ((seq_vert_tiers + tier) as f64) * step;
-                push_bend_dim([a, b], LinearDirection::Horizontal, [(a[0] + b[0]) * 0.5, place_y], d.distance_mm, true, None);
+                let default_y = y - offset - ((seq_vert_tiers + tier) as f64) * step;
+                let local_y = a[1].min(b[1]) - offset - (tier as f64) * step;
+                let place_y = if a[1].min(b[1]) > y + offset * 1.5 {
+                    let cand_place = [(a[0] + b[0]) * 0.5, local_y];
+                    let cand_box = dim_box(a, b, cand_place, LinearDirection::Horizontal);
+                    if inside_area(cand_box) && !hits_contour(cand_box) && !placed_dim_boxes.iter().any(|&r| rects_hit(cand_box, r)) {
+                        local_y
+                    } else {
+                        default_y
+                    }
+                } else {
+                    default_y
+                };
+                push_bend_dim(&mut placed_dim_boxes, [a, b], LinearDirection::Horizontal, [(a[0] + b[0]) * 0.5, place_y], d.distance_mm, true, None);
             }
         }
         for (seq_idx, seq) in seq_horiz.iter().enumerate() {
@@ -8860,8 +9005,9 @@ fn layout_flat(
             let c = pick_min_x(seq.last_ends);
             let pitch_x = x - offset - ((seq_idx * 2) as f64) * step;
             let span_x = x - offset - ((seq_idx * 2 + 1) as f64) * step;
-            push_bend_dim([a, b], LinearDirection::Vertical, [pitch_x, (a[1] + b[1]) * 0.5], seq.pitch_mm, true, None);
+            push_bend_dim(&mut placed_dim_boxes, [a, b], LinearDirection::Vertical, [pitch_x, (a[1] + b[1]) * 0.5], seq.pitch_mm, true, None);
             push_bend_dim(
+                &mut placed_dim_boxes,
                 [a, c],
                 LinearDirection::Vertical,
                 [span_x, (a[1] + c[1]) * 0.5],
@@ -8874,8 +9020,20 @@ fn layout_flat(
             for (tier, d) in side.iter().enumerate() {
                 let a = pick_min_x(d.reference_edge);
                 let b = pick_min_x(d.bend_ends);
-                let place_x = x - offset - ((seq_horiz_tiers + tier) as f64) * step;
-                push_bend_dim([a, b], LinearDirection::Vertical, [place_x, (a[1] + b[1]) * 0.5], d.distance_mm, true, None);
+                let default_x = x - offset - ((seq_horiz_tiers + tier) as f64) * step;
+                let local_x = a[0].min(b[0]) - offset - (tier as f64) * step;
+                let place_x = if a[0].min(b[0]) > x + offset * 1.5 {
+                    let cand_place = [local_x, (a[1] + b[1]) * 0.5];
+                    let cand_box = dim_box(a, b, cand_place, LinearDirection::Vertical);
+                    if inside_area(cand_box) && !hits_contour(cand_box) && !placed_dim_boxes.iter().any(|&r| rects_hit(cand_box, r)) {
+                        local_x
+                    } else {
+                        default_x
+                    }
+                } else {
+                    default_x
+                };
+                push_bend_dim(&mut placed_dim_boxes, [a, b], LinearDirection::Vertical, [place_x, (a[1] + b[1]) * 0.5], d.distance_mm, true, None);
             }
         }
         for (seq_idx, (seq, dir)) in seq_inclined.iter().enumerate() {
@@ -8889,8 +9047,17 @@ fn layout_flat(
             let span_off = offset + ((seq_idx * 2 + 1) as f64) * step;
             let mid_ab = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
             let mid_ac = [(a[0] + c[0]) * 0.5, (a[1] + c[1]) * 0.5];
-            push_bend_dim([a, b], LinearDirection::Aligned, [mid_ab[0] - dir.x * pitch_off, mid_ab[1] - dir.y * pitch_off], seq.pitch_mm, true, None);
             push_bend_dim(
+                &mut placed_dim_boxes,
+                [a, b],
+                LinearDirection::Aligned,
+                [mid_ab[0] - dir.x * pitch_off, mid_ab[1] - dir.y * pitch_off],
+                seq.pitch_mm,
+                true,
+                None,
+            );
+            push_bend_dim(
+                &mut placed_dim_boxes,
                 [a, c],
                 LinearDirection::Aligned,
                 [mid_ac[0] - dir.x * span_off, mid_ac[1] - dir.y * span_off],
@@ -8899,15 +9066,66 @@ fn layout_flat(
                 Some((seq.step_count, seq.pitch_mm)),
             );
         }
+        let base_inclined_off = offset + ((seq_inclined.len() * 2) as f64) * step;
         for (d, dir) in inclined {
-            let pick_min_proj = |ends: [Vec2; 2]| {
-                if (ends[0].x * dir.x + ends[0].y * dir.y) <= (ends[1].x * dir.x + ends[1].y * dir.y) { point(ends[0]) } else { point(ends[1]) }
+            // Project both `reference_edge` and `bend_ends` to a common coordinate along `dir` so
+            // `(b - a)` is strictly perpendicular to the oblique bend line even on mitered corners.
+            let proj = |p: Vec2| p.x * dir.x + p.y * dir.y;
+            let ref_s0 = proj(d.reference_edge[0]);
+            let ref_s1 = proj(d.reference_edge[1]);
+            let (ref_s_min, ref_s_max) = (ref_s0.min(ref_s1), ref_s0.max(ref_s1));
+            let bend_s0 = proj(d.bend_ends[0]);
+            let bend_s1 = proj(d.bend_ends[1]);
+            let (bend_s_min, bend_s_max) = (bend_s0.min(bend_s1), bend_s0.max(bend_s1));
+
+            let point_on_line_at_s = |p0: Vec2, s: f64| {
+                let s0 = proj(p0);
+                Vec2::new(p0.x + dir.x * (s - s0), p0.y + dir.y * (s - s0))
             };
-            let a = pick_min_proj(d.reference_edge);
-            let b = pick_min_proj(d.bend_ends);
-            let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-            let off = offset + ((seq_inclined.len() * 2) as f64) * step;
-            push_bend_dim([a, b], LinearDirection::Aligned, [mid[0] - dir.x * off, mid[1] - dir.y * off], d.distance_mm, true, None);
+
+            struct InclinedPlacement {
+                penalty: f64,
+                anchors: [[f64; 2]; 2],
+                placement: [f64; 2],
+            }
+            let mut best: Option<InclinedPlacement> = None;
+            for use_max_end in [false, true] {
+                let sign = if use_max_end { 1.0 } else { -1.0 };
+                let s_anchor = if use_max_end {
+                    let hi = ref_s_max.min(bend_s_max);
+                    if hi >= ref_s_min.max(bend_s_min) - 1e-4 { hi } else { ref_s_max }
+                } else {
+                    let lo = ref_s_min.max(bend_s_min);
+                    if lo <= ref_s_max.min(bend_s_max) + 1e-4 { lo } else { ref_s_min }
+                };
+                let s_outer = if use_max_end { ref_s_max.max(bend_s_max) } else { ref_s_min.min(bend_s_min) };
+                let a = point(point_on_line_at_s(d.reference_edge[0], s_anchor));
+                let b = point(point_on_line_at_s(d.bend_ends[0], s_anchor));
+                let a_outer = point(point_on_line_at_s(d.reference_edge[0], s_outer));
+                let b_outer = point(point_on_line_at_s(d.bend_ends[0], s_outer));
+                let mid_outer = [(a_outer[0] + b_outer[0]) * 0.5, (a_outer[1] + b_outer[1]) * 0.5];
+
+                for tier in 0..3usize {
+                    let off = base_inclined_off + (tier as f64) * step;
+                    let placement = [mid_outer[0] + sign * dir.x * off, mid_outer[1] + sign * dir.y * off];
+                    let cand_box = dim_box(a, b, placement, LinearDirection::Aligned);
+                    let mut penalty = (tier as f64) * 15.0;
+                    if !inside_area(cand_box) {
+                        penalty += 1000.0;
+                    }
+                    if hits_contour(cand_box) {
+                        penalty += 500.0;
+                    }
+                    let dim_hits = placed_dim_boxes.iter().filter(|&&r| rects_hit(cand_box, r)).count();
+                    penalty += (dim_hits as f64) * 200.0;
+                    if best.as_ref().is_none_or(|prev| penalty < prev.penalty - 1e-6) {
+                        best = Some(InclinedPlacement { penalty, anchors: [a, b], placement });
+                    }
+                }
+            }
+            if let Some(chosen) = best {
+                push_bend_dim(&mut placed_dim_boxes, chosen.anchors, LinearDirection::Aligned, chosen.placement, d.distance_mm, true, None);
+            }
         }
     }
     dimension_views.insert(DimensionView::Flat, flat_geometry);
@@ -10571,6 +10789,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -10646,6 +10865,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -10735,6 +10955,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -10854,6 +11075,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -11447,6 +11669,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -12748,6 +12971,7 @@ mod tests {
                     from_zero: false,
                     square: false,
                     reference: false,
+                    no_removal: false,
                     label_offset: None,
                     note: None,
                 };
@@ -13708,6 +13932,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -13815,6 +14040,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -14226,6 +14452,7 @@ mod tests {
                 from_zero: false,
                 square: false,
                 reference: false,
+                no_removal: false,
                 label_offset: None,
                 note: None,
             }
@@ -14456,6 +14683,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -14523,6 +14751,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -14816,6 +15045,7 @@ mod tests {
                     from_zero: false,
                     square: false,
                     reference: false,
+                    no_removal: false,
                     label_offset: None,
                     note: None,
                 })
@@ -15007,6 +15237,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15513,6 +15744,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15567,6 +15799,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15632,6 +15865,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -15645,6 +15879,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -16368,6 +16603,7 @@ mod tests {
             from_zero: false,
             reference: false,
             square: true,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -16824,6 +17060,7 @@ mod tests {
             from_zero: true,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -16867,6 +17104,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -16959,6 +17197,7 @@ mod tests {
             from_zero: false,
             square: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         };
@@ -16988,6 +17227,7 @@ mod tests {
                 from_zero: false,
                 square: false,
                 reference: false,
+                no_removal: false,
                 label_offset: None,
                 note: None,
             }),
@@ -17044,6 +17284,7 @@ mod tests {
                 from_zero: false,
                 square: false,
                 reference: false,
+                no_removal: false,
                 label_offset: None,
                 note: None,
             };
@@ -19810,6 +20051,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: Some("2 места".into()),
         });
@@ -20096,6 +20338,7 @@ mod tests {
             Some(&resolved),
             &step_seqs,
             &bend_dims,
+            true,
             true,
             area,
             None,

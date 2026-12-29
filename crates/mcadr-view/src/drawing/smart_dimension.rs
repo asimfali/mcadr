@@ -843,6 +843,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         });
@@ -854,6 +855,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         });
@@ -889,6 +891,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         });
@@ -915,6 +918,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         });
@@ -996,6 +1000,7 @@ mod tests {
                 square: false,
                 from_zero: false,
                 reference: false,
+                no_removal: false,
                 label_offset: None,
                 note: None,
             })
@@ -1034,6 +1039,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         });
@@ -1049,6 +1055,7 @@ mod tests {
             square: false,
             from_zero: false,
             reference: false,
+            no_removal: false,
             label_offset: None,
             note: None,
         });
