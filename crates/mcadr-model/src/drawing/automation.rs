@@ -1926,24 +1926,32 @@ fn detect_flat_sheet_thickness(body: &Body) -> Option<(f64, Vec3, [TopoId; 2])> 
     None
 }
 
-fn find_thickness_face_pair(body: &Body, thickness: f64) -> Option<(Vec3, [TopoId; 2])> {
+fn all_thickness_face_pairs(body: &Body, thickness: f64) -> Vec<(Vec3, [TopoId; 2])> {
     let mut planes: Vec<(f64, Ix, Vec3, Vec3)> = Vec::new();
     for (fi, face) in body.faces().iter().enumerate() {
         let Surface::Plane(p) = face.surface else { continue };
         planes.push((body.face_area(fi as Ix).abs(), fi as Ix, p.normal, p.origin));
     }
     planes.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| body.faces()[a.1 as usize].id.cmp(&body.faces()[b.1 as usize].id)));
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<[TopoId; 2]> = BTreeSet::new();
     for i in 0..planes.len() {
         let (_, fi, ni, oi) = planes[i];
         for &(_, fj, nj, oj) in &planes[i + 1..] {
             if ni.dot(nj) <= -0.999 && ((oi - oj).dot(ni).abs() - thickness).abs() <= 0.05 {
                 let mut pair = [body.faces()[fi as usize].id, body.faces()[fj as usize].id];
                 pair.sort();
-                return Some((canonical_unit(ni), pair));
+                if seen.insert(pair) {
+                    out.push((canonical_unit(ni), pair));
+                }
             }
         }
     }
-    None
+    out
+}
+
+fn find_thickness_face_pair(body: &Body, thickness: f64) -> Option<(Vec3, [TopoId; 2])> {
+    all_thickness_face_pairs(body, thickness).into_iter().next()
 }
 
 fn vec3_len(v: Vec3) -> f64 {
@@ -2568,16 +2576,191 @@ fn build_thickness_dimension(
     other_views: &[SheetRect],
 ) -> Option<(DrawingAnnotation, SheetRect)> {
     let frame = *page.view_frames.get(&view)?;
+    // Reserve enough extension-line length for the two GOST 2.309 "no material removal" symbols.
+    let thickness_off = (first_off + step * 1.2).max(16.0);
+
+    // Search all sheet walls (base plate + flanges) seen edge-on in this view for a true open
+    // metal exit ("выход металла"): a thickness end-face whose outward extension corridor is
+    // completely free of part contours.
+    let mut face_pairs = all_thickness_face_pairs(body, item.nominal);
+    if face_pairs.is_empty()
+        && let Some(dir) = item.measure_dir
+    {
+        face_pairs.push((dir, faces));
+    }
+
+    struct ExitCandidate {
+        score: i32,
+        a: (TopoId, AnchorKind),
+        b: (TopoId, AnchorKind),
+        direction: LinearDirection,
+        placement: [f64; 2],
+        bbox: SheetRect,
+        chosen_side: ViewSide,
+    }
+    let mut best_exit: Option<ExitCandidate> = None;
+
+    for (pair_normal, pair_faces) in &face_pairs {
+        if pair_normal.dot(frame[2]).abs() > 0.02 {
+            continue;
+        }
+        let (direction, _) = linear_direction_for_vec3(*pair_normal, frame);
+        if direction == LinearDirection::Aligned {
+            continue;
+        }
+        let targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(direction).map(|(id, kind, pts)| (id, kind, pts[0])).collect();
+        if targets.len() < 2 {
+            continue;
+        }
+        let ids0 = face_topo_ids(body, pair_faces[0]);
+        let ids1 = face_topo_ids(body, pair_faces[1]);
+
+        for i in 0..targets.len() {
+            let (id_a, kind_a, pt_a) = targets[i];
+            let in0_a = ids0.contains(&id_a);
+            let in1_a = ids1.contains(&id_a);
+            if !in0_a && !in1_a {
+                continue;
+            }
+            for &(id_b, kind_b, pt_b) in &targets[i + 1..] {
+                let matched = (in0_a && ids1.contains(&id_b)) || (in1_a && ids0.contains(&id_b));
+                if !matched {
+                    continue;
+                }
+                let span = linear_span_mm(pt_a, pt_b, direction, geom.transform.scale);
+                if (span - item.nominal).abs() > 0.08 {
+                    continue;
+                }
+                let cross = match direction {
+                    LinearDirection::Horizontal => (pt_a[1] - pt_b[1]).abs(),
+                    LinearDirection::Vertical => (pt_a[0] - pt_b[0]).abs(),
+                    LinearDirection::Aligned => 0.0,
+                };
+                if cross > 0.5 {
+                    continue;
+                }
+
+                // Test both outward exit directions perpendicular to `direction`.
+                let exit_sides = match direction {
+                    LinearDirection::Horizontal => [ViewSide::Bottom, ViewSide::Top],
+                    LinearDirection::Vertical => [ViewSide::Right, ViewSide::Left],
+                    LinearDirection::Aligned => continue,
+                };
+                for cand_side in exit_sides {
+                    let (probe, base_placement, on_outer_edge) = match cand_side {
+                        ViewSide::Bottom => {
+                            let y0 = pt_a[1].min(pt_b[1]);
+                            let x0 = pt_a[0].min(pt_b[0]);
+                            let x1 = pt_a[0].max(pt_b[0]);
+                            let probe = SheetRect { x: x0 - 0.8, y: y0 - thickness_off - 2.0, w: (x1 - x0) + 1.6, h: thickness_off + 1.0 };
+                            let p = [(x0 + x1) * 0.5, y0 - thickness_off];
+                            (probe, p, (y0 - rect.y).abs() <= 1.5)
+                        }
+                        ViewSide::Top => {
+                            let y1 = pt_a[1].max(pt_b[1]);
+                            let x0 = pt_a[0].min(pt_b[0]);
+                            let x1 = pt_a[0].max(pt_b[0]);
+                            let probe = SheetRect { x: x0 - 0.8, y: y1 + 1.0, w: (x1 - x0) + 1.6, h: thickness_off + 1.0 };
+                            let p = [(x0 + x1) * 0.5, y1 + thickness_off];
+                            (probe, p, (rect.y + rect.h - y1).abs() <= 1.5)
+                        }
+                        ViewSide::Right => {
+                            let x1 = pt_a[0].max(pt_b[0]);
+                            let y0 = pt_a[1].min(pt_b[1]);
+                            let y1 = pt_a[1].max(pt_b[1]);
+                            let probe = SheetRect { x: x1 + 1.0, y: y0 - 0.8, w: thickness_off + 1.0, h: (y1 - y0) + 1.6 };
+                            let p = [x1 + thickness_off, (y0 + y1) * 0.5];
+                            (probe, p, (rect.x + rect.w - x1).abs() <= 1.5)
+                        }
+                        ViewSide::Left => {
+                            let x0 = pt_a[0].min(pt_b[0]);
+                            let y0 = pt_a[1].min(pt_b[1]);
+                            let y1 = pt_a[1].max(pt_b[1]);
+                            let probe = SheetRect { x: x0 - thickness_off - 2.0, y: y0 - 0.8, w: thickness_off + 1.0, h: (y1 - y0) + 1.6 };
+                            let p = [x0 - thickness_off, (y0 + y1) * 0.5];
+                            (probe, p, (x0 - rect.x).abs() <= 1.5)
+                        }
+                    };
+
+                    // Reject any side whose corridor enters the part contour (not an open metal exit).
+                    if rect_hits_view_contours(probe, page, view) {
+                        continue;
+                    }
+
+                    // Try `tier = 0..max_tiers` along this exit direction so we clear other dimensions (e.g. overall span).
+                    for tier in 0..max_tiers.max(2) {
+                        let extra = (tier as f64) * step;
+                        let placement = match cand_side {
+                            ViewSide::Bottom => [base_placement[0], base_placement[1] - extra],
+                            ViewSide::Top => [base_placement[0], base_placement[1] + extra],
+                            ViewSide::Right => [base_placement[0] + extra, base_placement[1]],
+                            ViewSide::Left => [base_placement[0] - extra, base_placement[1]],
+                        };
+                        let bbox = linear_dim_bbox(pt_a, pt_b, placement, direction, text_h);
+                        if !rect_inside(bbox, page.view_area) {
+                            continue;
+                        }
+                        if other_views.iter().any(|&r| rects_overlap(bbox, r)) {
+                            continue;
+                        }
+                        let occ_hit = occupied.iter().any(|&r| rects_overlap(bbox, r));
+                        let mut score = if on_outer_edge { 200 } else { 100 };
+                        if !occ_hit {
+                            score += 100;
+                        }
+                        if cand_side == side {
+                            score += 10;
+                        }
+                        score -= (tier as i32) * 15;
+                        let better = match &best_exit {
+                            None => true,
+                            Some(prev) => score > prev.score || (score == prev.score && (id_a, id_b) < (prev.a.0, prev.b.0)),
+                        };
+                        if better {
+                            best_exit = Some(ExitCandidate {
+                                score,
+                                a: (id_a, kind_a),
+                                b: (id_b, kind_b),
+                                direction,
+                                placement,
+                                bbox,
+                                chosen_side: cand_side,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(exit) = best_exit {
+        let dim = DrawingDimension {
+            view,
+            anchors: [Anchor { id: format!("{:?}", exit.a.0), kind: exit.a.1 }, Anchor { id: format!("{:?}", exit.b.0), kind: exit.b.1 }],
+            direction: exit.direction,
+            placement: exit.placement,
+            square: false,
+            from_zero: false,
+            reference,
+            no_removal: true,
+            label_offset: None,
+            note: note.clone(),
+        };
+        if geom.resolve(&dim).is_some() {
+            *side_tiers.entry((view, exit.chosen_side)).or_insert(0) += 1;
+            return Some((DrawingAnnotation::Linear(dim), exit.bbox));
+        }
+    }
+
+    // Fallback: original single-pair placement if no open exit corridor was found.
     let dir = item.measure_dir?;
     let (direction, _) = linear_direction_for_vec3(dir, frame);
     let targets: Vec<(TopoId, AnchorKind, [f64; 2])> = geom.targets(direction).map(|(id, kind, pts)| (id, kind, pts[0])).collect();
     if targets.len() < 2 {
         return None;
     }
-
     let ids0 = face_topo_ids(body, faces[0]);
     let ids1 = face_topo_ids(body, faces[1]);
-
     let mut best: Option<(i32, f64, usize, usize)> = None;
     for i in 0..targets.len() {
         let (id_a, _, pt_a) = targets[i];
@@ -2604,12 +2787,9 @@ fn build_thickness_dimension(
             }
         }
     }
-
     let (_, _, i, j) = best?;
     let (a_id, a_kind, a_pt) = targets[i];
     let (b_id, b_kind, b_pt) = targets[j];
-    // Reserve enough extension-line length for the two GOST 2.309 "no material removal" symbols.
-    let thickness_off = (first_off + step * 1.2).max(16.0);
     let (placement, bbox) = pick_linear_placement(
         page,
         view,
