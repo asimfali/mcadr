@@ -20,6 +20,8 @@ mcadr-math = { workspace = true }
 mcadr-brep = { workspace = true }
 mcadr-graph = { workspace = true }
 mcadr-model = { workspace = true }
+mcadr-nest = { workspace = true }
+mcadr-cam = { workspace = true }
 mcadr-mcp = { workspace = true }
 rayon = { workspace = true }
 mcadr-view = { workspace = true }

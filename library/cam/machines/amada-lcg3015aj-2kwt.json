@@ -1,0 +1,81 @@
+{
+  "id": "amada-lcg3015aj-2kwt",
+  "name": "Amada LCG 3015 AJ 2kW",
+  "machine_code": "LCG3015AJ-2KWT",
+  "dialect": "amada_nc",
+  "work_area": {
+    "max_x": 3070.0,
+    "max_y": 1550.0,
+    "g92_x": 3070.0,
+    "g92_y": 1550.0
+  },
+  "edge_margins": {
+    "left": 5.0,
+    "right": 5.0,
+    "bottom": 5.0,
+    "top": 5.0
+  },
+  "clamp_zones": [
+    { "name": "CL1", "x_min": 210.0, "x_max": 240.0, "y_min": -20.0, "y_max": 0.0, "header_x": 225.0 },
+    { "name": "CL2", "x_min": 670.0, "x_max": 700.0, "y_min": -20.0, "y_max": 0.0, "header_x": 685.0 },
+    { "name": "CL3", "x_min": 1795.0, "x_max": 1825.0, "y_min": -20.0, "y_max": 0.0, "header_x": 1810.0 },
+    { "name": "CL4", "x_min": 2390.0, "x_max": 2420.0, "y_min": -20.0, "y_max": 0.0, "header_x": 2405.0 }
+  ],
+  "capabilities": {
+    "use_circle_macro_g112": true,
+    "arc_format": "radius",
+    "kerf_mode": "hardware",
+    "micro_joint_mode": "contour_split",
+    "supports_engraving": false
+  },
+  "materials": [
+    {
+      "material": "ST37",
+      "thickness": 0.8,
+      "controller_table": "ST37G-A1S-0.8",
+      "material_code": "1.00226-0.8",
+      "kerf_width": 0.2,
+      "small_hole_max_diameter": 15.0,
+      "conditions": {
+        "inner_small": "E002",
+        "inner_large": "E002",
+        "outer": "E003"
+      },
+      "inner_lead_in": {
+        "kind": "line",
+        "length": 1.0,
+        "angle_deg": 90.0
+      },
+      "outer_lead_in": {
+        "kind": "line",
+        "length": 2.0,
+        "angle_deg": 90.0
+      },
+      "default_micro_joint_width": 0.4
+    },
+    {
+      "material": "Ocinkovka",
+      "thickness": 1.5,
+      "controller_table": "ST37G-A1S-1.5",
+      "material_code": "1.00226-1.5",
+      "kerf_width": 0.2,
+      "small_hole_max_diameter": 15.0,
+      "conditions": {
+        "inner_small": "E002",
+        "inner_large": "E002",
+        "outer": "E003"
+      },
+      "inner_lead_in": {
+        "kind": "line",
+        "length": 1.5,
+        "angle_deg": 90.0
+      },
+      "outer_lead_in": {
+        "kind": "line",
+        "length": 2.5,
+        "angle_deg": 90.0
+      },
+      "default_micro_joint_width": 0.5
+    }
+  ]
+}

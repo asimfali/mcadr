@@ -28,6 +28,7 @@ mcadr-sketch = { path = "crates/mcadr-sketch" }
 mcadr-table = { path = "crates/mcadr-table" }
 mcadr-drawing = { path = "crates/mcadr-drawing" }
 mcadr-nest = { path = "crates/mcadr-nest" }
+mcadr-cam = { path = "crates/mcadr-cam" }
 mcadr-trace = { path = "crates/mcadr-trace" }
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
 proptest = "1.12"

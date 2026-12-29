@@ -19,6 +19,7 @@ mcadr-bends = { workspace = true }
 mcadr-sketch = { workspace = true }
 mcadr-model = { workspace = true }
 mcadr-nest = { workspace = true }
+mcadr-cam = { workspace = true }
 mcadr-trace = { workspace = true }
 mcadr-table = { workspace = true }
 mcadr-drawing = { workspace = true }
