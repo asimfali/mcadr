@@ -1714,6 +1714,10 @@ impl DimensionGeometry {
                 }
             }
         }
+        for (&id, corner) in &projection.tangent_corners {
+            targets.insert((id, AnchorKind::RoundedCorner), [corner.corner.into(); 2]);
+            corners.insert(id, corner.ends);
+        }
         let mut vertex_points: BTreeSet<[u64; 2]> = targets
             .iter()
             .filter(|((_, kind), _)| *kind == AnchorKind::Vertex)

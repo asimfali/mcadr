@@ -140,6 +140,13 @@ pub struct ProjectedCylinder {
     pub visible_sides: [Vec<[Vec2; 2]>; 2],
 }
 
+/// Theoretical sharp vertex between a straight flange and an adjoining arc, with its tangent points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TangentCorner {
+    pub corner: Vec2,
+    pub ends: [Vec2; 2],
+}
+
 /// A visible angular interval of a circular contour in the view plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectedContourArc {
@@ -168,6 +175,8 @@ pub struct OrthographicProjection {
     pub arc_tangencies: BTreeMap<TopoId, [Option<Vec2>; 4]>,
     /// The two visible straight sides adjoining a circular edge, from their far ends to the arc.
     pub rounded_sides: BTreeMap<TopoId, [EdgeSegment; 2]>,
+    /// Theoretical vertices where a straight flange meets an arc tangent to a neighbouring arc.
+    pub tangent_corners: BTreeMap<TopoId, TangentCorner>,
     /// Circular contours seen along their axis, in model millimetres.
     pub circles: Vec<(Vec2, f64)>,
     pub projected_circles: BTreeMap<TopoId, ProjectedCircle>,
@@ -840,6 +849,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
     }
     let mut arc_centers = BTreeMap::new();
     let mut rounded_sides = BTreeMap::new();
+    let mut tangent_corners = BTreeMap::new();
     let mut checked_loops = BTreeSet::new();
     let mut edge_on_circles = BTreeSet::new();
     let mut circles = Vec::new();
@@ -969,6 +979,69 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
                 rounded_sides.insert(edge_id, sides);
             }
             [None, None] => {}
+        }
+        if visible_ends[index as usize] == [true; 2] {
+            let straight_info = |side: &crate::HalfEdge, at_arc: Ix, far: Ix| -> Option<(TopoId, Vec2, Vec2)> {
+                let straight = &body.edges()[side.edge as usize];
+                let at_second = at_arc != body.half_edges()[straight.half as usize].origin;
+                (straight.curve.is_none() && visible_ends[prepared.global_edge(body_index, side.edge) as usize][usize::from(at_second)])
+                    .then(|| (view.id(straight.id), xy(project(view.point(body.point(far)))), xy(project(view.point(body.point(at_arc))))))
+            };
+            let arc_neighbor = |side: &crate::HalfEdge| -> Option<(TopoId, Vec2)> {
+                let neighbor = &body.edges()[side.edge as usize];
+                let neighbor_arc = body.edge_arc(neighbor)?;
+                visible_edges
+                    .contains(&prepared.global_edge(body_index, side.edge))
+                    .then(|| (view.id(neighbor.id), xy(project(view.point(neighbor_arc.center)))))
+            };
+            for h in [edge.half, half.twin] {
+                let arc_half = &body.half_edges()[h as usize];
+                let cycle = body.loop_half_edges(arc_half.loop_ix);
+                let prev = if h == cycle.start { cycle.end - 1 } else { h - 1 };
+                let before = &body.half_edges()[prev as usize];
+                let after = &body.half_edges()[body.next(h) as usize];
+                let before_shared = arc_half.origin;
+                let after_shared = body.half_edges()[arc_half.twin as usize].origin;
+                let before_straight = straight_info(before, before_shared, before.origin);
+                let after_far = body.half_edges()[after.twin as usize].origin;
+                let after_straight = straight_info(after, after_shared, after_far);
+                let before_arc = arc_neighbor(before);
+                let after_arc = arc_neighbor(after);
+                let (straight_id, far, tangent_point, neighbor_id, neighbor_center, shared_point) =
+                    match (before_straight, after_straight, before_arc, after_arc) {
+                        (Some((sid, far, at_arc)), None, None, Some((nid, center))) => {
+                            let shared = xy(project(view.point(body.point(after_shared))));
+                            (sid, far, at_arc, nid, center, shared)
+                        }
+                        (None, Some((sid, far, at_arc)), Some((nid, center)), None) => {
+                            let shared = xy(project(view.point(body.point(before_shared))));
+                            (sid, far, at_arc, nid, center, shared)
+                        }
+                        _ => continue,
+                    };
+                let (rx, ry) = (shared_point.x - neighbor_center.x, shared_point.y - neighbor_center.y);
+                if rx == 0.0 && ry == 0.0 {
+                    continue;
+                }
+                let tangent_dir = Vec2::new(-ry, rx);
+                let tangent_line_start = shared_point;
+                let tangent_line_end = Vec2::new(shared_point.x + tangent_dir.x, shared_point.y + tangent_dir.y);
+                if tangent_point == shared_point || parallel2d(far, tangent_point, tangent_line_start, tangent_line_end) {
+                    continue;
+                }
+                let denom =
+                    orient2d_det(tangent_line_start, tangent_line_end, far) - orient2d_det(tangent_line_start, tangent_line_end, tangent_point);
+                let t = orient2d_det(tangent_line_start, tangent_line_end, tangent_point) / denom;
+                if !(t.is_finite() && t > 0.0) {
+                    continue;
+                }
+                let corner = Vec2::new(tangent_point.x + (tangent_point.x - far.x) * t, tangent_point.y + (tangent_point.y - far.y) * t);
+                if !(corner.x.is_finite() && corner.y.is_finite()) {
+                    continue;
+                }
+                let id = TopoId::derive("drawing.tangent_corner").id(edge_id).id(straight_id).id(neighbor_id).finish();
+                tangent_corners.insert(id, TangentCorner { corner, ends: [tangent_point, shared_point] });
+            }
         }
         for loop_ix in [half.loop_ix, body.half_edges()[half.twin as usize].loop_ix] {
             if !checked_loops.insert((body_index, loop_ix)) {
@@ -1363,6 +1436,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         arc_centers,
         arc_tangencies,
         rounded_sides,
+        tangent_corners,
         circles,
         projected_circles,
         contour_arcs,

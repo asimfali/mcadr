@@ -940,6 +940,7 @@ impl RadiusLine {
             } else {
                 middle
             };
+            let shelf_side = if ray[0] >= 0.0 { 1.0 } else { -1.0 };
             let number = DimensionNumber {
                 rules: style.number_rules(gap, side_gap),
                 label: PlacedText {
@@ -955,13 +956,18 @@ impl RadiusLine {
                 along,
                 span,
                 stagger_side: 0.0,
-                shelf_side: if ray[0] >= 0.0 { 1.0 } else { -1.0 },
+                shelf_side,
                 movement: NumberMovement::Fixed,
                 arc_mark: false,
                 needs_shelf,
                 outside_continue: None,
                 continuation: None,
-                radial_shelf: None,
+                radial_shelf: (line_style != RadiusStyle::Jogged).then(|| RadialShelf {
+                    sides: [Some(RadialSide { start: end, ray }), None],
+                    run: 0.0,
+                    step: radial_shelf_step(style, text_style),
+                    horizontal: shelf_side,
+                }),
                 preferred_offset: None,
             };
             return DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] };
@@ -1057,7 +1063,14 @@ impl RadiusLine {
             needs_shelf,
             outside_continue: None,
             continuation: None,
-            radial_shelf: None,
+            // GOST 2.307-2011: the radius number stays on the radial line when it fits;
+            // otherwise it goes onto a horizontal shelf attached directly to the line end.
+            radial_shelf: (line_style != RadiusStyle::Jogged).then(|| RadialShelf {
+                sides: [Some(RadialSide { start: end, ray }), None],
+                run: 0.0,
+                step: radial_shelf_step(style, text_style),
+                horizontal: shelf_side,
+            }),
             preferred_offset: None,
         };
         DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
@@ -1808,7 +1821,7 @@ impl DiameterLine {
                     let mid = std::array::from_fn(|i| center[i] + along[i] * advance.clamp(-radius_mm * 0.5, radius_mm * 0.5));
                     (mid, mid, span)
                 };
-                let radial_step = if style.spacing_mm.is_finite() && style.spacing_mm > 0.0 { style.spacing_mm } else { text_style.height_mm };
+                let radial_step = radial_shelf_step(style, text_style);
                 let (preferred, alternate) = if side > 0.0 { (pos_side, neg_side) } else { (neg_side, pos_side) };
                 let radial_shelf = RadialShelf {
                     sides: [Some(preferred), Some(alternate)],
@@ -1894,7 +1907,7 @@ impl DiameterLine {
                 let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg)
                     || lateral.abs() > text_style.height_mm
                     || line_len < label_width + 2.0 * side_gap;
-                let radial_step = if style.spacing_mm.is_finite() && style.spacing_mm > 0.0 { style.spacing_mm } else { text_style.height_mm };
+                let radial_step = radial_shelf_step(style, text_style);
                 let radial_shelf = RadialShelf {
                     sides: [Some(RadialSide { start: radial_start, ray: direction }), None],
                     run: style.first_offset(),
@@ -2563,6 +2576,10 @@ impl DimensionNumber {
         }
         None
     }
+}
+
+fn radial_shelf_step(style: DimensionStyle, text_style: &TextStyle) -> f64 {
+    if style.spacing_mm.is_finite() && style.spacing_mm > 0.0 { style.spacing_mm } else { text_style.height_mm }
 }
 
 // GOST 2.307-2011, figures 32 and 33. The reading direction points right or straight up.
@@ -3279,18 +3296,34 @@ mod tests {
                 };
                 let mut strokes = Vec::new();
                 let layout = line.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
+                let radial_end = strokes
+                    .iter()
+                    .rev()
+                    .find_map(|stroke| match stroke.geometry {
+                        Geometry::Line { to, .. } => Some(to),
+                        _ => None,
+                    })
+                    .unwrap();
                 let before = strokes.len();
                 let label = layout.number.place(face, 0.25, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
                 assert_eq!(label.style.angle_deg == 0.0, shelf_rise.is_some(), "{angle}, {line_style:?}");
                 if let Some(shelf_rise) = shelf_rise {
-                    let [leader, shelf] = &strokes[before..] else { panic!("expected a leader and a shelf") };
-                    let Geometry::Line { from, to: knee } = leader.geometry else { panic!("expected a straight leader") };
-                    let Geometry::Line { from: shelf_start, to } = shelf.geometry else { panic!("expected a straight shelf") };
-                    assert_eq!(knee, shelf_start);
-                    assert_eq!(shelf_start[1], to[1]);
-                    assert_eq!((knee[1] - from[1]).signum(), shelf_rise, "{angle}, {line_style:?}");
-                    let [dx, dy] = std::array::from_fn(|i| (knee[i] - from[i]).abs());
-                    assert!(dy >= style.height_mm - 1e-12 && (dx - dy).abs() < 1e-12, "{angle}, {line_style:?}");
+                    if line_style == RadiusStyle::Jogged {
+                        let [leader, shelf] = &strokes[before..] else { panic!("expected a leader and a shelf") };
+                        let Geometry::Line { from, to: knee } = leader.geometry else { panic!("expected a straight leader") };
+                        let Geometry::Line { from: shelf_start, to } = shelf.geometry else { panic!("expected a straight shelf") };
+                        assert_eq!(knee, shelf_start);
+                        assert_eq!(shelf_start[1], to[1]);
+                        assert_eq!((knee[1] - from[1]).signum(), shelf_rise, "{angle}, {line_style:?}");
+                        let [dx, dy] = std::array::from_fn(|i| (knee[i] - from[i]).abs());
+                        assert!(dy >= style.height_mm - 1e-12 && (dx - dy).abs() < 1e-12, "{angle}, {line_style:?}");
+                    } else {
+                        let [shelf] = &strokes[before..] else { panic!("expected only a shelf") };
+                        let Geometry::Line { from: shelf_start, to } = shelf.geometry else { panic!("expected a straight shelf") };
+                        assert_eq!(shelf_start, radial_end, "{angle}, {line_style:?}");
+                        assert_eq!(shelf_start[1], to[1], "{angle}, {line_style:?}");
+                        assert_ne!(to[0], shelf_start[0], "{angle}, {line_style:?}");
+                    }
                 } else {
                     assert!((label.style.angle_deg - angle).abs() < 1e-12);
                 }
@@ -3629,9 +3662,23 @@ mod tests {
         let short = RadiusLine { placement: [24.0, 24.0], ..inclined };
         let mut strokes = Vec::new();
         let layout = short.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
+        let radial_end = strokes
+            .iter()
+            .rev()
+            .find_map(|stroke| match stroke.geometry {
+                Geometry::Line { to, .. } => Some(to),
+                _ => None,
+            })
+            .unwrap();
+        let before = strokes.len();
         let label = layout.number.place(face, 0.25, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
         assert_eq!(label.text, "R0,5");
         assert_eq!(label.style.angle_deg, 0.0);
+        let [shelf] = &strokes[before..] else { panic!("expected only a shelf") };
+        let Geometry::Line { from: shelf_start, to } = shelf.geometry else { panic!("expected a straight shelf") };
+        assert_eq!(shelf_start, radial_end);
+        assert_eq!(shelf_start[1], to[1]);
+        assert_ne!(to[0], shelf_start[0]);
     }
 
     #[test]

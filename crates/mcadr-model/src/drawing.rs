@@ -15088,18 +15088,20 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                let [knee, _] = lines
+                let [from, to] = lines
                     .iter()
                     .copied()
                     .find(|[from, to]| from[1] == to[1] && (from[0] - to[0]).abs() >= label.width_mm)
                     .expect("expected a horizontal shelf wide enough for the radius label");
-                let [start, _] = lines
+                let radial = lines
                     .iter()
                     .copied()
-                    .find(|[from, to]| *to == knee && from[1] != to[1])
-                    .expect("expected an inclined leader ending at the shelf");
-                let [run, rise] = std::array::from_fn(|i| (start[i] - knee[i]).abs());
-                assert!((run - rise).abs() < 1e-9, "expected a 45° leader, got a run of {run} mm and a rise of {rise} mm");
+                    .find(|[a, b]| a[1] != b[1] && (*a == from || *a == to || *b == from || *b == to))
+                    .expect("expected the radial leader to end at the shelf without a 45° leader");
+                assert!(
+                    [radial[0], radial[1]].iter().filter(|end| **end == from || **end == to).count() == 1,
+                    "radial leader must meet exactly one shelf end"
+                );
             } else {
                 assert!((label.style.angle_deg - angle).abs() < 1e-9);
             }

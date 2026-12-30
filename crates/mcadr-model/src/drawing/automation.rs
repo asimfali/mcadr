@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, Ix, Surface, TopoId};
-use mcadr_drawing::dimension::{LinearDirection, RadiusStyle, SpherePrefix};
+use mcadr_drawing::dimension::{LinearDirection, RadiusStyle, SpherePrefix, stroke_intersects_rect};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::{
     BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, FlatViewOrientation, SheetRect,
@@ -264,11 +264,13 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             BendFlangeDimMode::Outer => outer_ix.unwrap_or(primary_ix),
             BendFlangeDimMode::Inner => inner_ix.unwrap_or(primary_ix),
         };
+        let mut plane_host = flange_host;
         let mut adj_planes = adjacent_flange_faces(body, &face_adj, flange_host, axis);
         if adj_planes.len() < 2 {
             let primary_planes = adjacent_flange_faces(body, &face_adj, primary_ix, axis);
             if primary_planes.len() > adj_planes.len() {
                 adj_planes = primary_planes;
+                plane_host = primary_ix;
             }
         }
         if adj_planes.len() >= 2 {
@@ -307,7 +309,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             });
         } else if adj_planes.len() == 1 {
             // Rolled arc (large radius) or bend between a rolled arc and a planar flange.
-            let adj_cyls = adjacent_parallel_cylinders(body, &face_adj, primary_ix, axis);
+            let adj_cyls = adjacent_parallel_cylinders(body, &face_adj, plane_host, axis);
             if adj_cyls.is_empty() {
                 continue;
             }
@@ -317,9 +319,10 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 thickness_normal = Some(canonical_unit(p0.normal));
             }
             let is_rolled = inner_r >= settings.bend_radius_min_mm;
-            let rolled_neighbor =
-                if !is_rolled { adj_cyls.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|&(ix, _)| body.faces()[ix as usize].id) } else { None };
-            let flange0 = if is_rolled {
+            let rolled_neighbor_ix = if !is_rolled { adj_cyls.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|&(ix, _)| ix) } else { None };
+            let rolled_neighbor = rolled_neighbor_ix.map(|ix| body.faces()[ix as usize].id);
+            let mut angle_deg = 90.0;
+            let mut flange0 = if is_rolled {
                 FlangeFace3D {
                     face_id: body.faces()[f0_ix as usize].id,
                     normal: p0.normal,
@@ -330,6 +333,14 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
             } else {
                 build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, 90.0)
             };
+            if let Some(roll_ix) = rolled_neighbor_ix
+                && let Some(actual) = rolled_flange_bend_angle(body, plane_host, f0_ix, roll_ix, axis, flange0.tangent_dir)
+            {
+                angle_deg = actual;
+                if (angle_deg - 90.0).abs() > 0.25 {
+                    flange0 = build_flange_info(body, f0_ix, axis, primary_cyl.origin, outer_r, inner_r, settings.bend_flange_mode, angle_deg);
+                }
+            }
             bends.push(BendFeature3D {
                 inner_face: body.faces()[primary_ix as usize].id,
                 outer_face: outer_ix.map(|ix| body.faces()[ix as usize].id),
@@ -337,7 +348,7 @@ pub fn extract_sheet_requirements(body: &Body, settings: &DrawingAutomationSetti
                 origin: primary_cyl.origin,
                 inner_radius_mm: inner_r,
                 outer_radius_mm: outer_r,
-                angle_deg: 90.0,
+                angle_deg,
                 orthogonal: is_rolled || is_world_aligned(p0.normal),
                 single_flange: true,
                 rolled_neighbor,
@@ -907,6 +918,10 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
             }
             RequirementId::BendAngle { bend_face, flange_faces } => {
                 let Some(&bend) = bend_map.get(&bend_face) else { continue };
+                // Angular dimensions naturally sit between the detail's lines inside a view
+                // bounding box, so they may use the view gap but must not touch another view.
+                let angle_other_views: Vec<SheetRect> =
+                    analysis.occupancy.views.iter().filter(|&(&v, _)| v != plan.view).map(|(_, o)| inflate_rect(o.rect, 1.0)).collect();
                 build_angle_dimension(
                     body,
                     page,
@@ -919,8 +934,9 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
                     first_off,
                     step,
                     text_h,
+                    template.dimensions.shelf_angle_deg,
                     &occupied,
-                    &other_views,
+                    &angle_other_views,
                 )
             }
             RequirementId::BendRadius { bend_face } => {
@@ -2008,6 +2024,63 @@ fn adjacent_parallel_cylinders(body: &Body, adj: &BTreeMap<Ix, BTreeSet<Ix>>, fa
     out
 }
 
+fn common_edge_point(body: &Body, face_a: Ix, face_b: Ix) -> Option<Vec3> {
+    for edge in body.edges() {
+        let he0 = &body.half_edges()[edge.half as usize];
+        let he1 = &body.half_edges()[he0.twin as usize];
+        let f0 = body.loops()[he0.loop_ix as usize].face;
+        let f1 = body.loops()[he1.loop_ix as usize].face;
+        if (f0 == face_a && f1 == face_b) || (f0 == face_b && f1 == face_a) {
+            return Some((body.vertices()[he0.origin as usize].point + body.vertices()[he1.origin as usize].point) * 0.5);
+        }
+    }
+    None
+}
+
+fn radial_direction(point: Vec3, origin: Vec3, axis: Vec3) -> Option<Vec3> {
+    let delta = point - origin;
+    let radial = delta - axis * delta.dot(axis);
+    let len = vec3_len(radial);
+    (len > 1e-9).then(|| radial * (1.0 / len))
+}
+
+/// Angle between a planar flange and the tangent of an adjoining rolled arc.
+fn rolled_flange_bend_angle(body: &Body, plane_host: Ix, flange_ix: Ix, roll_ix: Ix, axis: Vec3, flange_tangent: Vec3) -> Option<f64> {
+    let (Surface::Cylinder(host_cyl), Surface::Cylinder(roll_cyl)) =
+        (body.faces()[plane_host as usize].surface, body.faces()[roll_ix as usize].surface)
+    else {
+        return None;
+    };
+    let roll_point = common_edge_point(body, plane_host, roll_ix)?;
+    let flange_point = common_edge_point(body, plane_host, flange_ix)?;
+    let roll_radial = radial_direction(roll_point, roll_cyl.origin, axis)?;
+    let host_radial = radial_direction(roll_point, host_cyl.origin, axis)?;
+    let r_flange = radial_direction(flange_point, host_cyl.origin, axis)?;
+    let mut delta = libm::atan2(axis.dot(r_flange.cross(host_radial)), r_flange.dot(host_radial));
+    if delta > std::f64::consts::PI {
+        delta -= std::f64::consts::TAU;
+    } else if delta < -std::f64::consts::PI {
+        delta += std::f64::consts::TAU;
+    }
+    let mut sign = if delta < 0.0 { -1.0 } else { 1.0 };
+    if (axis.cross(r_flange) * sign).dot(flange_tangent) > 0.0 {
+        sign = -sign;
+    }
+    // At a tangent join the fillet and rolled-arc radials can point in opposite directions;
+    // keep the rolled-arc ray aligned with the fillet's direction of travel from the flange.
+    let mut roll_away = axis.cross(roll_radial) * sign;
+    if roll_radial.dot(host_radial) < 0.0 {
+        roll_away = -roll_away;
+    }
+    let roll_len = vec3_len(roll_away);
+    let tangent_len = vec3_len(flange_tangent);
+    if roll_len <= 1e-9 || tangent_len <= 1e-9 {
+        return None;
+    }
+    let dot = (flange_tangent * (1.0 / tangent_len)).dot(roll_away * (1.0 / roll_len)).clamp(-1.0, 1.0);
+    Some(libm::acos(dot).to_degrees().clamp(0.0, 180.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_flange_info(
     body: &Body,
@@ -2306,18 +2379,7 @@ fn rect_hits_view_contours(rect: SheetRect, page: &DrawingPage, view: DimensionV
     let Some((_, range)) = page.dimensions.contour_views.iter().find(|(v, _)| *v == view) else {
         return false;
     };
-    for (stroke, _) in &page.dimensions.contours[range.clone()] {
-        let mut lo = [f64::INFINITY; 2];
-        let mut hi = [f64::NEG_INFINITY; 2];
-        expand_stroke_bounds(stroke.geometry, &mut lo, &mut hi);
-        if lo[0].is_finite() {
-            let sr = SheetRect { x: lo[0], y: lo[1], w: (hi[0] - lo[0]).max(0.2), h: (hi[1] - lo[1]).max(0.2) };
-            if rects_overlap(rect, sr) {
-                return true;
-            }
-        }
-    }
-    false
+    page.dimensions.contours[range.clone()].iter().any(|(stroke, _)| stroke_intersects_rect(*stroke, rect))
 }
 
 fn face_topo_ids(body: &Body, face_id: TopoId) -> BTreeSet<TopoId> {
@@ -2652,17 +2714,20 @@ fn build_angle_dimension(
     first_off: f64,
     step: f64,
     text_h: f64,
+    shelf_angle_deg: f64,
     occupied: &[SheetRect],
     other_views: &[SheetRect],
 ) -> Option<(DrawingAnnotation, SheetRect)> {
+    let frame = *page.view_frames.get(&view)?;
     let ids0 = face_topo_ids(body, flange_faces[0]);
     let ids1 = face_topo_ids(body, flange_faces[1]);
     let edges = geom.straight_edges_map();
+    const FRACTIONS: [f64; 5] = [0.5, 0.75, 0.25, 0.92, 0.08];
 
     // Arc-tangent to planar-flange bend (e.g. 110°** between rolled arc and upper flange).
     if let Some(roll_face) = bend.rolled_neighbor {
-        let flange_face = if flange_faces[0] == roll_face { flange_faces[1] } else { flange_faces[0] };
-        let f_ids = face_topo_ids(body, flange_face);
+        let flange = bend.flanges.iter().find(|f| f.face_id != roll_face)?;
+        let f_ids = face_topo_ids(body, flange.face_id);
         let r_ids = face_topo_ids(body, roll_face);
         let e_id = edges.keys().copied().find(|id| f_ids.contains(id))?;
         let arcs = geom.arcs_map();
@@ -2675,48 +2740,39 @@ fn build_angle_dimension(
         let d_seg = |p: Vec2| {
             libm::hypot(p.x - seg.endpoints[0].x, p.y - seg.endpoints[0].y).min(libm::hypot(p.x - seg.endpoints[1].x, p.y - seg.endpoints[1].y))
         };
-        let (jpt, jang) = if d_seg(p0) <= d_seg(p1) { (p0, arc.start) } else { (p1, arc.start + arc.sweep) };
-        let (js, jc) = libm::sincos(jang);
-        let t_arc = Vec2::new(-js, jc);
+        // The rolled-arc ray points away from the junction into the arc: CCW tangent at
+        // `start`, its negative at `start + sweep` (sweep is always positive CCW).
+        let (jpt, t_arc) = if d_seg(p0) <= d_seg(p1) { (p0, Vec2::new(-s0, c0)) } else { (p1, Vec2::new(s1, -c1)) };
         let j_paper = geom.transform.paper(jpt.into());
-        let f_dir = {
-            let dx = seg.endpoints[1].x - seg.endpoints[0].x;
-            let dy = seg.endpoints[1].y - seg.endpoints[0].y;
-            let l = libm::hypot(dx, dy).max(1e-6);
-            Vec2::new(dx / l, dy / l)
-        };
-        for sign_a in [1.0_f64, -1.0] {
-            for sign_f in [1.0_f64, -1.0] {
-                let bx = sign_a * t_arc.x + sign_f * f_dir.x;
-                let by = sign_a * t_arc.y + sign_f * f_dir.y;
-                let bl = libm::hypot(bx, by);
-                if bl <= 1e-4 {
+        let (_, f_ray) = linear_direction_for_vec3(flange.tangent_dir, frame);
+        let expected = angle_between_rays(f_ray, t_arc);
+        let expected_deg = expected.to_degrees();
+        let label_w = if (expected_deg - expected_deg.round()).abs() > 0.02 { 28.0 } else { 18.0 };
+        let (ang_u, delta) = signed_ray_sector(f_ray, t_arc);
+        for &fraction in &FRACTIONS {
+            let ang = ang_u + delta * fraction;
+            let (s, c) = libm::sincos(ang);
+            for tier in 0..8u32 {
+                let r = first_off + (tier as f64) * step;
+                let placement = [j_paper[0] + c * r, j_paper[1] + s * r];
+                let dim = AngularDimension {
+                    view,
+                    edges: [format!("{e_id:?}"), format!("{arc_id:?}")],
+                    placement,
+                    from_zero: false,
+                    reference,
+                    note: note.clone(),
+                };
+                let Some(resolved) = geom.resolve_angle(&dim) else { continue };
+                if (resolved.sweep_rad - expected).abs().to_degrees() > 0.6 {
                     continue;
                 }
-                let (ux, uy) = (bx / bl, by / bl);
-                for tier in 0..3u32 {
-                    let r = first_off + (tier as f64) * step;
-                    let placement = [j_paper[0] + ux * r, j_paper[1] + uy * r];
-                    let dim = AngularDimension {
-                        view,
-                        edges: [format!("{e_id:?}"), format!("{arc_id:?}")],
-                        placement,
-                        from_zero: false,
-                        reference,
-                        note: note.clone(),
-                    };
-                    if let Some(resolved) = geom.resolve_angle(&dim) {
-                        let deg = resolved.sweep_rad.to_degrees().abs();
-                        if deg > 20.0 && deg < 175.0 {
-                            let bbox = SheetRect { x: placement[0] - 8.0, y: placement[1] - text_h, w: 16.0, h: text_h * 2.0 };
-                            if rect_inside(bbox, page.view_area)
-                                && !occupied.iter().any(|&o| rects_overlap(bbox, o))
-                                && !other_views.iter().any(|&o| rects_overlap(bbox, o))
-                            {
-                                return Some((DrawingAnnotation::Angular(dim), bbox));
-                            }
-                        }
-                    }
+                let bbox = angular_number_bbox(&resolved, text_h, label_w, shelf_angle_deg);
+                if rect_inside(bbox, page.view_area)
+                    && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                    && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+                {
+                    return Some((DrawingAnnotation::Angular(dim), bbox));
                 }
             }
         }
@@ -2725,34 +2781,36 @@ fn build_angle_dimension(
 
     let mut e0_list: Vec<TopoId> = edges.keys().copied().filter(|id| ids0.contains(id)).collect();
     let mut e1_list: Vec<TopoId> = edges.keys().copied().filter(|id| ids1.contains(id)).collect();
-
-    if (e0_list.is_empty() || e1_list.is_empty())
-        && let Some(&frame) = page.view_frames.get(&view)
-    {
-        let (_, dir0) = linear_direction_for_vec3(bend.flanges[0].tangent_dir, frame);
-        let (_, dir1) = linear_direction_for_vec3(bend.flanges[1].tangent_dir, frame);
-        let matching_dir = |dir: Vec2| -> Vec<TopoId> {
-            edges
-                .iter()
-                .filter_map(|(&id, seg)| {
-                    let dx = seg.endpoints[1].x - seg.endpoints[0].x;
-                    let dy = seg.endpoints[1].y - seg.endpoints[0].y;
-                    let len = libm::hypot(dx, dy);
-                    if len <= 1e-6 {
-                        return None;
-                    }
-                    let dot = ((dx * dir.x + dy * dir.y) / len).abs();
-                    (dot >= 0.995).then_some(id)
-                })
-                .collect()
-        };
-        if e0_list.is_empty() {
-            e0_list = matching_dir(dir0);
-        }
-        if e1_list.is_empty() {
-            e1_list = matching_dir(dir1);
-        }
+    let flange_ray = |face_id: TopoId| -> Option<Vec2> {
+        let flange = bend.flanges.iter().find(|f| f.face_id == face_id)?;
+        Some(linear_direction_for_vec3(flange.tangent_dir, frame).1)
+    };
+    let (_, dir0) = linear_direction_for_vec3(bend.flanges[0].tangent_dir, frame);
+    let (_, dir1) = linear_direction_for_vec3(bend.flanges[1].tangent_dir, frame);
+    let matching_dir = |dir: Vec2| -> Vec<TopoId> {
+        edges
+            .iter()
+            .filter_map(|(&id, seg)| {
+                let dx = seg.endpoints[1].x - seg.endpoints[0].x;
+                let dy = seg.endpoints[1].y - seg.endpoints[0].y;
+                let len = libm::hypot(dx, dy);
+                if len <= 1e-6 {
+                    return None;
+                }
+                let dot = ((dx * dir.x + dy * dir.y) / len).abs();
+                (dot >= 0.995).then_some(id)
+            })
+            .collect()
+    };
+    if e0_list.is_empty() {
+        e0_list = matching_dir(dir0);
     }
+    if e1_list.is_empty() {
+        e1_list = matching_dir(dir1);
+    }
+    let ray0 = flange_ray(flange_faces[0])?;
+    let ray1 = flange_ray(flange_faces[1])?;
+    let (ang_u, delta) = signed_ray_sector(ray0, ray1);
 
     for e0 in &e0_list {
         for e1 in &e1_list {
@@ -2770,40 +2828,35 @@ fn build_angle_dimension(
             };
             let origin = geom.transform.paper(center_model.into());
 
-            // Sample 8 evenly spaced directions around the intersection vertex to find a clear sector matching `bend.angle_deg`.
+            // Keep the angular dimension strictly inside the sector between the two outward
+            // flange rays (the side where the detail lies).
             let label_w = if (bend.angle_deg - bend.angle_deg.round()).abs() > 0.02 { 28.0 } else { 18.0 };
-            for tier in 0..8u32 {
-                let radius = first_off + (tier as f64) * step;
-                for k in 0..8usize {
-                    let ang_rad = (k as f64) * std::f64::consts::FRAC_PI_4 + 0.17;
+            let try_sector = |base: f64| -> Option<(DrawingAnnotation, SheetRect)> {
+                for &fraction in &FRACTIONS {
+                    let ang_rad = base + delta * fraction;
                     let (s, c) = libm::sincos(ang_rad);
-                    let placement = [origin[0] + c * radius, origin[1] + s * radius];
-                    let dim = AngularDimension { view, edges: pair.clone(), placement, from_zero: false, reference, note: note.clone() };
-                    let Some(line) = geom.resolve_angle(&dim) else { continue };
-                    if (line.sweep_rad.to_degrees() - bend.angle_deg).abs() > 0.6 {
-                        continue;
-                    }
-                    let mid_ang = line.start_rad + 0.5 * line.sweep_rad;
-                    let (ms, mc) = libm::sincos(mid_ang);
-                    let label_pt = [origin[0] + mc * radius, origin[1] + ms * radius];
-                    // Extend the bounding box outward from the vertex along the bisector side so the
-                    // box doesn't falsely hit the bend walls behind `label_pt` while still guarding the shelf.
-                    let (x_min, x_max) = if mc < -0.25 {
-                        (label_pt[0] - label_w, label_pt[0] + 2.0)
-                    } else if mc > 0.25 {
-                        (label_pt[0] - 2.0, label_pt[0] + label_w)
-                    } else {
-                        (label_pt[0] - 0.5 * label_w, label_pt[0] + 0.5 * label_w)
-                    };
-                    let bbox = SheetRect { x: x_min, y: label_pt[1] - text_h, w: x_max - x_min, h: text_h * 2.2 };
-                    if rect_inside(bbox, page.view_area)
-                        && !rect_hits_view_contours(inflate_rect(bbox, 1.5), page, view)
-                        && !occupied.iter().any(|&o| rects_overlap(bbox, o))
-                        && !other_views.iter().any(|&o| rects_overlap(bbox, o))
-                    {
-                        return Some((DrawingAnnotation::Angular(dim), bbox));
+                    for tier in 0..8u32 {
+                        let radius = first_off + (tier as f64) * step;
+                        let placement = [origin[0] + c * radius, origin[1] + s * radius];
+                        let dim = AngularDimension { view, edges: pair.clone(), placement, from_zero: false, reference, note: note.clone() };
+                        let Some(line) = geom.resolve_angle(&dim) else { continue };
+                        if (line.sweep_rad.to_degrees() - bend.angle_deg).abs() > 0.6 {
+                            continue;
+                        }
+                        let bbox = angular_number_bbox(&line, text_h, label_w, shelf_angle_deg);
+                        if rect_inside(bbox, page.view_area)
+                            && !rect_hits_view_contours(inflate_rect(bbox, 1.5), page, view)
+                            && !occupied.iter().any(|&o| rects_overlap(bbox, o))
+                            && !other_views.iter().any(|&o| rects_overlap(bbox, o))
+                        {
+                            return Some((DrawingAnnotation::Angular(dim), bbox));
+                        }
                     }
                 }
+                None
+            };
+            if let Some(found) = try_sector(ang_u) {
+                return Some(found);
             }
         }
     }
@@ -3263,6 +3316,57 @@ fn line_intersection_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2> {
     Some(Vec2::new(a.x + t * ab.x, a.y + t * ab.y))
 }
 
+fn angle_between_rays(u: Vec2, v: Vec2) -> f64 {
+    let dot = (u.x * v.x + u.y * v.y) / (libm::hypot(u.x, u.y) * libm::hypot(v.x, v.y)).max(1e-12);
+    libm::acos(dot.clamp(-1.0, 1.0))
+}
+
+/// Paper footprint of an angular dimension's number and shelf, approximated where the
+/// renderer measures the font itself. Keeping it in sync with the actual shelf direction
+/// prevents choosing a radius whose label would be blocked during PDF export.
+fn angular_number_bbox(line: &mcadr_drawing::dimension::AngularLine, text_h: f64, label_w: f64, shelf_angle_deg: f64) -> SheetRect {
+    let mid_ang = line.start_rad + 0.5 * line.sweep_rad;
+    let (sin, cos) = libm::sincos(mid_ang);
+    let middle = [line.center[0] + cos * line.radius_mm, line.center[1] + sin * line.radius_mm];
+    let along = if sin >= 0.0 { [sin, -cos] } else { [-sin, cos] };
+    let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
+    if angle_deg.abs() < shelf_angle_deg {
+        let (x_min, x_max) = if cos < -0.25 {
+            (middle[0] - label_w, middle[0] + 2.0)
+        } else if cos > 0.25 {
+            (middle[0] - 2.0, middle[0] + label_w)
+        } else {
+            (middle[0] - 0.5 * label_w, middle[0] + 0.5 * label_w)
+        };
+        return SheetRect { x: x_min, y: middle[1] - text_h, w: x_max - x_min, h: text_h * 2.2 };
+    }
+    let normal = [-along[1], along[0]];
+    let side = if sin >= 0.0 { 1.0 } else { -1.0 };
+    let outward = [normal[0] * side, normal[1] * side];
+    let vertical = if outward[1] != 0.0 { outward[1].signum() } else { side };
+    let horizontal = if outward[0] != 0.0 { outward[0].signum() } else { 1.0 };
+    let height = text_h + if vertical < 0.0 { text_h * 0.5 } else { 0.0 };
+    let run = height;
+    let knee = [middle[0] + horizontal * run, middle[1] + vertical * height];
+    let shelf_end = [knee[0] + horizontal * (label_w + 2.0), knee[1]];
+    let x0 = middle[0].min(knee[0]).min(shelf_end[0]) - 1.0;
+    let x1 = middle[0].max(knee[0]).max(shelf_end[0]) + 1.0;
+    let y0 = middle[1].min(knee[1]) - 1.0;
+    let y1 = (knee[1] + text_h * 1.7).max(middle[1]) + 1.0;
+    SheetRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+fn signed_ray_sector(u: Vec2, v: Vec2) -> (f64, f64) {
+    use std::f64::consts::{PI, TAU};
+    let ang_u = libm::atan2(u.y, u.x);
+    let ang_v = libm::atan2(v.y, v.x);
+    let mut delta = (ang_v - ang_u).rem_euclid(TAU);
+    if delta > PI {
+        delta -= TAU;
+    }
+    (ang_u, delta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3472,6 +3576,24 @@ mod tests {
             synth.added
         );
         assert_eq!(angle.unwrap().note(), Some("**"), "controlled angle must carry ** suffix");
+        // The angular dimension must lie in the sector between the outward flange rays, not the opposite one.
+        let DrawingAnnotation::Angular(angular) = angle.unwrap() else { unreachable!() };
+        let geom = &pages[0].dimension_views[&angular.view];
+        let line = geom.resolve_angle(angular).expect("angle must resolve");
+        let bend = synth.analysis.requirements.bends.iter().find(|b| !b.single_flange).expect("planar bend");
+        let frame = *pages[0].view_frames.get(&angular.view).expect("view frame");
+        let (_, ray0) = linear_direction_for_vec3(bend.flanges[0].tangent_dir, frame);
+        let (_, ray1) = linear_direction_for_vec3(bend.flanges[1].tangent_dir, frame);
+        let (ang_u, delta) = signed_ray_sector(ray0, ray1);
+        let bisector = ang_u + 0.5 * delta;
+        let placement_angle = libm::atan2(angular.placement[1] - line.center[1], angular.placement[0] - line.center[0]);
+        assert!(
+            libm::cos(placement_angle - bisector) > 0.0,
+            "angular placement must project onto the outward-flange bisector (placement={}, bisector={})",
+            placement_angle,
+            bisector
+        );
+        assert!((line.sweep_rad.to_degrees() - bend.angle_deg).abs() <= 0.6);
         assert!(
             synth.added.iter().any(|a| matches!(a, DrawingAnnotation::Linear(d) if d.direction == LinearDirection::Aligned)),
             "sloped flange must synthesize an Aligned linear dimension"
@@ -3479,6 +3601,155 @@ mod tests {
         for ann in &synth.added {
             assert!(pages[0].dimension_resolves(ann), "every synthesized annotation must resolve cleanly: {ann:?}");
         }
+    }
+
+    #[test]
+    fn obt_rolled_flange_bend_uses_detail_sector_and_tangent_corner() {
+        let obt_src = r#"{
+          "format": "mcadr/1",
+          "features": [
+            {
+              "name": "sketch1",
+              "op": "sketch",
+              "plane": { "normal": [1.0, 0.0, 0.0], "origin": [0.0, 0.0, 0.0], "x_axis": [0.0, 1.0, 0.0] },
+              "sketch": {
+                "arcs": { "a1": { "center": "p5", "from": "p4", "to": "p3" } },
+                "constraints": [
+                  { "line": "l1", "type": "length", "value": 20.0 },
+                  { "line": "l1", "type": "horizontal" },
+                  { "line": "l2", "type": "vertical" },
+                  { "curves": ["l3", "a1"], "type": "tangent" }
+                ],
+                "lines": {
+                  "l1": { "from": "origin", "to": "p1" },
+                  "l2": { "from": "p1", "to": "p2" },
+                  "l3": { "from": "p2", "to": "p3" },
+                  "l4": { "from": "p4", "to": "p6" }
+                },
+                "points": {
+                  "p1": [20.0, 0.0],
+                  "p2": [20.0, 46.90325210325928],
+                  "p3": [-10.981619843313638, 99.65213502857247],
+                  "p4": [44.1832424526246, 166.49423094919834],
+                  "p5": [28.791248775612765, 123.01240025683029],
+                  "p6": [48.612537965437156, 176.96347488857347]
+                }
+              }
+            },
+            {
+              "inputs": ["sketch1"],
+              "name": "sheet1",
+              "op": "sheet",
+              "path": "l1",
+              "side": "left",
+              "start": "p6",
+              "thickness": 2.0,
+              "radius": 2.0,
+              "z0": 0.0,
+              "z1": 1000.0
+            },
+            {
+              "name": "drawing",
+              "op": "drawing_sheet",
+              "inputs": ["sheet1"],
+              "standard": "ESKD",
+              "format": "A4"
+            }
+          ]
+        }"#;
+        let graph = crate::parse(obt_src).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let body = eval.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+        let dir = std::env::temp_dir().join(format!("mcadr-obt-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("obt.mpt");
+        let drawing_path = dir.join("obt.mdw");
+        std::fs::write(&part_path, obt_src).unwrap();
+        std::fs::write(
+            &drawing_path,
+            r#"{"format":"mcadr-drawing/1","sheets":[{"name":"sheet","op":"drawing_sheet","standard":"ESKD","format":"A4"}]}"#,
+        )
+        .unwrap();
+        let mut session = crate::drawing::DrawingSession::open(&drawing_path).unwrap();
+        let mut preview = crate::drawing::DrawingPreview::default();
+        preview.set_bending_config(mcadr_bends::PartBendingConfig { auto_dimension_bends: true, ..Default::default() });
+        session.auto_layout_sheet_with_default(0, Some((&part_path, None)), &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let tpl: StandardTemplate = serde_json::from_value(mcadr_drawing::standard_files::built_in_eskd().unwrap()).unwrap();
+        let reqs = extract_sheet_requirements(body, &tpl.automation);
+        let rolled = reqs.bends.iter().find(|b| b.rolled_neighbor.is_some()).expect("arc-to-flange bend");
+        assert!((rolled.angle_deg - 95.68432951291379).abs() < 0.05, "obt arc-to-flange bend angle must be ~95°41'4\", got {}", rolled.angle_deg);
+        let roll_face = rolled.rolled_neighbor.unwrap();
+        let flange = rolled.flanges.iter().find(|f| f.face_id != roll_face).expect("flange of rolled bend");
+        let flange_req = reqs
+            .items
+            .iter()
+            .find(|r| matches!(r.id, RequirementId::FlangeLength { bend_face, .. } if bend_face == rolled.inner_face))
+            .expect("upper flange requirement");
+        let added = page.annotations();
+
+        let mut checked_angle = false;
+        for ann in added {
+            let DrawingAnnotation::Angular(dim) = ann else { continue };
+            let geom = &page.dimension_views[&dim.view];
+            let Some(line) = geom.resolve_angle(dim) else { continue };
+            let sweep = line.sweep_rad.to_degrees();
+            if (sweep - rolled.angle_deg).abs() > 0.6 {
+                continue;
+            }
+            let frame = *page.view_frames.get(&dim.view).expect("view frame");
+            let f_ids = face_topo_ids(body, flange.face_id);
+            let e_id = geom.straight_edges_map().keys().copied().find(|id| f_ids.contains(id)).expect("flange edge");
+            let seg = &geom.straight_edges_map()[&e_id];
+            let r_ids = face_topo_ids(body, roll_face);
+            let (_, arc) = geom.arcs_map().iter().find(|(id, _)| r_ids.contains(id)).expect("roll arc");
+            let (s0, c0) = libm::sincos(arc.start);
+            let (s1, c1) = libm::sincos(arc.start + arc.sweep);
+            let p0 = Vec2::new(arc.center.x + arc.radius * c0, arc.center.y + arc.radius * s0);
+            let p1 = Vec2::new(arc.center.x + arc.radius * c1, arc.center.y + arc.radius * s1);
+            let d_seg = |p: Vec2| {
+                libm::hypot(p.x - seg.endpoints[0].x, p.y - seg.endpoints[0].y).min(libm::hypot(p.x - seg.endpoints[1].x, p.y - seg.endpoints[1].y))
+            };
+            let t_arc = if d_seg(p0) <= d_seg(p1) { Vec2::new(-s0, c0) } else { Vec2::new(s1, -c1) };
+            let (_, f_ray) = linear_direction_for_vec3(flange.tangent_dir, frame);
+            let expected = angle_between_rays(f_ray, t_arc).to_degrees();
+            assert!((sweep - expected).abs() <= 0.6, "sweep {sweep} must match actual angle {expected}");
+            assert!((sweep - (180.0 - expected)).abs() > 5.0, "sweep must be the bend angle, not its supplement");
+            let (ang_u, delta) = signed_ray_sector(f_ray, t_arc);
+            let bisector = ang_u + 0.5 * delta;
+            let placement_angle = libm::atan2(dim.placement[1] - line.center[1], dim.placement[0] - line.center[0]);
+            assert!(libm::cos(placement_angle - bisector) > 0.0, "angle must lie between the flange and rolled-arc rays");
+            checked_angle = true;
+        }
+        assert!(checked_angle, "arc-to-flange controlled angle must be synthesized");
+
+        let mut checked_flange = false;
+        for ann in added {
+            let DrawingAnnotation::Linear(dim) = ann else { continue };
+            let geom = &page.dimension_views[&dim.view];
+            let Some(line) = geom.resolve(dim) else { continue };
+            if (line.nominal_mm - flange_req.nominal).abs() > 0.35 {
+                continue;
+            }
+            assert!(
+                dim.anchors.iter().any(|a| a.kind == AnchorKind::RoundedCorner),
+                "upper flange dimension must anchor at the theoretical tangent corner: {:?}",
+                dim.anchors
+            );
+            assert!(
+                !dim.anchors.iter().any(|a| matches!(
+                    a.kind,
+                    AnchorKind::TangentLeft | AnchorKind::TangentRight | AnchorKind::TangentBottom | AnchorKind::TangentTop
+                )),
+                "upper flange dimension must not anchor at a tangent point: {:?}",
+                dim.anchors
+            );
+            checked_flange = true;
+        }
+        assert!(checked_flange, "upper flange dimension matching {:?} must be synthesized", flange_req.nominal);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn synthetic_flat(w: f64, h: f64, center_hole: bool) -> Flat {
