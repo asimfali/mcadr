@@ -537,6 +537,19 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
     }
 }
 
+/// Smart view: a main view frame with a corner projection marker and a small smart-spark star.
+pub fn view_smart(painter: &Painter, c: Pos2, colour: Color32) {
+    let s = scale(painter.ctx());
+    let stroke = Stroke::new(1.6 * s, colour);
+    let thin = Stroke::new(1.2 * s, colour);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    painter.add(egui::Shape::closed_line(vec![at(-7.0, -4.5), at(2.0, -4.5), at(2.0, 5.5), at(-7.0, 5.5)], stroke));
+    painter.add(egui::Shape::line(vec![at(4.5, -1.5), at(7.0, -1.5), at(7.0, 5.5), at(4.5, 5.5)], thin));
+    // Smart 4-point star in upper-right corner.
+    painter.line_segment([at(4.5, -7.5), at(4.5, -3.5)], thin);
+    painter.line_segment([at(2.5, -5.5), at(6.5, -5.5)], thin);
+}
+
 /// Auxiliary view: a sloped edge with an arrow pointing perpendicular to it toward the view line.
 pub fn view_auxiliary(painter: &Painter, c: Pos2, colour: Color32) {
     let s = scale(painter.ctx());

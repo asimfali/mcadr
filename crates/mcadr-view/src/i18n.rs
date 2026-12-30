@@ -214,6 +214,7 @@ mod tests {
             include_str!("constrain.rs"),
             include_str!("lesson_editor.rs"),
             include_str!("underlay.rs"),
+            include_str!("drawing/smart_view.rs"),
         ];
         let mut asked: Vec<&str> = sources
             .iter()

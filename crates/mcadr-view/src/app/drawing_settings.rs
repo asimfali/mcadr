@@ -8,8 +8,9 @@ use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParag
 use mcadr_drawing::sheet::{
     BUILTIN_LINE_TYPES, BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, ChainTightEnd, DefaultText, DimensionArrow,
     DimensionStyle, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, FormatSpec, HatchStyle, LayerAssignments, LayerStyle,
-    LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, StandardTemplate,
-    Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
+    LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode,
+    SmartViewSettings, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm,
+    parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -33,6 +34,7 @@ enum DrawingSettingsSection {
     Hatch,
     SectionMark,
     PartBreak,
+    SmartView,
     AutomationViews,
     AutomationBends,
     AutomationFlat,
@@ -52,7 +54,7 @@ const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
 ];
 
 const VIEW_SECTIONS: &[DrawingSettingsSection] =
-    &[DrawingSettingsSection::Hatch, DrawingSettingsSection::SectionMark, DrawingSettingsSection::PartBreak];
+    &[DrawingSettingsSection::Hatch, DrawingSettingsSection::SectionMark, DrawingSettingsSection::PartBreak, DrawingSettingsSection::SmartView];
 
 const APPEARANCE_AFTER_VIEWS: &[DrawingSettingsSection] =
     &[DrawingSettingsSection::TechReq, DrawingSettingsSection::Tables, DrawingSettingsSection::Pdf];
@@ -110,6 +112,7 @@ impl DrawingSettingsSection {
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
             Self::PartBreak => i18n.t("drawing-settings-sec-part-break", "Part breaks").to_owned(),
+            Self::SmartView => i18n.t("drawing-settings-sec-smart-view", "Smart view").to_owned(),
             Self::AutomationViews => i18n.t("drawing-settings-sec-auto-views", "Views & density").to_owned(),
             Self::AutomationBends => i18n.t("drawing-settings-sec-auto-bends", "Bends").to_owned(),
             Self::AutomationFlat => i18n.t("drawing-settings-sec-auto-flat", "Flat pattern").to_owned(),
@@ -178,6 +181,8 @@ pub(super) struct DrawingSettings {
     save_tr_template_name: String,
     sample_text_block: TextBlock,
     text_block_editor: TextBlockEditorState,
+    smart_view_format: String,
+    smart_view_orientation: Orientation,
     result: Option<Result<PathBuf, String>>,
 }
 
@@ -216,6 +221,8 @@ impl DrawingSettings {
             save_tr_template_name: String::new(),
             sample_text_block: default_sample_text_block(),
             text_block_editor: TextBlockEditorState::default(),
+            smart_view_format: "A4".to_owned(),
+            smart_view_orientation: Orientation::Portrait,
             result: None,
         };
         settings.select(selected, false);
@@ -261,6 +268,7 @@ impl DrawingSettings {
         let valid_hatch = state.draft.hatch.valid();
         let valid_section_mark = state.draft.section_mark.valid();
         let valid_part_break = state.draft.part_break.valid();
+        let valid_smart_view = state.draft.smart_view.valid();
         let valid_automation = state.draft.automation.valid();
         let valid_pagination = state.draft.valid_pagination();
         let valid_pdf = state.draft.pdf.valid();
@@ -280,6 +288,7 @@ impl DrawingSettings {
             && valid_hatch
             && valid_section_mark
             && valid_part_break
+            && valid_smart_view
             && valid_automation
             && valid_pagination
             && valid_pdf
@@ -369,6 +378,15 @@ impl DrawingSettings {
             ui.colored_label(
                 ui.visuals().error_fg_color,
                 i18n.t("drawing-settings-part-break-error", "Break gap must be 0.5–20 mm, and zigzag overrun must be 2–4 mm."),
+            );
+        }
+        if !valid_smart_view {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-smart-view-error",
+                    "Auto-place gap must be 2–100 mm, Tab cycle must contain unique modes including the default, and anchor coordinates must be positive.",
+                ),
             );
         }
         if !valid_automation {
@@ -492,6 +510,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
                 DrawingSettingsSection::PartBreak => state.show_part_break_section(ui, i18n),
+                DrawingSettingsSection::SmartView => state.show_smart_view_section(ui, i18n),
                 DrawingSettingsSection::AutomationViews => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationViews),
                 DrawingSettingsSection::AutomationBends => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationBends),
                 DrawingSettingsSection::AutomationFlat => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationFlat),
@@ -699,6 +718,7 @@ impl DrawingSettings {
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
             DrawingSettingsSection::PartBreak => changed_fields("part_break", json!(d.part_break)),
+            DrawingSettingsSection::SmartView => changed_fields("smart_view", json!(d.smart_view)),
             DrawingSettingsSection::AutomationViews => {
                 let obj = json!(d.automation);
                 AUTOMATION_VIEWS_FIELDS.iter().filter(|&&k| obj.get(k).is_some_and(|v| prov.is_overridden(&["automation", k], v))).count()
@@ -2140,6 +2160,153 @@ impl DrawingSettings {
         }
     }
 
+    fn show_smart_view_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        ui.horizontal(|ui| {
+            ui.strong(i18n.t("drawing-settings-smart-view-behavior", "Behavior"));
+            if ui.button(i18n.t("drawing-settings-smart-view-reset", "Reset to ESKD defaults")).clicked() {
+                self.draft.smart_view = SmartViewSettings::default();
+            }
+        });
+        ui.add_space(4.0);
+
+        egui::Grid::new("drawing-smart-view-behavior-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label(i18n.t("drawing-settings-smart-view-inside-default", "Default mode inside view"));
+            let selected_label = smart_view_inside_mode_label(self.draft.smart_view.inside_default, i18n);
+            let mut inside_default = self.draft.smart_view.inside_default;
+            egui::ComboBox::from_id_salt("smart-view-inside-default").selected_text(selected_label).show_ui(ui, |ui| {
+                for mode in SmartViewInsideMode::ALL {
+                    ui.selectable_value(&mut inside_default, mode, smart_view_inside_mode_label(mode, i18n));
+                }
+            });
+            if inside_default != self.draft.smart_view.inside_default {
+                self.draft.smart_view.inside_default = inside_default;
+                if !self.draft.smart_view.inside_cycle.contains(&inside_default) {
+                    self.draft.smart_view.inside_cycle.push(inside_default);
+                }
+            }
+            ui.end_row();
+
+            ui.label(i18n.t("drawing-settings-smart-view-stay-active", "Keep tool active after placement"));
+            ui.checkbox(&mut self.draft.smart_view.stay_active_after_place, "");
+            ui.end_row();
+
+            ui.label(i18n.t("drawing-settings-smart-view-fit-short-break", "Fit scale by short side with auto-break"));
+            ui.checkbox(&mut self.draft.smart_view.fit_short_side_with_break, "");
+            ui.end_row();
+
+            ui.label(i18n.t("drawing-settings-smart-view-count", "Planned views on sheet (for auto-scale)"));
+            ui.horizontal(|ui| {
+                for count in 1u8..=4 {
+                    ui.selectable_value(&mut self.draft.smart_view.planned_view_count, count, format!("{count}"));
+                }
+            });
+            ui.end_row();
+
+            ui.label(i18n.t("drawing-settings-smart-view-auto-gap", "Auto-placement gap, mm"));
+            ui.add(crate::number::drag(&mut self.draft.smart_view.auto_place_gap_mm).speed(0.5).range(2.0..=100.0).min_decimals(1).max_decimals(2));
+            ui.end_row();
+        });
+
+        ui.add_space(8.0);
+        ui.strong(i18n.t("drawing-settings-smart-view-cycle", "Inside-view Tab cycle order"));
+        let cycle_len = self.draft.smart_view.inside_cycle.len();
+        let mut swap_cycle: Option<(usize, usize)> = None;
+        egui::Grid::new("drawing-smart-view-cycle-grid").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+            for (idx, &mode) in self.draft.smart_view.inside_cycle.iter().enumerate() {
+                ui.label(format!("{}.", idx + 1));
+                ui.label(smart_view_inside_mode_label(mode, i18n));
+                if ui.add_enabled(idx > 0, egui::Button::new("↑").small()).clicked() {
+                    swap_cycle = Some((idx, idx - 1));
+                }
+                if ui.add_enabled(idx + 1 < cycle_len, egui::Button::new("↓").small()).clicked() {
+                    swap_cycle = Some((idx, idx + 1));
+                }
+                ui.end_row();
+            }
+        });
+        if let Some((a, b)) = swap_cycle {
+            self.draft.smart_view.inside_cycle.swap(a, b);
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.strong(i18n.t("drawing-settings-smart-view-anchors", "Optimal view anchors by format"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(i18n.t("drawing-settings-smart-view-format", "Format"));
+            for &fmt in &SmartViewSettings::STANDARD_FORMATS {
+                ui.selectable_value(&mut self.smart_view_format, fmt.to_owned(), fmt);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(i18n.t("drawing-settings-smart-view-orientation", "Orientation"));
+            ui.selectable_value(&mut self.smart_view_orientation, Orientation::Portrait, i18n.t("drawing-orientation-portrait", "Portrait"));
+            ui.selectable_value(&mut self.smart_view_orientation, Orientation::Landscape, i18n.t("drawing-orientation-landscape", "Landscape"));
+        });
+
+        let format_key = self.smart_view_format.clone();
+        let orientation = self.smart_view_orientation;
+        let default_anchor = smart_view_default_anchor_for_format(&format_key, orientation, &self.draft);
+        let mut add_anchor = false;
+        let mut reset_anchors = false;
+        ui.horizontal(|ui| {
+            if ui.button(i18n.t("drawing-settings-smart-view-add-anchor", "Add anchor")).clicked() {
+                add_anchor = true;
+            }
+            if ui.button(i18n.t("drawing-settings-smart-view-reset-anchors", "Reset format anchors")).clicked() {
+                reset_anchors = true;
+            }
+        });
+
+        let entry = self
+            .draft
+            .smart_view
+            .format_anchors
+            .entry(format_key.clone())
+            .or_insert_with(|| SmartViewSettings::default_format_anchors().remove(&format_key).unwrap_or_default());
+        let anchors = entry.for_orientation_mut(orientation);
+        if reset_anchors && let Some(defaults) = SmartViewSettings::default_format_anchors().get(&format_key) {
+            *anchors = defaults.for_orientation(orientation).to_vec();
+        }
+        if add_anchor {
+            anchors.push(default_anchor);
+        }
+
+        let count = anchors.len();
+        let mut swap_anchor: Option<(usize, usize)> = None;
+        let mut delete_anchor: Option<usize> = None;
+        egui::Grid::new("drawing-smart-view-anchors-grid").num_columns(6).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.strong("#");
+            ui.strong(i18n.t("drawing-settings-smart-view-anchor-x", "X (mm)"));
+            ui.strong(i18n.t("drawing-settings-smart-view-anchor-y", "Y (mm)"));
+            ui.label("");
+            ui.label("");
+            ui.label("");
+            ui.end_row();
+
+            for (idx, pt) in anchors.iter_mut().enumerate() {
+                ui.label(format!("{}", idx + 1));
+                ui.add(crate::number::drag(&mut pt[0]).speed(1.0).range(1.0..=5000.0).min_decimals(1).max_decimals(2));
+                ui.add(crate::number::drag(&mut pt[1]).speed(1.0).range(1.0..=5000.0).min_decimals(1).max_decimals(2));
+                if ui.add_enabled(idx > 0, egui::Button::new("↑").small()).clicked() {
+                    swap_anchor = Some((idx, idx - 1));
+                }
+                if ui.add_enabled(idx + 1 < count, egui::Button::new("↓").small()).clicked() {
+                    swap_anchor = Some((idx, idx + 1));
+                }
+                if ui.add_enabled(count > 1, egui::Button::new("×").small()).clicked() {
+                    delete_anchor = Some(idx);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some((a, b)) = swap_anchor {
+            anchors.swap(a, b);
+        } else if let Some(idx) = delete_anchor {
+            anchors.remove(idx);
+        }
+    }
+
     fn show_automation_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, section: DrawingSettingsSection) {
         fn edit_enum<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, variants: &[(T, &str)]) {
             let selected = variants.iter().find(|(v, _)| v == value).map_or("", |(_, l)| *l);
@@ -3136,6 +3303,33 @@ fn radius_style_label(style: RadiusStyle, i18n: &I18n) -> &str {
     }
 }
 
+fn smart_view_inside_mode_label(mode: SmartViewInsideMode, i18n: &I18n) -> &str {
+    match mode {
+        SmartViewInsideMode::Detail => i18n.t("drawing-settings-smart-view-mode-detail", "Detail view"),
+        SmartViewInsideMode::DetailSection => i18n.t("drawing-settings-smart-view-mode-detail-section", "Detail section"),
+        SmartViewInsideMode::Local => i18n.t("drawing-settings-smart-view-mode-local", "Local view"),
+        SmartViewInsideMode::Section => i18n.t("drawing-settings-smart-view-mode-section", "Section"),
+        SmartViewInsideMode::Crop => i18n.t("drawing-settings-smart-view-mode-crop", "Crop"),
+        SmartViewInsideMode::PartBreak => i18n.t("drawing-settings-smart-view-mode-part-break", "Part break"),
+    }
+}
+
+fn smart_view_default_anchor_for_format(format: &str, orientation: Orientation, draft: &StandardTemplate) -> [f64; 2] {
+    if let Some(defaults) = SmartViewSettings::default_format_anchors().get(format)
+        && let Some(&first) = defaults.for_orientation(orientation).first()
+    {
+        return first;
+    }
+    if let Some(spec) = draft.formats.get(format) {
+        let (w, h) = match orientation {
+            Orientation::Portrait => (spec.short_mm, spec.long_mm),
+            Orientation::Landscape => (spec.long_mm, spec.short_mm),
+        };
+        return [w * 0.5, h * 0.5];
+    }
+    [105.0, 148.5]
+}
+
 fn draw_smart_dimension_preview(ui: &mut egui::Ui, rules: &SmartDimensionRules, i18n: &I18n) {
     ui.label(i18n.t("drawing-settings-preview", "Preview"));
     ui.group(|ui| {
@@ -3356,6 +3550,7 @@ fn placeholder_template() -> StandardTemplate {
         section_mark: SectionMarkStyle::default(),
         part_break: PartBreakSettings::default(),
         automation: DrawingAutomationSettings::default(),
+        smart_view: mcadr_drawing::SmartViewSettings::default(),
         table_pagination: Default::default(),
         pdf: PdfSettings::default(),
         layers: default_layers(),
@@ -3574,6 +3769,92 @@ mod tests {
         state.as_mut().unwrap().draft.smart_dimensions.direction_zone_deg = 90.0;
         let texts = render(&mut state);
         assert!(texts.iter().any(|text| text.contains("Direction zone must be 0")), "validation error not shown: {texts:?}");
+    }
+
+    #[test]
+    fn smart_view_section_edits_and_resets_defaults() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let root = std::env::temp_dir().join(format!("mcadr-smart-view-settings-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let ctx = egui::Context::default();
+        let i18n = I18n::of("en");
+        let mut state = Some(DrawingSettings::new_state(Some(&root)));
+        assert_eq!(state.as_ref().unwrap().draft.smart_view, SmartViewSettings::default());
+        assert_eq!(state.as_ref().unwrap().smart_view_format, "A4");
+        assert_eq!(state.as_ref().unwrap().smart_view_orientation, Orientation::Portrait);
+
+        let render = |state: &mut Option<DrawingSettings>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DrawingSettings::show(state, ui, Some(&root), &i18n, &mut BTreeMap::new(), &mut false, None);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text == "Smart view"), "settings tree missing Smart view: {texts:?}");
+
+        state.as_mut().unwrap().section = DrawingSettingsSection::SmartView;
+        let texts = render(&mut state);
+        for label in [
+            "Behavior",
+            "Reset to ESKD defaults",
+            "Default mode inside view",
+            "Keep tool active after placement",
+            "Auto-placement gap, mm",
+            "Inside-view Tab cycle order",
+            "Optimal view anchors by format",
+            "Add anchor",
+            "Reset format anchors",
+        ] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+
+        // Validation rejects out-of-range gap.
+        state.as_mut().unwrap().draft.smart_view.auto_place_gap_mm = 1.0;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text.contains("Auto-place gap must be 2")), "validation error not shown: {texts:?}");
+
+        // Edit behavior and anchors, verify override count, save, and reopen.
+        let eskd = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
+        let mut custom = eskd.clone();
+        custom.name = "STP-SV".into();
+        custom.smart_view.auto_place_gap_mm = 22.5;
+        custom.smart_view.stay_active_after_place = false;
+        custom.smart_view.inside_default = SmartViewInsideMode::Section;
+        custom.smart_view.format_anchors.get_mut("A4").unwrap().portrait[0] = [80.0, 210.0];
+        let val = edited_standard(&json!(eskd), custom.clone()).unwrap();
+        library::save_drawing_settings(&val, None, Some(&root)).unwrap();
+
+        let mut reopened = DrawingSettings::new_state(Some(&root));
+        let idx = reopened.library.entries.iter().position(|e| e.name() == "STP-SV").unwrap();
+        reopened.select(idx, false);
+        assert_eq!(reopened.draft.smart_view.auto_place_gap_mm, 22.5);
+        assert!(!reopened.draft.smart_view.stay_active_after_place);
+        assert_eq!(reopened.draft.smart_view.inside_default, SmartViewInsideMode::Section);
+        assert_eq!(reopened.draft.smart_view.format_anchors["A4"].portrait[0], [80.0, 210.0]);
+        assert_eq!(reopened.section_overrides_count(DrawingSettingsSection::SmartView), 4);
+        assert!(reopened.draft.smart_view.valid());
+
+        // Reset restores ESKD defaults.
+        reopened.draft.smart_view = SmartViewSettings::default();
+        assert_eq!(reopened.draft.smart_view, SmartViewSettings::default());
+        assert_eq!(reopened.section_overrides_count(DrawingSettingsSection::SmartView), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

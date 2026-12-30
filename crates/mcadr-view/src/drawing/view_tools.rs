@@ -29,7 +29,7 @@ fn preview_removed_fill() -> Color32 {
     Color32::from_rgba_unmultiplied(200, 60, 45, 42)
 }
 
-fn preview_section_fill() -> Color32 {
+pub(super) fn preview_section_fill() -> Color32 {
     Color32::from_rgba_unmultiplied(45, 125, 210, 42)
 }
 
@@ -1537,7 +1537,7 @@ impl DetailTool {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ComplexKind {
+pub(super) enum ComplexKind {
     #[default]
     Stepped,
     Broken,
@@ -3326,7 +3326,12 @@ impl super::Standalone {
     }
 
     pub(super) fn auxiliary_local_edit_panel(&mut self, ui: &mut egui::Ui, lang: &I18n) {
-        if self.view.creation.is_some() || self.view.dimension.is_some() || self.view.view_tool.is_some() || self.sketch_tool.is_active() {
+        if self.view.creation.is_some()
+            || self.view.dimension.is_some()
+            || self.view.view_tool.is_some()
+            || self.view.smart_view.is_some()
+            || self.sketch_tool.is_active()
+        {
             return;
         }
         let Some((page_index, key)) = self.selection() else { return };
@@ -3866,7 +3871,7 @@ fn break_line_points(start: [f64; 2], end: [f64; 2], style: BreakLineStyle, scal
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_part_break_preview(
+pub(super) fn paint_part_break_preview(
     page: &DrawingPage,
     view_key: DimensionView,
     lo: [f64; 2],
@@ -3938,7 +3943,7 @@ fn paint_part_break_preview(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_local_section_polygon(
+pub(super) fn paint_local_section_polygon(
     page: &DrawingPage,
     view_key: DimensionView,
     boundary: &[[f64; 2]],
@@ -4067,7 +4072,7 @@ fn arc_polyline(center: [f64; 2], radius: f64, start: f64, sweep: f64, to_screen
     pts
 }
 
-fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
+pub(super) fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     let steps = 48usize;
     let mut out = Vec::with_capacity(steps);
     for i in 0..steps {
@@ -4078,7 +4083,7 @@ fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     out
 }
 
-fn circular_wavy_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
+pub(super) fn circular_wavy_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     if !(radius.is_finite() && radius > 0.0) {
         return Vec::new();
     }
@@ -4095,13 +4100,13 @@ fn circular_wavy_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     out
 }
 
-fn local_view_fits(page: &DrawingPage, origin: [f64; 2], diameter_mm: f64) -> bool {
+pub(super) fn local_view_fits(page: &DrawingPage, origin: [f64; 2], diameter_mm: f64) -> bool {
     let [sheet_w, _] = page.sheet.size_mm;
     origin[0] >= 0.0 && origin[1] >= 0.0 && origin[0] + diameter_mm <= sheet_w
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_local_boundary_on_parent(
+pub(super) fn paint_local_boundary_on_parent(
     page: &DrawingPage,
     parent_key: DimensionView,
     center: [f64; 2],
@@ -4170,7 +4175,7 @@ fn paint_local_boundary(painter: &Painter, c: Pos2, boundary: LocalBoundary, col
     painter.add(egui::Shape::closed_line(screen, stroke));
 }
 
-fn unit_2d(v: [f64; 2]) -> Option<[f64; 2]> {
+pub(super) fn unit_2d(v: [f64; 2]) -> Option<[f64; 2]> {
     let len = libm::hypot(v[0], v[1]);
     (len.is_finite() && len > 1e-9).then_some([v[0] / len, v[1] / len])
 }
@@ -4180,7 +4185,7 @@ fn unit_3d(v: mcadr_math::Vec3) -> Option<mcadr_math::Vec3> {
     (len.is_finite() && len > 1e-9).then_some(v * (1.0 / len))
 }
 
-fn perp_unit(p0: [f64; 2], p1: [f64; 2]) -> Option<[f64; 2]> {
+pub(super) fn perp_unit(p0: [f64; 2], p1: [f64; 2]) -> Option<[f64; 2]> {
     unit_2d([-(p1[1] - p0[1]), p1[0] - p0[0]])
 }
 
@@ -4192,7 +4197,7 @@ fn same_edge(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> bool {
     (near(a0, b0) && near(a1, b1)) || (near(a0, b1) && near(a1, b0))
 }
 
-fn point_to_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+pub(super) fn point_to_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let len_sq = ab[0] * ab[0] + ab[1] * ab[1];
     if len_sq <= 1e-12 {
@@ -4224,7 +4229,7 @@ fn pick_parent_edge_within(page: &DrawingPage, parent: &ModelView, cursor: [f64;
     Some((p0, p1, n2d))
 }
 
-fn direction_from_edge(parent: &ModelView, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2]) -> Option<ProjectionDirection> {
+pub(super) fn direction_from_edge(parent: &ModelView, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2]) -> Option<ProjectionDirection> {
     let mut d2d = unit_2d([p1[0] - p0[0], p1[1] - p0[1]])?;
     if !(d2d[0] > 1e-6 || (d2d[0].abs() <= 1e-6 && d2d[1] > 0.0)) {
         d2d = [-d2d[0], -d2d[1]];
@@ -4237,7 +4242,14 @@ fn direction_from_edge(parent: &ModelView, p0: [f64; 2], p1: [f64; 2], n2d: [f64
     Some(ProjectionDirection::from_frame([x_axis, y_axis, aux_normal]))
 }
 
-fn paint_edge_normal_arrow(painter: &Painter, p0: [f64; 2], p1: [f64; 2], n2d: [f64; 2], point: &impl Fn([f64; 2]) -> Pos2, color: Color32) {
+pub(super) fn paint_edge_normal_arrow(
+    painter: &Painter,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    n2d: [f64; 2],
+    point: &impl Fn([f64; 2]) -> Pos2,
+    color: Color32,
+) {
     painter.line_segment([point(p0), point(p1)], Stroke::new(3.0, color));
     let mid = [f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])];
     let tail = mid;
@@ -4249,7 +4261,7 @@ fn paint_edge_normal_arrow(painter: &Painter, p0: [f64; 2], p1: [f64; 2], n2d: [
     painter.add(egui::Shape::convex_polygon(head, color, Stroke::NONE));
 }
 
-fn rect_fits_sheet(page: &DrawingPage, origin: [f64; 2], size: [f64; 2]) -> bool {
+pub(super) fn rect_fits_sheet(page: &DrawingPage, origin: [f64; 2], size: [f64; 2]) -> bool {
     let [sheet_w, _] = page.sheet.size_mm;
     origin[0] >= 0.0 && origin[1] >= 0.0 && origin[0] + size[0] <= sheet_w
 }
@@ -4294,7 +4306,7 @@ fn paint_unhatched_list(ui: &mut egui::Ui, lang: &I18n, unhatched: &mut Vec<Unha
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_detail_callout_on_parent(
+pub(super) fn paint_detail_callout_on_parent(
     page: &DrawingPage,
     parent_key: DimensionView,
     parent_scale: f64,
@@ -4328,7 +4340,7 @@ fn paint_detail_callout_on_parent(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_complex_section_path(
+pub(super) fn paint_complex_section_path(
     page: &DrawingPage,
     parent_key: DimensionView,
     points: &[[f64; 2]],

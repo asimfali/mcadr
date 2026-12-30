@@ -38,11 +38,13 @@ mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
+pub mod smart_view;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
 pub use document::{
     AutoLayoutOptions, DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatPlacementMode, FlatView, LocalFragment,
     Lookup, PreviewResult, RootSource, SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
+pub use smart_view::{PlacementCandidate, base_view_candidates, derived_view_candidates};
 
 /// Render settings shared between drawing preview and PDF export (bend line types and bending rules).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1470,10 +1472,11 @@ fn layout_sources(
             return Err(format!("sheet `{}`: the first input must be the previous sheet", node.name));
         }
         let views = node.metadata.get(VIEWS_KEY);
+        let has_views = views.is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty));
         let local = drawing_source.map(|ix| (graph, evaluation, ix, views, models.legacy.as_ref()));
         let external = models.groups(&node.name).map(|(g, e, ix, v, key)| (g, e, ix, Some(v), Some(key)));
         let mut inputs = local.into_iter().chain(external).peekable();
-        if views.is_some() && inputs.peek().is_none() && !models.has_sheet(&node.name) {
+        if has_views && inputs.peek().is_none() && !models.has_sheet(&node.name) {
             return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
         }
         let title_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
@@ -1496,7 +1499,7 @@ fn layout_sources(
             let area = page.view_area;
             let result = match (&source.op, value.as_ref()) {
                 (Op::Unfold { .. }, Feature::Flat(flat)) => {
-                    if views.is_some() {
+                    if views.is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty)) {
                         return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
                     }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
@@ -2447,7 +2450,7 @@ pub const DRAWING_SCALES: [(f64, &str); 19] = [
 ];
 
 // The natural size and the reductions of `DRAWING_SCALES`, in order of preference for a blank.
-const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
+pub const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
 
 fn view_text_style(template: &StandardTemplate) -> TextStyle {
     TextStyle {
@@ -3135,7 +3138,7 @@ impl ProjectionDirection {
         Self::standard(normal).unwrap_or_else(|| Self::Inclined { x_axis: [-normal.y, normal.x, 0.], normal: normal.into() })
     }
 
-    fn frame(self) -> Result<[Vec3; 3], String> {
+    pub fn frame(self) -> Result<[Vec3; 3], String> {
         if let Self::Inclined { x_axis, normal } = self {
             let plane = mcadr_ops::SketchPlane { origin: Vec3::ZERO, x_axis: x_axis.into(), normal: normal.into() };
             let [_, x, y, z] = plane.axes().map_err(|e| e.to_string())?;
@@ -7493,34 +7496,49 @@ fn layout_body(
         let point = |p: Vec2| detail_transform.paper(p.into());
         let wavy_poly = circular_wavy_polygon(center, radius);
         let (clipped_lines, clipped_arcs): (Vec<[Vec2; 2]>, Vec<ProjectedContourArc>) = if let Some(sec) = &detail.as_section {
-            let Ok(plane) = page.section_plane(&parent_view, sec, body) else {
+            if let Ok(plane) = page.section_plane(&parent_view, sec, body)
+                && let Ok(geom) = cache.section_geometry(body, ProjectionDirection::Top, plane.z, sec.kind, sec.rotation_deg, sec.half_side)
+            {
+                let sec_preview = Arc::new(SectionPreview::new(
+                    Arc::clone(&geom),
+                    plane,
+                    body.symmetric_about_z(plane.z),
+                    page.label_margin,
+                    page.label_style.clone(),
+                    page.label_face.clone(),
+                ));
+                page.sections.insert(view, sec_preview);
+                let lines = geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
+                let arcs = geom
+                    .arcs
+                    .iter()
+                    .flat_map(|arc| {
+                        clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                            .into_iter()
+                            .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                    })
+                    .collect();
+                (lines, arcs)
+            } else {
+                // Section plane did not intersect cleanly: record lost support but still render the
+                // parent projection clipped inside the wavy boundary so the view never vanishes.
                 page.lost_supports.insert(view, SupportError::EmptySection);
-                continue;
-            };
-            let Ok(geom) = cache.section_geometry(body, ProjectionDirection::Top, plane.z, sec.kind, sec.rotation_deg, sec.half_side) else {
-                page.lost_supports.insert(view, SupportError::EmptySection);
-                continue;
-            };
-            let sec_preview = Arc::new(SectionPreview::new(
-                Arc::clone(&geom),
-                plane,
-                body.symmetric_about_z(plane.z),
-                page.label_margin,
-                page.label_style.clone(),
-                page.label_face.clone(),
-            ));
-            page.sections.insert(view, sec_preview);
-            let lines = geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
-            let arcs = geom
-                .arcs
-                .iter()
-                .flat_map(|arc| {
-                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
-                        .into_iter()
-                        .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
-                })
-                .collect();
-            (lines, arcs)
+                if let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) {
+                    let lines = views[parent_idx].lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
+                    let arcs = views[parent_idx]
+                        .arcs
+                        .iter()
+                        .flat_map(|arc| {
+                            clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                                .into_iter()
+                                .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                        })
+                        .collect();
+                    (lines, arcs)
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            }
         } else if let Some(parent_sec) = page.sections.get(&parent_key).cloned() {
             let lines = parent_sec.geometry.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
             let arcs = parent_sec

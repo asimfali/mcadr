@@ -31,6 +31,7 @@ printf 'my material\n' > "$exe/library/material/Сталь 08пс.json"
 printf 'my extra\n' > "$exe/library/material/user.json"
 printf 'my lesson\n' > "$exe/lessons/01.json"
 printf 'my font\n' > "$exe/fonts/GOST.ttf"
+printf 'custom user font\n' > "$exe/fonts/UserCustom.ttf"
 printf 'my readme\n' > "$exe/README.md"
 printf 'my notes\n' > "$exe/notes.txt"
 
@@ -42,8 +43,9 @@ bash "$install" "$src" "$exe"
 [ "$(cat "$exe/library/tool/Ролик R6.json")" = "stock tool" ]
 [ "$(cat "$exe/lessons/01.json")" = "my lesson" ]
 [ "$(cat "$exe/lessons/part/02.json")" = "nested lesson" ]
-[ "$(cat "$exe/fonts/GOST.ttf")" = "my font" ]
+[ "$(cat "$exe/fonts/GOST.ttf")" = "stock font" ]
 [ "$(cat "$exe/fonts/Extra.ttf")" = "extra font" ]
+[ "$(cat "$exe/fonts/UserCustom.ttf")" = "custom user font" ]
 [ "$(cat "$exe/README.md")" = "my readme" ]
 [ "$(cat "$exe/README.ru.md")" = "stock README.ru.md" ]
 [ "$(cat "$exe/TESTERS.md")" = "stock TESTERS.md" ]
@@ -67,8 +69,9 @@ bash "$install" "$src" "$exe"
 [ "$(cat "$exe/library/material/new.json")" = "new material" ]
 [ "$(cat "$exe/lessons/01.json")" = "my lesson" ]
 [ "$(cat "$exe/lessons/new.json")" = "new lesson" ]
-[ "$(cat "$exe/fonts/GOST.ttf")" = "my font" ]
+[ "$(cat "$exe/fonts/GOST.ttf")" = "changed source font" ]
 [ "$(cat "$exe/fonts/New.ttf")" = "new font" ]
+[ "$(cat "$exe/fonts/UserCustom.ttf")" = "custom user font" ]
 [ "$(cat "$exe/README.md")" = "my readme" ]
 [ "$(cat "$exe/notes.txt")" = "my notes" ]
 [ ! -e "$exe/lessons/lessons" ]

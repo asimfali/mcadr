@@ -5229,4 +5229,27 @@ mod tests {
         assert_eq!(doc.sheets().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn empty_views_array_renders_empty_sheet_without_body() {
+        let dir = std::env::temp_dir().join(format!("mcadr-empty-views-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty_views.mdw");
+        let mut sheet = sheet_fields("sheet", "ESKD", "A4");
+        sheet.insert("metadata".into(), json!({ VIEWS_KEY: [] }));
+        let text = json!({
+            "format": DRAWING_FORMAT,
+            "sheets": [sheet]
+        })
+        .to_string();
+        fs::write(&path, text).unwrap();
+        let graph = load_pdf_graph(&path, None).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let (pages, _) = super::super::document_pages(&graph, &evaluation, None).expect("empty views array should render an empty sheet");
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].views.is_empty());
+        assert!(!pages[0].has_flat_view);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -24,6 +24,7 @@ mod dimensions;
 mod placement;
 mod sketch_view;
 mod smart_dimension;
+mod smart_view;
 mod view_tools;
 use dimensions::DimensionTool;
 pub(crate) use dimensions::view_label;
@@ -466,6 +467,10 @@ pub(crate) struct DrawingView {
     pub(crate) view_tool: Option<view_tools::ViewTool>,
     pending_view_tool_tab: bool,
     pending_view_tool_enter: bool,
+    pub(crate) smart_view: Option<smart_view::SmartViewTool>,
+    pending_smart_view_tab: bool,
+    pending_smart_view_space: bool,
+    pending_smart_view_enter: bool,
     pub(crate) aux_edit: Option<view_tools::AuxiliaryEditState>,
     pub(crate) local_edit: Option<view_tools::LocalEditState>,
     pub(crate) detail_edit: Option<view_tools::DetailEditState>,
@@ -546,6 +551,7 @@ pub(crate) enum DrawingAction<'a> {
     PlaceFragment(&'a DrawingPage, [f64; 2]),
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
     ViewTool(&'a DrawingPage, view_tools::ToolCommit),
+    SmartView(&'a DrawingPage, smart_view::SmartViewCommit),
 }
 
 pub struct Preview {
@@ -1187,6 +1193,39 @@ fn view_rect(page: &DrawingPage, view: &mcadr_model::drawing::DrawingView, point
     let [x, y] = view.origin;
     let [w, h] = page.view_size(view)?;
     Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
+}
+
+/// Picks the best view under screen point `at`: prefers a detail callout rim/shelf hit, then the
+/// smallest-area (or topmost on tie) view whose bounding rectangle contains `at`.
+fn pick_view_at(page: &DrawingPage, at: Pos2, point: impl Fn([f64; 2]) -> Pos2) -> Option<DimensionView> {
+    for v in page.views.iter().rev() {
+        if let Some(callout) = page.detail_callout(v.key()) {
+            let c = point(callout.center);
+            let r_px = (point([callout.center[0] + callout.radius_mm, callout.center[1]]).x - c.x).abs();
+            let d = at.distance(c);
+            let on_rim = (d - r_px).abs() <= 6.0;
+            let on_shelf = path_distance_sq(at, &[point(callout.start), point(callout.knee), point(callout.shelf_end)]) <= 36.0;
+            if on_rim || on_shelf {
+                return Some(v.key());
+            }
+        }
+    }
+    let mut best: Option<(f32, usize, DimensionView)> = None;
+    for (i, v) in page.views.iter().enumerate() {
+        if let Some(rect) = view_rect(page, v, &point)
+            && rect.expand(3.0).contains(at)
+        {
+            let area = rect.width() * rect.height();
+            let better = match best {
+                None => true,
+                Some((best_area, best_i, _)) => area < best_area - 1.0 || ((area - best_area).abs() <= 1.0 && i > best_i),
+            };
+            if better {
+                best = Some((area, i, v.key()));
+            }
+        }
+    }
+    best.map(|(_, _, key)| key)
 }
 
 /// Paper area for display, selection and view placement: views may extend above the top edge.
@@ -1972,7 +2011,7 @@ impl Standalone {
     }
 
     pub(crate) fn command_active(&self) -> bool {
-        self.view.dimension.is_some() || self.view.creation.is_some() || self.view.view_tool.is_some()
+        self.view.dimension.is_some() || self.view.creation.is_some() || self.view.view_tool.is_some() || self.view.smart_view.is_some()
     }
 
     pub(crate) fn cancel_command(&mut self) {
@@ -1981,6 +2020,10 @@ impl Standalone {
         self.view.view_tool = None;
         self.view.pending_view_tool_tab = false;
         self.view.pending_view_tool_enter = false;
+        self.view.smart_view = None;
+        self.view.pending_smart_view_tab = false;
+        self.view.pending_smart_view_space = false;
+        self.view.pending_smart_view_enter = false;
         self.view.move_drag = None;
         self.view.dimension_drag = None;
         self.view.bend_table_drag = None;
@@ -2283,6 +2326,7 @@ impl Standalone {
 
     /// The "Sheet" section: add, remove and rename a sheet, and its standard.
     fn capture_view_tool_keys(&mut self, ui: &mut egui::Ui) {
+        self.capture_smart_view_keys(ui);
         if let Some(tool) = self.view.view_tool.as_ref()
             && !ui.ctx().text_edit_focused()
             && self.selection().is_some()
@@ -2400,6 +2444,7 @@ impl Standalone {
     ) {
         self.capture_view_tool_keys(ui);
         ui.horizontal_wrapped(|ui| {
+            self.smart_view_toolbar_tile(ui, lang);
             self.view_toolbar(ui, lang);
             self.view_tools_toolbar(ui, lang);
             self.orientation_tiles(ui, lang, &mut sources);
@@ -2434,6 +2479,10 @@ impl Standalone {
             self.view.view_tool = None;
             self.view.pending_view_tool_tab = false;
             self.view.pending_view_tool_enter = false;
+            self.view.smart_view = None;
+            self.view.pending_smart_view_tab = false;
+            self.view.pending_smart_view_space = false;
+            self.view.pending_smart_view_enter = false;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.bend_table_drag = None;
@@ -2445,11 +2494,19 @@ impl Standalone {
             self.view.view_tool = None;
             self.view.pending_view_tool_tab = false;
             self.view.pending_view_tool_enter = false;
+            self.view.smart_view = None;
+            self.view.pending_smart_view_tab = false;
+            self.view.pending_smart_view_space = false;
+            self.view.pending_smart_view_enter = false;
             self.cancel_flat_placement();
         }
         if self.view.view_tool.is_some() {
             self.view.creation = None;
             self.view.dimension = None;
+            self.view.smart_view = None;
+            self.view.pending_smart_view_tab = false;
+            self.view.pending_smart_view_space = false;
+            self.view.pending_smart_view_enter = false;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.bend_table_drag = None;
@@ -2457,6 +2514,7 @@ impl Standalone {
             self.cancel_flat_placement();
         }
         self.view_tools_panel(ui, lang, &mut pick, &mut sources);
+        self.smart_view_panel(ui, lang);
         self.section_panel(ui, lang, &mut sources);
         self.auxiliary_local_edit_panel(ui, lang);
     }
@@ -3232,6 +3290,7 @@ impl Standalone {
             || self.view.placement.is_some()
             || self.view.creation.is_some()
             || self.view.view_tool.is_some()
+            || self.view.smart_view.is_some()
             || self.rename.is_some()
             || ui.ctx().text_edit_focused()
         {
@@ -3309,12 +3368,23 @@ impl Standalone {
             self.tree = None;
         }
         self.poll_preview();
+        #[cfg(not(test))]
+        if self.pending.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        }
         self.view.pages_generation = self.pages_generation;
         self.view.handle_smart_keys(ui);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.view.inline_note_edit.is_some() || self.view.label_context_menu.is_some() {
                 self.view.inline_note_edit = None;
                 self.view.label_context_menu = None;
+            } else if let Some(tool) = self.view.smart_view.as_mut() {
+                if !tool.step_back_or_exit() {
+                    self.view.smart_view = None;
+                    self.view.pending_smart_view_tab = false;
+                    self.view.pending_smart_view_space = false;
+                    self.view.pending_smart_view_enter = false;
+                }
             } else {
                 self.view.selected_break = None;
                 self.cancel_command();
@@ -3328,6 +3398,10 @@ impl Standalone {
         self.arrow_projection(ui);
         self.delete_selected_view_shortcut(ui);
         self.sync_flat_part_break_tool();
+        if self.view.smart_view.is_some() {
+            let models = sources();
+            self.prepare_smart_view_context(&models);
+        }
         match &self.loaded {
             Some(Ok(drawing)) => {
                 let ready = self.preview_ready();
@@ -3399,6 +3473,9 @@ impl Standalone {
                         return;
                     };
                     self.apply_view_tool_commit(commit.with_sheet(sheet));
+                } else if let Some(DrawingAction::SmartView(page, smart_commit)) = action {
+                    let name = page.name.clone();
+                    self.apply_smart_view_commit(&name, smart_commit);
                 } else if let Some(DrawingAction::SelectSheet(page)) = action {
                     let name = page.name.clone();
                     if let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == name)) {
@@ -3500,9 +3577,11 @@ impl Preview {
             ui.ctx().request_repaint();
         }
         let view_tool_active = view.view_tool.is_some();
+        let smart_view_active = view.smart_view.is_some();
         let command_active = view.dimension.is_some()
             || view.creation.is_some()
             || view_tool_active
+            || smart_view_active
             || view.placement.is_some()
             || view.fragment_place.is_some()
             || view.sketch_place.is_some();
@@ -3526,15 +3605,16 @@ impl Preview {
         let dark_mode = ui.visuals().dark_mode;
         let dark_paper = dark_mode && !view.white_sheet_in_dark_theme;
         painter.rect_filled(rect, 0.0, if dark_mode { DARK_PASTEBOARD_FILL } else { LIGHT_PASTEBOARD_FILL });
-        let pointer = (response.clicked() && (view.dimension.is_some() || view.creation.is_some() || view_tool_active || !response.double_clicked()))
-            .then(|| response.interact_pointer_pos())
-            .flatten();
+        let pointer = (response.clicked()
+            && (view.dimension.is_some() || view.creation.is_some() || view_tool_active || smart_view_active || !response.double_clicked()))
+        .then(|| response.interact_pointer_pos())
+        .flatten();
         let initial_selection = view.selected_view;
         let selected_parent = initial_selection.and_then(|(sheet, key)| self.pages.get(sheet)?.views.iter().find(|view| view.key() == key).cloned());
         let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
         let placing_fragment = view.fragment_place.is_some();
         let placing_sketch = view.sketch_place.is_some();
-        if response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active {
+        if response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active && !smart_view_active {
             view.selected_view = None;
             view.selected_break = None;
             view.selected_modifier = None;
@@ -3597,10 +3677,24 @@ impl Preview {
             }),
             _ => (false, false),
         };
+        let pending_sv_tab = std::mem::take(&mut view.pending_smart_view_tab);
+        let pending_sv_space = std::mem::take(&mut view.pending_smart_view_space);
+        let pending_sv_enter = std::mem::take(&mut view.pending_smart_view_enter);
+        let (smart_view_tab, smart_view_space, smart_view_enter) = if smart_view_active && !text_focused {
+            ui.input_mut(|i| {
+                let tab = pending_sv_tab || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                let space = pending_sv_space || i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                let enter = pending_sv_enter || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                (tab, space, enter)
+            })
+        } else {
+            (false, false, false)
+        };
         let drag_enabled = view.creation.is_none()
             && view.dimension.is_none()
             && view.placement.is_none()
             && !view_tool_active
+            && !smart_view_active
             && !placing_fragment
             && !placing_sketch;
         if !drag_enabled {
@@ -3754,13 +3848,7 @@ impl Preview {
                     .filter(|(sheet, _)| *sheet == index)
                     .map(|(_, key)| key)
                     .filter(|key| page.views.iter().any(|v| v.key() == *key && under(v)));
-                let key = selected.or_else(|| {
-                    let mut hits = page.views.iter().filter(|v| under(v));
-                    match (hits.next(), hits.next()) {
-                        (Some(v), None) => Some(v.key()),
-                        _ => None,
-                    }
-                });
+                let key = selected.or_else(|| pick_view_at(page, origin, point));
                 if let Some(key) = key {
                     let axes = page.views.iter().find(|candidate| candidate.key() == key).map_or_else(BTreeSet::new, |view| linked_axes(page, view));
                     if view.selected_view != Some((index, key)) {
@@ -4029,6 +4117,7 @@ impl Preview {
                     && view.placement.is_none()
                     && !placing
                     && !placing_fragment
+                    && !smart_view_active
                     && (!view_tool_active || view.selected_view.is_none())
             });
             if placing_fragment
@@ -4065,19 +4154,17 @@ impl Preview {
             }
             if !page.views.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
-                if !hit_break && let Some(at) = select_pointer {
-                    let mut hits = page.views.iter().filter(|v| bounds(v).is_some_and(|rect| rect.expand(3.).contains(at)));
-                    if let Some(v) = hits.next()
-                        && hits.next().is_none()
-                    {
-                        hit_view = true;
-                        if view.selected_view != Some((index, v.key())) {
-                            view.section_offset = None;
-                            view.section_letter = None;
-                            view.selected_modifier = None;
-                        }
-                        view.selected_view = Some((index, v.key()));
+                if !hit_break
+                    && let Some(at) = select_pointer
+                    && let Some(key) = pick_view_at(page, at, point)
+                {
+                    hit_view = true;
+                    if view.selected_view != Some((index, key)) {
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        view.selected_modifier = None;
                     }
+                    view.selected_view = Some((index, key));
                 }
                 if let Some((selected_page, key)) = &view.selected_view
                     && *selected_page == index
@@ -4389,6 +4476,33 @@ impl Preview {
                     )
                 {
                     pick = Some(DrawingAction::ViewTool(page, commit));
+                }
+            }
+            if ui.is_enabled()
+                && let Some(tool) = &mut view.smart_view
+                && view.active_sheet.unwrap_or(0) == index
+            {
+                let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                let hover_paper = hover.filter(|&p| area.contains(p)).map(local);
+                let click_paper = pointer.map(local);
+                if let Some(smart_commit) = tool.interact_with_cache(
+                    index,
+                    page,
+                    view.pages_generation,
+                    view.selected_view,
+                    default_scale,
+                    lang,
+                    &painter,
+                    area,
+                    hover_paper,
+                    click_paper,
+                    smart_view_tab,
+                    smart_view_space,
+                    smart_view_enter,
+                    dark_mode,
+                    point,
+                ) {
+                    pick = Some(DrawingAction::SmartView(page, smart_commit));
                 }
             }
             if let Some((selected_page, view_key)) = view.highlighted_view_label

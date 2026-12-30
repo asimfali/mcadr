@@ -1424,6 +1424,7 @@ fn context_word(context: Context, i18n: &I18n) -> &str {
         Context::Anywhere => i18n.t("settings-where-anywhere", "Anywhere"),
         Context::Model => i18n.t("settings-where-model", "Model"),
         Context::Sketch => i18n.t("settings-where-sketch", "Sketch"),
+        Context::ModelOrSketch => i18n.t("settings-where-model-or-sketch", "Model / Sketch"),
         Context::Drawing => i18n.t("settings-where-drawing", "Drawing"),
     }
 }
