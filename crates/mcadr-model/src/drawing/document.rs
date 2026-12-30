@@ -28,6 +28,13 @@ struct DrawingFile {
     format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<PathBuf>,
+    /// Optional explicit primary model path for title-block property inheritance when multiple
+    /// models appear on the drawing (relative to the drawing file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title_block_source: Option<PathBuf>,
+    /// Drawing-wide metadata properties shared across all sheets (override model/project values).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sketches: BTreeMap<String, mcadr_sketch::Sketch>,
     sheets: Vec<Map<String, Value>>,
@@ -470,8 +477,14 @@ impl DrawingDocument {
 
     /// New standalone drawing with one default sheet; nothing is written until `save`.
     pub fn new_empty(path: &Path) -> Result<Self, String> {
-        let file =
-            DrawingFile { format: DRAWING_FORMAT.into(), source: None, sketches: BTreeMap::new(), sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
+        let file = DrawingFile {
+            format: DRAWING_FORMAT.into(),
+            source: None,
+            title_block_source: None,
+            properties: BTreeMap::new(),
+            sketches: BTreeMap::new(),
+            sheets: vec![sheet_fields("sheet", "ESKD", "A4")],
+        };
         Self::new(path, file)
     }
 
@@ -481,10 +494,143 @@ impl DrawingDocument {
         let file = DrawingFile {
             format: DRAWING_FORMAT.into(),
             source: Some(source),
+            title_block_source: None,
+            properties: BTreeMap::new(),
             sketches: BTreeMap::new(),
             sheets: vec![sheet_fields("sheet", "ESKD", "A4")],
         };
         Self::new(path, file)
+    }
+
+    /// Drawing-wide metadata properties (shared across all sheets of this drawing).
+    pub fn properties(&self) -> &BTreeMap<String, String> {
+        &self.file.properties
+    }
+
+    /// Mutable access to drawing-wide metadata properties.
+    pub fn properties_mut(&mut self) -> &mut BTreeMap<String, String> {
+        &mut self.file.properties
+    }
+
+    /// Explicit primary model source path for title block inheritance (relative to drawing file).
+    pub fn title_block_source(&self) -> Option<&Path> {
+        self.file.title_block_source.as_deref()
+    }
+
+    /// Set or clear the explicit primary model source for title block inheritance.
+    pub fn set_title_block_source(&mut self, source: Option<PathBuf>) {
+        self.file.title_block_source = source;
+    }
+
+    /// Resolves the primary model `(absolute_path, level)` used for title-block property inheritance:
+    /// explicit `title_block_source` → first root view or flat view across sheets → document `source`.
+    pub fn primary_title_block_model(&self) -> Option<(PathBuf, Option<String>)> {
+        let resolve = |rel: &Path| -> PathBuf {
+            let joined = self.path.parent().unwrap_or_else(|| Path::new("")).join(rel);
+            absolute_path(&joined).unwrap_or(joined)
+        };
+        if let Some(ref rel) = self.file.title_block_source {
+            return Some((resolve(rel), None));
+        }
+        for sheet in &self.file.sheets {
+            if let Some(views) = sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array) {
+                for view in views {
+                    if let Some(src_val) = view.get("source")
+                        && let Ok(src) = serde_json::from_value::<ViewSource>(src_val.clone())
+                    {
+                        return Some((resolve(&src.document), src.level));
+                    }
+                }
+            }
+            if let Some(flat_val) = sheet.get("metadata").and_then(|m| m.get(FLAT_KEY))
+                && let Ok(flat) = serde_json::from_value::<FlatView>(flat_val.clone())
+            {
+                return Some((resolve(&flat.source.document), flat.source.level));
+            }
+        }
+        self.file.source.as_deref().map(|rel| (resolve(rel), None))
+    }
+
+    /// Builds the property inheritance context (model metadata + computed mass/material + drawing properties).
+    pub(super) fn build_property_context(
+        &self,
+        models: &Models,
+        project: Option<&Path>,
+        lookup: &Lookup<'_>,
+    ) -> super::properties::DrawingPropertyContext {
+        let mut ctx = super::properties::DrawingPropertyContext { drawing: self.file.properties.clone(), ..Default::default() };
+        let Some((model_path, level)) = self.primary_title_block_model() else {
+            return ctx;
+        };
+        let display_name = model_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| model_path.display().to_string());
+        ctx.model_source = Some(super::properties::TitleBlockModelSource { path: Some(model_path.clone()), level: level.clone(), display_name });
+
+        let loaded_doc = lookup(&model_path).cloned().or_else(|| {
+            let text = fs::read_to_string(&model_path).ok()?;
+            crate::parse_doc(&text).ok()
+        });
+        if let Some(doc) = loaded_doc {
+            ctx.model_root = doc.properties.clone();
+            if let Some(ref lvl) = level {
+                ctx.model_level = doc.level_property_overrides(lvl).unwrap_or_default();
+            }
+            // Find matching evaluated (Graph, Evaluation) in `models.loaded` (checking exact or canonical path).
+            let evaluated = models
+                .loaded
+                .iter()
+                .find(|((p, l), _)| l == &level && (p == &model_path || absolute_path(p).ok().as_deref() == Some(model_path.as_path())));
+            if let Some((_, (g, eval))) = evaluated {
+                ctx.computed_model = super::properties::compute_model_properties(&doc, level.as_deref(), g, eval, project);
+            }
+        }
+        ctx
+    }
+
+    /// Applies drawing-level and sheet-level title-block edits (properties + per-cell overrides).
+    /// Project and linked-model write-backs are performed separately so each file keeps its own undo/save lifecycle.
+    pub fn apply_title_block_edit(&mut self, edit: &super::properties::TitleBlockEdit) -> Result<(), String> {
+        for key in &edit.drawing_remove {
+            self.file.properties.remove(key);
+        }
+        for (k, v) in &edit.drawing_set {
+            self.file.properties.insert(k.clone(), v.clone());
+        }
+        let sheet = self
+            .file
+            .sheets
+            .iter_mut()
+            .find(|s| s.get("name").and_then(Value::as_str) == Some(edit.sheet.as_str()))
+            .ok_or_else(|| format!("unknown drawing sheet `{}`", edit.sheet))?;
+
+        if !edit.sheet_set.is_empty() || !edit.sheet_remove.is_empty() {
+            let props_val = sheet.entry("properties").or_insert_with(|| serde_json::json!({}));
+            let props = props_val.as_object_mut().ok_or("sheet `properties` must be an object")?;
+            for key in &edit.sheet_remove {
+                props.remove(key);
+            }
+            for (k, v) in &edit.sheet_set {
+                props.insert(k.clone(), Value::String(v.clone()));
+            }
+            if props.is_empty() {
+                sheet.remove("properties");
+            }
+        }
+
+        let cleaned: BTreeMap<String, mcadr_drawing::sheet::TitleCellOverride> =
+            edit.cell_overrides.iter().filter(|(_, ov)| !ov.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if cleaned.is_empty() {
+            if let Some(meta) = sheet.get_mut("metadata").and_then(Value::as_object_mut) {
+                meta.remove(super::TITLE_BLOCK_OVERRIDES_KEY);
+                if meta.is_empty() {
+                    sheet.remove("metadata");
+                }
+            }
+        } else {
+            let meta =
+                sheet.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet `metadata` must be an object")?;
+            meta.insert(super::TITLE_BLOCK_OVERRIDES_KEY.into(), serde_json::to_value(&cleaned).map_err(|e| e.to_string())?);
+        }
+        Ok(())
     }
 
     fn new(path: &Path, file: DrawingFile) -> Result<Self, String> {
@@ -1496,7 +1642,14 @@ pub fn extract_embedded_drawing(source: &Path, model: &Path, drawing: &Path) -> 
     let copy = crate::parse_doc(&model_text).map_err(|e| format!("{}: {e}", model.display()))?;
     let source_path = relative_path(drawing, model)?;
     check_path(drawing, &source_path)?;
-    let file = DrawingFile { format: DRAWING_FORMAT.into(), source: Some(source_path), sketches: BTreeMap::new(), sheets };
+    let file = DrawingFile {
+        format: DRAWING_FORMAT.into(),
+        source: Some(source_path),
+        title_block_source: None,
+        properties: BTreeMap::new(),
+        sketches: BTreeMap::new(),
+        sheets,
+    };
     let doc = DrawingDocument::new(drawing, file)?;
     let lookup = |path: &Path| absolute_path(path).ok().filter(|path| path == &model_abs).map(|_| &copy);
     doc.resolve(None, &lookup).map_err(|e| format!("{}: {e}", drawing.display()))?;
@@ -2537,6 +2690,11 @@ impl DrawingSession {
             set_sheet_bend_table_origin(target, origin)
         })
     }
+
+    /// Apply drawing-level and sheet-level title-block edits as one history step.
+    pub fn apply_title_block_edit(&mut self, edit: &super::properties::TitleBlockEdit) -> Result<(), String> {
+        self.edit(|doc| doc.apply_title_block_edit(edit))
+    }
 }
 
 pub(super) type ModelKey = (PathBuf, Option<String>);
@@ -2570,6 +2728,7 @@ pub(super) struct Models {
     linked_sketches: BTreeMap<(ModelKey, mcadr_brep::TopoId), Result<usize, String>>,
     pub(super) flat_bend_line_types: Option<(String, String)>,
     pub(super) bending_config: mcadr_bends::PartBendingConfig,
+    pub(super) property_context: Option<super::properties::DrawingPropertyContext>,
 }
 
 impl Models {
@@ -2947,6 +3106,7 @@ impl DrawingPreview {
         let (graph, mut models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut issues), lookup)?;
         models.flat_bend_line_types = self.flat_bend_line_types.clone();
         models.bending_config = self.bending_config.clone();
+        models.property_context = Some(doc.build_property_context(&models, project.as_deref(), lookup));
         let evaluation = self.evaluator.evaluate(&graph);
         self.cache.computed = 0;
         self.cache.reused = 0;

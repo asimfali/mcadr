@@ -205,6 +205,7 @@ pub(crate) enum Request {
     Command(&'static str, Json),
     Drawing(bool),
     RefreshDrawing,
+    EditTitleBlock(Box<mcadr_model::drawing::TitleBlockEdit>),
     SetBendingConfig(mcadr_bends::PartBendingConfig),
     SetFlatDisplay(crate::settings::FlatDisplaySettings),
     /// The sketch feature edited in the window, if any: its context comes with every model.
@@ -985,6 +986,13 @@ fn worker(
                     drawing_cache = crate::drawing::Cache::default();
                 }
                 Request::RefreshDrawing => drawing_cache = crate::drawing::Cache::default(),
+                Request::EditTitleBlock(edit) => {
+                    drawing_cache = crate::drawing::Cache::default();
+                    match session.apply_sheet_title_block_edit(&edit) {
+                        Ok(reply) => note(&reply),
+                        Err(e) => error = Some(e),
+                    }
+                }
                 Request::SetBendingConfig(config) => {
                     bending_config = config.clone();
                     session.set_bending_config(config);
@@ -17970,9 +17978,11 @@ impl Viewer {
         if preview.pages.is_empty() {
             return;
         }
-        doc.drawing_view.dimension_keys(ui);
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            doc.drawing_view.cancel_views();
+        if !doc.drawing_view.is_editing_title_block() {
+            doc.drawing_view.dimension_keys(ui);
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                doc.drawing_view.cancel_views();
+            }
         }
         if doc.drawing_view.wants_direction() && doc.picking != Some(Purpose::DrawingDirection) {
             doc.drawing_view.cancel_views();
@@ -17990,6 +18000,7 @@ impl Viewer {
                 })
         };
         doc.drawing_view.white_sheet_in_dark_theme = self.drawing_white_sheet_in_dark;
+        doc.drawing_view.has_project = mcadr_model::workspace::project_of(doc.path.as_deref(), self.project.as_deref()).is_some();
         match preview.show(ui, &mut doc.drawing_view, &self.screen_colors, &self.i18n, active) {
             Some(crate::drawing::DrawingAction::Select(page, id)) => {
                 if let Some((unfold, _)) = &page.unfold {
@@ -18024,6 +18035,9 @@ impl Viewer {
             Some(crate::drawing::DrawingAction::MoveDimension(page, previous, dimension)) => {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
                 self.send(Request::Command("update_drawing_dimension", params));
+            }
+            Some(crate::drawing::DrawingAction::EditTitleBlock(edit)) => {
+                self.send(Request::EditTitleBlock(edit));
             }
             Some(
                 crate::drawing::DrawingAction::SelectSheet(_)

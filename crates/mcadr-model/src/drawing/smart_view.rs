@@ -363,6 +363,11 @@ mod tests {
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements: Vec::new(),
+            title_block_rect: None,
+            title_block_template: None,
+            title_block_overrides: BTreeMap::new(),
+            title_block_properties: BTreeMap::new(),
+            title_block_model_source: None,
             dimensioned_arcs: BTreeSet::new(),
         };
         (page, spec, template)

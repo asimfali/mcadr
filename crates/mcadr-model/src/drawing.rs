@@ -20,9 +20,12 @@ use mcadr_drawing::dimension::{
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
 use mcadr_drawing::pdf::{Geometry, Stroke};
+#[cfg(test)]
+use mcadr_drawing::sheet::layout_sheet;
 use mcadr_drawing::sheet::{
     Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec, StandardTemplate,
-    ViewCenters, layout_sheet, layout_technical_requirements, merge_properties, reserved_rects, view_area,
+    TitleCellOverride, ViewCenters, layout_sheet_with_overrides, layout_technical_requirements, merge_properties, reserved_rects, title_block_rect,
+    view_area,
 };
 pub use mcadr_drawing::sheet::{PartBreakSettings, PartBreakStyle};
 use mcadr_graph::{Evaluation, Graph};
@@ -38,11 +41,16 @@ mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
+pub mod properties;
 pub mod smart_view;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
 pub use document::{
     AutoLayoutOptions, DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatPlacementMode, FlatView, LocalFragment,
     Lookup, PreviewResult, RootSource, SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
+};
+pub use properties::{
+    PropertyOrigin, PropertyTarget, ResolvedProperty, TITLE_BLOCK_OVERRIDES_KEY, TitleBlockEdit, TitleBlockModelSource, default_property_target,
+    extract_placeholders, single_placeholder_key, write_model_properties, write_project_properties,
 };
 pub use smart_view::{PlacementCandidate, base_view_candidates, derived_view_candidates};
 
@@ -243,6 +251,16 @@ pub struct DrawingPage {
     /// Sheet positions of manual dimensions whose geometry no longer resolves.
     pub unresolved_dimensions: Vec<[f64; 2]>,
     pub technical_requirements: Vec<String>,
+    /// Active title-block bounding box `[x, y, w, h]` in sheet millimetres (relative to sheet origin).
+    pub title_block_rect: Option<[f64; 4]>,
+    /// Template of the active title block on this sheet (before per-cell overrides).
+    pub title_block_template: Option<TableTemplate>,
+    /// Per-cell style/text overrides applied to the active title block.
+    pub title_block_overrides: BTreeMap<String, TitleCellOverride>,
+    /// Resolved title-block properties with provenance and inherited fallbacks.
+    pub title_block_properties: BTreeMap<String, ResolvedProperty>,
+    /// Linked primary model source for title-block property inheritance and write-back.
+    pub title_block_model_source: Option<TitleBlockModelSource>,
     dimensioned_arcs: BTreeSet<TopoId>,
 }
 
@@ -1380,16 +1398,59 @@ fn layout_sources(
     let total = plans.len();
     let mut out = Vec::with_capacity(total);
     let mut cursor_x = 0.0;
+    let embedded_prop_ctx = if models.property_context.is_none() {
+        doc_ctx.map(|(doc, active)| {
+            let computed_model = properties::compute_model_properties(doc, active, graph, evaluation, project);
+            let model_level = active.and_then(|lvl| doc.level_property_overrides(lvl).ok()).unwrap_or_default();
+            properties::DrawingPropertyContext {
+                computed_model,
+                model_root: doc.properties.clone(),
+                model_level,
+                drawing: doc_props.clone(),
+                model_source: Some(TitleBlockModelSource {
+                    path: None,
+                    level: active.map(String::from),
+                    display_name: active.unwrap_or("model").to_string(),
+                }),
+            }
+        })
+    } else {
+        None
+    };
+    let prop_ctx = models.property_context.as_ref().or(embedded_prop_ctx.as_ref());
+    let has_project = project.is_some();
+    let has_model = prop_ctx.is_some_and(|c| c.model_source.is_some());
     for (idx, (node, index, spec, can_fill_table, table, source)) in plans.into_iter().enumerate() {
         let (template, standard_tables) = &templates[index];
         let allowed = template.section_mark.allowed_letters();
         let next_section_letter = next_free_section_letter(&used_letters, &allowed).ok_or("section letters exhausted")?;
         let auto_props = BTreeMap::from([("sheet".to_string(), (idx + 1).to_string()), ("sheets".to_string(), total.to_string())]);
-        let merged = merge_properties(&[&proj_props, doc_props, &auto_props]);
-        let mut laid = layout_sheet(template, &spec, &merged, fonts, cursor_x).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+        let title_block_overrides: BTreeMap<String, TitleCellOverride> = node
+            .metadata
+            .get(TITLE_BLOCK_OVERRIDES_KEY)
+            .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .unwrap_or_default();
+        let resolved_initial = properties::resolve_properties(&properties::PropertyLayers {
+            project: Some(&proj_props),
+            computed_model: prop_ctx.map(|c| &c.computed_model),
+            model_root: prop_ctx.map(|c| &c.model_root),
+            model_level: prop_ctx.map(|c| &c.model_level),
+            auto_sheet: Some(&auto_props),
+            drawing: prop_ctx.map(|c| &c.drawing).or(Some(doc_props)),
+            sheet: Some(&spec.properties),
+            has_model,
+            has_project,
+        });
+        let merged = properties::effective_property_map(&resolved_initial);
+        let mut laid = layout_sheet_with_overrides(template, &spec, &merged, &title_block_overrides, fonts, cursor_x)
+            .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         if let Some(table) = table.as_ref() {
             append_table(&mut laid, template, &spec, table, &merged, fonts).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
+        let tb_rect = title_block_rect(template, &spec, laid.frame).map(|r| [r.x, r.y, r.w, r.h]);
+        let title_name_for_page = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
+        let tb_template_for_page = if title_name_for_page.is_empty() { None } else { template.title_blocks.get(title_name_for_page).cloned() };
         let gap = spec.gap_mm.unwrap_or(template.chain_gap_mm);
         cursor_x += laid.size_mm[0];
         if idx + 1 < total {
@@ -1459,6 +1520,11 @@ fn layout_sources(
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements,
+            title_block_rect: tb_rect,
+            title_block_template: tb_template_for_page,
+            title_block_overrides: title_block_overrides.clone(),
+            title_block_properties: resolved_initial,
+            title_block_model_source: prop_ctx.and_then(|c| c.model_source.clone()),
             dimensioned_arcs: BTreeSet::new(),
         };
         let (previous, drawing_source) = match node.inputs.as_slice() {
@@ -1713,17 +1779,31 @@ fn layout_sources(
             && explicit_scale.is_none()
             && let Some(ref scale_text) = sheet_scale
         {
-            let mut with_scale = merged.clone();
-            with_scale.insert("scale".to_string(), scale_text.clone());
+            let mut auto_with_scale = auto_props.clone();
+            auto_with_scale.insert("scale".to_string(), scale_text.clone());
             let mut updated_spec = spec.clone();
             updated_spec.properties.remove("scale");
-            let mut updated = layout_sheet(template, &updated_spec, &with_scale, fonts, page.sheet.origin_x_mm)
-                .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            let resolved_with_scale = properties::resolve_properties(&properties::PropertyLayers {
+                project: Some(&proj_props),
+                computed_model: prop_ctx.map(|c| &c.computed_model),
+                model_root: prop_ctx.map(|c| &c.model_root),
+                model_level: prop_ctx.map(|c| &c.model_level),
+                auto_sheet: Some(&auto_with_scale),
+                drawing: prop_ctx.map(|c| &c.drawing).or(Some(doc_props)),
+                sheet: Some(&updated_spec.properties),
+                has_model,
+                has_project,
+            });
+            let with_scale = properties::effective_property_map(&resolved_with_scale);
+            let mut updated =
+                layout_sheet_with_overrides(template, &updated_spec, &with_scale, &title_block_overrides, fonts, page.sheet.origin_x_mm)
+                    .map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             if let Some(table) = table.as_ref() {
                 append_table(&mut updated, template, &updated_spec, table, &with_scale, fonts).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             }
             updated.texts.extend(page.sheet.texts.drain(sheet_text_start..));
             page.sheet = updated;
+            page.title_block_properties = resolved_with_scale;
         }
         page.views = placed;
         page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
@@ -20348,6 +20428,11 @@ mod tests {
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements: Vec::new(),
+            title_block_rect: None,
+            title_block_template: None,
+            title_block_overrides: BTreeMap::new(),
+            title_block_properties: BTreeMap::new(),
+            title_block_model_source: None,
             dimensioned_arcs: BTreeSet::new(),
         };
         let mut sheet_scale = None;

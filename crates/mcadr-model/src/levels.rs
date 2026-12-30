@@ -48,6 +48,9 @@ pub struct Level {
     /// and its own features, whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<Map<String, Value>>,
+    /// Document/part metadata overrides for this variant (`None` clears an inherited key).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Option<String>>,
     /// Files before D169: the bodies a part level made. Read to bring them over, never written.
     #[serde(default, skip_serializing)]
     pub output: Option<Vec<String>>,
@@ -162,9 +165,59 @@ pub struct Doc {
     pub flats: BTreeMap<String, FlatSettings>,
     /// The product's variants by name.
     pub sets: BTreeMap<String, Set>,
+    /// Document/part metadata properties (e.g. `designation`, `title`, `material`, `mass`).
+    pub properties: BTreeMap<String, String>,
 }
 
 impl Doc {
+    /// Document properties resolved for `level` (`None` = root), applying each level's overrides
+    /// along the inheritance chain from root to `level`.
+    pub fn resolved_properties(&self, level: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+        let mut out = self.properties.clone();
+        let Some(name) = level else { return Ok(out) };
+        let mut chain = Vec::new();
+        let mut cur = Some(name.to_string());
+        while let Some(lvl_name) = cur {
+            let lvl = self.levels.get(&lvl_name).ok_or_else(|| format!("no level `{lvl_name}`"))?;
+            let parent = self.chain_check(&lvl_name)?;
+            chain.push(lvl);
+            cur = parent;
+        }
+        for lvl in chain.into_iter().rev() {
+            for (k, v) in &lvl.properties {
+                match v {
+                    Some(val) => {
+                        out.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        out.remove(k);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Property overrides introduced on the inheritance chain from root to `level` (excluding
+    /// untouched root properties). Keys explicitly cleared with `None` are returned as `None`.
+    pub fn level_property_overrides(&self, level: &str) -> Result<BTreeMap<String, Option<String>>, String> {
+        let mut chain = Vec::new();
+        let mut cur = Some(level.to_string());
+        while let Some(lvl_name) = cur {
+            let lvl = self.levels.get(&lvl_name).ok_or_else(|| format!("no level `{lvl_name}`"))?;
+            let parent = self.chain_check(&lvl_name)?;
+            chain.push(lvl);
+            cur = parent;
+        }
+        let mut out = BTreeMap::new();
+        for lvl in chain.into_iter().rev() {
+            for (k, v) in &lvl.properties {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// The graph level `name` evaluates to (none: the root).
     pub fn graph(&self, name: Option<&str>) -> Result<Graph, String> {
         let Some(name) = name else { return Ok(self.root.clone()) };

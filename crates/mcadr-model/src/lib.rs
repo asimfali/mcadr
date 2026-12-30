@@ -98,6 +98,9 @@ struct File {
     /// The product's variants by name (D169): each part's variant and the parts hidden.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sets: BTreeMap<String, levels::Set>,
+    /// Document/part metadata properties (e.g. `designation`, `title`, `material`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, String>,
 }
 
 /// The graph of model `path`, of its root or of level `level`, as it is built: sheet metal by
@@ -137,8 +140,16 @@ pub fn parse_doc(json: &str) -> Result<levels::Doc, ModelError> {
     for (index, fields) in features.into_iter().enumerate() {
         add_feature(&mut g, fields).map_err(|msg| ModelError::Feature { index, msg })?;
     }
-    let mut doc =
-        levels::Doc { root: g, levels: file.levels, parts: file.parts, chosen: file.chosen, hidden: file.hidden, flats: file.flats, sets: file.sets };
+    let mut doc = levels::Doc {
+        root: g,
+        levels: file.levels,
+        parts: file.parts,
+        chosen: file.chosen,
+        hidden: file.hidden,
+        flats: file.flats,
+        sets: file.sets,
+        properties: file.properties,
+    };
     doc.bring_over().map_err(ModelError::Levels)?;
     Ok(doc)
 }
@@ -439,6 +450,7 @@ pub fn to_json_doc(d: &levels::Doc) -> String {
         hidden: d.hidden.clone(),
         flats: d.flats.clone(),
         sets: d.sets.clone(),
+        properties: d.properties.clone(),
     };
     let mut s = serde_json::to_string_pretty(&file).unwrap_or_default();
     s.push('\n');

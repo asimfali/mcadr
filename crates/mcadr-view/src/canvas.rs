@@ -16,6 +16,30 @@ impl Canvas {
         self.adjusted = true;
     }
 
+    pub(crate) fn view_state(&self) -> ([f64; 2], f64) {
+        (self.center, self.scale)
+    }
+
+    pub(crate) fn restore(&mut self, center: [f64; 2], scale: f64) {
+        self.center = center;
+        self.scale = scale;
+        self.adjusted = true;
+    }
+
+    /// Zooms and pans so `subrect_mm` (`[x, y, w, h]` in absolute sheet mm, Y up) fills `width_fill`
+    /// of `rect.width()` and fits comfortably below `top_inset_px`.
+    pub(crate) fn fit_subrect(&mut self, subrect_mm: [f64; 4], rect: egui::Rect, width_fill: f64, top_inset_px: f32) {
+        let [x, y, w, h] = subrect_mm;
+        let avail_w = (f64::from(rect.width()) * width_fill).max(40.0);
+        let avail_h = (f64::from(rect.height() - top_inset_px - 24.0)).max(40.0);
+        let scale = (avail_w / w.max(1e-6)).min(avail_h / h.max(1e-6));
+        self.scale = if scale.is_finite() && scale > 0.0 { scale } else { self.scale.max(1.0) };
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        self.center = [cx, cy + f64::from(top_inset_px * 0.5) / self.scale];
+        self.adjusted = true;
+    }
+
     pub(crate) fn fit(&mut self, size: [f64; 2], rect: egui::Rect) {
         self.center = size.map(|side| side * 0.5);
         let k = (f64::from(rect.width()) / size[0].max(1e-9)).min(f64::from(rect.height()) / size[1].max(1e-9));
