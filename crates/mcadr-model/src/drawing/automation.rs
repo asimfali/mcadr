@@ -2457,6 +2457,7 @@ fn pick_linear_placement(
     a: [f64; 2],
     b: [f64; 2],
     direction: LinearDirection,
+    avoid: Option<[f64; 2]>,
     first_off: f64,
     step: f64,
     max_tiers: u32,
@@ -2479,7 +2480,13 @@ fn pick_linear_placement(
         let ny = dx / len;
         let view_cx = rect.x + 0.5 * rect.w;
         let view_cy = rect.y + 0.5 * rect.h;
-        let sign = if (mid_x - view_cx) * nx + (mid_y - view_cy) * ny >= 0.0 { 1.0 } else { -1.0 };
+        let default_sign = if (mid_x - view_cx) * nx + (mid_y - view_cy) * ny >= 0.0 { 1.0 } else { -1.0 };
+        // A bend flange dimension goes on the side of the flange away from its bend so its
+        // extension and shelf never cut through the neighbouring bend-angle dimension.
+        let sign = avoid.map_or(default_sign, |point| {
+            let side = (point[0] - mid_x) * nx + (point[1] - mid_y) * ny;
+            if side >= 0.0 { -1.0 } else { 1.0 }
+        });
         let mut bump_aligned_tier = |p: [f64; 2]| {
             if p[1] > rect.y + rect.h {
                 *side_tiers.entry((view, ViewSide::Top)).or_insert(0) += 2;
@@ -2668,6 +2675,9 @@ fn build_flange_dimension(
         }
         LinearDirection::Aligned => side,
     };
+    let frame = *page.view_frames.get(&view)?;
+    let bend_frame_origin = Vec2::new(bend.origin.dot(frame[0]), bend.origin.dot(frame[1]));
+    let bend_paper = geom.transform.paper(bend_frame_origin.into());
     let (placement, bbox) = pick_linear_placement(
         page,
         view,
@@ -2676,6 +2686,7 @@ fn build_flange_dimension(
         a_pt,
         b_pt,
         direction,
+        Some(bend_paper),
         first_off,
         step,
         max_tiers,
@@ -2749,6 +2760,7 @@ fn build_angle_dimension(
         let expected_deg = expected.to_degrees();
         let label_w = if (expected_deg - expected_deg.round()).abs() > 0.02 { 28.0 } else { 18.0 };
         let (ang_u, delta) = signed_ray_sector(f_ray, t_arc);
+        let mut shelf_fallback = None;
         for &fraction in &FRACTIONS {
             let ang = ang_u + delta * fraction;
             let (s, c) = libm::sincos(ang);
@@ -2767,16 +2779,21 @@ fn build_angle_dimension(
                 if (resolved.sweep_rad - expected).abs().to_degrees() > 0.6 {
                     continue;
                 }
-                let bbox = angular_number_bbox(&resolved, text_h, label_w, shelf_angle_deg);
+                let shelf = angular_needs_shelf(&resolved, shelf_angle_deg) || resolved.radius_mm * resolved.sweep_rad.abs() < label_w;
+                let bbox = angular_number_bbox(&resolved, text_h, label_w, shelf);
                 if rect_inside(bbox, page.view_area)
                     && !occupied.iter().any(|&o| rects_overlap(bbox, o))
                     && !other_views.iter().any(|&o| rects_overlap(bbox, o))
                 {
-                    return Some((DrawingAnnotation::Angular(dim), bbox));
+                    if shelf {
+                        shelf_fallback.get_or_insert((DrawingAnnotation::Angular(dim), bbox));
+                    } else {
+                        return Some((DrawingAnnotation::Angular(dim), bbox));
+                    }
                 }
             }
         }
-        return None;
+        return shelf_fallback;
     }
 
     let mut e0_list: Vec<TopoId> = edges.keys().copied().filter(|id| ids0.contains(id)).collect();
@@ -2832,6 +2849,7 @@ fn build_angle_dimension(
             // flange rays (the side where the detail lies).
             let label_w = if (bend.angle_deg - bend.angle_deg.round()).abs() > 0.02 { 28.0 } else { 18.0 };
             let try_sector = |base: f64| -> Option<(DrawingAnnotation, SheetRect)> {
+                let mut shelf_fallback = None;
                 for &fraction in &FRACTIONS {
                     let ang_rad = base + delta * fraction;
                     let (s, c) = libm::sincos(ang_rad);
@@ -2843,17 +2861,22 @@ fn build_angle_dimension(
                         if (line.sweep_rad.to_degrees() - bend.angle_deg).abs() > 0.6 {
                             continue;
                         }
-                        let bbox = angular_number_bbox(&line, text_h, label_w, shelf_angle_deg);
+                        let shelf = angular_needs_shelf(&line, shelf_angle_deg) || line.radius_mm * line.sweep_rad.abs() < label_w;
+                        let bbox = angular_number_bbox(&line, text_h, label_w, shelf);
                         if rect_inside(bbox, page.view_area)
                             && !rect_hits_view_contours(inflate_rect(bbox, 1.5), page, view)
                             && !occupied.iter().any(|&o| rects_overlap(bbox, o))
                             && !other_views.iter().any(|&o| rects_overlap(bbox, o))
                         {
-                            return Some((DrawingAnnotation::Angular(dim), bbox));
+                            if shelf {
+                                shelf_fallback.get_or_insert((DrawingAnnotation::Angular(dim), bbox));
+                            } else {
+                                return Some((DrawingAnnotation::Angular(dim), bbox));
+                            }
                         }
                     }
                 }
-                None
+                shelf_fallback
             };
             if let Some(found) = try_sector(ang_u) {
                 return Some(found);
@@ -3172,6 +3195,7 @@ fn build_thickness_dimension(
         a_pt,
         b_pt,
         direction,
+        None,
         thickness_off,
         step,
         max_tiers,
@@ -3276,6 +3300,7 @@ fn build_overall_dimension(
         a_pt,
         b_pt,
         direction,
+        None,
         first_off,
         step,
         max_tiers,
@@ -3324,13 +3349,19 @@ fn angle_between_rays(u: Vec2, v: Vec2) -> f64 {
 /// Paper footprint of an angular dimension's number and shelf, approximated where the
 /// renderer measures the font itself. Keeping it in sync with the actual shelf direction
 /// prevents choosing a radius whose label would be blocked during PDF export.
-fn angular_number_bbox(line: &mcadr_drawing::dimension::AngularLine, text_h: f64, label_w: f64, shelf_angle_deg: f64) -> SheetRect {
+fn angular_needs_shelf(line: &mcadr_drawing::dimension::AngularLine, shelf_angle_deg: f64) -> bool {
+    let mid_ang = line.start_rad + 0.5 * line.sweep_rad;
+    let (sin, cos) = libm::sincos(mid_ang);
+    let along = if sin >= 0.0 { [sin, -cos] } else { [-sin, cos] };
+    libm::atan2(along[1], along[0]).to_degrees().abs() >= shelf_angle_deg
+}
+
+fn angular_number_bbox(line: &mcadr_drawing::dimension::AngularLine, text_h: f64, label_w: f64, shelf: bool) -> SheetRect {
     let mid_ang = line.start_rad + 0.5 * line.sweep_rad;
     let (sin, cos) = libm::sincos(mid_ang);
     let middle = [line.center[0] + cos * line.radius_mm, line.center[1] + sin * line.radius_mm];
     let along = if sin >= 0.0 { [sin, -cos] } else { [-sin, cos] };
-    let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
-    if angle_deg.abs() < shelf_angle_deg {
+    if !shelf {
         let (x_min, x_max) = if cos < -0.25 {
             (middle[0] - label_w, middle[0] + 2.0)
         } else if cos > 0.25 {

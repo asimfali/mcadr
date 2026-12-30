@@ -2306,7 +2306,14 @@ impl DimensionNumber {
             mask.inside(frame)
                 && !forbidden_masks.iter().any(|rect| mask.overlaps(rect))
                 && !masks.iter().any(|other| mask.overlaps(other))
-                && !solid.iter().chain(annotations).any(|stroke| mask.crosses(stroke, spans))
+                && !solid.iter().any(|stroke| mask.crosses(stroke, spans))
+                && !annotations.iter().enumerate().any(|(index, stroke)| {
+                    // A radius number sitting on its radial line naturally meets its own arrow at the tip.
+                    if own_strokes.contains(&index) && stroke.element == DrawingElement::DimensionArrow {
+                        return false;
+                    }
+                    mask.crosses(stroke, spans)
+                })
         };
         let diameter = libm::hypot(frame.w, frame.h);
         // Bound the number of candidates even for profiles with very small lettering.
@@ -2314,9 +2321,9 @@ impl DimensionNumber {
         let room = (span - (label.width_mm + 2.0 * side_gap)) / 2.0;
         let preferred_inside = preferred_offset.filter(|&offset| offset.is_finite() && offset.abs() <= room);
         let inside_allowed = preferred_offset.is_none_or(|_| preferred_inside.is_some());
-        if room >= 0.0 && !needs_shelf && inside_allowed {
+        if span >= label.width_mm && !needs_shelf && inside_allowed {
             let limit = if movement == NumberMovement::Slide { room.min(diameter) } else { 0.0 };
-            let preferred = (label.width_mm / 2.0 + side_gap).min(room.min(diameter)) * stagger_side;
+            let preferred = (label.width_mm / 2.0 + side_gap).min(room.max(0.0).min(diameter)) * stagger_side;
             let stagger = (preferred != 0.0).then_some(preferred);
             for offset in preferred_inside.into_iter().chain(stagger).chain(offsets(limit, step)) {
                 let mut candidate = mask;
@@ -3329,6 +3336,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_tight_radius_number_stays_on_the_radial_line_when_it_fits() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let (sin, cos) = libm::sincos(38.41_f64.to_radians());
+        // Radius 22 mm on paper with the label 18.73 mm wide: it fits along the line only
+        // with less than the usual side gap, and must not fall back onto a shelf.
+        let line = RadiusLine {
+            center: [0.0; 2],
+            radius_mm: 22.06,
+            direction: [cos, sin],
+            placement: [-(10.0 * cos), -(10.0 * sin)],
+            nominal_mm: 44.13,
+            line_style: RadiusStyle::Short,
+            corner: None,
+            sphere: SpherePrefix::None,
+        };
+        let mut strokes = Vec::new();
+        let layout = line.layout_with_note(Some("**"), DimensionStyle::default(), 0.25, &style, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.25, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.text, "R44,13**");
+        assert!((label.style.angle_deg - 38.41).abs() < 1e-6, "expected the number on the radial line, got {}", label.style.angle_deg);
+        assert_eq!(strokes.len(), own_end, "expected no shelf for a number that fits on the line");
     }
 
     #[test]
