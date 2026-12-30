@@ -300,7 +300,7 @@ pub fn collect_property_table(scope: &PropertyTableScope, project: Option<&Path>
     let mut push_entry = |path: PathBuf, level: Option<String>, drawing: Option<PathBuf>| {
         let norm = normalize_path(&path);
         if seen.insert((norm.clone(), level.clone())) {
-            entries.push((norm, level, drawing));
+            entries.push((norm, level, drawing.map(|p| normalize_path(&p))));
         }
     };
 
