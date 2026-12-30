@@ -102,6 +102,7 @@ pub enum Act {
     DrawingViewComplexSection,
     DrawingViewFlat,
     DrawingSmartView,
+    LinkedProperties,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
@@ -150,9 +151,13 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
     Some(KeyboardShortcut::new(Modifiers::NONE, key))
 }
 
+const fn alt(key: Key) -> Option<KeyboardShortcut> {
+    Some(KeyboardShortcut::new(Modifiers::ALT, key))
+}
+
 use Context::{Anywhere, Drawing, Model, ModelOrSketch, Sketch};
 
-pub const ACTIONS: [Action; 94] = [
+pub const ACTIONS: [Action; 95] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -658,6 +663,14 @@ pub const ACTIONS: [Action; 94] = [
         "Context-aware drawing view tool: base, projection, detail, section, crop and part break (Tab switches mode, Space cycles optimal slots)",
         plain(Key::A),
         Drawing,
+    ),
+    action(
+        Act::LinkedProperties,
+        "document.linked_properties",
+        "Linked properties",
+        "Edit properties of linked models, variants and project files in a table",
+        alt(Key::C),
+        Anywhere,
     ),
 ];
 

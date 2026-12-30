@@ -1168,6 +1168,71 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "query_linked_properties",
+        description: "Collect the tabular linked-properties snapshot (rows with inheritance provenance, validation issues and column profiles) for the active model (`scope: \"model\"`), a standalone drawing (`scope: \"drawing\"`, `path`), or a project folder (`scope: \"folder\"`, optional `path`).",
+        params: || {
+            json!({"type": "object", "properties": {
+                "scope": {"type": "string", "enum": ["model", "drawing", "folder"]},
+                "path": {"type": "string"}
+            }, "additionalProperties": false})
+        },
+        run: |s, p| {
+            let scope_name = p.get("scope").and_then(Value::as_str).unwrap_or("model");
+            let project = s.project();
+            let snapshot = match scope_name {
+                "model" => crate::drawing::collect_in_memory_model_table(&s.doc, s.path.as_deref(), project.as_deref())?,
+                "drawing" => {
+                    let path = PathBuf::from(text(p, "path")?);
+                    crate::drawing::collect_property_table(&crate::drawing::PropertyTableScope::Drawing(path), project.as_deref(), &|_| None)?
+                }
+                "folder" => {
+                    let folder = match p.get("path").and_then(Value::as_str) {
+                        Some(dir) => PathBuf::from(dir),
+                        None => project
+                            .clone()
+                            .or_else(|| s.path.as_deref().and_then(Path::parent).map(Path::to_path_buf))
+                            .ok_or("`path` is required when no project directory is active")?,
+                    };
+                    crate::drawing::collect_property_table(&crate::drawing::PropertyTableScope::Folder(folder), project.as_deref(), &|_| None)?
+                }
+                other => return Err(format!("unknown linked properties scope `{other}`")),
+            };
+            let profiles = crate::drawing::load_property_profiles(project.as_deref());
+            Ok(json!({
+                "snapshot": snapshot,
+                "profiles": profiles,
+            }))
+        },
+    },
+    Command {
+        name: "apply_linked_properties",
+        description: "Apply a batch of linked-property edits to `mcadr-project.json` and referenced model files (and sync the open session when its own file is among them).",
+        params: || {
+            json!({"type": "object", "properties": {
+                "project_set": {"type": "object", "additionalProperties": {"type": "string"}},
+                "project_remove": {"type": "array", "items": {"type": "string"}},
+                "rows": {"type": "array", "items": {"type": "object"}}
+            }, "additionalProperties": false})
+        },
+        run: |s, p| {
+            let batch: crate::drawing::PropertyTableBatchUpdate =
+                serde_json::from_value(Value::Object(p.clone())).map_err(|e| format!("invalid batch update: {e}"))?;
+            let project = s.project();
+            let report = crate::drawing::apply_property_table_batch(&batch, project.as_deref())?;
+            // Keep the open session's in-memory `Doc` synchronized if its own path was edited.
+            if let Some(open_path) = s.path.as_deref() {
+                let open_canon = std::fs::canonicalize(open_path).unwrap_or_else(|_| open_path.to_path_buf());
+                for patch in &batch.rows {
+                    let patch_canon = std::fs::canonicalize(&patch.model_path).unwrap_or_else(|_| patch.model_path.clone());
+                    if patch_canon == open_canon {
+                        crate::drawing::properties::apply_doc_property_edits(&mut s.doc, patch.level.as_deref(), &patch.set, &patch.remove)?;
+                    }
+                }
+            }
+            Ok(json!(report))
+        },
+    },
+    Command {
         name: "list_metadata_presets",
         description: "The metadata presets the window offers (D277): `presets` by ID, each with its `set` of properties, its `label` (text \
                       or a dictionary of languages) and its `source` (`built-in`, `settings` or `project`); `diagnostics` says what could not \
