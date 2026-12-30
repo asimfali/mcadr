@@ -1082,6 +1082,45 @@ impl SmartViewTool {
                     frame.painter.add(egui::Shape::convex_polygon(screen_pts.clone(), preview_section_fill(), Stroke::NONE));
                     frame.painter.add(egui::Shape::closed_line(screen_pts, stroke));
                 }
+                // Paint enlarged contour geometry clipped inside the detail/local preview circle.
+                if matches!(mode, SmartViewInsideMode::Detail | SmartViewInsideMode::Local)
+                    && let Ok(proj) = frame.page.prepare_projection(parent.direction)
+                    && let Some((lo, _)) = frame.page.view_local_bounds(parent_key)
+                {
+                    let probe = ModelView {
+                        support: None,
+                        plane: None,
+                        parent: None,
+                        section: None,
+                        complex_section: None,
+                        auxiliary: None,
+                        local: None,
+                        detail: None,
+                        crop: None,
+                        local_sections: Vec::new(),
+                        breaks: Vec::new(),
+                        side: None,
+                        legacy_key: None,
+                        detached: false,
+                        id: Some(1),
+                        direction: parent.direction,
+                        origin: [0.0, 0.0],
+                        scale: 1.0,
+                        label_note: None,
+                        label_offset: None,
+                        arrow_offset: None,
+                    };
+                    let map_detail =
+                        |m: [f64; 2]| -> [f64; 2] { [origin[0] + (m[0] - (p0[0] - radius)) / scale, origin[1] + (m[1] - (p0[1] - radius)) / scale] };
+                    let wire_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 215, 255, 220));
+                    for [a, b] in proj.view_lines(&probe) {
+                        let ma = [a[0] + lo[0], a[1] + lo[1]];
+                        let mb = [b[0] + lo[0], b[1] + lo[1]];
+                        if let Some([ca, cb]) = clip_segment_to_circle(ma, mb, p0, radius) {
+                            frame.painter.line_segment([point(map_detail(ca)), point(map_detail(cb))], wire_stroke);
+                        }
+                    }
+                }
                 let label_text = match badge {
                     Some(b) => format!("{title} · {b}"),
                     None => title,
@@ -1561,6 +1600,31 @@ fn paint_hud(painter: &Painter, sheet_rect: Rect, hud: &HudInfo<'_>, dark_mode: 
     painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), egui::StrokeKind::Inside);
     painter.galley(min + Vec2::new(9.0, 5.0), g_top, text_color);
     painter.galley(min + Vec2::new(9.0, 5.0 + height * 0.5 - 2.0), g_hint, muted_color);
+}
+
+fn clip_segment_to_circle(a: [f64; 2], b: [f64; 2], center: [f64; 2], radius: f64) -> Option<[[f64; 2]; 2]> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let fx = a[0] - center[0];
+    let fy = a[1] - center[1];
+    let aa = dx * dx + dy * dy;
+    let r2 = radius * radius;
+    if aa < 1e-12 {
+        return (fx * fx + fy * fy <= r2).then_some([a, b]);
+    }
+    let bb = 2.0 * (fx * dx + fy * dy);
+    let cc = fx * fx + fy * fy - r2;
+    let disc = bb * bb - 4.0 * aa * cc;
+    if disc < 0.0 {
+        return None;
+    }
+    let sqrt_d = libm::sqrt(disc);
+    let t0 = ((-bb - sqrt_d) / (2.0 * aa)).max(0.0);
+    let t1 = ((-bb + sqrt_d) / (2.0 * aa)).min(1.0);
+    if t1 <= t0 {
+        return None;
+    }
+    Some([[a[0] + dx * t0, a[1] + dy * t0], [a[0] + dx * t1, a[1] + dy * t1]])
 }
 
 fn paper_radius_to_model(page: &DrawingPage, parent_key: DimensionView, parent_scale: f64, p0_local: [f64; 2], p1_paper: [f64; 2]) -> Option<f64> {
@@ -2734,5 +2798,70 @@ mod tests {
         assert_eq!(h.state().pages()[0].views.len(), 2, "detail view should be added");
         assert!(h.state().pages()[0].views[1].detail.is_some());
         assert!(h.state().pages()[0].detail_callout(DimensionView::Instance(2)).is_some(), "callout missing");
+    }
+
+    #[test]
+    fn smart_view_sheet_panel_tabs_exact_repro() {
+        let dir = TempDir::new("sheet-panel-tabs-repro");
+        let model_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_panel_tabs.json");
+        let model_dst = dir.path().join("sheet_panel_tabs.json");
+        std::fs::copy(&model_src, &model_dst).unwrap();
+        let drawing_path = dir.path().join("sheet_panel_tabs.mdw");
+        std::fs::write(
+            &drawing_path,
+            serde_json::json!({
+                "format": "mcadr-drawing/1",
+                "source": "sheet_panel_tabs.json",
+                "sheets": [{
+                    "name": "sheet",
+                    "op": "drawing_sheet",
+                    "inputs": [],
+                    "standard": "ESKD",
+                    "format": "A4",
+                    "orientation": "portrait",
+                    "metadata": { VIEWS_KEY: [] }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut h = drawing_harness(drawing_path);
+        h.state_mut().toggle_smart_view();
+        h.run();
+        // Place base view (Front, auto-scaled + auto-broken), then Below (Top) and Right (Left).
+        press_key(&mut h, Key::Space);
+        press_key(&mut h, Key::Enter);
+        wait_ready(&mut h);
+        // Chain 2 projections via Space + Enter (Right, then Below).
+        press_key(&mut h, Key::Space);
+        press_key(&mut h, Key::Enter);
+        wait_ready(&mut h);
+        press_key(&mut h, Key::Space);
+        press_key(&mut h, Key::Enter);
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.len(), 3);
+
+        // Place Detail view by 2 clicks inside base view + 1 click at bottom-right.
+        let (sheet_size, p0_paper, p1_paper, place_paper) = {
+            let page = &h.state().pages()[0];
+            let v = &page.views[0];
+            let sz = page.view_size(v).unwrap();
+            let p0 = [v.origin[0] + sz[0] * 0.75, v.origin[1] + sz[1] * 0.15];
+            let p1 = [v.origin[0] + sz[0] * 0.95, v.origin[1] + sz[1] * 0.15];
+            let place = [155.0, 105.0];
+            (page.sheet.size_mm, p0, p1, place)
+        };
+        let s0 = screen_on(&h, 0, sheet_size, p0_paper);
+        let s1 = screen_on(&h, 0, sheet_size, p1_paper);
+        let splace = screen_on(&h, 0, sheet_size, place_paper);
+        click_at(&mut h, s0);
+        click_at(&mut h, s1);
+        hover_at(&mut h, splace);
+        click_at(&mut h, splace);
+        wait_ready(&mut h);
+        let page = &h.state().pages()[0];
+        assert_eq!(h.state().error_text(), None);
+        assert_eq!(page.views.len(), 4);
+        assert!(page.detail_callout(DimensionView::Instance(4)).is_some());
     }
 }
