@@ -3546,7 +3546,7 @@ mod tests {
 
     #[test]
     fn inside_arrows_need_a_clear_gap_on_paper() {
-        for (span, outside) in [(5., true), (5.5, true), (6., false)] {
+        for (span, outside) in [(5., true), (5.5, true), (6.5, true), (7., false)] {
             let (strokes, _) = layout(LinearDimension {
                 anchors: [[8., 10.], [9., 10. + span]],
                 direction: LinearDirection::Vertical,
@@ -3563,7 +3563,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(bases, if outside { [7.5, 12.5 + span] } else { [12.5, 13.5] });
+            assert_eq!(bases, if outside { [7.5, 12.5 + span] } else { [12.5, 12.5 + span - 5.0] });
         }
     }
 
