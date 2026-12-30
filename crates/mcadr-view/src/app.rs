@@ -5,6 +5,7 @@
 
 mod drawing_settings;
 mod forms;
+mod linked_properties;
 mod native_windows;
 mod nest_preview;
 mod part_settings;
@@ -2142,6 +2143,7 @@ struct Viewer {
     text_color_error: Option<String>,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     part_settings: Option<part_settings::PartSettings>,
+    linked_properties: linked_properties::LinkedPropertiesState,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
     /// shows the window.
@@ -3526,6 +3528,7 @@ impl Viewer {
             text_color_error: None,
             drawing_settings: None,
             part_settings: None,
+            linked_properties: linked_properties::LinkedPropertiesState::default(),
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -12312,10 +12315,14 @@ impl Viewer {
             self.reload_library_records();
         }
         let title = self.i18n.t("settings-title", "Settings…");
-        let table = (!matches!(section, SettingsSection::Drawings | SettingsSection::Part))
+        let table = (!matches!(section, SettingsSection::Drawings | SettingsSection::Part | SettingsSection::Numbering))
             .then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
         let width = table.as_ref().map_or(780.0, |table| mcadr_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
+        let numbering_project = (section == SettingsSection::Numbering).then(|| self.linked_properties_project()).flatten();
+        if section == SettingsSection::Numbering {
+            self.linked_properties.sync_numbering_for_project(numbering_project.as_deref());
+        }
         let materials = &self.materials;
         let rules = &self.rules;
         let rule_material = &mut self.rule_material;
@@ -12334,6 +12341,11 @@ impl Viewer {
         let ui_text_color = &mut self.ui_text_color;
         let text_color_dirty = &mut self.text_color_dirty;
         let text_color_error = &mut self.text_color_error;
+        let lp_numbering = &mut self.linked_properties.snapshot.numbering;
+        let lp_numbering_dirty = &mut self.linked_properties.numbering_dirty;
+        let lp_numbering_error = &self.linked_properties.error;
+        let lp_numbering_status = &self.linked_properties.status_message;
+        let mut save_numbering: Option<mcadr_model::drawing::NumberingConfig> = None;
         let mut drawing_saved = false;
         let mut part_result = part_settings::PartSettingsResult::default();
         let (keys, i18n) = (&self.keys, &self.i18n);
@@ -12375,7 +12387,7 @@ impl Viewer {
         let exists = path.is_some_and(|p| p.exists());
         let (mut open, mut create, mut tab, mut out) = (false, false, None, Default::default());
         let default_size = match section {
-            SettingsSection::Drawings | SettingsSection::Part => egui::vec2(width, 560.0),
+            SettingsSection::Drawings | SettingsSection::Part | SettingsSection::Numbering => egui::vec2(width, 560.0),
             SettingsSection::Interface => egui::vec2(width, 640.0),
             SettingsSection::Keys => egui::vec2(width, 500.0),
         };
@@ -12402,6 +12414,7 @@ impl Viewer {
                     ui.horizontal(|ui| {
                         for (s, label) in [
                             (SettingsSection::Interface, i18n.t("settings-tab-interface", "Interface")),
+                            (SettingsSection::Numbering, i18n.t("settings-tab-numbering", "Numbering")),
                             (SettingsSection::Part, i18n.t("settings-tab-part", "Part")),
                             (SettingsSection::Drawings, i18n.t("settings-tab-drawings", "Drawings")),
                             (SettingsSection::Keys, i18n.t("settings-tab-keys", "Hotkeys")),
@@ -12421,6 +12434,32 @@ impl Viewer {
                     }
                     if let Some(table) = &table {
                         out = ed.show(ui, table, &editable, self.table_zoom, i18n, &extra);
+                    } else if section == SettingsSection::Numbering {
+                        ui.separator();
+                        egui::ScrollArea::vertical().id_salt("settings_numbering_scroll").show(ui, |ui| {
+                            ui.push_id("settings_numbering_panel", |ui| {
+                                ui.heading(i18n.t("num-settings-title", "Drawing & assembly numbering"));
+                                ui.add_space(6.0);
+                                if linked_properties::show_numbering_settings_ui(ui, lp_numbering, i18n) {
+                                    *lp_numbering_dirty = true;
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    let can_save = numbering_project.is_some() && *lp_numbering_dirty;
+                                    if ui.add_enabled(can_save, egui::Button::new(i18n.t("num-save-project", "Save to project"))).clicked() {
+                                        save_numbering = Some(lp_numbering.clone());
+                                    }
+                                    if numbering_project.is_none() {
+                                        ui.label(egui::RichText::new(i18n.t("num-no-project-hint", "Open a project to save numbering rules")).weak());
+                                    }
+                                });
+                                if let Some(err) = lp_numbering_error.as_ref() {
+                                    ui.colored_label(ui.visuals().error_fg_color, err);
+                                } else if let Some(msg) = lp_numbering_status.as_ref() {
+                                    ui.weak(msg);
+                                }
+                            });
+                        });
                     } else if section == SettingsSection::Part {
                         part_result = part_settings::PartSettings::show(
                             part_settings,
@@ -12453,6 +12492,9 @@ impl Viewer {
                 }
             },
         );
+        if let Some(cfg) = save_numbering {
+            self.save_numbering_to_project(cfg);
+        }
         if let Some(section) = tab {
             self.settings_tab = section;
             self.settings_capture = None;
@@ -16669,6 +16711,7 @@ impl Viewer {
                         .is_some_and(|drawing| drawing.session().is_some() && drawing.doc().is_some_and(|doc| doc.sheets().len() > 1));
                 }
                 Act::DrawingReload => return self.active_drawing().is_some(),
+                Act::LinkedProperties => return self.has_linked_properties_source(),
                 Act::DrawingDimension => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::dimension_ready);
                 }
@@ -16791,6 +16834,7 @@ impl Viewer {
                             m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == name.as_str() && f["op"] == "sketch"))))
             }
             Act::Metadata => self.can_open_metadata(),
+            Act::LinkedProperties => self.has_linked_properties_source(),
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
             Act::Rectangle => !self.library.is_empty(),
@@ -16878,6 +16922,7 @@ impl Viewer {
             Act::EdgeFinish => self.docs[self.active].edge_finish.is_some(),
             Act::ToolTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Tools),
             Act::Settings => self.settings_editor.is_some(),
+            Act::LinkedProperties => self.linked_properties.open,
             Act::MaterialTable => {
                 self.settings_editor.is_some()
                     && self.settings_tab == crate::table::SettingsSection::Part
@@ -17296,6 +17341,7 @@ impl Viewer {
             }
             // Properties of the selected lines and arcs, or of the sketch's marked curves (D276).
             Act::Metadata => self.open_metadata(ui.ctx().pointer_latest_pos().unwrap_or_else(|| ui.ctx().content_rect().center())),
+            Act::LinkedProperties => self.open_linked_properties(),
             // The menu a held right click opens, at once, by the cursor.
             Act::Pattern => {
                 let at = ui.input(|i| i.pointer.latest_pos()).unwrap_or_else(|| ui.ctx().content_rect().center());
@@ -17433,6 +17479,7 @@ impl Viewer {
             self.item(ui, Act::MaterialTable, true);
             self.item(ui, Act::RuleTable, true);
             self.item(ui, Act::ToolTable, true);
+            self.item(ui, Act::LinkedProperties, true);
             self.item(ui, Act::Settings, true);
             self.item(ui, Act::FilletPresets, true);
             self.item(ui, Act::SmoothEdges, true);
@@ -17526,6 +17573,180 @@ impl Viewer {
             }
         });
         self.spots.insert("menu.help", r.response.rect);
+    }
+
+    /// Whether there is a drawing, model, or project to inspect in the linked-properties table.
+    fn has_linked_properties_source(&self) -> bool {
+        self.active_drawing().is_some() || self.docs.get(self.active).is_some_and(|d| d.model.is_some()) || self.project.is_some()
+    }
+
+    /// Resolves the project root relevant to the currently active drawing or model.
+    fn linked_properties_project(&self) -> Option<PathBuf> {
+        let context_path = if self.drawing_active() {
+            self.active_drawing().map(|d| d.path().to_path_buf())
+        } else {
+            self.docs.get(self.active).and_then(|d| d.path.clone())
+        };
+        mcadr_model::workspace::project_of(context_path.as_deref(), self.project.as_deref())
+    }
+
+    /// Opens the linked-properties table editor (`Alt+C`) and refreshes its snapshot.
+    fn open_linked_properties(&mut self) {
+        self.linked_properties.scope_kind = if self.drawing_active() && self.active_drawing().is_some() {
+            linked_properties::ScopeKind::Drawing
+        } else if self.docs.get(self.active).is_some_and(|d| d.model.is_some()) {
+            linked_properties::ScopeKind::ActiveModel
+        } else {
+            linked_properties::ScopeKind::ProjectFolder
+        };
+        self.linked_properties.open = true;
+        self.reload_linked_properties();
+    }
+
+    /// Re-collects the linked-properties snapshot for the selected scope.
+    fn reload_linked_properties(&mut self) {
+        use linked_properties::ScopeKind;
+        use mcadr_model::drawing::{PropertyTableScope, collect_in_memory_model_table, collect_property_table, load_property_profiles};
+
+        let project = self.linked_properties_project();
+        let profiles = load_property_profiles(project.as_deref());
+        let sources = OpenModels::capture(&self.docs, self.active);
+        let lookup = |p: &Path| sources.lookup(p);
+
+        let result = match self.linked_properties.scope_kind {
+            ScopeKind::Drawing => match self.active_drawing().map(|d| d.path().to_path_buf()) {
+                Some(path) => collect_property_table(&PropertyTableScope::Drawing(path), project.as_deref(), &lookup),
+                None => Err("no active standalone drawing".into()),
+            },
+            ScopeKind::ActiveModel => {
+                let active_path = self.docs.get(self.active).and_then(|d| d.path.clone());
+                if let Some(path) = active_path {
+                    collect_property_table(&PropertyTableScope::ActiveModel(path), project.as_deref(), &lookup)
+                } else if let Some(doc) = self.docs.get(self.active).filter(|d| d.model.is_some()) {
+                    let (tx, rx) = channel();
+                    match doc.requests.send(Request::DrawingSource(tx)).ok().and_then(|()| rx.recv().ok()) {
+                        Some(level_doc) => collect_in_memory_model_table(&level_doc, None, project.as_deref()),
+                        None => Err("failed to snapshot active model".into()),
+                    }
+                } else {
+                    Err("no active model".into())
+                }
+            }
+            ScopeKind::ProjectFolder => {
+                let folder = project
+                    .clone()
+                    .or_else(|| self.active_drawing().and_then(|d| d.path().parent().map(Path::to_path_buf)))
+                    .or_else(|| self.docs.get(self.active).and_then(|d| d.path.as_deref()).and_then(Path::parent).map(Path::to_path_buf));
+                match folder {
+                    Some(dir) => collect_property_table(&PropertyTableScope::Folder(dir), project.as_deref(), &lookup),
+                    None => Err("no project or document folder".into()),
+                }
+            }
+        };
+
+        match result {
+            Ok(snapshot) => {
+                self.linked_properties.set_snapshot(snapshot, profiles);
+                self.linked_properties.error = None;
+            }
+            Err(err) => {
+                self.linked_properties.profiles = profiles;
+                self.linked_properties.error = Some(err);
+            }
+        }
+    }
+
+    /// Applies batch edits from the linked-properties editor, syncs open model tabs and refreshes
+    /// standalone drawings so title blocks update immediately.
+    fn apply_linked_properties(&mut self, ctx: &egui::Context, batch: mcadr_model::drawing::PropertyTableBatchUpdate) {
+        let project = self.linked_properties.snapshot.project_root.clone().or_else(|| self.linked_properties_project());
+        match mcadr_model::drawing::apply_property_table_batch(&batch, project.as_deref()) {
+            Ok(report) => {
+                // Sync open model tabs whose files were updated on disk.
+                let updated_keys: BTreeSet<PathBuf> = report.updated_models.iter().map(|p| Self::drawing_document_key(p)).collect();
+                for i in 0..self.docs.len() {
+                    let Some(doc_path) = self.docs[i].path.clone() else { continue };
+                    let key = Self::drawing_document_key(&doc_path);
+                    if !updated_keys.contains(&key) {
+                        continue;
+                    }
+                    if !self.dirty(i) {
+                        let _ = self.docs[i].requests.send(Request::Open { path: doc_path, project: self.project.clone() });
+                    } else {
+                        let active_level = self.docs[i].model.as_ref().and_then(|m| m.inspect["level"].as_str().map(str::to_owned));
+                        for patch in &batch.rows {
+                            if Self::drawing_document_key(&patch.model_path) != key {
+                                continue;
+                            }
+                            if patch.level.is_some() || active_level.is_none() {
+                                let params = json!({
+                                    "level": patch.level,
+                                    "set": patch.set,
+                                    "remove": patch.remove,
+                                });
+                                let _ = self.docs[i].requests.send(Request::Command("edit_document_properties", params));
+                            }
+                        }
+                    }
+                }
+                // Refresh all open standalone drawings so title blocks reflect updated properties.
+                for drawing in &mut self.drawings {
+                    let sources = OpenModels::capture(&self.docs, self.active);
+                    drawing.refresh(ctx, &self.i18n, sources);
+                }
+                self.drawn = None;
+                let msg = self.i18n.f(
+                    "lp-status-applied",
+                    "Updated { $cells } cells across { $models } models",
+                    &[("cells", &report.updated_cells.to_string()), ("models", &report.updated_models.len().to_string())],
+                );
+                self.linked_properties.status_message = Some(msg);
+                self.linked_properties.error = None;
+                self.reload_linked_properties();
+            }
+            Err(err) => {
+                self.linked_properties.error = Some(err);
+            }
+        }
+    }
+
+    fn save_numbering_to_project(&mut self, cfg: mcadr_model::drawing::NumberingConfig) {
+        let project = self.linked_properties_project().or_else(|| self.linked_properties.snapshot.project_root.clone());
+        match project {
+            Some(project) => match mcadr_model::drawing::save_numbering_config(&project, &cfg) {
+                Ok(()) => {
+                    self.linked_properties.snapshot.numbering = cfg;
+                    self.linked_properties.numbering_dirty = false;
+                    self.linked_properties.numbering_project = Some(project);
+                    self.linked_properties.status_message = Some(self.i18n.t("num-saved-status", "Numbering rules saved to project").to_owned());
+                    self.linked_properties.error = None;
+                }
+                Err(err) => {
+                    self.linked_properties.error = Some(err);
+                }
+            },
+            None => {
+                self.linked_properties.error = Some(self.i18n.t("num-no-project-hint", "Open a project to save numbering rules").to_owned());
+            }
+        }
+    }
+
+    fn show_linked_properties(&mut self, ctx: &egui::Context) {
+        if !self.linked_properties.open {
+            return;
+        }
+        let has_drawing = self.active_drawing().is_some();
+        let has_model = self.docs.get(self.active).is_some_and(|d| d.model.is_some());
+        let has_project = self.linked_properties_project().is_some();
+        if let Some(act) = self.linked_properties.show(ctx, &self.i18n, has_drawing, has_model, has_project, &self.tab_colors) {
+            match act {
+                linked_properties::LinkedPropertiesAction::Reload => self.reload_linked_properties(),
+                linked_properties::LinkedPropertiesAction::Apply(batch) => self.apply_linked_properties(ctx, batch),
+                linked_properties::LinkedPropertiesAction::OpenModel(path) => self.open_path(ctx, path),
+                linked_properties::LinkedPropertiesAction::OpenDrawing(path) => self.open_drawing(ctx, path),
+                linked_properties::LinkedPropertiesAction::SaveNumbering(cfg) => self.save_numbering_to_project(cfg),
+            }
+        }
     }
 
     /// About MCADR dialog: version link, description, developer credit, and paths to log/settings.
@@ -18727,6 +18948,7 @@ impl Viewer {
         }
         self.lesson_card(ui.ctx());
         self.show_lesson_editor(ui.ctx());
+        self.show_linked_properties(ui.ctx());
         crate::profile::end_frame();
     }
 }
@@ -18957,6 +19179,7 @@ mod tests {
             text_color_error: None,
             drawing_settings: None,
             part_settings: None,
+            linked_properties: linked_properties::LinkedPropertiesState::default(),
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -27001,7 +27224,11 @@ mod tests {
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Interface);
         assert!(h.query_by_label("Create file").is_some(), "the interface has them");
-        h.get_by_label("Part").click();
+        h.get_by_label("Numbering").click();
+        h.run();
+        assert_eq!(h.state().settings_tab, SettingsSection::Numbering);
+        assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
+        h.query_all_by_label("Part").next().unwrap().click();
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Part);
         assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
