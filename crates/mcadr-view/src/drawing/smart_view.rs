@@ -180,6 +180,9 @@ pub(crate) struct SmartViewTool {
     pub(crate) inclined_edge: Option<([f64; 2], [f64; 2], [f64; 2])>,
     /// Active auto-placement candidate index cycled by `Space`.
     pub(crate) space_idx: Option<usize>,
+    /// Per-session override for fitting elongated base views by their short side with auto-break.
+    /// `None` follows `template.smart_view.fit_short_side_with_break`.
+    pub(crate) fit_short_side_override: Option<bool>,
     /// Cached resolved default `ViewSource` (and 3D bounds) for empty-sheet base view placement.
     cached_source: Option<(u64, Option<DefaultSourceInfo>)>,
     /// Cached active sheet spec and resolved `StandardTemplate`.
@@ -353,7 +356,10 @@ impl SmartViewTool {
         let next_dir = orients[(self.base_orient_idx + 1) % orients.len()];
         let body_bounds = frame.default_source.and_then(|s| s.body_bounds);
         let area = mcadr_drawing::sheet::view_area(frame.template, frame.spec, frame.page.sheet.frame);
-        let (scale, est_size) = resolve_base_scale_and_size(frame.page, area, dir, frame.default_scale, body_bounds);
+        let fit_short_with_break = self.fit_short_side_override.unwrap_or(frame.template.smart_view.fit_short_side_with_break);
+        let plan = plan_base_view_placement(frame.page, area, frame.template, dir, frame.default_scale, fit_short_with_break, body_bounds);
+        let scale = plan.scale;
+        let est_size = plan.paper_size;
         let candidates = base_view_candidates(frame.page, frame.spec, frame.template, est_size);
         let active_candidate = self.cycle_space(frame.space_pressed, &candidates);
 
@@ -368,15 +374,27 @@ impl SmartViewTool {
             .or_else(|| frame.hover_paper.map(|p| (clamp_to_area([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5]), None)))
             .or_else(|| frame.click_paper.map(|p| (clamp_to_area([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5]), None)));
 
+        let scale_tag = format_scale_ratio(scale);
+        let break_suffix =
+            if plan.breaks.is_empty() { String::new() } else { format!(" ({})", frame.lang.t("drawing-smart-view-auto-break-badge", "break")) };
+
         if let Some((origin, slot)) = placement {
             let valid = rect_fits_sheet(frame.page, origin, est_size);
-            let title = format!("{} ({})", frame.lang.t("drawing-smart-view-base", "Base view"), base_direction_label(dir, frame.lang));
+            let title = format!(
+                "{} ({}, {scale_tag}{break_suffix})",
+                frame.lang.t("drawing-smart-view-base", "Base view"),
+                base_direction_label(dir, frame.lang)
+            );
             let badge = slot.map(|(i, n, _)| format!("{} {}/{n}", frame.lang.t("drawing-smart-view-slot", "Slot"), i + 1));
             paint_placement_box(frame.painter, origin, est_size, &title, badge.as_deref(), valid, point);
         }
 
         let hud = HudInfo {
-            mode: format!("{} · {}", frame.lang.t("drawing-smart-view-base", "Base view"), base_direction_label(dir, frame.lang)),
+            mode: format!(
+                "{} · {} · {scale_tag}{break_suffix}",
+                frame.lang.t("drawing-smart-view-base", "Base view"),
+                base_direction_label(dir, frame.lang)
+            ),
             next_mode: Some(base_direction_label(next_dir, frame.lang).to_owned()),
             slot: active_candidate.map(|c| (c.index + 1, candidates.len())),
             hint: frame.lang.t("drawing-smart-view-hint-keys", "Tab: mode • Space: slot • Enter/LMB: place • Esc: back/exit"),
@@ -404,7 +422,7 @@ impl SmartViewTool {
                 detail: None,
                 crop: None,
                 local_sections: Vec::new(),
-                breaks: Vec::new(),
+                breaks: plan.breaks,
                 side: None,
                 legacy_key: None,
                 detached: false,
@@ -1390,15 +1408,36 @@ fn projected_bounds_model_mm(bounds: ([f64; 3], [f64; 3]), dir: ProjectionDirect
     (w.is_finite() && h.is_finite() && w > 1e-3 && h > 1e-3).then_some([w, h])
 }
 
-fn resolve_base_scale_and_size(
+#[derive(Clone, Debug)]
+struct BasePlacementPlan {
+    scale: f64,
+    paper_size: [f64; 2],
+    breaks: Vec<PartBreak>,
+}
+
+fn format_scale_ratio(scale: f64) -> String {
+    if (scale - 1.0).abs() < 1e-6 {
+        "1:1".to_owned()
+    } else if scale > 1.0 {
+        let denom = if (scale.fract()).abs() < 1e-6 { format!("{scale:.0}") } else { format!("{scale:.1}") };
+        format!("1:{denom}")
+    } else {
+        let num = 1.0 / scale;
+        let num_s = if (num.fract()).abs() < 1e-6 { format!("{num:.0}") } else { format!("{num:.1}") };
+        format!("{num_s}:1")
+    }
+}
+
+fn plan_base_view_placement(
     page: &DrawingPage,
     area: mcadr_drawing::sheet::SheetRect,
+    template: &StandardTemplate,
     dir: ProjectionDirection,
     default_scale: Option<f64>,
+    fit_short_side_with_break: bool,
     body_bounds: Option<([f64; 3], [f64; 3])>,
-) -> (f64, [f64; 2]) {
-    if let Ok(proj) = page.prepare_projection(dir) {
-        let scale = default_scale.unwrap_or_else(|| proj.initial_scale(page)).max(0.05);
+) -> BasePlacementPlan {
+    let model_size = if let Ok(proj) = page.prepare_projection(dir) {
         let probe = ModelView {
             support: None,
             plane: None,
@@ -1417,33 +1456,86 @@ fn resolve_base_scale_and_size(
             id: Some(1),
             direction: dir,
             origin: [0.0, 0.0],
-            scale,
+            scale: 1.0,
             label_note: None,
             label_offset: None,
             arrow_offset: None,
         };
-        let size = proj.view_size(&probe);
-        if size[0].is_finite() && size[1].is_finite() && size[0] > 4.0 && size[1] > 4.0 {
-            return (scale, size);
+        let sz = proj.view_size(&probe);
+        if sz[0].is_finite() && sz[1].is_finite() && sz[0] > 1e-3 && sz[1] > 1e-3 {
+            Some(sz)
+        } else {
+            body_bounds.and_then(|b| projected_bounds_model_mm(b, dir))
         }
-    }
-    if let Some(bounds) = body_bounds
-        && let Some([model_w, model_h]) = projected_bounds_model_mm(bounds, dir)
-    {
-        let max_w = (area.w * 0.85).max(10.0);
-        let max_h = (area.h * 0.85).max(10.0);
-        let scale = default_scale
-            .unwrap_or_else(|| {
+    } else {
+        body_bounds.and_then(|b| projected_bounds_model_mm(b, dir))
+    };
+
+    let Some([model_w, model_h]) = model_size else {
+        return BasePlacementPlan { scale: default_scale.unwrap_or(1.0).max(0.05), paper_size: DEFAULT_BASE_SIZE_MM, breaks: Vec::new() };
+    };
+
+    let avail_w = (area.w * 0.85).max(10.0);
+    let avail_h = (area.h * 0.85).max(10.0);
+    let horizontal_long = model_w >= model_h;
+    let long_len = model_w.max(model_h);
+    let short_len = model_w.min(model_h);
+    let long_avail = if horizontal_long { avail_w } else { avail_h };
+    let short_avail = if horizontal_long { avail_h } else { avail_w };
+    let elongated = long_len > 1.8 * short_len.max(1e-3);
+
+    let scale = default_scale
+        .unwrap_or_else(|| {
+            if fit_short_side_with_break && elongated {
+                // Pick the largest ESKD scale where the short side fits comfortably (leaving room
+                // for dimensions / projections), letting the long side shorten via PartBreak.
+                let short_target = (short_avail * 0.65).max(12.0);
                 mcadr_model::drawing::SCALE_DENOMINATORS
                     .iter()
                     .copied()
-                    .find(|&s| model_w / s <= max_w && model_h / s <= max_h)
+                    .find(|&s| short_len / s <= short_target)
                     .unwrap_or(*mcadr_model::drawing::SCALE_DENOMINATORS.last().unwrap_or(&200.0))
-            })
-            .max(0.05);
-        return (scale, [(model_w / scale).max(4.0), (model_h / scale).max(4.0)]);
+            } else {
+                mcadr_model::drawing::SCALE_DENOMINATORS
+                    .iter()
+                    .copied()
+                    .find(|&s| model_w / s <= avail_w && model_h / s <= avail_h)
+                    .unwrap_or(*mcadr_model::drawing::SCALE_DENOMINATORS.last().unwrap_or(&200.0))
+            }
+        })
+        .max(0.05);
+
+    let mut paper_w = (model_w / scale).max(4.0);
+    let mut paper_h = (model_h / scale).max(4.0);
+    let mut breaks = Vec::new();
+
+    if fit_short_side_with_break && long_len / scale > long_avail {
+        let gap_mm = template.part_break.gap_mm;
+        let min_cut_paper = template.automation.break_min_cut_mm;
+        let target_long_paper = long_avail.min(long_len / scale).max(32.0);
+        let kept_model = (target_long_paper - gap_mm).max(16.0) * scale;
+        let cut_model = long_len - kept_model;
+        if cut_model >= min_cut_paper * scale {
+            let start = 0.5 * (long_len - cut_model);
+            let axis = if horizontal_long { BreakAxis::Horizontal } else { BreakAxis::Vertical };
+            breaks.push(PartBreak {
+                axis,
+                start,
+                end: start + cut_model,
+                gap_mm: Some(gap_mm),
+                style: Some(template.part_break.default_style),
+                tilt_deg: 0.0,
+            });
+            let broken_paper = ((long_len - cut_model) / scale + gap_mm).max(12.0);
+            if horizontal_long {
+                paper_w = broken_paper;
+            } else {
+                paper_h = broken_paper;
+            }
+        }
     }
-    (default_scale.unwrap_or(1.0).max(0.05), DEFAULT_BASE_SIZE_MM)
+
+    BasePlacementPlan { scale, paper_size: [paper_w, paper_h], breaks }
 }
 
 fn estimate_derived_size(page: &DrawingPage, parent: &ModelView, mode: OutsideMode, default_scale: Option<f64>) -> [f64; 2] {
@@ -1619,6 +1711,82 @@ impl super::Standalone {
         if icons::tile(ui, name, hint, active, enabled, icons::view_smart).clicked() {
             self.toggle_smart_view();
         }
+    }
+
+    /// Compact parameter panel for the active Smart View tool (scale, short-side fit with
+    /// automatic break, orientation / mode selection).
+    pub(super) fn smart_view_panel(&mut self, ui: &mut egui::Ui, lang: &I18n) {
+        if self.view.smart_view.is_none() {
+            return;
+        }
+        let default_fit_short =
+            self.view.smart_view.as_ref().and_then(|t| t.cached_sheet.as_ref()).is_none_or(|c| c.template.smart_view.fit_short_side_with_break);
+        let has_selected_parent = self
+            .view
+            .selected_view
+            .is_some_and(|(pi, key)| key != DimensionView::Flat && self.pages().get(pi).is_some_and(|p| p.views.iter().any(|v| v.key() == key)));
+
+        const SCALE_CHOICES: &[(&str, f64)] = &[
+            ("1:1", 1.0),
+            ("1:2", 2.0),
+            ("1:2.5", 2.5),
+            ("1:4", 4.0),
+            ("1:5", 5.0),
+            ("1:10", 10.0),
+            ("1:15", 15.0),
+            ("1:20", 20.0),
+            ("1:25", 25.0),
+            ("1:50", 50.0),
+            ("1:100", 100.0),
+            ("2:1", 0.5),
+            ("4:1", 0.25),
+            ("5:1", 0.2),
+        ];
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(lang.t("drawing-smart-view-panel-title", "View settings"));
+            ui.horizontal(|ui| {
+                ui.label(lang.t("drawing-smart-view-scale", "Scale:"));
+                let selected_text =
+                    self.view.scale.map(format_scale_ratio).unwrap_or_else(|| lang.t("drawing-smart-view-scale-auto", "Auto").to_owned());
+                egui::ComboBox::from_id_salt("smart-view-scale-combo").selected_text(selected_text).width(88.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.view.scale, None, lang.t("drawing-smart-view-scale-auto", "Auto"));
+                    for &(label, val) in SCALE_CHOICES {
+                        ui.selectable_value(&mut self.view.scale, Some(val), label);
+                    }
+                });
+            });
+
+            if let Some(tool) = self.view.smart_view.as_mut() {
+                let mut fit_short = tool.fit_short_side_override.unwrap_or(default_fit_short);
+                if ui.checkbox(&mut fit_short, lang.t("drawing-smart-view-fit-short-break", "Fit by short side + auto-break")).changed() {
+                    tool.fit_short_side_override = Some(fit_short);
+                }
+
+                if !has_selected_parent {
+                    ui.label(lang.t("drawing-smart-view-orientation", "Orientation:"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, dir) in base_orientations().into_iter().enumerate() {
+                            let selected = tool.base_orient_idx % 7 == idx;
+                            if ui.selectable_label(selected, base_direction_label(dir, lang)).clicked() {
+                                tool.base_orient_idx = idx;
+                            }
+                        }
+                    });
+                } else if tool.inside_points.is_empty() {
+                    ui.label(lang.t("drawing-smart-view-mode", "Mode:"));
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in [OutsideMode::Projected, OutsideMode::Auxiliary, OutsideMode::Isometric] {
+                            let selected = tool.outside_mode == mode;
+                            if ui.selectable_label(selected, mode.label(lang)).clicked() {
+                                tool.outside_mode = mode;
+                                tool.space_idx = None;
+                            }
+                        }
+                    });
+                }
+            }
+        });
     }
 
     pub(super) fn capture_smart_view_keys(&mut self, ui: &mut egui::Ui) {

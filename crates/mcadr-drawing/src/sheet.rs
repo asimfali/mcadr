@@ -1344,6 +1344,9 @@ pub struct SmartViewSettings {
     pub inside_cycle: Vec<SmartViewInsideMode>,
     /// Keep Smart View active after placing a view for rapid chaining (`Esc` exits).
     pub stay_active_after_place: bool,
+    /// Fit elongated base views to the largest ESKD scale along their short side and insert an
+    /// automatic [`PartBreak`] along the long side when it exceeds the working area.
+    pub fit_short_side_with_break: bool,
     /// Standard clearance in paper mm used by `Space` auto-placement.
     pub auto_place_gap_mm: f64,
     /// Ordered base-view anchor centers (sheet mm) per format name (`A4`..`A0`).
@@ -1356,6 +1359,7 @@ impl Default for SmartViewSettings {
             inside_default: SmartViewInsideMode::Detail,
             inside_cycle: SmartViewInsideMode::ALL.to_vec(),
             stay_active_after_place: true,
+            fit_short_side_with_break: true,
             auto_place_gap_mm: 15.0,
             format_anchors: Self::default_format_anchors(),
         }

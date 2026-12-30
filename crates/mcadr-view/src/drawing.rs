@@ -2481,6 +2481,7 @@ impl Standalone {
             self.cancel_flat_placement();
         }
         self.view_tools_panel(ui, lang, &mut pick, &mut sources);
+        self.smart_view_panel(ui, lang);
         self.section_panel(ui, lang, &mut sources);
         self.auxiliary_local_edit_panel(ui, lang);
     }
