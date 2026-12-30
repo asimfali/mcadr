@@ -6,7 +6,7 @@
 - **Этапы 1–2 (`mcadr-model`):** `properties` в `File`/`Doc`, `Level` (с наследованием и `Option<String>`), `DrawingFile` + `title_block_source`; резолвер каскада с provenance (`PropertyOrigin`: проект → вычисляемые `mass`/`material`/`sheet.thickness` → модель → исполнение → авто листа → чертёж → лист) и write-back в [properties.rs](crates/mcadr-model/src/drawing/properties.rs), команды `query_document_properties`/`edit_document_properties` в [session.rs](crates/mcadr-model/src/session.rs), `apply_title_block_edit` в [document.rs](crates/mcadr-model/src/drawing/document.rs).
 - **Этап 3 (`mcadr-drawing`):** `TitleCellOverride`, `apply_title_block_overrides`, `layout_sheet_with_overrides` в [sheet.rs](crates/mcadr-drawing/src/sheet.rs) (90 тестов).
 - **Этап 4 (`mcadr-view`):** «вход в надпись» двойным кликом (зум + приглушение листа, возврат камеры), компактный верхний тулбар (высота ГОСТ, наклон, жирный, выравнивание, быстрые спецсимволы + `SPECIAL_SYMBOLS`, дробь `[ | ]`, `DRAWING_FIELDS`, источник/цель записи, «↺ Наследовать», `Ctrl+Enter`/`Esc`), инлайн-сетка `TextEdit` + `Tab` в [title_block_editor.rs](crates/mcadr-view/src/drawing/title_block_editor.rs), 4 `egui_kittest` теста, локализация `ru.ftl`.
-- **Осталось:** ручная приёмка автором в Windows и PR.
+- **Приёмка:** ручная приёмка автором в Windows пройдена, открыт PR.
 
 ## Следующий шаг
 
