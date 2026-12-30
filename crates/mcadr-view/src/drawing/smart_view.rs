@@ -501,7 +501,18 @@ impl SmartViewTool {
         let hover_side = cursor.map(|p| nearest_projection_side(frame.page, parent, p)).unwrap_or(ProjectionSide::Right);
         let seed_dir = derived_direction_for(parent, self.outside_mode, hover_side);
         let seed_max = available_space_on_side(area, parent_rect, hover_side, gap, align_projection);
-        let (seed_size, _) = plan_derived_size_and_breaks(frame.page, seed_dir, scale, seed_max, fit_short_with_break, frame.template);
+        let (seed_size, _, _) = plan_derived_size_and_breaks(
+            frame.page,
+            parent,
+            parent_rect,
+            hover_side,
+            align_projection,
+            seed_dir,
+            scale,
+            seed_max,
+            fit_short_with_break,
+            frame.template,
+        );
 
         let candidates = derived_view_candidates(frame.page, frame.template, parent_key, seed_size, align_projection);
         let active_candidate = self.cycle_space(frame.space_pressed, &candidates);
@@ -510,7 +521,18 @@ impl SmartViewTool {
         let active_side = active_candidate.and_then(|c| c.candidate.side).unwrap_or(hover_side);
         let direction = derived_direction_for(parent, self.outside_mode, active_side);
         let side_max = available_space_on_side(area, parent_rect, active_side, gap, align_projection);
-        let (est_size, breaks) = plan_derived_size_and_breaks(frame.page, direction, scale, side_max, fit_short_with_break, frame.template);
+        let (est_size, breaks, inherited_break) = plan_derived_size_and_breaks(
+            frame.page,
+            parent,
+            parent_rect,
+            active_side,
+            align_projection,
+            direction,
+            scale,
+            side_max,
+            fit_short_with_break,
+            frame.template,
+        );
 
         let align_origin = |raw_center: [f64; 2], side: ProjectionSide| -> [f64; 2] {
             let max_x = (area.x + area.w - est_size[0]).max(area.x);
@@ -558,8 +580,8 @@ impl SmartViewTool {
             .or_else(|| if hovering_inside { None } else { frame.hover_paper.map(|p| (align_origin(p, active_side), active_side, None)) });
 
         let dir_label = base_direction_label(direction, frame.lang);
-        let break_suffix =
-            if breaks.is_empty() { String::new() } else { format!(" ({})", frame.lang.t("drawing-smart-view-auto-break-badge", "break")) };
+        let has_any_break = !breaks.is_empty() || inherited_break;
+        let break_suffix = if has_any_break { format!(" ({})", frame.lang.t("drawing-smart-view-auto-break-badge", "break")) } else { String::new() };
         let box_title = format!("{} · {dir_label}{break_suffix}", self.outside_mode.label(frame.lang));
 
         if let Some((origin, side, slot)) = placement {
@@ -568,9 +590,7 @@ impl SmartViewTool {
             paint_placement_box(frame.painter, origin, est_size, &box_title, badge.as_deref(), valid, point);
 
             // Paint live projected contour preview so the user sees exactly which view will appear.
-            if breaks.is_empty()
-                && let Ok(proj) = frame.page.prepare_projection(direction)
-            {
+            if !has_any_break && let Ok(proj) = frame.page.prepare_projection(direction) {
                 let probe = ModelView {
                     support: None,
                     plane: None,
@@ -639,7 +659,18 @@ impl SmartViewTool {
         let letter = frame.page.next_section_letter.clone();
         let final_dir = derived_direction_for(parent, self.outside_mode, side);
         let final_max = available_space_on_side(area, parent_rect, side, gap, align_projection);
-        let (_, final_breaks) = plan_derived_size_and_breaks(frame.page, final_dir, scale, final_max, fit_short_with_break, frame.template);
+        let (_, final_breaks, _) = plan_derived_size_and_breaks(
+            frame.page,
+            parent,
+            parent_rect,
+            side,
+            align_projection,
+            final_dir,
+            scale,
+            final_max,
+            fit_short_with_break,
+            frame.template,
+        );
 
         let view = match self.outside_mode {
             OutsideMode::Projected => ModelView {
@@ -1601,14 +1632,19 @@ fn compute_auto_break_for_size(model_size: [f64; 2], scale: f64, max_paper: [f64
     ([paper_w, paper_h], breaks)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_derived_size_and_breaks(
     page: &DrawingPage,
+    parent: &ModelView,
+    parent_rect: mcadr_drawing::sheet::SheetRect,
+    side: ProjectionSide,
+    align_projection: bool,
     dir: ProjectionDirection,
     scale: f64,
     max_paper: [f64; 2],
     fit_short_side_with_break: bool,
     template: &StandardTemplate,
-) -> ([f64; 2], Vec<PartBreak>) {
+) -> ([f64; 2], Vec<PartBreak>, bool) {
     let model_size = page.prepare_projection(dir).ok().and_then(|proj| {
         let probe = ModelView {
             support: None,
@@ -1637,12 +1673,44 @@ fn plan_derived_size_and_breaks(
         (sz[0].is_finite() && sz[1].is_finite() && sz[0] > 1e-3 && sz[1] > 1e-3).then_some(sz)
     });
     let Some(ms) = model_size else {
-        return (DEFAULT_BASE_SIZE_MM, Vec::new());
+        return (DEFAULT_BASE_SIZE_MM, Vec::new(), false);
     };
+
+    // Linked projection views inherit `parent.breaks` along the shared projection axis
+    // (`effective_view_breaks` in mcadr-model): do not add a duplicate break on that axis,
+    // and adopt the parent's broken span along that axis so alignment & preview match 1:1.
+    let shared_axis = align_projection.then_some(match side {
+        ProjectionSide::Above | ProjectionSide::Below => BreakAxis::Horizontal,
+        ProjectionSide::Left | ProjectionSide::Right => BreakAxis::Vertical,
+    });
+    let inherited_v = shared_axis == Some(BreakAxis::Vertical) && parent.breaks.iter().any(|b| b.axis == BreakAxis::Vertical);
+    let inherited_h = shared_axis == Some(BreakAxis::Horizontal) && parent.breaks.iter().any(|b| b.axis == BreakAxis::Horizontal);
+    let inherited = inherited_v || inherited_h;
+
+    if inherited {
+        let mut paper_w = if inherited_h { parent_rect.w } else { (ms[0] / scale).max(4.0) };
+        let mut paper_h = if inherited_v { parent_rect.h } else { (ms[1] / scale).max(4.0) };
+        let mut extra_breaks = Vec::new();
+        if fit_short_side_with_break {
+            // Only auto-break the *non-inherited* axis if it still overflows its available space.
+            if !inherited_h && paper_w > max_paper[0] + 1e-3 {
+                let ([bw, _], brks) = compute_auto_break_for_size([ms[0], 1.0], scale, [max_paper[0], 1e6], template);
+                paper_w = bw;
+                extra_breaks.extend(brks);
+            } else if !inherited_v && paper_h > max_paper[1] + 1e-3 {
+                let ([_, bh], brks) = compute_auto_break_for_size([1.0, ms[1]], scale, [1e6, max_paper[1]], template);
+                paper_h = bh;
+                extra_breaks.extend(brks);
+            }
+        }
+        return ([paper_w, paper_h], extra_breaks, true);
+    }
+
     if fit_short_side_with_break {
-        compute_auto_break_for_size(ms, scale, max_paper, template)
+        let (sz, brks) = compute_auto_break_for_size(ms, scale, max_paper, template);
+        (sz, brks, false)
     } else {
-        ([(ms[0] / scale).max(4.0), (ms[1] / scale).max(4.0)], Vec::new())
+        ([(ms[0] / scale).max(4.0), (ms[1] / scale).max(4.0)], Vec::new(), false)
     }
 }
 
