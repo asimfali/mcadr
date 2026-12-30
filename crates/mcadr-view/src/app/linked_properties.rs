@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use egui::{Align, Color32, Key, Layout, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Color32, Key, RichText, Sense, Stroke, StrokeKind, Vec2};
 use mcadr_model::drawing::{
     COL_DRAWING, COL_FILE, COL_LEVEL, COL_OVERRIDES, PropertyColumn, PropertyOrigin, PropertyRowPatch, PropertyTableBatchUpdate,
     PropertyTableProfile, PropertyTableRow, PropertyTableSnapshot, PropertyTarget, PropertyValidationIssue, default_property_target,
@@ -480,14 +480,15 @@ impl LinkedPropertiesState {
         let mut action: Option<LinkedPropertiesAction> = None;
         let mut open = self.open;
         let title = i18n.t("lp-window-title", "Linked properties").to_string();
+        let screen = ctx.content_rect().shrink(6.0);
 
         egui::Window::new(title)
             .id(egui::Id::new("linked_properties_window"))
             .open(&mut open)
-            .resizable(true)
-            .collapsible(true)
-            .default_size([1080.0, 620.0])
-            .min_size([640.0, 320.0])
+            .fixed_pos(screen.min)
+            .fixed_size(screen.size())
+            .resizable(false)
+            .collapsible(false)
             .show(ctx, |ui| {
                 let can_folder = has_project || has_model || has_drawing;
                 let mut text_input_focused = false;
@@ -588,29 +589,29 @@ impl LinkedPropertiesState {
                         self.status_message = Some(i18n.t("lp-status-copied-csv", "Copied table as CSV").to_string());
                     }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let changed = self.change_count();
-                        let has_changes = self.has_changes();
-                        let apply_label = i18n.f("lp-apply", "Apply ({ $n })", &[("n", &changed.to_string())]);
-                        let accent = ui.visuals().selection.bg_fill;
-                        let apply_btn = egui::Button::new(RichText::new(apply_label).strong().color(if has_changes {
-                            Color32::WHITE
-                        } else {
-                            ui.visuals().weak_text_color()
-                        }))
-                        .fill(if has_changes { accent } else { ui.visuals().widgets.inactive.bg_fill });
-                        if ui.add_enabled(has_changes, apply_btn).clicked() {
-                            let batch = self.build_batch_update();
-                            if !batch.is_empty() {
-                                action = Some(LinkedPropertiesAction::Apply(batch));
-                            }
-                        }
+                    ui.separator();
 
-                        if ui.add_enabled(has_changes, egui::Button::new(i18n.t("lp-discard", "Discard"))).clicked() {
-                            self.clear_drafts();
-                            self.status_message = Some(i18n.t("lp-status-discarded", "Discarded unsaved edits").to_string());
+                    let changed = self.change_count();
+                    let has_changes = self.has_changes();
+                    if ui.add_enabled(has_changes, egui::Button::new(i18n.t("lp-discard", "Discard"))).clicked() {
+                        self.clear_drafts();
+                        self.status_message = Some(i18n.t("lp-status-discarded", "Discarded unsaved edits").to_string());
+                    }
+
+                    let apply_label = i18n.f("lp-apply", "Apply ({ $n })", &[("n", &changed.to_string())]);
+                    let accent = ui.visuals().selection.bg_fill;
+                    let apply_btn = egui::Button::new(RichText::new(apply_label).strong().color(if has_changes {
+                        Color32::WHITE
+                    } else {
+                        ui.visuals().weak_text_color()
+                    }))
+                    .fill(if has_changes { accent } else { ui.visuals().widgets.inactive.bg_fill });
+                    if ui.add_enabled(has_changes, apply_btn).clicked() {
+                        let batch = self.build_batch_update();
+                        if !batch.is_empty() {
+                            action = Some(LinkedPropertiesAction::Apply(batch));
                         }
-                    });
+                    }
                 });
 
                 ui.separator();
