@@ -38,11 +38,13 @@ mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
+pub mod smart_view;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
 pub use document::{
     AutoLayoutOptions, DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, FlatChoice, FlatPlacementMode, FlatView, LocalFragment,
     Lookup, PreviewResult, RootSource, SketchChoice, SketchView, ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
+pub use smart_view::{PlacementCandidate, base_view_candidates, derived_view_candidates};
 
 /// Render settings shared between drawing preview and PDF export (bend line types and bending rules).
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -12,4 +12,4 @@ pub mod standard_files;
 
 pub use hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
 pub use mcadr_math::symmetry;
-pub use sheet::{PartBreakSettings, PartBreakStyle};
+pub use sheet::{FormatViewAnchors, PartBreakSettings, PartBreakStyle, SmartViewInsideMode, SmartViewSettings};

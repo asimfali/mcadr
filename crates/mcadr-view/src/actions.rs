@@ -101,23 +101,29 @@ pub enum Act {
     DrawingViewPartBreak,
     DrawingViewComplexSection,
     DrawingViewFlat,
+    DrawingSmartView,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
-/// standalone drawing.
+/// model or sketch (not a drawing), or in a standalone drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
     Anywhere,
     Model,
     Sketch,
+    ModelOrSketch,
     Drawing,
 }
 
 impl Context {
     /// Whether a key could run in both: the same key may serve the model and a sketch, never
-    /// anywhere and either.
+    /// anywhere and either. `ModelOrSketch` overlaps `Model` and `Sketch` but not `Drawing`.
     fn overlaps(self, other: Self) -> bool {
-        self == other || self == Context::Anywhere || other == Context::Anywhere
+        self == other
+            || self == Context::Anywhere
+            || other == Context::Anywhere
+            || (self == Context::ModelOrSketch && matches!(other, Context::Model | Context::Sketch))
+            || (other == Context::ModelOrSketch && matches!(self, Context::Model | Context::Sketch))
     }
 }
 
@@ -144,9 +150,9 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
     Some(KeyboardShortcut::new(Modifiers::NONE, key))
 }
 
-use Context::{Anywhere, Drawing, Model, Sketch};
+use Context::{Anywhere, Drawing, Model, ModelOrSketch, Sketch};
 
-pub const ACTIONS: [Action; 93] = [
+pub const ACTIONS: [Action; 94] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -419,7 +425,7 @@ pub const ACTIONS: [Action; 93] = [
          nothing — a grid along the axes. Copies selected: shifted, left out, their pattern edited. \
          Then pick what to copy. The right button held on the sketch does the same. On a sheet, pick operations to copy along the axes of the blank",
         plain(Key::A),
-        Anywhere,
+        ModelOrSketch,
     ),
     action(
         Act::Infer,
@@ -645,6 +651,14 @@ pub const ACTIONS: [Action; 93] = [
         Drawing,
     ),
     action(Act::DrawingViewFlat, "drawing.view_flat", "Flat pattern view", "Place an unfold flat pattern on the active sheet", None, Drawing),
+    action(
+        Act::DrawingSmartView,
+        "drawing.smart_view",
+        "Smart view",
+        "Context-aware drawing view tool: base, projection, detail, section, crop and part break (Tab switches mode, Space cycles optimal slots)",
+        plain(Key::A),
+        Drawing,
+    ),
 ];
 
 impl Act {

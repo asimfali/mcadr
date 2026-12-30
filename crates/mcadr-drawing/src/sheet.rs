@@ -1287,6 +1287,189 @@ impl DrawingAutomationSettings {
     }
 }
 
+/// Interpretation selected when picking points inside an existing view in the Smart View tool (`A`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartViewInsideMode {
+    /// Enlarged detail view (`detail`).
+    Detail,
+    /// Detail view cut as a section (`detail` with `as_section = true`).
+    DetailSection,
+    /// Local view (`local`).
+    Local,
+    /// Section view cut along a line (`section` / `complex_section`).
+    Section,
+    /// Crop / partial view break (`crop`).
+    Crop,
+    /// Part break shortening a long view (`breaks`).
+    PartBreak,
+}
+
+impl SmartViewInsideMode {
+    /// Canonical default order of inside-view modes switched by `Tab`.
+    pub const ALL: [Self; 6] = [Self::Detail, Self::DetailSection, Self::Local, Self::Section, Self::Crop, Self::PartBreak];
+}
+
+/// Ordered optimal base-view anchor centers (sheet mm, origin bottom-left) for a sheet format.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FormatViewAnchors {
+    pub portrait: Vec<[f64; 2]>,
+    pub landscape: Vec<[f64; 2]>,
+}
+
+impl FormatViewAnchors {
+    pub fn for_orientation(&self, orientation: Orientation) -> &[[f64; 2]] {
+        match orientation {
+            Orientation::Portrait => &self.portrait,
+            Orientation::Landscape => &self.landscape,
+        }
+    }
+
+    pub fn for_orientation_mut(&mut self, orientation: Orientation) -> &mut Vec<[f64; 2]> {
+        match orientation {
+            Orientation::Portrait => &mut self.portrait,
+            Orientation::Landscape => &mut self.landscape,
+        }
+    }
+}
+
+/// Behavior rules and per-format optimal anchor points for the Smart View tool (`A`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartViewSettings {
+    /// Starting mode when picking points inside a selected view.
+    pub inside_default: SmartViewInsideMode,
+    /// Ordered cycle of inside-view modes switched by `Tab`.
+    pub inside_cycle: Vec<SmartViewInsideMode>,
+    /// Keep Smart View active after placing a view for rapid chaining (`Esc` exits).
+    pub stay_active_after_place: bool,
+    /// Standard clearance in paper mm used by `Space` auto-placement.
+    pub auto_place_gap_mm: f64,
+    /// Ordered base-view anchor centers (sheet mm) per format name (`A4`..`A0`).
+    pub format_anchors: BTreeMap<String, FormatViewAnchors>,
+}
+
+impl Default for SmartViewSettings {
+    fn default() -> Self {
+        Self {
+            inside_default: SmartViewInsideMode::Detail,
+            inside_cycle: SmartViewInsideMode::ALL.to_vec(),
+            stay_active_after_place: true,
+            auto_place_gap_mm: 15.0,
+            format_anchors: Self::default_format_anchors(),
+        }
+    }
+}
+
+impl SmartViewSettings {
+    /// Standard ESKD format names for default anchor presets.
+    pub const STANDARD_FORMATS: [&'static str; 5] = ["A4", "A3", "A2", "A1", "A0"];
+
+    /// Built-in ESKD optimal base-view anchor points (sheet mm) for A4–A0.
+    ///
+    /// Points are ordered by ESKD layout priority: upper-left main view (room for right/bottom
+    /// projections), center of working area (single view), upper-center (vertical pair),
+    /// upper-right, and lower-left above the title block.
+    pub fn default_format_anchors() -> BTreeMap<String, FormatViewAnchors> {
+        BTreeMap::from([
+            (
+                "A4".into(),
+                FormatViewAnchors {
+                    portrait: vec![[74.0, 218.0], [112.0, 176.0], [112.0, 218.0], [156.0, 218.0], [74.0, 120.0]],
+                    landscape: vec![[99.0, 155.0], [156.0, 132.0], [99.0, 125.0], [227.0, 155.0], [99.0, 95.0]],
+                },
+            ),
+            (
+                "A3".into(),
+                FormatViewAnchors {
+                    portrait: vec![[99.0, 308.0], [156.0, 230.0], [156.0, 308.0], [227.0, 308.0], [99.0, 152.0]],
+                    landscape: vec![[135.0, 218.0], [218.0, 176.0], [135.0, 168.0], [320.0, 218.0], [135.0, 119.0]],
+                },
+            ),
+            (
+                "A2".into(),
+                FormatViewAnchors {
+                    portrait: vec![[135.0, 435.0], [218.0, 317.0], [218.0, 435.0], [320.0, 435.0], [135.0, 199.0]],
+                    landscape: vec![[185.0, 308.0], [304.0, 230.0], [185.0, 230.0], [452.0, 308.0], [185.0, 152.0]],
+                },
+            ),
+            (
+                "A1".into(),
+                FormatViewAnchors {
+                    portrait: vec![[185.0, 616.0], [304.0, 440.0], [304.0, 616.0], [452.0, 616.0], [185.0, 265.0]],
+                    landscape: vec![[257.0, 435.0], [428.0, 317.0], [257.0, 317.0], [640.0, 435.0], [257.0, 199.0]],
+                },
+            ),
+            (
+                "A0".into(),
+                FormatViewAnchors {
+                    portrait: vec![[257.0, 870.0], [428.0, 614.0], [428.0, 870.0], [640.0, 870.0], [257.0, 359.0]],
+                    landscape: vec![[358.0, 616.0], [602.0, 440.0], [358.0, 440.0], [905.0, 616.0], [358.0, 265.0]],
+                },
+            ),
+        ])
+    }
+
+    /// Returns the inside-view `Tab` cycle rotated so `inside_default` is first.
+    pub fn effective_cycle(&self) -> Vec<SmartViewInsideMode> {
+        let mut unique = Vec::with_capacity(SmartViewInsideMode::ALL.len());
+        for &mode in &self.inside_cycle {
+            if !unique.contains(&mode) {
+                unique.push(mode);
+            }
+        }
+        if unique.is_empty() {
+            unique.extend_from_slice(&SmartViewInsideMode::ALL);
+        }
+        if let Some(pos) = unique.iter().position(|&m| m == self.inside_default) {
+            unique.rotate_left(pos);
+        } else {
+            unique.insert(0, self.inside_default);
+        }
+        unique
+    }
+
+    /// Returns ordered base-view anchor centers (sheet mm) for `(format, orientation)`.
+    ///
+    /// Falls back to built-in ESKD defaults for standard formats or proportional working-area
+    /// points for custom/multiple formats.
+    pub fn anchors_for(&self, format: &str, orientation: Orientation, view_area: SheetRect) -> Vec<[f64; 2]> {
+        if let Some(anchors) = self.format_anchors.get(format) {
+            let list = anchors.for_orientation(orientation);
+            if !list.is_empty() {
+                return list.to_vec();
+            }
+        }
+        if let Some(defaults) = Self::default_format_anchors().get(format) {
+            let list = defaults.for_orientation(orientation);
+            if !list.is_empty() {
+                return list.to_vec();
+            }
+        }
+        let ratios = [[0.32, 0.68], [0.50, 0.52], [0.50, 0.72], [0.72, 0.68], [0.32, 0.30]];
+        ratios.into_iter().map(|[rx, ry]| [view_area.x + view_area.w * rx, view_area.y + view_area.h * ry]).collect()
+    }
+
+    pub fn valid(&self) -> bool {
+        if !self.auto_place_gap_mm.is_finite() || !(2.0..=100.0).contains(&self.auto_place_gap_mm) {
+            return false;
+        }
+        if self.inside_cycle.is_empty() || !self.inside_cycle.contains(&self.inside_default) {
+            return false;
+        }
+        let mut seen = Vec::with_capacity(self.inside_cycle.len());
+        for &mode in &self.inside_cycle {
+            if seen.contains(&mode) {
+                return false;
+            }
+            seen.push(mode);
+        }
+        let valid_pt = |[x, y]: &[f64; 2]| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0 && *x <= 5000.0 && *y <= 5000.0;
+        self.format_anchors.values().all(|a| a.portrait.iter().all(valid_pt) && a.landscape.iter().all(valid_pt))
+    }
+}
+
 /// Built-in line types (dash patterns in sheet millimetres; empty means continuous solid line).
 pub const BUILTIN_LINE_TYPES: &[(&str, &[f64])] =
     &[("solid", &[]), ("dashed", &[3.0, 1.5]), ("dash_dot", &[5.0, 1.0, 1.0, 1.0]), ("dash_double_dot", &[6.0, 1.0, 0.8, 1.0, 0.8, 1.0])];
@@ -1507,6 +1690,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub automation: DrawingAutomationSettings,
     #[serde(default)]
+    pub smart_view: SmartViewSettings,
+    #[serde(default)]
     pub table_pagination: TablePaginationRule,
     #[serde(default)]
     pub pdf: crate::pdf::PdfSettings,
@@ -1577,6 +1762,11 @@ impl StandardTemplate {
         if !self.automation.valid() {
             return Err(SheetError::InvalidTemplate(
                 "invalid drawing automation parameters: check ranges for symmetry, radius, tiers, break cut/clearance and suffixes".into(),
+            ));
+        }
+        if !self.smart_view.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid smart view settings: check auto-placement gap, inside-view cycle and format anchor coordinates".into(),
             ));
         }
         if !self.pdf.valid() {
@@ -4010,5 +4200,63 @@ mod tests {
         let clamped_high = append_table_at(&mut sheet, &std_tpl, &spec_a3, &table, [1000.0, 1000.0], &BTreeMap::new(), &fonts).unwrap();
         assert!((clamped_high.x - (frame.x + frame.w - tw)).abs() < 1e-6);
         assert!((clamped_high.y - (frame.y + frame.h - th)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn smart_view_settings_defaults_and_validation() {
+        let defaults = SmartViewSettings::default();
+        assert!(defaults.valid());
+        assert_eq!(defaults.inside_default, SmartViewInsideMode::Detail);
+        assert!(defaults.stay_active_after_place);
+        assert_eq!(defaults.effective_cycle(), SmartViewInsideMode::ALL.to_vec());
+
+        // All ESKD standard formats A4..A0 have non-empty portrait and landscape anchors inside sheet bounds.
+        let tpl = eskd_template();
+        assert!(tpl.validate().is_ok());
+        for name in SmartViewSettings::STANDARD_FORMATS {
+            let fmt = tpl.formats.get(name).expect("ESKD format");
+            let anchors = defaults.format_anchors.get(name).expect("default format anchors");
+            for orientation in [Orientation::Portrait, Orientation::Landscape] {
+                let [w, h] = orient_dims(fmt.short_mm, fmt.long_mm, orientation);
+                let pts = anchors.for_orientation(orientation);
+                assert!(!pts.is_empty(), "{name} {orientation:?} must have anchors");
+                for &[x, y] in pts {
+                    assert!(x > 0.0 && x < w && y > 0.0 && y < h, "{name} {orientation:?} anchor [{x}, {y}] out of [{w}, {h}]");
+                }
+            }
+        }
+
+        // Changing inside_default rotates effective_cycle so it starts with inside_default.
+        let mut custom = defaults.clone();
+        custom.inside_default = SmartViewInsideMode::Section;
+        assert!(custom.valid());
+        assert_eq!(custom.effective_cycle()[0], SmartViewInsideMode::Section);
+
+        // JSON round-trip preserves settings.
+        let json = serde_json::to_string(&custom).unwrap();
+        let decoded: SmartViewSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, custom);
+
+        // Fallback for multiple formats uses proportional view_area coordinates.
+        let area = SheetRect { x: 20.0, y: 60.0, w: 600.0, h: 230.0 };
+        let multi = defaults.anchors_for("A4x3", Orientation::Landscape, area);
+        assert_eq!(multi.len(), 5);
+        for [x, y] in multi {
+            assert!(x > area.x && x < area.x + area.w);
+            assert!(y > area.y && y < area.y + area.h);
+        }
+
+        // Validation catches duplicate cycle items, invalid gap, and negative anchor coordinates.
+        let mut bad = defaults.clone();
+        bad.inside_cycle.push(SmartViewInsideMode::Detail);
+        assert!(!bad.valid());
+
+        let mut bad_gap = defaults.clone();
+        bad_gap.auto_place_gap_mm = 0.0;
+        assert!(!bad_gap.valid());
+
+        let mut bad_anchor = defaults;
+        bad_anchor.format_anchors.get_mut("A4").unwrap().portrait.push([-5.0, 100.0]);
+        assert!(!bad_anchor.valid());
     }
 }

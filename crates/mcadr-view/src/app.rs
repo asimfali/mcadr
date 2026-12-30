@@ -16682,6 +16682,9 @@ impl Viewer {
                 Act::DrawingViewFlat => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::flat_tool_ready);
                 }
+                Act::DrawingSmartView => {
+                    return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::smart_view_ready);
+                }
                 Act::Dimension | Act::Grid => return self.local_sketch_editing() && self.docs[self.active].sketch.is_some(),
                 Act::New
                 | Act::Open
@@ -16704,6 +16707,7 @@ impl Viewer {
             Context::Anywhere => true,
             Context::Model => self.docs[self.active].sketch.is_none(),
             Context::Sketch => self.docs[self.active].sketch.is_some(),
+            Context::ModelOrSketch => !self.embedded_drawing_focused(),
             Context::Drawing => self.embedded_drawing_focused(),
         };
         here && match a.act {
@@ -16737,7 +16741,8 @@ impl Viewer {
             | Act::DrawingViewLocalSection
             | Act::DrawingViewPartBreak
             | Act::DrawingViewComplexSection
-            | Act::DrawingViewFlat => false,
+            | Act::DrawingViewFlat
+            | Act::DrawingSmartView => false,
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -16857,6 +16862,7 @@ impl Viewer {
             Act::DrawingViewFlat => {
                 self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Flat))
             }
+            Act::DrawingSmartView => self.drawing_active() && self.active_drawing().is_some_and(crate::drawing::Standalone::smart_view_active),
             Act::LibraryPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Library),
             Act::ParameterTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Parameters),
             Act::Rib => self.docs[self.active].rib.is_some(),
@@ -17018,6 +17024,11 @@ impl Viewer {
             Act::DrawingViewFlat => {
                 if let Some(drawing) = self.active_drawing_mut() {
                     drawing.toggle_view_tool(crate::drawing::ViewToolKind::Flat);
+                }
+            }
+            Act::DrawingSmartView => {
+                if let Some(drawing) = self.active_drawing_mut() {
+                    drawing.toggle_smart_view();
                 }
             }
             Act::ExportPdf => {
@@ -18019,7 +18030,8 @@ impl Viewer {
                 | crate::drawing::DrawingAction::SetBendTableOrigin { .. }
                 | crate::drawing::DrawingAction::MoveFlat { .. }
                 | crate::drawing::DrawingAction::EditPartBreak { .. }
-                | crate::drawing::DrawingAction::ShiftPartBreak { .. },
+                | crate::drawing::DrawingAction::ShiftPartBreak { .. }
+                | crate::drawing::DrawingAction::SmartView(_, _),
             )
             | None => {}
         }

@@ -2,7 +2,13 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**Этапы 4–6 + расширение автооформления гибов (`feat/drawing-bends-stage4`).**
+**Умный вид (`feat/smart-view`, [план](status/smart-view.md)):**
+- **Этап 1 (точки форматов и настройки):** `SmartViewInsideMode`, `FormatViewAnchors`, `SmartViewSettings` (дефолты ЕСКД для A4–A0) в [sheet.rs](crates/mcadr-drawing/src/sheet.rs), секция «Умный вид» с редактором якорных точек и порядка `Tab` в [drawing_settings.rs](crates/mcadr-view/src/app/drawing_settings.rs) и [ru.ftl](crates/mcadr-view/locales/ru.ftl).
+- **Этап 2 (решатель авторазмещения `Space`):** детерминированный генератор кандидатов `base_view_candidates` / `derived_view_candidates` в [smart_view.rs](crates/mcadr-model/src/drawing/smart_view.rs) (5 unit-тестов).
+- **Этап 3 (контекстный автомат `A`):** `Act::DrawingSmartView` (`A`, `Context::Drawing`), сужение `Act::Pattern` до `Context::ModelOrSketch`, иконка `view_smart`, плитка первой в секции «Виды», [smart_view.rs](crates/mcadr-view/src/drawing/smart_view.rs) (пустой лист → базовый вид; снаружи вида → проекция/доп./изометрия; наклонное ребро → доп. вид; внутри вида → цикл `Tab` по настройке + 3+ точки → ломаный/местный разрез; `Space` перебирает слоты; HUD; цепочка; `Esc` шаг назад/выход; 1 шаг Undo).
+- **Этап 4 (тесты):** 6 `egui_kittest` тестов (`smart_view` + `drawing_settings`), включая детерминизм PDF на 1/4/16 потоках; `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, 213 тестов `mcadr-model --lib drawing`, 12 `actions::tests` — все зелёные. Осталась ручная приёмка в Windows.
+
+**Этапы 4–6 + расширение автооформления гибов (`feat/drawing-bends-stage4`, влито в `main`):**
 - **Этап 1–3:** влиты в `main` (#464) — секция правил «Автоматизация чертежа», детектор осей симметрии X/Y, анализатор 3D-требований гибов и карта занятости видов.
 - **Этапы 4–5 и интерактивность:** синтез размеров гибов на 3D-видах (`*`/`**`, антиколлизионная раскладка + `blocked_new_annotation_indices`), автооформление развёртки (ориентация, масштаб ЕСКД по короткой стороне, 1 или 2 разрыва `PartBreak` с защитой центральной оси симметрии, знак развёртки 7 мм, ТТ над таблицей гибов), интерактивное выделение/перетаскивание/удаление развёртки и разрывов.
 - **Расширение правил по реальным деталям (`flange.mpt`, `obt.mpt`):**
@@ -19,7 +25,7 @@
 - **CAM-ядро ([концепция и план](status/cam-concept.md), ветка `feat/cam-stage1`):** реализованы Этапы 1 и 2 — `crates/mcadr-cam` (CAM IR, профили `amada-lcg3015aj-2kwt.json` и `hsg-cypcut.json`, умные врезки, подетальный безопасный общий рез с лимитом кластера, авто-микроперемычки `tip-up`, переезды `FrogLeap`, `validate_toolpath`, `dry_run`, постпроцессор `Amada .NC`), CLI `mcadr cam`, оверлей `CAM Dry Run` в `nest_preview.rs`, 12 тестов (вкл. C4). Ждём ответ из цеха по открытому входу для HSG (`.lxd` / `.nc` / `.dxf`) для Этапа 3.
 - **Сборки, `PLM` и `RBAC` ([архитектура и план](status/assemblies-concept.md)):** детальная проработка этапа `A1` перед стартом реализации.
 - **UI/UX и чертежи ([план](status/drawing-ui.md)):** завершить ручную проверку оставшихся видов/разрезов на `C:\Users\Simanov\datum-demo\part\views_demo.json`.
-- **Умный вид ([план](status/smart-view.md)):** этап 1 (оптимальные точки форматов и настройки поведения, клавиша `A`).
+- **Умный вид ([план](status/smart-view.md), ветка `feat/smart-view`):** этапы 1–4 (код и тесты) готовы; осталась ручная приёмка автором в Windows и PR.
 - **CI ([план](status/ci.md)):** `--locked`/индекс в `lint`, кэш OCP, обёртка `windows-test-rustc` для Linux, A/B-медианы.
 
 ## Влито в `main`
