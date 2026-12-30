@@ -3780,6 +3780,20 @@ mod tests {
             checked_flange = true;
         }
         assert!(checked_flange, "upper flange dimension matching {:?} must be synthesized", flange_req.nominal);
+        let upper_label =
+            page.sheet.texts.iter().find(|t| t.text == "13,14**").expect("rendered obt.mpt sheet must contain 13,14** upper flange label");
+        assert!(
+            upper_label.style.angle_deg.abs() < 1e-6,
+            "13,14** lies in the GOST shaded sector and must be horizontal on a shelf, got angle {}",
+            upper_label.style.angle_deg
+        );
+        let radius_label =
+            page.sheet.texts.iter().find(|t| t.text.starts_with("R44,")).expect("rendered obt.mpt sheet must contain rolled radius label");
+        assert!(
+            radius_label.style.angle_deg.abs() > 1.0,
+            "rolled radius must sit along the radial line when it fits, got angle {}",
+            radius_label.style.angle_deg
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

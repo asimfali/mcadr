@@ -2724,6 +2724,7 @@ impl DimensionNumber {
                     }
                 }
             }
+            return None;
         }
         None
     }
@@ -5014,5 +5015,34 @@ mod tests {
             (from[0] - right_edge_of_text) < style.outside_text_offset(text_style.height_mm) + 1.0,
             "label must sit right next to break_end without a radius-past gap: from={from:?}, text_right={right_edge_of_text}"
         );
+    }
+
+    #[test]
+    fn shaded_sector_dimension_skips_line_and_continuation_for_horizontal_shelf() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle { bold: DimensionStyle::default().bold, ..TextStyle::gost_regular(3.5) };
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        // Direction at -70° (inside the GOST 2.307-2011 fig. 32 shaded sector): must skip both
+        // inside placement and line continuation and place the number horizontally on a shelf.
+        let (sin, cos) = libm::sincos((-70.0_f64).to_radians());
+        let len = 13.14;
+        let dim = LinearDimension {
+            anchors: [[0.0, 0.0], [len * cos, len * sin]],
+            direction: LinearDirection::Aligned,
+            placement: [10.0, 0.0],
+            nominal_mm: len,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: None,
+        };
+        let mut strokes = Vec::new();
+        let DimensionLayout { number, .. } =
+            dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text_style, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.style.angle_deg, 0.0, "shaded-sector dimension must be horizontal on a shelf");
+        let Geometry::Line { from, to } = strokes.last().unwrap().geometry else { panic!("expected horizontal shelf") };
+        assert!((from[1] - to[1]).abs() < 1e-9, "shelf must be horizontal: {from:?}..{to:?}");
     }
 }
