@@ -1922,10 +1922,10 @@ impl DiameterLine {
                 let base_d = radius_mm + if outside_arrow { arrow_length } else { 0.0 };
                 let start_d = if outside_arrow { radius_mm + arrow_length + tail_len } else { radius_mm };
                 let overrun = style.outside_line_overrun(text_style.height_mm);
-                let needed_end = base_d + total_run;
-                let end_d = advance.max(needed_end);
-                let lc_d = (base_d + text_offset + label_width / 2.0).max(end_d - overrun - label_width / 2.0);
-                let make_side = |ray: [f64; 2], start_from_center: f64| {
+                let make_side = |ray: [f64; 2], base_from_center: f64, start_from_center: f64, advance_on_ray: f64| {
+                    let needed_end = base_from_center + total_run;
+                    let end_d = advance_on_ray.max(needed_end);
+                    let lc_d = (base_from_center + text_offset + label_width / 2.0).max(end_d - overrun - label_width / 2.0);
                     let (along_side, angle_deg) = readable_line(ray);
                     let stroke = (end_d > start_from_center).then(|| {
                         let from = std::array::from_fn(|i| center[i] + ray[i] * start_from_center);
@@ -1935,11 +1935,11 @@ impl DiameterLine {
                     let center_point = std::array::from_fn(|i| center[i] + ray[i] * lc_d);
                     LineContinueSide { stroke, center: center_point, along: along_side, angle_deg }
                 };
-                let continuation =
-                    LineContinue { sides: [Some(make_side(direction, start_d)), Some(make_side([-direction[0], -direction[1]], past))] };
+                let preferred_side = make_side(direction, base_d, start_d, advance);
+                let alternate_side = make_side([-direction[0], -direction[1]], past, past, -advance);
+                let continuation = LineContinue { sides: [Some(preferred_side), Some(alternate_side)] };
                 let (middle, span, continuation_only) = if advance >= radius_mm {
-                    let lc = std::array::from_fn(|i| center[i] + direction[i] * lc_d);
-                    (lc, label_width + 2.0 * side_gap, true)
+                    (preferred_side.center, label_width + 2.0 * side_gap, true)
                 } else {
                     let line_len = radius_mm + past - if outside_arrow { 0.0 } else { arrow_length };
                     let mid = std::array::from_fn(|i| center[i] + direction[i] * ((radius_mm - past) * 0.5));
@@ -2259,13 +2259,20 @@ fn radial_continuation_side(start: [f64; 2], ray: [f64; 2], text_offset: f64, la
     }
 }
 
+/// Free room around a candidate placement: obstacle clearance first, sheet frame second.
+#[derive(Clone, Copy, Default)]
+struct PlacementScore {
+    obstacles: f64,
+    frame: f64,
+}
+
 /// A candidate text placement ready to be committed.
 struct PlacementCandidate {
     mask: SheetClearance,
     anchor: [f64; 2],
     angle_deg: f64,
     strokes: [Option<Stroke<'static>>; 2],
-    score: f64,
+    score: PlacementScore,
 }
 
 struct NumberRules {
@@ -2485,7 +2492,7 @@ impl DimensionNumber {
                         anchor,
                         angle_deg: label.style.angle_deg,
                         strokes: [ext_stroke, None],
-                        score: 0.0,
+                        score: PlacementScore::default(),
                     };
                     return Some(commit(label, candidate, annotations, masks));
                 }
@@ -2561,10 +2568,10 @@ impl DimensionNumber {
         let shelf_length = (left_over + label.width_mm + right_over).max(rules.leaders.min_shelf_length_mm);
         if let Some(radial) = radial_shelf {
             for avoid_crossing in [true, false] {
-                let mut best: Option<PlacementCandidate> = None;
-                for side in radial.sides.into_iter().flatten() {
-                    let preferred_horizontal = if side.ray[0] != 0.0 { side.ray[0].signum() } else { radial.horizontal };
-                    for level in 0..=3 {
+                for level in 0..=3 {
+                    let mut best: Option<PlacementCandidate> = None;
+                    for side in radial.sides.into_iter().flatten() {
+                        let preferred_horizontal = if side.ray[0] != 0.0 { side.ray[0].signum() } else { radial.horizontal };
                         let distance = radial.run + radial.step * level as f64;
                         let knee = [side.start[0] + side.ray[0] * distance, side.start[1] + side.ray[1] * distance];
                         for direction in [preferred_horizontal, -preferred_horizontal] {
@@ -2606,9 +2613,9 @@ impl DimensionNumber {
                             keep_best(&mut best, PlacementCandidate { mask: candidate_mask, anchor, angle_deg: 0.0, strokes: shelf, score });
                         }
                     }
-                }
-                if let Some(best) = best {
-                    return Some(commit(label, best, annotations, masks));
+                    if let Some(best) = best {
+                        return Some(commit(label, best, annotations, masks));
+                    }
                 }
             }
             return None;
@@ -2705,16 +2712,16 @@ impl DimensionNumber {
                 (inward_levels.as_slice(), true),
                 (inward_levels.as_slice(), false),
             ] {
-                let mut best: Option<PlacementCandidate> = None;
                 for &level in levels {
+                    let mut best: Option<PlacementCandidate> = None;
                     for direction_multiplier in [1.0, -1.0] {
                         if let Some(candidate) = shelf_candidate(level, direction_multiplier, avoid_crossing) {
                             keep_best(&mut best, candidate);
                         }
                     }
-                }
-                if let Some(best) = best {
-                    return Some(commit(label, best, annotations, masks));
+                    if let Some(best) = best {
+                        return Some(commit(label, best, annotations, masks));
+                    }
                 }
             }
         }
@@ -2722,11 +2729,27 @@ impl DimensionNumber {
     }
 }
 
-fn keep_best(best: &mut Option<PlacementCandidate>, candidate: PlacementCandidate) {
-    // Prefer a materially roomier side over the natural first side; comparable room keeps
-    // the deterministic order of the generator.
+fn materially_roomier(candidate: f64, current: f64) -> bool {
     const ROOM_GAIN: f64 = 1.25;
-    if best.as_ref().is_none_or(|current| candidate.score > current.score.max(0.0) * ROOM_GAIN + 1e-9) {
+    if candidate.is_infinite() {
+        !current.is_infinite()
+    } else if current.is_infinite() {
+        false
+    } else {
+        candidate > current.max(0.0) * ROOM_GAIN + 1e-9
+    }
+}
+
+fn keep_best(best: &mut Option<PlacementCandidate>, candidate: PlacementCandidate) {
+    // Prefer a materially roomier side over the natural first side (obstacles first, then
+    // sheet frame when obstacle clearance is comparable); comparable room keeps the
+    // deterministic order of the generator.
+    let better = best.as_ref().is_none_or(|current| {
+        materially_roomier(candidate.score.obstacles, current.score.obstacles)
+            || (!materially_roomier(current.score.obstacles, candidate.score.obstacles)
+                && materially_roomier(candidate.score.frame, current.score.frame))
+    });
+    if better {
         *best = Some(candidate);
     }
 }
@@ -2773,7 +2796,7 @@ fn point_stroke_distance(point: [f64; 2], stroke: &Stroke<'_>) -> f64 {
             } else {
                 let start = circular_point(center, start_rad, radius_mm);
                 let end = circular_point(center, start_rad + sweep_rad, radius_mm);
-                point_segment_distance(point, start, start).min(point_segment_distance(point, end, end))
+                libm::hypot(point[0] - start[0], point[1] - start[1]).min(libm::hypot(point[0] - end[0], point[1] - end[1]))
             }
         }
         Geometry::Triangle { points: [a, b, c] } => {
@@ -2796,7 +2819,7 @@ fn placement_clearance_score(
     masks: &[SheetClearance],
     annotations: &[Stroke<'_>],
     own_strokes: &std::ops::Range<usize>,
-) -> f64 {
+) -> PlacementScore {
     let mut obstacles = f64::INFINITY;
     let mut frame_margin = f64::INFINITY;
     let mut consider = |point: [f64; 2]| {
@@ -2841,7 +2864,7 @@ fn placement_clearance_score(
             }
         }
     }
-    if obstacles.is_finite() { obstacles } else { frame_margin }
+    PlacementScore { obstacles, frame: frame_margin }
 }
 
 fn radial_shelf_step(style: DimensionStyle, text_style: &TextStyle) -> f64 {
@@ -4902,5 +4925,94 @@ mod tests {
         assert_eq!(from, [-10.0, 0.0], "the open left side must be chosen");
         assert!(to[0] <= -end_d + 1e-9);
         assert!(label.anchor[0] < 0.0);
+    }
+
+    #[test]
+    fn continuation_breaks_obstacle_tie_using_frame_margin() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle { bold: DimensionStyle::default().bold, ..TextStyle::gost_regular(3.5) };
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let dim = LinearDimension {
+            anchors: [[10.0, 10.0], [18.0, 10.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [14.0, 12.0],
+            nominal_mm: 1234.56,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: None,
+        };
+        let mut strokes = Vec::new();
+        let DimensionLayout { number, .. } =
+            dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text_style, face, &mut strokes);
+        let own_end = strokes.len();
+        let style = DimensionStyle::default();
+        let total_run = style.outside_text_offset(text_style.height_mm) + number.label.width_mm + style.outside_line_overrun(text_style.height_mm);
+        let right_end = 18.0 + total_run;
+        // A horizontal part contour below gives both sides identical finite obstacle clearance,
+        // so the tight right frame margin must still steer the continuation to the left.
+        let solid = [line_stroke([-100.0, 0.0], [100.0, 0.0], 0.5)];
+        let frame = SheetRect { x: -100.0, y: -100.0, w: right_end + 0.5 + 100.0, h: 200.0 };
+        let label = number.place(face, 0.35, frame, &solid, &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(strokes.len(), own_end + 1);
+        let Geometry::Line { from, to } = strokes[own_end].geometry else { panic!("expected continuation line") };
+        assert_eq!(from, [10.0, 12.0], "frame tie-breaker must pick the roomier left side");
+        assert!(to[0] < 10.0);
+        assert!(label.anchor[0] < 10.0);
+    }
+
+    #[test]
+    fn shelf_stays_at_closest_unobstructed_level() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let radius = RadiusLine {
+            center: [0.0, 0.0],
+            radius_mm: 10.0,
+            direction: [0.0, 1.0],
+            placement: [0.0, 5.0],
+            nominal_mm: 123.45,
+            line_style: RadiusStyle::Center,
+            corner: None,
+            sphere: SpherePrefix::None,
+        };
+        let mut strokes = Vec::new();
+        let layout = radius.layout(DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
+        let own_end = strokes.len();
+        // Block both radial continuations (upward and vertical-left downward) while leaving
+        // rightward shelves at levels 0..=3 open; a solid contour above gives deeper levels
+        // larger obstacle clearance than level 0.
+        let forbidden = [SheetRect { x: -30.0, y: 11.0, w: 60.0, h: 60.0 }, SheetRect { x: -10.0, y: -40.0, w: 9.5, h: 39.5 }];
+        let solid = [line_stroke([-50.0, 8.0], [50.0, 8.0], 0.5)];
+        let _label = layout.number.place(face, 0.25, frame, &solid, &forbidden, 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        let Geometry::Line { from, to } = strokes[own_end].geometry else { panic!("expected horizontal shelf at level 0") };
+        assert!((from[1] - 0.0).abs() < 1e-9 && (to[1] - 0.0).abs() < 1e-9, "shelf must stay at level 0 (y=0), got {from:?}..{to:?}");
+        assert_eq!(strokes.len(), own_end + 1, "level 0 attaches directly without an extra radial leader");
+    }
+
+    #[test]
+    fn broken_diameter_alternate_continuation_starts_tight_to_break_end() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let dim = DiameterLine::Broken { center: [0.0, 0.0], radius_mm: 40.0, direction: [1.0, 0.0], placement: [50.0, 0.0], nominal_mm: 80.0 };
+        let mut strokes = Vec::new();
+        let style = DimensionStyle::default();
+        let layout = dim.layout(SpherePrefix::None, style, 0.25, &text_style, face, &mut strokes);
+        let own_end = strokes.len();
+        // Block the preferred right side so the alternate continuation past the break end is used.
+        let forbidden = [SheetRect { x: 40.5, y: -30.0, w: 60.0, h: 60.0 }];
+        let label = layout.number.place(face, 0.25, frame, &[], &forbidden, 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(strokes.len(), own_end + 1);
+        let Geometry::Line { from, to } = strokes[own_end].geometry else { panic!("expected alternate continuation line") };
+        let past = style.broken_past_center().min(40.0 * 0.5);
+        assert!((from[0] + past).abs() < 1e-9, "alternate continuation must start at break_end (-{past}), got {from:?}");
+        assert!(to[0] < from[0]);
+        let right_edge_of_text = label.anchor[0] + label.width_mm;
+        assert!(
+            (from[0] - right_edge_of_text) < style.outside_text_offset(text_style.height_mm) + 1.0,
+            "label must sit right next to break_end without a radius-past gap: from={from:?}, text_right={right_edge_of_text}"
+        );
     }
 }
