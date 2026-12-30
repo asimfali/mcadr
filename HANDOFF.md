@@ -2,13 +2,15 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**Умный вид (`feat/smart-view`, [план](status/smart-view.md)):**
-- **Этап 1 (точки форматов и настройки):** `SmartViewInsideMode`, `FormatViewAnchors`, `SmartViewSettings` (дефолты ЕСКД A4–A0, `fit_short_side_with_break`, `planned_view_count`) в [sheet.rs](crates/mcadr-drawing/src/sheet.rs), секция «Умный вид» в [drawing_settings.rs](crates/mcadr-view/src/app/drawing_settings.rs) и [ru.ftl](crates/mcadr-view/locales/ru.ftl).
-- **Этап 2 (решатель `Space`):** детерминированные `base_view_candidates` / `derived_view_candidates` в [smart_view.rs](crates/mcadr-model/src/drawing/smart_view.rs) (5 unit-тестов).
-- **Этап 3 (автомат `A`):** `Act::DrawingSmartView` (`A`, `Context::Drawing`), сужение `Act::Pattern` до `Context::ModelOrSketch`, панель «Параметры вида», ортогональная привязка проекций, живой контур превью, авторазрыв, HUD, цепочка, `Esc`/Undo в [smart_view.rs](crates/mcadr-view/src/drawing/smart_view.rs).
-- **Этап 4:** 8 `egui_kittest` тестов (вкл. детерминизм PDF 1/4/16 потоков и `sheet_panel_tabs.json`), ручная приёмка в Windows пройдена, открыт PR.
+**Инлайн-редактор основной надписи и метаданные документов (`feat/title-block-editor`, [план](status/title-block-editor.md)):**
+- **Этапы 1–2 (`mcadr-model`):** `properties` в `File`/`Doc`, `Level` (с наследованием и `Option<String>`), `DrawingFile` + `title_block_source`; резолвер каскада с provenance (`PropertyOrigin`: проект → вычисляемые `mass`/`material`/`sheet.thickness` → модель → исполнение → авто листа → чертёж → лист) и write-back в [properties.rs](crates/mcadr-model/src/drawing/properties.rs), команды `query_document_properties`/`edit_document_properties` в [session.rs](crates/mcadr-model/src/session.rs), `apply_title_block_edit` в [document.rs](crates/mcadr-model/src/drawing/document.rs).
+- **Этап 3 (`mcadr-drawing`):** `TitleCellOverride`, `apply_title_block_overrides`, `layout_sheet_with_overrides` в [sheet.rs](crates/mcadr-drawing/src/sheet.rs) (90 тестов).
+- **Этап 4 (`mcadr-view`):** «вход в надпись» двойным кликом (зум + приглушение листа, возврат камеры), компактный верхний тулбар (высота ГОСТ, наклон, жирный, выравнивание, быстрые спецсимволы + `SPECIAL_SYMBOLS`, дробь `[ | ]`, `DRAWING_FIELDS`, источник/цель записи, «↺ Наследовать», `Ctrl+Enter`/`Esc`), инлайн-сетка `TextEdit` + `Tab` в [title_block_editor.rs](crates/mcadr-view/src/drawing/title_block_editor.rs), 4 `egui_kittest` теста, локализация `ru.ftl`.
+- **Приёмка:** ручная приёмка автором в Windows пройдена, открыт PR.
 
 ## Следующий шаг
+
+- **Табличный редактор связанных свойств `Alt+C` ([план](status/linked-properties-editor.md)):** следующий этап поверх слоя метаданных из `title-block-editor.md`.
 
 - **Автооформление гибов (`obt.mpt` и следующие детали):** разобрать оставшиеся нюансы на `obt.mpt` (уточнение квадранта угла `95°41'4"**`, привязка верхней полки `13,43**`) и перейти к следующим деталям/правилам (отверстия и т.д.).
 - **CAM-ядро ([концепция и план](status/cam-concept.md), ветка `feat/cam-stage1`):** реализованы Этапы 1 и 2 — `crates/mcadr-cam` (CAM IR, профили `amada-lcg3015aj-2kwt.json` и `hsg-cypcut.json`, умные врезки, подетальный безопасный общий рез с лимитом кластера, авто-микроперемычки `tip-up`, переезды `FrogLeap`, `validate_toolpath`, `dry_run`, постпроцессор `Amada .NC`), CLI `mcadr cam`, оверлей `CAM Dry Run` в `nest_preview.rs`, 12 тестов (вкл. C4). Ждём ответ из цеха по открытому входу для HSG (`.lxd` / `.nc` / `.dxf`) для Этапа 3.
@@ -19,7 +21,7 @@
 
 ## Влито в `main`
 
-- **CAM-ядро этапы 1–2:** #467. **Автооформление гибов и листа в один клик:** #464–#466. **Архитектура сборок, `.mpt`, `PLM` и `RBAC` (D515–D518):** #462. **Черновик CAM-ядра:** #461. **Гибка и развёртка в PDF:** #458. **Трассировка подложки:** #457. **Релиз 0.6.5:** #456.
+- **Планы основной надписи и `Alt+C`:** #469. **Умный вид (`A`):** #468. **CAM-ядро этапы 1–2:** #467. **Автооформление гибов и листа в один клик:** #464–#466. **Архитектура сборок, `.mpt`, `PLM` и `RBAC` (D515–D518):** #462. **Черновик CAM-ядра:** #461. **Гибка и развёртка в PDF:** #458. **Трассировка подложки:** #457. **Релиз 0.6.5:** #456.
 
 ## Проверки
 

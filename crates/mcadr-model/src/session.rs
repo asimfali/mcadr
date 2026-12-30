@@ -1116,6 +1116,58 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "query_document_properties",
+        description: "Document/part metadata properties (designation, title, material, roles, custom keys) for the active level or a specified `level`, including root properties and level overrides.",
+        params: || json!({"type": "object", "properties": {"level": {"type": "string"}}, "additionalProperties": false}),
+        run: |s, p| {
+            let level = match p.get("level") {
+                None | Some(Value::Null) => s.active.as_deref(),
+                Some(Value::String(l)) => Some(l.as_str()),
+                Some(_) => return Err("`level` must be a string".into()),
+            };
+            let resolved = s.doc.resolved_properties(level)?;
+            let overrides = match level {
+                Some(lvl) => Some(s.doc.level_property_overrides(lvl)?),
+                None => None,
+            };
+            Ok(json!({
+                "level": level,
+                "properties": resolved,
+                "root": s.doc.properties,
+                "level_overrides": overrides,
+            }))
+        },
+    },
+    Command {
+        name: "edit_document_properties",
+        description: "Set or remove document/part metadata properties on the root model or a specified `level` (defaults to the active level) in one undo step.",
+        params: || {
+            json!({"type": "object", "properties": {
+                "level": {"type": "string"},
+                "set": {"type": "object", "additionalProperties": {"type": "string"}},
+                "remove": {"type": "array", "items": {"type": "string"}}
+            }, "additionalProperties": false})
+        },
+        run: |s, p| {
+            let level: Option<String> = match p.get("level") {
+                None | Some(Value::Null) => s.active.clone(),
+                Some(Value::String(l)) => Some(l.clone()),
+                Some(_) => return Err("`level` must be a string".into()),
+            };
+            let set: BTreeMap<String, String> = match p.get("set") {
+                None | Some(Value::Null) => BTreeMap::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("`set` must map strings to strings: {e}"))?,
+            };
+            let remove: Vec<String> = match p.get("remove") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("`remove` must be an array of strings: {e}"))?,
+            };
+            crate::drawing::properties::apply_doc_property_edits(&mut s.doc, level.as_deref(), &set, &remove)?;
+            let resolved = s.doc.resolved_properties(level.as_deref())?;
+            Ok(json!({"level": level, "properties": resolved}))
+        },
+    },
+    Command {
         name: "list_metadata_presets",
         description: "The metadata presets the window offers (D277): `presets` by ID, each with its `set` of properties, its `label` (text \
                       or a dictionary of languages) and its `source` (`built-in`, `settings` or `project`); `diagnostics` says what could not \
@@ -3463,6 +3515,46 @@ impl Session {
             metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
         } else {
             metadata.insert(TECHNICAL_REQUIREMENTS_KEY.to_owned(), serde_json::to_value(cleaned).map_err(|e| e.to_string())?);
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    /// Applies an inline title-block edit to an embedded drawing sheet (and to this model's
+    /// document properties / project file when targeted).
+    pub fn apply_sheet_title_block_edit(&mut self, edit: &crate::drawing::TitleBlockEdit) -> Result<Value, String> {
+        if edit.has_project_changes() {
+            let project = self.project().ok_or("no active project directory for project property write-back")?;
+            crate::drawing::write_project_properties(&project, &edit.project_set, &edit.project_remove)?;
+        }
+        if edit.has_model_changes() {
+            crate::drawing::properties::apply_doc_property_edits(&mut self.doc, self.active.as_deref(), &edit.model_set, &edit.model_remove)?;
+        }
+        let ix = self.find(&edit.sheet)?;
+        let mut op = self.graph.nodes()[ix as usize].op.clone();
+        let Op::DrawingSheet { properties, .. } = &mut op else {
+            return Err(format!("`{}` is not a drawing sheet", edit.sheet));
+        };
+        for key in &edit.drawing_remove {
+            properties.remove(key);
+        }
+        for (k, v) in &edit.drawing_set {
+            properties.insert(k.clone(), v.clone());
+        }
+        for key in &edit.sheet_remove {
+            properties.remove(key);
+        }
+        for (k, v) in &edit.sheet_set {
+            properties.insert(k.clone(), v.clone());
+        }
+        let _ = self.graph.set_op(ix, op);
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let cleaned: BTreeMap<String, mcadr_drawing::sheet::TitleCellOverride> =
+            edit.cell_overrides.iter().filter(|(_, ov)| !ov.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if cleaned.is_empty() {
+            metadata.remove(crate::drawing::TITLE_BLOCK_OVERRIDES_KEY);
+        } else {
+            metadata.insert(crate::drawing::TITLE_BLOCK_OVERRIDES_KEY.into(), serde_json::to_value(&cleaned).map_err(|e| e.to_string())?);
         }
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())

@@ -25,6 +25,7 @@ mod placement;
 mod sketch_view;
 mod smart_dimension;
 mod smart_view;
+mod title_block_editor;
 mod view_tools;
 use dimensions::DimensionTool;
 pub(crate) use dimensions::view_label;
@@ -458,6 +459,9 @@ pub(crate) struct DrawingView {
     focus_target_mm: Option<[f64; 2]>,
     inline_note_edit: Option<InlineNoteEdit>,
     label_context_menu: Option<(LabelHit, Pos2)>,
+    title_block_editor: Option<title_block_editor::TitleBlockEditor>,
+    /// Whether the active drawing belongs to a project (enables project property write-back target).
+    pub(crate) has_project: bool,
     /// Active sheet index mirrored from `Standalone` to highlight the active sheet border when multiple sheets are open.
     active_sheet: Option<usize>,
     cap_texture: Option<egui::TextureHandle>,
@@ -534,6 +538,10 @@ impl DrawingView {
     pub(crate) fn selected_break(&self) -> Option<(usize, DimensionView, BreakAxis, f64, f64)> {
         self.selected_break
     }
+
+    pub(crate) fn is_editing_title_block(&self) -> bool {
+        self.title_block_editor.is_some()
+    }
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -552,6 +560,7 @@ pub(crate) enum DrawingAction<'a> {
     PlaceSketchView(&'a DrawingPage, [f64; 2]),
     ViewTool(&'a DrawingPage, view_tools::ToolCommit),
     SmartView(&'a DrawingPage, smart_view::SmartViewCommit),
+    EditTitleBlock(Box<mcadr_model::drawing::TitleBlockEdit>),
 }
 
 pub struct Preview {
@@ -2031,6 +2040,11 @@ impl Standalone {
         self.view.break_drag = None;
         self.view.inline_note_edit = None;
         self.view.label_context_menu = None;
+        if let Some(editor) = self.view.title_block_editor.take()
+            && let Some((center, scale)) = editor.prev_canvas()
+        {
+            self.view.canvas.restore(center, scale);
+        }
         self.cancel_flat_placement();
     }
 
@@ -3344,6 +3358,45 @@ impl Standalone {
         }
     }
 
+    fn apply_title_block_edit(&mut self, edit: mcadr_model::drawing::TitleBlockEdit) {
+        let page_index = self.pages().iter().position(|p| p.name == edit.sheet);
+        if edit.has_project_changes() {
+            let Some(project) = mcadr_model::workspace::project_root(&self.path) else {
+                self.error = Some("no active project directory for project property write-back".into());
+                return;
+            };
+            if let Err(err) = mcadr_model::drawing::write_project_properties(&project, &edit.project_set, &edit.project_remove) {
+                self.error = Some(err);
+                return;
+            }
+        }
+        if edit.has_model_changes() {
+            let source = page_index.and_then(|idx| self.pages().get(idx)).and_then(|p| p.title_block_model_source.clone());
+            let Some(model_path) = source.as_ref().and_then(|s| s.path.clone()) else {
+                self.error = Some("no linked model file for model property write-back".into());
+                return;
+            };
+            let level = source.as_ref().and_then(|s| s.level.as_deref());
+            if let Err(err) = mcadr_model::drawing::write_model_properties(&model_path, level, &edit.model_set, &edit.model_remove) {
+                self.error = Some(err);
+                return;
+            }
+        }
+        let prev_overrides = page_index.and_then(|idx| self.pages().get(idx)).map(|p| &p.title_block_overrides);
+        let has_drawing_changes = !edit.drawing_set.is_empty()
+            || !edit.drawing_remove.is_empty()
+            || !edit.sheet_set.is_empty()
+            || !edit.sheet_remove.is_empty()
+            || prev_overrides.is_some_and(|prev| prev != &edit.cell_overrides);
+        if has_drawing_changes {
+            let _ = self.session_edit(|session| session.apply_title_block_edit(&edit));
+        } else {
+            self.tree = None;
+            self.render_needed = true;
+            self.error = None;
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -3373,21 +3426,25 @@ impl Standalone {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
         }
         self.view.pages_generation = self.pages_generation;
-        self.view.handle_smart_keys(ui);
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.view.inline_note_edit.is_some() || self.view.label_context_menu.is_some() {
-                self.view.inline_note_edit = None;
-                self.view.label_context_menu = None;
-            } else if let Some(tool) = self.view.smart_view.as_mut() {
-                if !tool.step_back_or_exit() {
-                    self.view.smart_view = None;
-                    self.view.pending_smart_view_tab = false;
-                    self.view.pending_smart_view_space = false;
-                    self.view.pending_smart_view_enter = false;
+        self.view.has_project = mcadr_model::workspace::project_root(&self.path).is_some();
+        let editing_title_block = self.view.title_block_editor.is_some();
+        if !editing_title_block {
+            self.view.handle_smart_keys(ui);
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.view.inline_note_edit.is_some() || self.view.label_context_menu.is_some() {
+                    self.view.inline_note_edit = None;
+                    self.view.label_context_menu = None;
+                } else if let Some(tool) = self.view.smart_view.as_mut() {
+                    if !tool.step_back_or_exit() {
+                        self.view.smart_view = None;
+                        self.view.pending_smart_view_tab = false;
+                        self.view.pending_smart_view_space = false;
+                        self.view.pending_smart_view_enter = false;
+                    }
+                } else {
+                    self.view.selected_break = None;
+                    self.cancel_command();
                 }
-            } else {
-                self.view.selected_break = None;
-                self.cancel_command();
             }
         }
         if let Some(candidate) = &self.replacement {
@@ -3395,8 +3452,10 @@ impl Standalone {
             self.sync_selected_sheet();
             return;
         }
-        self.arrow_projection(ui);
-        self.delete_selected_view_shortcut(ui);
+        if !editing_title_block {
+            self.arrow_projection(ui);
+            self.delete_selected_view_shortcut(ui);
+        }
         self.sync_flat_part_break_tool();
         if self.view.smart_view.is_some() {
             let models = sources();
@@ -3476,6 +3535,8 @@ impl Standalone {
                 } else if let Some(DrawingAction::SmartView(page, smart_commit)) = action {
                     let name = page.name.clone();
                     self.apply_smart_view_commit(&name, smart_commit);
+                } else if let Some(DrawingAction::EditTitleBlock(edit)) = action {
+                    self.apply_title_block_edit(*edit);
                 } else if let Some(DrawingAction::SelectSheet(page)) = action {
                     let name = page.name.clone();
                     if let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == name)) {
@@ -3510,6 +3571,21 @@ impl Preview {
             }
             if let Some((view_key, axis, start, end, _)) = hit_break_on_page(page, pos, point) {
                 return Some((index, view_key, axis, start, end));
+            }
+        }
+        None
+    }
+
+    fn hit_title_block_at(&self, view: &DrawingView, rect: Rect, pos: Pos2) -> Option<usize> {
+        for (index, page) in self.pages.iter().enumerate() {
+            let Some(tb) = page.title_block_rect else { continue };
+            let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
+            let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
+            if !page_area(rect, paper).contains(pos) {
+                continue;
+            }
+            if paper_rect_screen(tb, point).contains(pos) {
+                return Some(index);
             }
         }
         None
@@ -3578,7 +3654,9 @@ impl Preview {
         }
         let view_tool_active = view.view_tool.is_some();
         let smart_view_active = view.smart_view.is_some();
-        let command_active = view.dimension.is_some()
+        let editing_tb = view.title_block_editor.is_some();
+        let command_active = editing_tb
+            || view.dimension.is_some()
             || view.creation.is_some()
             || view_tool_active
             || smart_view_active
@@ -3587,14 +3665,25 @@ impl Preview {
             || view.sketch_place.is_some();
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
         let double_click_pos = (!command_active && response.double_clicked()).then(|| response.interact_pointer_pos().or(latest_pointer)).flatten();
-        let double_click_label = double_click_pos.and_then(|pos| self.hit_label_at(view, rect, pos));
-        let double_click_break =
-            if double_click_label.is_none() { double_click_pos.and_then(|pos| self.hit_break_at(view, rect, pos)) } else { None };
-        if double_click_label.is_none() && double_click_break.is_none() && (!view.canvas.adjusted || !command_active && response.double_clicked()) {
+        let double_click_tb = double_click_pos.and_then(|pos| self.hit_title_block_at(view, rect, pos).map(|idx| (idx, pos)));
+        let double_click_label = if double_click_tb.is_none() { double_click_pos.and_then(|pos| self.hit_label_at(view, rect, pos)) } else { None };
+        let double_click_break = if double_click_tb.is_none() && double_click_label.is_none() {
+            double_click_pos.and_then(|pos| self.hit_break_at(view, rect, pos))
+        } else {
+            None
+        };
+        if !editing_tb
+            && double_click_tb.is_none()
+            && double_click_label.is_none()
+            && double_click_break.is_none()
+            && (!view.canvas.adjusted || !command_active && response.double_clicked())
+        {
             view.canvas.fit(size, rect);
         }
         let fit = view.canvas.fit_scale;
-        view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
+        if !editing_tb {
+            view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
+        }
         if let Some(target) = view.focus_target_mm.take() {
             let p = view.canvas.screen(rect, target);
             if !rect.shrink(40.0).contains(p) {
@@ -3605,7 +3694,8 @@ impl Preview {
         let dark_mode = ui.visuals().dark_mode;
         let dark_paper = dark_mode && !view.white_sheet_in_dark_theme;
         painter.rect_filled(rect, 0.0, if dark_mode { DARK_PASTEBOARD_FILL } else { LIGHT_PASTEBOARD_FILL });
-        let pointer = (response.clicked()
+        let pointer = (!editing_tb
+            && response.clicked()
             && (view.dimension.is_some() || view.creation.is_some() || view_tool_active || smart_view_active || !response.double_clicked()))
         .then(|| response.interact_pointer_pos())
         .flatten();
@@ -3614,7 +3704,7 @@ impl Preview {
         let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
         let placing_fragment = view.fragment_place.is_some();
         let placing_sketch = view.sketch_place.is_some();
-        if response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active && !smart_view_active {
+        if !editing_tb && response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active && !smart_view_active {
             view.selected_view = None;
             view.selected_break = None;
             view.selected_modifier = None;
@@ -3626,7 +3716,15 @@ impl Preview {
             ui.ctx().request_repaint();
         }
         let mut pick = None;
-        if let Some(hit) = double_click_label {
+        if let Some((page_index, pos)) = double_click_tb
+            && let Some(page) = self.pages.get(page_index)
+            && let Some(editor) = title_block_editor::TitleBlockEditor::open(page, view.has_project, &mut view.canvas, rect, pos)
+        {
+            view.inline_note_edit = None;
+            view.label_context_menu = None;
+            view.title_block_editor = Some(editor);
+            ui.ctx().request_repaint();
+        } else if let Some(hit) = double_click_label {
             match hit {
                 LabelHit::View { page_index, view_key } => {
                     if let Some(page) = self.pages.get(page_index) {
@@ -3690,7 +3788,9 @@ impl Preview {
         } else {
             (false, false, false)
         };
-        let drag_enabled = view.creation.is_none()
+        let drag_enabled = !editing_tb
+            && view.title_block_editor.is_none()
+            && view.creation.is_none()
             && view.dimension.is_none()
             && view.placement.is_none()
             && !view_tool_active
@@ -4682,6 +4782,24 @@ impl Preview {
                 }
             } else if !cancel {
                 view.inline_note_edit = Some(edit);
+            }
+        }
+        if let Some(mut editor) = view.title_block_editor.take() {
+            match editor.show(ui, rect, &view.canvas, lang) {
+                title_block_editor::TitleBlockOutcome::Continue => {
+                    view.title_block_editor = Some(editor);
+                }
+                title_block_editor::TitleBlockOutcome::Commit(edit) => {
+                    if let Some((center, scale)) = editor.prev_canvas() {
+                        view.canvas.restore(center, scale);
+                    }
+                    pick = Some(DrawingAction::EditTitleBlock(edit));
+                }
+                title_block_editor::TitleBlockOutcome::Cancel => {
+                    if let Some((center, scale)) = editor.prev_canvas() {
+                        view.canvas.restore(center, scale);
+                    }
+                }
             }
         }
         pick

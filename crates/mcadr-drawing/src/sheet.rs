@@ -7,6 +7,7 @@
 //! Sheet coordinates are in millimetres with origin `(0, 0)` at the bottom-left corner of the
 //! sheet, `+X` right and `+Y` up (matching CAD and PDF coordinates).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -2077,12 +2078,150 @@ fn sheet_geometry(template: &StandardTemplate, spec: &SheetSpec) -> Result<([f64
     Ok((size_mm, frame))
 }
 
+/// Cell-level content and style overrides for a rendered title block.
+///
+/// Keyed by [`title_cell_override_key`] (`"{row},{col}"`) in a `BTreeMap` so serialization and
+/// application order remain deterministic.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TitleCellOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich: Option<RichText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slant: Option<Slant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_factor: Option<f64>,
+}
+
+impl TitleCellOverride {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.rich.is_none()
+            && self.height_mm.is_none()
+            && self.slant.is_none()
+            && self.bold.is_none()
+            && self.align.is_none()
+            && self.width_factor.is_none()
+    }
+}
+
+/// Canonical deterministic map key for a title block cell coordinate.
+pub fn title_cell_override_key(row: usize, col: usize) -> String {
+    format!("{row},{col}")
+}
+
+/// Parses a canonical `"{row},{col}"` title block override key, rejecting whitespace, signs,
+/// empty parts, and extra comma-separated tokens.
+pub fn parse_title_cell_override_key(key: &str) -> Option<(usize, usize)> {
+    let (r, c) = key.split_once(',')?;
+    if c.contains(',') || r.is_empty() || c.is_empty() || !r.bytes().all(|b| b.is_ascii_digit()) || !c.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((r.parse().ok()?, c.parse().ok()?))
+}
+
+fn apply_override_to_cell(cell: &mut CellTemplate, ov: &TitleCellOverride) {
+    if let Some(rich) = &ov.rich {
+        cell.rich = Some(rich.clone());
+    } else if let Some(text) = &ov.text {
+        cell.text = text.clone();
+        cell.rich = None;
+    }
+    if let Some(height_mm) = ov.height_mm {
+        cell.height_mm = Some(height_mm);
+    }
+    if let Some(slant) = ov.slant {
+        cell.slant = Some(slant);
+    }
+    if let Some(bold) = ov.bold {
+        cell.bold = Some(bold);
+    }
+    if let Some(align) = ov.align {
+        cell.align = align;
+    }
+    if let Some(width_factor) = ov.width_factor {
+        cell.width_factor = Some(width_factor);
+    }
+}
+
+fn cell_covers(cell: &CellTemplate, row: usize, col: usize) -> bool {
+    row >= cell.row && row < cell.row.saturating_add(cell.row_span) && col >= cell.col && col < cell.col.saturating_add(cell.col_span)
+}
+
+/// Applies per-cell overrides to a title block template without allocating when no valid
+/// in-bounds non-empty override is present.
+pub fn apply_title_block_overrides<'a>(table: &'a TableTemplate, overrides: &BTreeMap<String, TitleCellOverride>) -> Cow<'a, TableTemplate> {
+    if overrides.is_empty() {
+        return Cow::Borrowed(table);
+    }
+    let rows = table.rows_mm.len();
+    let cols = table.columns_mm.len();
+    let has_applicable = overrides.iter().any(|(key, ov)| {
+        if ov.is_empty() {
+            return false;
+        }
+        let Some((row, col)) = parse_title_cell_override_key(key) else {
+            return false;
+        };
+        row < rows && col < cols
+    });
+    if !has_applicable {
+        return Cow::Borrowed(table);
+    }
+
+    let mut cloned = table.clone();
+    let mut added = false;
+    for (key, ov) in overrides {
+        if ov.is_empty() {
+            continue;
+        }
+        let Some((row, col)) = parse_title_cell_override_key(key) else {
+            continue;
+        };
+        if row >= rows || col >= cols {
+            continue;
+        }
+        if let Some(cell) = cloned.cells.iter_mut().find(|c| c.row == row && c.col == col) {
+            apply_override_to_cell(cell, ov);
+        } else if !cloned.cells.iter().any(|c| cell_covers(c, row, col)) {
+            let mut cell = CellTemplate::empty(row, col);
+            apply_override_to_cell(&mut cell, ov);
+            cloned.cells.push(cell);
+            added = true;
+        }
+    }
+    if added {
+        cloned.cells.sort_by_key(|c| (c.row, c.col));
+    }
+    Cow::Owned(cloned)
+}
+
 /// Lays out a single sheet from `template`, `spec`, resolved `props` and `fonts` at horizontal
 /// canvas position `origin_x_mm`.
 pub fn layout_sheet(
     template: &StandardTemplate,
     spec: &SheetSpec,
     props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+    origin_x_mm: f64,
+) -> Result<SheetLayout, SheetError> {
+    layout_sheet_with_overrides(template, spec, props, &BTreeMap::new(), fonts, origin_x_mm)
+}
+
+/// Lays out a single sheet with optional cell-level overrides applied to the active title block.
+pub fn layout_sheet_with_overrides(
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    props: &BTreeMap<String, String>,
+    title_block_overrides: &BTreeMap<String, TitleCellOverride>,
     fonts: &FontStore,
     origin_x_mm: f64,
 ) -> Result<SheetLayout, SheetError> {
@@ -2106,8 +2245,9 @@ pub fn layout_sheet(
     let tb_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
     if !tb_name.is_empty() {
         let tb = template.title_blocks.get(tb_name).ok_or_else(|| SheetError::UnknownTitleBlock(tb_name.to_string()))?;
-        let xform = BlockTransform::new(StampAnchor::FrameBottomRightInside, 0.0, frame, tb);
-        place_table_block(template, tb, xform, frame, &effective_props, fonts, &mut lines, &mut texts)?;
+        let tb = apply_title_block_overrides(tb, title_block_overrides);
+        let xform = BlockTransform::new(StampAnchor::FrameBottomRightInside, 0.0, frame, &tb);
+        place_table_block(template, &tb, xform, frame, &effective_props, fonts, &mut lines, &mut texts)?;
     }
 
     // Side stamps (e.g. left filing margin, rotated top-left designation).
@@ -4269,5 +4409,166 @@ mod tests {
         let mut bad_anchor = defaults;
         bad_anchor.format_anchors.get_mut("A4").unwrap().portrait.push([-5.0, 100.0]);
         assert!(!bad_anchor.valid());
+    }
+
+    #[test]
+    fn title_cell_override_round_trip_empty_and_keys() {
+        let empty = TitleCellOverride::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+
+        let ov = TitleCellOverride {
+            text: Some("1".into()),
+            rich: None,
+            height_mm: Some(2.5),
+            slant: Some(Slant::Slanted),
+            bold: Some(true),
+            align: Some(Align::Center),
+            width_factor: Some(0.85),
+        };
+        assert!(!ov.is_empty());
+        let json = serde_json::to_string(&ov).unwrap();
+        assert!(!json.contains("rich"));
+        let decoded: TitleCellOverride = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, ov);
+
+        // Unknown fields are rejected.
+        assert!(serde_json::from_str::<TitleCellOverride>(r#"{"unknown":1}"#).is_err());
+
+        // Key helpers handle valid coordinates and reject malformed inputs.
+        assert_eq!(title_cell_override_key(0, 0), "0,0");
+        assert_eq!(title_cell_override_key(12, 34), "12,34");
+        assert_eq!(parse_title_cell_override_key("0,0"), Some((0, 0)));
+        assert_eq!(parse_title_cell_override_key("12,34"), Some((12, 34)));
+        for bad in ["", "0", ",0", "0,", " 0,0", "0,0 ", "0, 0", "+0,1", "-1,2", "1,2,3", "a,b", "999999999999999999999999999,0"] {
+            assert_eq!(parse_title_cell_override_key(bad), None, "expected None for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn apply_title_block_overrides_borrows_and_updates_cells_deterministically() {
+        let tpl = eskd_template();
+        let form1 = &tpl.title_blocks["form1"];
+
+        // Empty, all-empty, invalid, and out-of-bounds maps borrow without cloning.
+        assert!(matches!(apply_title_block_overrides(form1, &BTreeMap::new()), Cow::Borrowed(_)));
+        let non_applying = BTreeMap::from([
+            (title_cell_override_key(0, 0), TitleCellOverride::default()),
+            ("bad key".into(), TitleCellOverride { text: Some("x".into()), ..Default::default() }),
+            (title_cell_override_key(99, 0), TitleCellOverride { text: Some("oob".into()), ..Default::default() }),
+            (title_cell_override_key(0, 99), TitleCellOverride { text: Some("oob".into()), ..Default::default() }),
+        ]);
+        assert!(matches!(apply_title_block_overrides(form1, &non_applying), Cow::Borrowed(_)));
+
+        // Style override on {title} preserves text placeholder; revision row gets new cells;
+        // cell (4, 5) is covered by {title}'s span (row 3..8, col 5) and must NOT be inserted.
+        let overrides = BTreeMap::from([
+            (
+                title_cell_override_key(3, 5),
+                TitleCellOverride {
+                    height_mm: Some(7.0),
+                    slant: Some(Slant::Regular),
+                    bold: Some(true),
+                    align: Some(Align::Right),
+                    width_factor: Some(0.9),
+                    ..Default::default()
+                },
+            ),
+            (title_cell_override_key(4, 5), TitleCellOverride { text: Some("ignored-inside-span".into()), ..Default::default() }),
+            (title_cell_override_key(0, 0), TitleCellOverride { text: Some("1".into()), align: Some(Align::Center), ..Default::default() }),
+            (title_cell_override_key(0, 2), TitleCellOverride { text: Some("Изм. 01".into()), height_mm: Some(2.5), ..Default::default() }),
+            (title_cell_override_key(0, 4), TitleCellOverride { text: Some("01.02".into()), align: Some(Align::Center), ..Default::default() }),
+        ]);
+
+        let updated = apply_title_block_overrides(form1, &overrides);
+        assert!(matches!(updated, Cow::Owned(_)));
+
+        let title_cell = updated.cells.iter().find(|c| c.row == 3 && c.col == 5).unwrap();
+        assert_eq!(title_cell.text, "{title}");
+        assert_eq!(title_cell.height_mm, Some(7.0));
+        assert_eq!(title_cell.slant, Some(Slant::Regular));
+        assert_eq!(title_cell.bold, Some(true));
+        assert_eq!(title_cell.align, Align::Right);
+        assert_eq!(title_cell.width_factor, Some(0.9));
+
+        assert!(updated.cells.iter().all(|c| !(c.row == 4 && c.col == 5)));
+        assert_eq!(updated.cells.iter().find(|c| c.row == 0 && c.col == 0).unwrap().text, "1");
+        assert_eq!(updated.cells.iter().find(|c| c.row == 0 && c.col == 2).unwrap().text, "Изм. 01");
+        assert_eq!(updated.cells.iter().find(|c| c.row == 0 && c.col == 4).unwrap().text, "01.02");
+
+        // Cells remain sorted deterministically by (row, col).
+        assert!(updated.cells.windows(2).all(|w| (w[0].row, w[0].col) <= (w[1].row, w[1].col)));
+
+        // Text override clears existing rich text; rich override sets rich text.
+        let mut with_rich = form1.clone();
+        let target = with_rich.cells.iter_mut().find(|c| c.row == 3 && c.col == 5).unwrap();
+        target.rich = Some(RichText::from_legacy_text("rich original"));
+        let clear_rich = BTreeMap::from([(title_cell_override_key(3, 5), TitleCellOverride { text: Some("plain".into()), ..Default::default() })]);
+        let cleared = apply_title_block_overrides(&with_rich, &clear_rich);
+        let c = cleared.cells.iter().find(|c| c.row == 3 && c.col == 5).unwrap();
+        assert_eq!(c.text, "plain");
+        assert!(c.rich.is_none());
+
+        let replacement_rich = RichText::from_legacy_text("new rich");
+        let set_rich = BTreeMap::from([(
+            title_cell_override_key(3, 5),
+            TitleCellOverride { text: Some("ignored".into()), rich: Some(replacement_rich.clone()), ..Default::default() },
+        )]);
+        let replaced = apply_title_block_overrides(&with_rich, &set_rich);
+        let c = replaced.cells.iter().find(|c| c.row == 3 && c.col == 5).unwrap();
+        assert_eq!(c.rich.as_ref(), Some(&replacement_rich));
+        assert_eq!(c.text, "{title}");
+    }
+
+    #[test]
+    fn layout_sheet_with_overrides_renders_style_revision_cells_deterministically_and_exports_pdf() {
+        let tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let spec = SheetSpec { format: "A4".into(), orientation: None, title_block: Some("form1".into()), gap_mm: None, properties: BTreeMap::new() };
+        let props = BTreeMap::from([("title".into(), "Крышка".into())]);
+
+        let base = layout_sheet(&tpl, &spec, &props, &fonts, 0.0).unwrap();
+        let empty_ov = layout_sheet_with_overrides(&tpl, &spec, &props, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        assert_eq!(base, empty_ov);
+
+        let overrides = BTreeMap::from([
+            (
+                title_cell_override_key(3, 5),
+                TitleCellOverride {
+                    height_mm: Some(7.0),
+                    slant: Some(Slant::Regular),
+                    bold: Some(true),
+                    align: Some(Align::Right),
+                    width_factor: Some(0.9),
+                    ..Default::default()
+                },
+            ),
+            (title_cell_override_key(0, 0), TitleCellOverride { text: Some("1".into()), align: Some(Align::Center), ..Default::default() }),
+            (title_cell_override_key(0, 1), TitleCellOverride { text: Some("2".into()), align: Some(Align::Center), ..Default::default() }),
+            (title_cell_override_key(0, 2), TitleCellOverride { text: Some("ИЗМ-001".into()), height_mm: Some(2.5), ..Default::default() }),
+            (title_cell_override_key(0, 3), TitleCellOverride { text: Some("Сим.".into()), height_mm: Some(2.5), ..Default::default() }),
+            (title_cell_override_key(0, 4), TitleCellOverride { text: Some("05.06".into()), align: Some(Align::Center), ..Default::default() }),
+        ]);
+
+        let laid_a = layout_sheet_with_overrides(&tpl, &spec, &props, &overrides, &fonts, 0.0).unwrap();
+        let laid_b = layout_sheet_with_overrides(&tpl, &spec, &props, &overrides, &fonts, 0.0).unwrap();
+        assert_eq!(laid_a, laid_b);
+        assert_eq!(laid_a.hash, laid_b.hash);
+        assert_ne!(laid_a.hash, base.hash);
+
+        let title = laid_a.texts.iter().find(|t| t.text == "Крышка").unwrap();
+        assert_eq!(title.style.height_mm, 7.0);
+        assert_eq!(title.style.slant, Slant::Regular);
+        assert!(title.style.bold);
+        assert_eq!(title.align, Align::Right);
+        assert_eq!(title.style.width_factor, 0.9);
+
+        for expected in ["1", "2", "ИЗМ-001", "Сим.", "05.06"] {
+            assert!(laid_a.texts.iter().any(|t| t.text == expected), "missing overridden revision cell `{expected}`");
+        }
+
+        let pdf_bytes = crate::pdf::export(&[crate::pdf::Page { sheet: &laid_a, strokes: &[] }], &fonts).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        assert!(pdf_bytes.len() > 256);
     }
 }
