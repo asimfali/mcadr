@@ -919,7 +919,8 @@ impl SmartViewTool {
                 if let Some(hover) = frame.hover_paper
                     && let Some(local) = frame.page.view_paper_to_local(parent_key, hover)
                 {
-                    let r = libm::hypot(local[0] - p0[0], local[1] - p0[1]).max(0.5);
+                    let r = paper_radius_to_model(frame.page, parent_key, parent.scale, p0, hover)
+                        .unwrap_or_else(|| libm::hypot(local[0] - p0[0], local[1] - p0[1]).max(0.5));
                     match mode {
                         SmartViewInsideMode::Detail | SmartViewInsideMode::DetailSection => {
                             paint_detail_callout_on_parent(
@@ -987,8 +988,10 @@ impl SmartViewTool {
         }
 
         // View-creating modes (Detail, DetailSection, Local, Section).
-        // Clicking inside parent adds a 3rd point to transition to LocalSection / ComplexSection.
-        if let Some(click) = frame.click_paper
+        // Only Section mode transitions on a 3rd inside click into ComplexSection / LocalSection;
+        // Detail and Local modes always place the view on the 3rd click.
+        if mode == SmartViewInsideMode::Section
+            && let Some(click) = frame.click_paper
             && let Some(local) = inside_parent_local(frame.page, parent_key, click)
         {
             self.inside_points.push(local);
@@ -996,18 +999,25 @@ impl SmartViewTool {
             return None;
         }
 
-        let radius = libm::hypot(p1[0] - p0[0], p1[1] - p0[1]).max(1.0);
+        // Compute radius from paper distance when possible so picking near/across a PartBreak
+        // on a broken parent view never inflates the circle by the removed break span.
+        let radius = match (frame.page.view_local_to_paper(parent_key, p0), frame.page.view_local_to_paper(parent_key, p1)) {
+            (Some(a), Some(b)) => (libm::hypot(b[0] - a[0], b[1] - a[1]) * parent.scale.max(0.05)).max(1.0),
+            _ => libm::hypot(p1[0] - p0[0], p1[1] - p0[1]).max(1.0),
+        };
         let letter = frame.page.next_section_letter.clone();
         let arrow_dir = perp_unit(p0, p1).unwrap_or([0.0, 1.0]);
+        let area = mcadr_drawing::sheet::view_area(frame.template, frame.spec, frame.page.sheet.frame);
+        let max_detail_d = (area.w.min(area.h) * 0.75).max(20.0);
         let (scale, est_size) = match mode {
             SmartViewInsideMode::Detail | SmartViewInsideMode::DetailSection => {
-                let s = (parent.scale * 0.5).max(0.05);
-                let d = (2.0 * radius / s).clamp(16.0, 120.0);
+                let s = frame.default_scale.unwrap_or_else(|| next_enlarged_eskd_scale(parent.scale, radius, max_detail_d));
+                let d = (2.0 * radius / s).max(8.0);
                 (s, [d, d])
             }
             SmartViewInsideMode::Local => {
                 let s = frame.default_scale.unwrap_or(parent.scale);
-                let d = (2.0 * radius / s).clamp(16.0, 120.0);
+                let d = (2.0 * radius / s).max(8.0);
                 (s, [d, d])
             }
             SmartViewInsideMode::Section => (frame.default_scale.unwrap_or(parent.scale), DEFAULT_DERIVED_SIZE_MM),
@@ -1042,8 +1052,15 @@ impl SmartViewTool {
         let active_candidate = self.cycle_space(frame.space_pressed, &candidates);
 
         let hovering_inside = frame.hover_paper.is_some_and(|p| inside_parent_local(frame.page, parent_key, p).is_some());
-        let placement = active_candidate.map(|c| (c.candidate.origin, Some((c.index, candidates.len())))).or_else(|| {
-            (!hovering_inside).then_some(frame.hover_paper).flatten().map(|p| ([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5], None))
+        let clamp_origin = |raw: [f64; 2]| -> [f64; 2] {
+            let max_x = (area.x + area.w - est_size[0]).max(area.x);
+            let max_y = (area.y + area.h - est_size[1]).max(area.y);
+            [raw[0].clamp(area.x, max_x), raw[1].clamp(area.y, max_y)]
+        };
+
+        let placement = active_candidate.map(|c| (clamp_origin(c.candidate.origin), Some((c.index, candidates.len())))).or_else(|| {
+            let show_hover = mode != SmartViewInsideMode::Section || !hovering_inside;
+            show_hover.then_some(frame.hover_paper).flatten().map(|p| (clamp_origin([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5]), None))
         });
 
         if let Some((origin, slot)) = placement {
@@ -1055,7 +1072,30 @@ impl SmartViewTool {
             };
             let title = format!("{} ({})", inside_mode_label(mode, frame.lang), format_scale_badge(scale));
             let badge = slot.map(|(i, n)| format!("{} {}/{n}", frame.lang.t("drawing-smart-view-slot", "Slot"), i + 1));
-            paint_placement_box(frame.painter, origin, est_size, &title, badge.as_deref(), valid, point);
+            if matches!(mode, SmartViewInsideMode::Detail | SmartViewInsideMode::DetailSection | SmartViewInsideMode::Local) {
+                let d_mm = est_size[0];
+                let center_paper = [origin[0] + d_mm * 0.5, origin[1] + d_mm * 0.5];
+                let outline = super::view_tools::circular_wavy_points(center_paper, d_mm * 0.5);
+                let screen_pts: Vec<Pos2> = outline.into_iter().map(point).collect();
+                let stroke = super::placement::preview_stroke(valid);
+                if screen_pts.len() >= 3 {
+                    frame.painter.add(egui::Shape::convex_polygon(screen_pts.clone(), preview_section_fill(), Stroke::NONE));
+                    frame.painter.add(egui::Shape::closed_line(screen_pts, stroke));
+                }
+                let label_text = match badge {
+                    Some(b) => format!("{title} · {b}"),
+                    None => title,
+                };
+                frame.painter.text(
+                    point([center_paper[0], origin[1] + d_mm + 4.0]),
+                    egui::Align2::CENTER_BOTTOM,
+                    label_text,
+                    FontId::proportional(12.0),
+                    stroke.color,
+                );
+            } else {
+                paint_placement_box(frame.painter, origin, est_size, &title, badge.as_deref(), valid, point);
+            }
         }
 
         let hud = HudInfo {
@@ -1067,9 +1107,9 @@ impl SmartViewTool {
         paint_hud(frame.painter, frame.sheet_rect, &hud, frame.dark_mode);
 
         let commit_origin = if frame.enter_pressed {
-            active_candidate.map(|c| c.candidate.origin)
+            active_candidate.map(|c| clamp_origin(c.candidate.origin))
         } else {
-            frame.click_paper.map(|click| [click[0] - est_size[0] * 0.5, click[1] - est_size[1] * 0.5])
+            frame.click_paper.map(|click| clamp_origin([click[0] - est_size[0] * 0.5, click[1] - est_size[1] * 0.5]))
         };
 
         let origin = commit_origin?;
@@ -1521,6 +1561,28 @@ fn paint_hud(painter: &Painter, sheet_rect: Rect, hud: &HudInfo<'_>, dark_mode: 
     painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), egui::StrokeKind::Inside);
     painter.galley(min + Vec2::new(9.0, 5.0), g_top, text_color);
     painter.galley(min + Vec2::new(9.0, 5.0 + height * 0.5 - 2.0), g_hint, muted_color);
+}
+
+fn paper_radius_to_model(page: &DrawingPage, parent_key: DimensionView, parent_scale: f64, p0_local: [f64; 2], p1_paper: [f64; 2]) -> Option<f64> {
+    let p0_paper = page.view_local_to_paper(parent_key, p0_local)?;
+    Some((libm::hypot(p1_paper[0] - p0_paper[0], p1_paper[1] - p0_paper[1]) * parent_scale.max(0.05)).max(0.5))
+}
+
+/// Picks the next enlarged standard GOST 2.302-68 scale relative to `parent_scale` whose resulting
+/// detail diameter `2 * radius / s` fits within `max_d_mm`.
+fn next_enlarged_eskd_scale(parent_scale: f64, radius: f64, max_d_mm: f64) -> f64 {
+    const ALL_ESKD: &[f64] =
+        &[0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.4, 0.5, 1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
+    let target = (parent_scale * 0.5).max(0.05);
+    // Prefer the closest standard scale <= target that fits within max_d_mm; otherwise step up
+    // to a smaller magnification that fits.
+    let start_idx = ALL_ESKD.iter().position(|&s| s >= target - 1e-9).unwrap_or(ALL_ESKD.len() - 1);
+    for &s in &ALL_ESKD[start_idx..] {
+        if 2.0 * radius / s <= max_d_mm {
+            return s;
+        }
+    }
+    *ALL_ESKD.last().unwrap_or(&200.0)
 }
 
 fn inside_parent_local(page: &DrawingPage, parent_key: DimensionView, paper: [f64; 2]) -> Option<[f64; 2]> {
@@ -2632,5 +2694,45 @@ mod tests {
         assert!(!pdf_1.is_empty());
         assert_eq!(pdf_1, pdf_4, "PDF differed between 1 and 4 Rayon threads");
         assert_eq!(pdf_1, pdf_16, "PDF differed between 1 and 16 Rayon threads");
+    }
+
+    #[test]
+    fn smart_view_detail_on_broken_parent_by_click() {
+        let dir = TempDir::new("detail-broken-click");
+        let path = flange_drawing(dir.path(), "detail_broken", serde_json::json!([]), serde_json::json!([]), None);
+        let mut h = drawing_harness(path);
+        h.state_mut().toggle_smart_view();
+        h.run();
+        // Place base view via Space + Enter (per-view source).
+        press_key(&mut h, Key::Space);
+        press_key(&mut h, Key::Enter);
+        wait_ready(&mut h);
+        assert_eq!(h.state().error_text(), None, "base view error: {:?}", h.state().error_text());
+        assert_eq!(h.state().pages()[0].views.len(), 1);
+
+        let (sheet_size, p0_paper, p1_paper, outside_paper) = {
+            let page = &h.state().pages()[0];
+            let v = &page.views[0];
+            let sz = page.view_size(v).unwrap();
+            let p0 = [v.origin[0] + sz[0] * 0.5, v.origin[1] + sz[1] * 0.2];
+            let p1 = [v.origin[0] + sz[0] * 0.85, v.origin[1] + sz[1] * 0.2];
+            let outside = [150.0, 120.0];
+            (page.sheet.size_mm, p0, p1, outside)
+        };
+        let s0 = screen_on(&h, 0, sheet_size, p0_paper);
+        let s1 = screen_on(&h, 0, sheet_size, p1_paper);
+        let sout = screen_on(&h, 0, sheet_size, outside_paper);
+        click_at(&mut h, s0);
+        assert_eq!(h.state().view.smart_view.as_ref().unwrap().inside_points.len(), 1);
+        click_at(&mut h, s1);
+        assert_eq!(h.state().view.smart_view.as_ref().unwrap().inside_points.len(), 2);
+        hover_at(&mut h, sout);
+        assert_eq!(h.state().view.smart_view.as_ref().unwrap().inside_points.len(), 2, "hover outside must keep 2 points");
+        click_at(&mut h, sout);
+        wait_ready(&mut h);
+        assert_eq!(h.state().error_text(), None, "unexpected error: {:?}", h.state().error_text());
+        assert_eq!(h.state().pages()[0].views.len(), 2, "detail view should be added");
+        assert!(h.state().pages()[0].views[1].detail.is_some());
+        assert!(h.state().pages()[0].detail_callout(DimensionView::Instance(2)).is_some(), "callout missing");
     }
 }
