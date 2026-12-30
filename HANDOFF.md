@@ -5,7 +5,8 @@
 **Табличный редактор связанных свойств `Alt+C` (`feat/linked-properties-editor`, [план](status/linked-properties-editor.md)):**
 - **Этапы 1–2 (`mcadr-model`):** сборщик связанных документов (`Drawing`, `ActiveModel`, `Folder` с фильтром исключений `property_exclude_dirs`), профили колонок (`ЕСКД (основной)`, `ЕСКД (краткий)` + пользовательские `property_profiles` из `mcadr-project.json`), валидатор (`DuplicateDesignation`, `MissingRequired`, `MissingDrawing`), атомарная пакетная запись `apply_property_table_batch`, экспорт CSV/TSV и команды `query_linked_properties` / `apply_linked_properties` в [linked_properties.rs](crates/mcadr-model/src/drawing/linked_properties.rs) и [session.rs](crates/mcadr-model/src/session.rs).
 - **Этап 3 (`mcadr-view`):** действие `Act::LinkedProperties` (`Alt+C`, `Context::Anywhere`) в [actions.rs](crates/mcadr-view/src/actions.rs), табличное окно [linked_properties.rs](crates/mcadr-view/src/app/linked_properties.rs) (выбор области, профили, поиск/фильтр, сортировка, цветовая индикация источника/правок/дубликатов, выделение диапазонов, `Ctrl+C`/`Ctrl+V` TSV, массовое заполнение, «↺ Наследовать», переход к модели/чертежу, пакетное применение и обновление открытых чертежей), локализация `ru.ftl` и `i18n.rs`.
-- **Осталось:** ручная приёмка автором в Windows (`проверка`) и PR.
+- **Нумерация чертежей и сборок (`numbering.rs`, отдельная вкладка «Нумерация» в настройках + панель в `Alt+C`):** режимы «Децимальная (на изделие)» (`КЭВ-П3112W.00.000` / `01.010` / `00.006` / `-01`) и «Сквозная по заводу» (`СБ`), настраиваемые цвета строк главной сборки / сборки / детали, живая перекраска таблицы, сохранение в `mcadr-project.json`.
+- **Приёмка:** ручная приёмка автором в Windows пройдена, открыт PR.
 
 ## Следующий шаг
 

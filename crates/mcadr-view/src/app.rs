@@ -12315,12 +12315,12 @@ impl Viewer {
             self.reload_library_records();
         }
         let title = self.i18n.t("settings-title", "Settings…");
-        let table = (!matches!(section, SettingsSection::Drawings | SettingsSection::Part))
+        let table = (!matches!(section, SettingsSection::Drawings | SettingsSection::Part | SettingsSection::Numbering))
             .then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
         let width = table.as_ref().map_or(780.0, |table| mcadr_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
-        let numbering_project = (section == SettingsSection::Interface).then(|| self.linked_properties_project()).flatten();
-        if section == SettingsSection::Interface {
+        let numbering_project = (section == SettingsSection::Numbering).then(|| self.linked_properties_project()).flatten();
+        if section == SettingsSection::Numbering {
             self.linked_properties.sync_numbering_for_project(numbering_project.as_deref());
         }
         let materials = &self.materials;
@@ -12387,7 +12387,7 @@ impl Viewer {
         let exists = path.is_some_and(|p| p.exists());
         let (mut open, mut create, mut tab, mut out) = (false, false, None, Default::default());
         let default_size = match section {
-            SettingsSection::Drawings | SettingsSection::Part => egui::vec2(width, 560.0),
+            SettingsSection::Drawings | SettingsSection::Part | SettingsSection::Numbering => egui::vec2(width, 560.0),
             SettingsSection::Interface => egui::vec2(width, 640.0),
             SettingsSection::Keys => egui::vec2(width, 500.0),
         };
@@ -12409,44 +12409,12 @@ impl Viewer {
                             Self::tab_colors_controls(ui, i18n, tab_colors, tab_colors_dirty, tab_colors_error, path);
                             ui.separator();
                             Self::text_color_controls(ui, i18n, ui_text_color, text_color_dirty, text_color_error, path);
-                            ui.separator();
-                            egui::CollapsingHeader::new(i18n.t("num-settings-title", "Drawing & assembly numbering"))
-                                .id_salt("settings_numbering_header")
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    egui::ScrollArea::vertical().id_salt("settings_numbering_scroll").max_height(260.0).show(ui, |ui| {
-                                        ui.push_id("settings_numbering_panel", |ui| {
-                                            if linked_properties::show_numbering_settings_ui(ui, lp_numbering, i18n) {
-                                                *lp_numbering_dirty = true;
-                                            }
-                                            ui.horizontal(|ui| {
-                                                let can_save = numbering_project.is_some() && *lp_numbering_dirty;
-                                                if ui
-                                                    .add_enabled(can_save, egui::Button::new(i18n.t("num-save-project", "Save to project")))
-                                                    .clicked()
-                                                {
-                                                    save_numbering = Some(lp_numbering.clone());
-                                                }
-                                                if numbering_project.is_none() {
-                                                    ui.label(
-                                                        egui::RichText::new(i18n.t("num-no-project-hint", "Open a project to save numbering rules"))
-                                                            .weak(),
-                                                    );
-                                                }
-                                            });
-                                            if let Some(err) = lp_numbering_error.as_ref() {
-                                                ui.colored_label(ui.visuals().error_fg_color, err);
-                                            } else if let Some(msg) = lp_numbering_status.as_ref() {
-                                                ui.weak(msg);
-                                            }
-                                        });
-                                    });
-                                });
                         });
                     }
                     ui.horizontal(|ui| {
                         for (s, label) in [
                             (SettingsSection::Interface, i18n.t("settings-tab-interface", "Interface")),
+                            (SettingsSection::Numbering, i18n.t("settings-tab-numbering", "Numbering")),
                             (SettingsSection::Part, i18n.t("settings-tab-part", "Part")),
                             (SettingsSection::Drawings, i18n.t("settings-tab-drawings", "Drawings")),
                             (SettingsSection::Keys, i18n.t("settings-tab-keys", "Hotkeys")),
@@ -12466,6 +12434,32 @@ impl Viewer {
                     }
                     if let Some(table) = &table {
                         out = ed.show(ui, table, &editable, self.table_zoom, i18n, &extra);
+                    } else if section == SettingsSection::Numbering {
+                        ui.separator();
+                        egui::ScrollArea::vertical().id_salt("settings_numbering_scroll").show(ui, |ui| {
+                            ui.push_id("settings_numbering_panel", |ui| {
+                                ui.heading(i18n.t("num-settings-title", "Drawing & assembly numbering"));
+                                ui.add_space(6.0);
+                                if linked_properties::show_numbering_settings_ui(ui, lp_numbering, i18n) {
+                                    *lp_numbering_dirty = true;
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    let can_save = numbering_project.is_some() && *lp_numbering_dirty;
+                                    if ui.add_enabled(can_save, egui::Button::new(i18n.t("num-save-project", "Save to project"))).clicked() {
+                                        save_numbering = Some(lp_numbering.clone());
+                                    }
+                                    if numbering_project.is_none() {
+                                        ui.label(egui::RichText::new(i18n.t("num-no-project-hint", "Open a project to save numbering rules")).weak());
+                                    }
+                                });
+                                if let Some(err) = lp_numbering_error.as_ref() {
+                                    ui.colored_label(ui.visuals().error_fg_color, err);
+                                } else if let Some(msg) = lp_numbering_status.as_ref() {
+                                    ui.weak(msg);
+                                }
+                            });
+                        });
                     } else if section == SettingsSection::Part {
                         part_result = part_settings::PartSettings::show(
                             part_settings,
@@ -27230,7 +27224,11 @@ mod tests {
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Interface);
         assert!(h.query_by_label("Create file").is_some(), "the interface has them");
-        h.get_by_label("Part").click();
+        h.get_by_label("Numbering").click();
+        h.run();
+        assert_eq!(h.state().settings_tab, SettingsSection::Numbering);
+        assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
+        h.query_all_by_label("Part").next().unwrap().click();
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Part);
         assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");

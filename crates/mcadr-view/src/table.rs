@@ -1435,6 +1435,8 @@ pub enum SettingsSection {
     /// The interface's own settings and the settings file.
     #[default]
     Interface,
+    /// Drawing & assembly numbering rules and row colors.
+    Numbering,
     /// The part settings tree (sketch grid, fillet/chamfer presets, DXF nesting profiles).
     Part,
     /// The drawing standard editor.
@@ -1460,6 +1462,7 @@ pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, section: 
         SettingsSection::Interface => settings_interface(cur, i18n),
         SettingsSection::Part => unreachable!("the part settings tree has no settings table"),
         SettingsSection::Drawings => unreachable!("the drawing standard editor has no settings table"),
+        SettingsSection::Numbering => unreachable!("the numbering settings tab has no settings table"),
     }
 }
 
@@ -1524,7 +1527,7 @@ pub fn editable_settings(section: SettingsSection, row: usize, column: usize) ->
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
             SettingsSection::Interface => (1..=10).contains(&row),
-            SettingsSection::Part | SettingsSection::Drawings => false,
+            SettingsSection::Part | SettingsSection::Drawings | SettingsSection::Numbering => false,
         }
 }
 
@@ -1561,7 +1564,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
         }
         let text = text.trim();
         let change = match section {
-            SettingsSection::Drawings | SettingsSection::Part => continue,
+            SettingsSection::Drawings | SettingsSection::Part | SettingsSection::Numbering => continue,
             SettingsSection::Keys => {
                 let Some(act) = row.checked_sub(1).and_then(|k| ACTIONS.get(k)).map(|a| a.act) else { continue };
                 let key = if text.is_empty() || text == "\u{2014}" {

@@ -754,6 +754,7 @@ settings-capture = Нажмите сочетание клавиш…
 settings-taken-from = { $key } забрано у { $names }
 settings-tab-keys = Горячие клавиши
 settings-tab-interface = Интерфейс
+settings-tab-numbering = Нумерация
 settings-tab-part = Деталь
 settings-grid-step = Шаг сетки, мм
 settings-grid-snap = Привязка к сетке
