@@ -183,6 +183,9 @@ pub(crate) struct SmartViewTool {
     /// Per-session override for fitting elongated base views by their short side with auto-break.
     /// `None` follows `template.smart_view.fit_short_side_with_break`.
     pub(crate) fit_short_side_override: Option<bool>,
+    /// Per-session override for planned number of views on the sheet (1..=6) used by auto-scale.
+    /// `None` follows `template.smart_view.planned_view_count`.
+    pub(crate) planned_views_override: Option<u8>,
     /// Cached resolved default `ViewSource` (and 3D bounds) for empty-sheet base view placement.
     cached_source: Option<(u64, Option<DefaultSourceInfo>)>,
     /// Cached active sheet spec and resolved `StandardTemplate`.
@@ -354,10 +357,10 @@ impl SmartViewTool {
         }
         let dir = self.active_base_direction();
         let next_dir = orients[(self.base_orient_idx + 1) % orients.len()];
-        let body_bounds = frame.default_source.and_then(|s| s.body_bounds);
         let area = mcadr_drawing::sheet::view_area(frame.template, frame.spec, frame.page.sheet.frame);
         let fit_short_with_break = self.fit_short_side_override.unwrap_or(frame.template.smart_view.fit_short_side_with_break);
-        let plan = plan_base_view_placement(frame.page, area, frame.template, dir, frame.default_scale, fit_short_with_break, body_bounds);
+        let planned_views = self.planned_views_override.unwrap_or(frame.template.smart_view.planned_view_count);
+        let plan = plan_base_view_placement(frame, area, dir, fit_short_with_break, planned_views);
         let scale = plan.scale;
         let est_size = plan.paper_size;
         let candidates = base_view_candidates(frame.page, frame.spec, frame.template, est_size);
@@ -482,63 +485,93 @@ impl SmartViewTool {
         }
 
         let align_projection = self.outside_mode == OutsideMode::Projected;
-        let est_size = estimate_derived_size(frame.page, parent, self.outside_mode, frame.default_scale);
-        let candidates = derived_view_candidates(frame.page, frame.template, parent_key, est_size, align_projection);
+        let area = mcadr_drawing::sheet::view_area(frame.template, frame.spec, frame.page.sheet.frame);
+        let fit_short_with_break = self.fit_short_side_override.unwrap_or(frame.template.smart_view.fit_short_side_with_break);
+        let scale = frame.default_scale.unwrap_or(parent.scale).max(0.05);
+        let parent_rect = mcadr_model::drawing::smart_view::view_rect_on_page(frame.page, parent_key).unwrap_or(mcadr_drawing::sheet::SheetRect {
+            x: parent.origin[0],
+            y: parent.origin[1],
+            w: 40.0,
+            h: 30.0,
+        });
+        let gap = frame.template.smart_view.auto_place_gap_mm.max(frame.template.view_gap_mm);
+
+        // Determine the active projection side FIRST so size, direction, wireframe and auto-break
+        // all match the exact side being previewed.
+        let hover_side = cursor.map(|p| nearest_projection_side(frame.page, parent, p)).unwrap_or(ProjectionSide::Right);
+        let seed_dir = derived_direction_for(parent, self.outside_mode, hover_side);
+        let seed_max = available_space_on_side(area, parent_rect, hover_side, gap, align_projection);
+        let (seed_size, _) = plan_derived_size_and_breaks(frame.page, seed_dir, scale, seed_max, fit_short_with_break, frame.template);
+
+        let candidates = derived_view_candidates(frame.page, frame.template, parent_key, seed_size, align_projection);
         let active_candidate = self.cycle_space(frame.space_pressed, &candidates);
 
         let hovering_inside = frame.hover_paper.is_some_and(|p| inside_parent_local(frame.page, parent_key, p).is_some());
-        let placement = active_candidate.map(|c| (c.candidate.origin, c.candidate.side, Some((c.index, candidates.len())))).or_else(|| {
-            if hovering_inside {
-                None
+        let active_side = active_candidate.and_then(|c| c.candidate.side).unwrap_or(hover_side);
+        let direction = derived_direction_for(parent, self.outside_mode, active_side);
+        let side_max = available_space_on_side(area, parent_rect, active_side, gap, align_projection);
+        let (est_size, breaks) = plan_derived_size_and_breaks(frame.page, direction, scale, side_max, fit_short_with_break, frame.template);
+
+        let align_origin = |raw_center: [f64; 2], side: ProjectionSide| -> [f64; 2] {
+            let max_x = (area.x + area.w - est_size[0]).max(area.x);
+            let max_y = (area.y + area.h - est_size[1]).max(area.y);
+            if align_projection {
+                // Strict orthogonal alignment to parent view's projection axis.
+                let parent_cx = parent_rect.x + parent_rect.w * 0.5;
+                let parent_cy = parent_rect.y + parent_rect.h * 0.5;
+                match side {
+                    ProjectionSide::Right => {
+                        let min_x = (parent_rect.x + parent_rect.w + gap).min(max_x);
+                        let x = (raw_center[0] - est_size[0] * 0.5).clamp(min_x, max_x);
+                        let y = (parent_cy - est_size[1] * 0.5).clamp(area.y, max_y);
+                        [x, y]
+                    }
+                    ProjectionSide::Left => {
+                        let max_left_x = (parent_rect.x - gap - est_size[0]).max(area.x);
+                        let x = (raw_center[0] - est_size[0] * 0.5).clamp(area.x, max_left_x);
+                        let y = (parent_cy - est_size[1] * 0.5).clamp(area.y, max_y);
+                        [x, y]
+                    }
+                    ProjectionSide::Below => {
+                        let x = (parent_cx - est_size[0] * 0.5).clamp(area.x, max_x);
+                        let max_below_y = (parent_rect.y - gap - est_size[1]).max(area.y);
+                        let y = (raw_center[1] - est_size[1] * 0.5).clamp(area.y, max_below_y);
+                        [x, y]
+                    }
+                    ProjectionSide::Above => {
+                        let x = (parent_cx - est_size[0] * 0.5).clamp(area.x, max_x);
+                        let min_above_y = (parent_rect.y + parent_rect.h + gap).min(max_y);
+                        let y = (raw_center[1] - est_size[1] * 0.5).clamp(min_above_y, max_y);
+                        [x, y]
+                    }
+                }
             } else {
-                frame.hover_paper.map(|p| {
-                    let side = nearest_projection_side(frame.page, parent, p);
-                    ([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5], Some(side), None)
-                })
+                [(raw_center[0] - est_size[0] * 0.5).clamp(area.x, max_x), (raw_center[1] - est_size[1] * 0.5).clamp(area.y, max_y)]
             }
-        });
+        };
+
+        let placement = active_candidate
+            .map(|c| {
+                let s = c.candidate.side.unwrap_or(active_side);
+                (align_origin(c.candidate.center, s), s, Some((c.index, candidates.len())))
+            })
+            .or_else(|| if hovering_inside { None } else { frame.hover_paper.map(|p| (align_origin(p, active_side), active_side, None)) });
+
+        let dir_label = base_direction_label(direction, frame.lang);
+        let break_suffix =
+            if breaks.is_empty() { String::new() } else { format!(" ({})", frame.lang.t("drawing-smart-view-auto-break-badge", "break")) };
+        let box_title = format!("{} · {dir_label}{break_suffix}", self.outside_mode.label(frame.lang));
 
         if let Some((origin, side, slot)) = placement {
             let valid = rect_fits_sheet(frame.page, origin, est_size);
             let badge = slot.map(|(i, n)| format!("{} {}/{n}", frame.lang.t("drawing-smart-view-slot", "Slot"), i + 1));
-            paint_placement_box(frame.painter, origin, est_size, self.outside_mode.label(frame.lang), badge.as_deref(), valid, point);
-            if self.outside_mode == OutsideMode::Projected
-                && side.is_some()
-                && let Some(pc) = frame.page.view_center(parent)
+            paint_placement_box(frame.painter, origin, est_size, &box_title, badge.as_deref(), valid, point);
+
+            // Paint live projected contour preview so the user sees exactly which view will appear.
+            if breaks.is_empty()
+                && let Ok(proj) = frame.page.prepare_projection(direction)
             {
-                let cc = [origin[0] + est_size[0] * 0.5, origin[1] + est_size[1] * 0.5];
-                frame.painter.add(egui::Shape::dashed_line(&[point(pc), point(cc)], Stroke::new(1.0, SELECTED), 4.0, 3.0));
-            }
-        }
-
-        let hud = HudInfo {
-            mode: self.outside_mode.label(frame.lang).to_owned(),
-            next_mode: Some(self.outside_mode.next().label(frame.lang).to_owned()),
-            slot: active_candidate.map(|c| (c.index + 1, candidates.len())),
-            hint: frame.lang.t("drawing-smart-view-hint-keys", "Tab: mode • Space: slot • Enter/LMB: place • Esc: back/exit"),
-        };
-        paint_hud(frame.painter, frame.sheet_rect, &hud, frame.dark_mode);
-
-        let commit_target = if frame.enter_pressed {
-            active_candidate.map(|c| (c.candidate.origin, c.candidate.side))
-        } else if let Some(click) = frame.click_paper {
-            let side = nearest_projection_side(frame.page, parent, click);
-            Some(([click[0] - est_size[0] * 0.5, click[1] - est_size[1] * 0.5], Some(side)))
-        } else {
-            None
-        };
-
-        let (origin, side_opt) = commit_target?;
-        let next_id = next_instance(frame.page.views.iter().filter_map(|v| v.id))?;
-        let scale = frame.default_scale.unwrap_or(parent.scale);
-        let side =
-            side_opt.unwrap_or_else(|| nearest_projection_side(frame.page, parent, [origin[0] + est_size[0] * 0.5, origin[1] + est_size[1] * 0.5]));
-        let letter = frame.page.next_section_letter.clone();
-
-        let view = match self.outside_mode {
-            OutsideMode::Projected => {
-                let direction = parent.direction.projected(side).unwrap_or(parent.direction);
-                ModelView {
+                let probe = ModelView {
                     support: None,
                     plane: None,
                     parent: Some(parent_key),
@@ -553,41 +586,108 @@ impl SmartViewTool {
                     side: Some(side),
                     legacy_key: None,
                     detached: false,
-                    id: Some(next_id),
+                    id: Some(1),
                     direction,
                     origin,
                     scale,
                     label_note: None,
                     label_offset: None,
                     arrow_offset: None,
+                };
+                let wire_color =
+                    if valid { Color32::from_rgba_unmultiplied(120, 195, 255, 190) } else { Color32::from_rgba_unmultiplied(235, 110, 110, 180) };
+                let wire_stroke = Stroke::new(1.0, wire_color);
+                for [a, b] in proj.view_lines(&probe) {
+                    frame.painter.line_segment([point(a), point(b)], wire_stroke);
+                }
+                for (center, radius, start, sweep) in proj.view_arcs(&probe) {
+                    let pts = super::arc_points(center, radius, start, sweep, point);
+                    if pts.len() >= 2 {
+                        frame.painter.add(egui::Shape::line(pts, wire_stroke));
+                    }
                 }
             }
-            OutsideMode::Auxiliary => {
-                let direction = parent.direction.projected(side).unwrap_or_else(|_| isometric_direction());
-                ModelView {
-                    support: None,
-                    plane: None,
-                    parent: Some(parent_key),
-                    section: None,
-                    complex_section: None,
-                    auxiliary: Some(AuxiliaryView { letter: Some(letter), rotation_deg: 0.0 }),
-                    local: None,
-                    detail: None,
-                    crop: None,
-                    local_sections: Vec::new(),
-                    breaks: Vec::new(),
-                    side: None,
-                    legacy_key: None,
-                    detached: true,
-                    id: Some(next_id),
-                    direction,
-                    origin,
-                    scale,
-                    label_note: None,
-                    label_offset: None,
-                    arrow_offset: None,
-                }
+
+            if align_projection && let Some(pc) = frame.page.view_center(parent) {
+                let cc = [origin[0] + est_size[0] * 0.5, origin[1] + est_size[1] * 0.5];
+                frame.painter.add(egui::Shape::dashed_line(&[point(pc), point(cc)], Stroke::new(1.0, SELECTED), 4.0, 3.0));
             }
+        }
+
+        let hud = HudInfo {
+            mode: box_title,
+            next_mode: Some(self.outside_mode.next().label(frame.lang).to_owned()),
+            slot: active_candidate.map(|c| (c.index + 1, candidates.len())),
+            hint: frame.lang.t("drawing-smart-view-hint-keys", "Tab: mode • Space: slot • Enter/LMB: place • Esc: back/exit"),
+        };
+        paint_hud(frame.painter, frame.sheet_rect, &hud, frame.dark_mode);
+
+        let commit_target = if frame.enter_pressed {
+            active_candidate.map(|c| {
+                let s = c.candidate.side.unwrap_or(active_side);
+                (align_origin(c.candidate.center, s), s)
+            })
+        } else if let Some(click) = frame.click_paper {
+            let s = nearest_projection_side(frame.page, parent, click);
+            Some((align_origin(click, s), s))
+        } else {
+            None
+        };
+
+        let (origin, side) = commit_target?;
+        let next_id = next_instance(frame.page.views.iter().filter_map(|v| v.id))?;
+        let letter = frame.page.next_section_letter.clone();
+        let final_dir = derived_direction_for(parent, self.outside_mode, side);
+        let final_max = available_space_on_side(area, parent_rect, side, gap, align_projection);
+        let (_, final_breaks) = plan_derived_size_and_breaks(frame.page, final_dir, scale, final_max, fit_short_with_break, frame.template);
+
+        let view = match self.outside_mode {
+            OutsideMode::Projected => ModelView {
+                support: None,
+                plane: None,
+                parent: Some(parent_key),
+                section: None,
+                complex_section: None,
+                auxiliary: None,
+                local: None,
+                detail: None,
+                crop: None,
+                local_sections: Vec::new(),
+                breaks: final_breaks,
+                side: Some(side),
+                legacy_key: None,
+                detached: false,
+                id: Some(next_id),
+                direction: final_dir,
+                origin,
+                scale,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
+            },
+            OutsideMode::Auxiliary => ModelView {
+                support: None,
+                plane: None,
+                parent: Some(parent_key),
+                section: None,
+                complex_section: None,
+                auxiliary: Some(AuxiliaryView { letter: Some(letter), rotation_deg: 0.0 }),
+                local: None,
+                detail: None,
+                crop: None,
+                local_sections: Vec::new(),
+                breaks: final_breaks,
+                side: None,
+                legacy_key: None,
+                detached: true,
+                id: Some(next_id),
+                direction: final_dir,
+                origin,
+                scale,
+                label_note: None,
+                label_offset: None,
+                arrow_offset: None,
+            },
             OutsideMode::Isometric => ModelView {
                 support: None,
                 plane: None,
@@ -1428,15 +1528,135 @@ fn format_scale_ratio(scale: f64) -> String {
     }
 }
 
-fn plan_base_view_placement(
-    page: &DrawingPage,
+fn planned_view_budget(count: u8) -> (f64, f64) {
+    match count {
+        0 | 1 => (0.85, 0.85),
+        2 => (0.45, 0.72),
+        3 => (0.42, 0.42),
+        _ => (0.36, 0.36),
+    }
+}
+
+fn derived_direction_for(parent: &ModelView, mode: OutsideMode, side: ProjectionSide) -> ProjectionDirection {
+    match mode {
+        OutsideMode::Projected => parent.direction.projected(side).unwrap_or(parent.direction),
+        OutsideMode::Auxiliary => parent.direction.projected(side).unwrap_or_else(|_| isometric_direction()),
+        OutsideMode::Isometric => isometric_direction(),
+    }
+}
+
+fn available_space_on_side(
     area: mcadr_drawing::sheet::SheetRect,
-    template: &StandardTemplate,
+    parent_rect: mcadr_drawing::sheet::SheetRect,
+    side: ProjectionSide,
+    gap: f64,
+    align_projection: bool,
+) -> [f64; 2] {
+    if !align_projection {
+        return [(area.w * 0.85).max(32.0), (area.h * 0.85).max(32.0)];
+    }
+    match side {
+        ProjectionSide::Right => [((area.x + area.w) - (parent_rect.x + parent_rect.w + gap)).max(32.0), (area.h * 0.90).max(32.0)],
+        ProjectionSide::Left => [(parent_rect.x - gap - area.x).max(32.0), (area.h * 0.90).max(32.0)],
+        ProjectionSide::Below => [(area.w * 0.90).max(32.0), (parent_rect.y - gap - area.y).max(32.0)],
+        ProjectionSide::Above => [(area.w * 0.90).max(32.0), ((area.y + area.h) - (parent_rect.y + parent_rect.h + gap)).max(32.0)],
+    }
+}
+
+fn compute_auto_break_for_size(model_size: [f64; 2], scale: f64, max_paper: [f64; 2], template: &StandardTemplate) -> ([f64; 2], Vec<PartBreak>) {
+    let [model_w, model_h] = model_size;
+    let mut paper_w = (model_w / scale).max(4.0);
+    let mut paper_h = (model_h / scale).max(4.0);
+    let mut breaks = Vec::new();
+    let gap_mm = template.part_break.gap_mm;
+    let min_cut_paper = template.automation.break_min_cut_mm;
+
+    let overflow_w = paper_w > max_paper[0] + 1e-3;
+    let overflow_h = paper_h > max_paper[1] + 1e-3;
+    if overflow_w || overflow_h {
+        let horizontal = if overflow_w && overflow_h { model_w >= model_h } else { overflow_w };
+        let (long_len, long_avail) = if horizontal { (model_w, max_paper[0]) } else { (model_h, max_paper[1]) };
+        let target_long_paper = long_avail.min(long_len / scale).max(32.0);
+        let kept_model = (target_long_paper - gap_mm).max(16.0) * scale;
+        let cut_model = long_len - kept_model;
+        if cut_model >= min_cut_paper * scale {
+            let start = 0.5 * (long_len - cut_model);
+            let axis = if horizontal { BreakAxis::Horizontal } else { BreakAxis::Vertical };
+            breaks.push(PartBreak {
+                axis,
+                start,
+                end: start + cut_model,
+                gap_mm: Some(gap_mm),
+                style: Some(template.part_break.default_style),
+                tilt_deg: 0.0,
+            });
+            let broken_paper = ((long_len - cut_model) / scale + gap_mm).max(12.0);
+            if horizontal {
+                paper_w = broken_paper;
+            } else {
+                paper_h = broken_paper;
+            }
+        }
+    }
+    ([paper_w, paper_h], breaks)
+}
+
+fn plan_derived_size_and_breaks(
+    page: &DrawingPage,
     dir: ProjectionDirection,
-    default_scale: Option<f64>,
+    scale: f64,
+    max_paper: [f64; 2],
     fit_short_side_with_break: bool,
-    body_bounds: Option<([f64; 3], [f64; 3])>,
+    template: &StandardTemplate,
+) -> ([f64; 2], Vec<PartBreak>) {
+    let model_size = page.prepare_projection(dir).ok().and_then(|proj| {
+        let probe = ModelView {
+            support: None,
+            plane: None,
+            parent: None,
+            section: None,
+            complex_section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
+            crop: None,
+            local_sections: Vec::new(),
+            breaks: Vec::new(),
+            side: None,
+            legacy_key: None,
+            detached: false,
+            id: Some(1),
+            direction: dir,
+            origin: [0.0, 0.0],
+            scale: 1.0,
+            label_note: None,
+            label_offset: None,
+            arrow_offset: None,
+        };
+        let sz = proj.view_size(&probe);
+        (sz[0].is_finite() && sz[1].is_finite() && sz[0] > 1e-3 && sz[1] > 1e-3).then_some(sz)
+    });
+    let Some(ms) = model_size else {
+        return (DEFAULT_BASE_SIZE_MM, Vec::new());
+    };
+    if fit_short_side_with_break {
+        compute_auto_break_for_size(ms, scale, max_paper, template)
+    } else {
+        ([(ms[0] / scale).max(4.0), (ms[1] / scale).max(4.0)], Vec::new())
+    }
+}
+
+fn plan_base_view_placement(
+    frame: &SmartViewFrame<'_>,
+    area: mcadr_drawing::sheet::SheetRect,
+    dir: ProjectionDirection,
+    fit_short_side_with_break: bool,
+    planned_view_count: u8,
 ) -> BasePlacementPlan {
+    let page = frame.page;
+    let template = frame.template;
+    let default_scale = frame.default_scale;
+    let body_bounds = frame.default_source.and_then(|s| s.body_bounds);
     let model_size = if let Ok(proj) = page.prepare_projection(dir) {
         let probe = ModelView {
             support: None,
@@ -1475,21 +1695,20 @@ fn plan_base_view_placement(
         return BasePlacementPlan { scale: default_scale.unwrap_or(1.0).max(0.05), paper_size: DEFAULT_BASE_SIZE_MM, breaks: Vec::new() };
     };
 
-    let avail_w = (area.w * 0.85).max(10.0);
-    let avail_h = (area.h * 0.85).max(10.0);
+    let (frac_w, frac_h) = planned_view_budget(planned_view_count);
+    let avail_w = (area.w * frac_w).max(20.0);
+    let avail_h = (area.h * frac_h).max(20.0);
     let horizontal_long = model_w >= model_h;
     let long_len = model_w.max(model_h);
     let short_len = model_w.min(model_h);
-    let long_avail = if horizontal_long { avail_w } else { avail_h };
     let short_avail = if horizontal_long { avail_h } else { avail_w };
     let elongated = long_len > 1.8 * short_len.max(1e-3);
 
     let scale = default_scale
         .unwrap_or_else(|| {
             if fit_short_side_with_break && elongated {
-                // Pick the largest ESKD scale where the short side fits comfortably (leaving room
-                // for dimensions / projections), letting the long side shorten via PartBreak.
-                let short_target = (short_avail * 0.65).max(12.0);
+                // Fit the short side into the per-view budget; the long side shortens via PartBreak.
+                let short_target = short_avail.max(12.0);
                 mcadr_model::drawing::SCALE_DENOMINATORS
                     .iter()
                     .copied()
@@ -1505,82 +1724,13 @@ fn plan_base_view_placement(
         })
         .max(0.05);
 
-    let mut paper_w = (model_w / scale).max(4.0);
-    let mut paper_h = (model_h / scale).max(4.0);
-    let mut breaks = Vec::new();
-
-    if fit_short_side_with_break && long_len / scale > long_avail {
-        let gap_mm = template.part_break.gap_mm;
-        let min_cut_paper = template.automation.break_min_cut_mm;
-        let target_long_paper = long_avail.min(long_len / scale).max(32.0);
-        let kept_model = (target_long_paper - gap_mm).max(16.0) * scale;
-        let cut_model = long_len - kept_model;
-        if cut_model >= min_cut_paper * scale {
-            let start = 0.5 * (long_len - cut_model);
-            let axis = if horizontal_long { BreakAxis::Horizontal } else { BreakAxis::Vertical };
-            breaks.push(PartBreak {
-                axis,
-                start,
-                end: start + cut_model,
-                gap_mm: Some(gap_mm),
-                style: Some(template.part_break.default_style),
-                tilt_deg: 0.0,
-            });
-            let broken_paper = ((long_len - cut_model) / scale + gap_mm).max(12.0);
-            if horizontal_long {
-                paper_w = broken_paper;
-            } else {
-                paper_h = broken_paper;
-            }
-        }
-    }
-
-    BasePlacementPlan { scale, paper_size: [paper_w, paper_h], breaks }
-}
-
-fn estimate_derived_size(page: &DrawingPage, parent: &ModelView, mode: OutsideMode, default_scale: Option<f64>) -> [f64; 2] {
-    let scale = default_scale.unwrap_or(parent.scale).max(0.05);
-    let dir = match mode {
-        OutsideMode::Projected => parent.direction.projected(ProjectionSide::Right).unwrap_or(parent.direction),
-        OutsideMode::Auxiliary => parent.direction.projected(ProjectionSide::Right).unwrap_or_else(|_| isometric_direction()),
-        OutsideMode::Isometric => isometric_direction(),
+    let (paper_size, breaks) = if fit_short_side_with_break {
+        compute_auto_break_for_size([model_w, model_h], scale, [avail_w, avail_h], template)
+    } else {
+        ([(model_w / scale).max(4.0), (model_h / scale).max(4.0)], Vec::new())
     };
-    if let Ok(proj) = page.prepare_projection(dir) {
-        let probe = ModelView {
-            support: None,
-            plane: None,
-            parent: Some(parent.key()),
-            section: None,
-            complex_section: None,
-            auxiliary: None,
-            local: None,
-            detail: None,
-            crop: None,
-            local_sections: Vec::new(),
-            breaks: Vec::new(),
-            side: (mode == OutsideMode::Projected).then_some(ProjectionSide::Right),
-            legacy_key: None,
-            detached: mode != OutsideMode::Projected,
-            id: Some(999),
-            direction: dir,
-            origin: [0.0, 0.0],
-            scale,
-            label_note: None,
-            label_offset: None,
-            arrow_offset: None,
-        };
-        let size = proj.view_size(&probe);
-        if size[0].is_finite() && size[1].is_finite() && size[0] > 4.0 && size[1] > 4.0 {
-            return size;
-        }
-    }
-    if let Some([w, h]) = page.view_size(parent)
-        && w > 4.0
-        && h > 4.0
-    {
-        return [w, h];
-    }
-    DEFAULT_DERIVED_SIZE_MM
+
+    BasePlacementPlan { scale, paper_size, breaks }
 }
 
 fn crop_from_points(bounds: Option<([f64; 2], [f64; 2])>, p0: [f64; 2], p1: [f64; 2]) -> (CropSide, f64) {
@@ -1721,6 +1871,8 @@ impl super::Standalone {
         }
         let default_fit_short =
             self.view.smart_view.as_ref().and_then(|t| t.cached_sheet.as_ref()).is_none_or(|c| c.template.smart_view.fit_short_side_with_break);
+        let default_view_count =
+            self.view.smart_view.as_ref().and_then(|t| t.cached_sheet.as_ref()).map_or(3, |c| c.template.smart_view.planned_view_count);
         let has_selected_parent = self
             .view
             .selected_view
@@ -1758,6 +1910,16 @@ impl super::Standalone {
             });
 
             if let Some(tool) = self.view.smart_view.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.label(lang.t("drawing-smart-view-count", "Views on sheet:"));
+                    let mut count = tool.planned_views_override.unwrap_or(default_view_count);
+                    for n in 1u8..=4 {
+                        if ui.selectable_value(&mut count, n, format!("{n}")).clicked() {
+                            tool.planned_views_override = Some(count);
+                        }
+                    }
+                });
+
                 let mut fit_short = tool.fit_short_side_override.unwrap_or(default_fit_short);
                 if ui.checkbox(&mut fit_short, lang.t("drawing-smart-view-fit-short-break", "Fit by short side + auto-break")).changed() {
                     tool.fit_short_side_override = Some(fit_short);

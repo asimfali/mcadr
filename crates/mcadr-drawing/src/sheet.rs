@@ -1347,6 +1347,9 @@ pub struct SmartViewSettings {
     /// Fit elongated base views to the largest ESKD scale along their short side and insert an
     /// automatic [`PartBreak`] along the long side when it exceeds the working area.
     pub fit_short_side_with_break: bool,
+    /// Planned number of views on the sheet (1..=6) used to budget auto-scale space so multiple
+    /// projections fit comfortably without manual rescaling.
+    pub planned_view_count: u8,
     /// Standard clearance in paper mm used by `Space` auto-placement.
     pub auto_place_gap_mm: f64,
     /// Ordered base-view anchor centers (sheet mm) per format name (`A4`..`A0`).
@@ -1360,6 +1363,7 @@ impl Default for SmartViewSettings {
             inside_cycle: SmartViewInsideMode::ALL.to_vec(),
             stay_active_after_place: true,
             fit_short_side_with_break: true,
+            planned_view_count: 3,
             auto_place_gap_mm: 15.0,
             format_anchors: Self::default_format_anchors(),
         }
@@ -1456,6 +1460,9 @@ impl SmartViewSettings {
     }
 
     pub fn valid(&self) -> bool {
+        if !(1..=6).contains(&self.planned_view_count) {
+            return false;
+        }
         if !self.auto_place_gap_mm.is_finite() || !(2.0..=100.0).contains(&self.auto_place_gap_mm) {
             return false;
         }

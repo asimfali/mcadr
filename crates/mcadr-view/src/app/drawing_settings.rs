@@ -2194,6 +2194,14 @@ impl DrawingSettings {
             ui.checkbox(&mut self.draft.smart_view.fit_short_side_with_break, "");
             ui.end_row();
 
+            ui.label(i18n.t("drawing-settings-smart-view-count", "Planned views on sheet (for auto-scale)"));
+            ui.horizontal(|ui| {
+                for count in 1u8..=4 {
+                    ui.selectable_value(&mut self.draft.smart_view.planned_view_count, count, format!("{count}"));
+                }
+            });
+            ui.end_row();
+
             ui.label(i18n.t("drawing-settings-smart-view-auto-gap", "Auto-placement gap, mm"));
             ui.add(crate::number::drag(&mut self.draft.smart_view.auto_place_gap_mm).speed(0.5).range(2.0..=100.0).min_decimals(1).max_decimals(2));
             ui.end_row();
