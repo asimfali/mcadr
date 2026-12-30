@@ -768,8 +768,11 @@ impl DimensionStyle {
     }
 
     /// Leave the specified clear span between arrow bases.
+    /// Minimum dimension-line span that can carry both arrows inside: the arrow bodies
+    /// plus a visible gap between their bases (GOST 2.307-2011, short dimensions put
+    /// their arrows outside the extension lines).
     pub fn min_inside_span_mm(self) -> f64 {
-        2.0 * self.arrow_length_mm + self.arrow_gap()
+        2.0 * self.arrow_length_mm + 2.0 * self.arrow_gap()
     }
 
     pub fn valid_arrow_size(self) -> bool {

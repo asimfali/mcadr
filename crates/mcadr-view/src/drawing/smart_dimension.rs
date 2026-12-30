@@ -1470,10 +1470,13 @@ mod tests {
             .expect("shelf attached to its radial leader");
         let distance = libm::hypot(leader_end[0] - center[0], leader_end[1] - center[1]);
         assert!((distance - radius_mm).abs() < 1e-6, "leader must start on the arrow at the circle: {leader_end:?}, r={radius_mm}");
-        let knee_projection = knee[0] * direction[0] + knee[1] * direction[1];
+        let outward_len = libm::hypot(knee[0] - leader_end[0], knee[1] - leader_end[1]);
+        assert!(outward_len > 1e-6, "radial leader must have positive length: {leader_end:?} -> {knee:?}");
+        let outward = [(knee[0] - leader_end[0]) / outward_len, (knee[1] - leader_end[1]) / outward_len];
+        let knee_projection = knee[0] * outward[0] + knee[1] * outward[1];
         for &(from, to) in &lines {
             for point in [from, to] {
-                let projection = point[0] * direction[0] + point[1] * direction[1];
+                let projection = point[0] * outward[0] + point[1] * outward[1];
                 assert!(projection <= knee_projection + 1e-6, "diameter line must not continue past the shelf knee: {point:?} > {knee:?}");
             }
         }

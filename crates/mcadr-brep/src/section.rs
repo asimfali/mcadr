@@ -614,6 +614,7 @@ fn lines_only_projection(lines: Vec<[Vec2; 2]>, line_sources: Vec<Option<TopoId>
         arc_centers: BTreeMap::new(),
         arc_tangencies: BTreeMap::new(),
         rounded_sides: BTreeMap::new(),
+        tangent_corners: BTreeMap::new(),
         circles: Vec::new(),
         projected_circles: BTreeMap::new(),
         contour_arcs,
