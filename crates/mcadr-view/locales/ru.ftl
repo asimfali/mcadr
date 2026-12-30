@@ -2044,7 +2044,6 @@ link-other-drawings = Другие чертежи
 link-notice-title = Не удалось перейти
 link-model-unavailable = Не удалось открыть модель «{ $document }»
 
-tb-edit-height = Высота
 tb-edit-height-auto = Авто
 tb-edit-slant = Наклонный шрифт ГОСТ
 tb-edit-bold = Полужирный

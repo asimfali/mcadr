@@ -774,15 +774,12 @@ impl TitleBlockEditor {
                         // Horizontal align buttons.
                         let base_align = self.active_cell.and_then(|(r, c)| self.base_cell(r, c)).map(|b| b.align).unwrap_or(Align::Left);
                         let cur_align = self.active_override().and_then(|o| o.align).unwrap_or(base_align);
-                        for (align, glyph, key, fallback) in [
-                            (Align::Left, "⫷", "tb-edit-align-left", "Align left"),
-                            (Align::Center, "≡", "tb-edit-align-center", "Align center"),
-                            (Align::Right, "⫸", "tb-edit-align-right", "Align right"),
+                        for (align, glyph, tip) in [
+                            (Align::Left, "⫷", lang.t("tb-edit-align-left", "Align left")),
+                            (Align::Center, "≡", lang.t("tb-edit-align-center", "Align center")),
+                            (Align::Right, "⫸", lang.t("tb-edit-align-right", "Align right")),
                         ] {
-                            if ui
-                                .add_enabled(has_active, egui::Button::selectable(cur_align == align, glyph))
-                                .on_hover_text(lang.t(key, fallback))
-                                .clicked()
+                            if ui.add_enabled(has_active, egui::Button::selectable(cur_align == align, glyph)).on_hover_text(tip).clicked()
                                 && let Some(ov) = self.active_override_mut()
                             {
                                 ov.align = Some(align);
@@ -854,16 +851,14 @@ impl TitleBlockEditor {
 
                         // Source badge & target selector for single-placeholder property cells.
                         if is_prop_cell {
-                            let (badge_key, badge_fallback) = match source_origin {
-                                Some(PropertyOrigin::Model) => ("tb-edit-source-model", "Model"),
-                                Some(PropertyOrigin::ModelLevel) => ("tb-edit-source-variant", "Variant"),
-                                Some(PropertyOrigin::Project) => ("tb-edit-source-project", "Project"),
-                                Some(PropertyOrigin::ComputedModel | PropertyOrigin::AutoSheet) => ("tb-edit-source-auto", "Auto"),
-                                Some(PropertyOrigin::Drawing) => ("tb-edit-source-drawing", "Drawing"),
-                                Some(PropertyOrigin::Sheet) => ("tb-edit-source-sheet", "Sheet"),
-                                None => ("tb-edit-source-auto", "Auto"),
+                            let badge_text = match source_origin {
+                                Some(PropertyOrigin::Model) => lang.t("tb-edit-source-model", "Model"),
+                                Some(PropertyOrigin::ModelLevel) => lang.t("tb-edit-source-variant", "Variant"),
+                                Some(PropertyOrigin::Project) => lang.t("tb-edit-source-project", "Project"),
+                                Some(PropertyOrigin::ComputedModel | PropertyOrigin::AutoSheet) | None => lang.t("tb-edit-source-auto", "Auto"),
+                                Some(PropertyOrigin::Drawing) => lang.t("tb-edit-source-drawing", "Drawing"),
+                                Some(PropertyOrigin::Sheet) => lang.t("tb-edit-source-sheet", "Sheet"),
                             };
-                            let badge_text = lang.t(badge_key, badge_fallback);
                             ui.label(egui::RichText::new(badge_text).small().strong()).on_hover_text(lang.t("tb-edit-source", "Source"));
 
                             let target_label = |t: PropertyTarget| match t {
