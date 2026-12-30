@@ -2450,7 +2450,7 @@ pub const DRAWING_SCALES: [(f64, &str); 19] = [
 ];
 
 // The natural size and the reductions of `DRAWING_SCALES`, in order of preference for a blank.
-const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
+pub const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
 
 fn view_text_style(template: &StandardTemplate) -> TextStyle {
     TextStyle {
@@ -3138,7 +3138,7 @@ impl ProjectionDirection {
         Self::standard(normal).unwrap_or_else(|| Self::Inclined { x_axis: [-normal.y, normal.x, 0.], normal: normal.into() })
     }
 
-    fn frame(self) -> Result<[Vec3; 3], String> {
+    pub fn frame(self) -> Result<[Vec3; 3], String> {
         if let Self::Inclined { x_axis, normal } = self {
             let plane = mcadr_ops::SketchPlane { origin: Vec3::ZERO, x_axis: x_axis.into(), normal: normal.into() };
             let [_, x, y, z] = plane.axes().map_err(|e| e.to_string())?;

@@ -128,7 +128,7 @@ pub(crate) struct SmartViewFrame<'a> {
     pub(crate) spec: &'a SheetSpec,
     pub(crate) template: &'a StandardTemplate,
     pub(crate) selected_view: Option<(usize, DimensionView)>,
-    pub(crate) default_source: Option<&'a ViewSource>,
+    pub(crate) default_source: Option<&'a DefaultSourceInfo>,
     pub(crate) default_scale: Option<f64>,
     pub(crate) lang: &'a I18n,
     pub(crate) painter: &'a Painter,
@@ -159,6 +159,13 @@ struct CachedSheetConfig {
     template: StandardTemplate,
 }
 
+/// Resolved default model source and optional 3D body bounds for empty-sheet auto-scaling.
+#[derive(Clone, Debug)]
+pub(crate) struct DefaultSourceInfo {
+    pub(crate) source: ViewSource,
+    pub(crate) body_bounds: Option<([f64; 3], [f64; 3])>,
+}
+
 /// Context-aware Smart View interactive state machine.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SmartViewTool {
@@ -173,8 +180,8 @@ pub(crate) struct SmartViewTool {
     pub(crate) inclined_edge: Option<([f64; 2], [f64; 2], [f64; 2])>,
     /// Active auto-placement candidate index cycled by `Space`.
     pub(crate) space_idx: Option<usize>,
-    /// Cached resolved default `ViewSource` for empty-sheet base view placement.
-    cached_source: Option<(u64, Option<ViewSource>)>,
+    /// Cached resolved default `ViewSource` (and 3D bounds) for empty-sheet base view placement.
+    cached_source: Option<(u64, Option<DefaultSourceInfo>)>,
     /// Cached active sheet spec and resolved `StandardTemplate`.
     cached_sheet: Option<CachedSheetConfig>,
     /// Tracks which sheet/view the tool last synced with for clean reset on selection change.
@@ -237,11 +244,11 @@ impl SmartViewTool {
         }
     }
 
-    fn cached_default_source(&self, generation: u64) -> Option<Option<&ViewSource>> {
+    fn cached_default_source(&self, generation: u64) -> Option<Option<&DefaultSourceInfo>> {
         self.cached_source.as_ref().filter(|(g, _)| *g == generation).map(|(_, s)| s.as_ref())
     }
 
-    fn store_default_source(&mut self, generation: u64, source: Option<ViewSource>) {
+    fn store_default_source(&mut self, generation: u64, source: Option<DefaultSourceInfo>) {
         self.cached_source = Some((generation, source));
     }
 
@@ -344,15 +351,22 @@ impl SmartViewTool {
         }
         let dir = self.active_base_direction();
         let next_dir = orients[(self.base_orient_idx + 1) % orients.len()];
-        let scale = frame.default_scale.unwrap_or(1.0);
-        let est_size = estimate_base_size(frame.page, dir, scale);
+        let body_bounds = frame.default_source.and_then(|s| s.body_bounds);
+        let area = mcadr_drawing::sheet::view_area(frame.template, frame.spec, frame.page.sheet.frame);
+        let (scale, est_size) = resolve_base_scale_and_size(frame.page, area, dir, frame.default_scale, body_bounds);
         let candidates = base_view_candidates(frame.page, frame.spec, frame.template, est_size);
         let active_candidate = self.cycle_space(frame.space_pressed, &candidates);
 
+        let clamp_to_area = |raw: [f64; 2]| -> [f64; 2] {
+            let max_x = (area.x + area.w - est_size[0]).max(area.x);
+            let max_y = (area.y + area.h - est_size[1]).max(area.y);
+            [raw[0].clamp(area.x, max_x), raw[1].clamp(area.y, max_y)]
+        };
+
         let placement = active_candidate
-            .map(|c| (c.candidate.origin, Some((c.index, candidates.len(), c.candidate.label.as_str()))))
-            .or_else(|| frame.hover_paper.map(|p| ([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5], None)))
-            .or_else(|| frame.click_paper.map(|p| ([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5], None)));
+            .map(|c| (clamp_to_area(c.candidate.origin), Some((c.index, candidates.len(), c.candidate.label.as_str()))))
+            .or_else(|| frame.hover_paper.map(|p| (clamp_to_area([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5]), None)))
+            .or_else(|| frame.click_paper.map(|p| (clamp_to_area([p[0] - est_size[0] * 0.5, p[1] - est_size[1] * 0.5]), None)));
 
         if let Some((origin, slot)) = placement {
             let valid = rect_fits_sheet(frame.page, origin, est_size);
@@ -370,13 +384,13 @@ impl SmartViewTool {
         paint_hud(frame.painter, frame.sheet_rect, &hud, frame.dark_mode);
 
         let commit_origin = if frame.enter_pressed {
-            active_candidate.map(|c| c.candidate.origin)
+            active_candidate.map(|c| clamp_to_area(c.candidate.origin))
         } else {
-            frame.click_paper.map(|click| [click[0] - est_size[0] * 0.5, click[1] - est_size[1] * 0.5])
+            frame.click_paper.map(|click| clamp_to_area([click[0] - est_size[0] * 0.5, click[1] - est_size[1] * 0.5]))
         };
 
         if let Some(origin) = commit_origin
-            && let Some(source) = frame.default_source
+            && let Some(source_info) = frame.default_source
             && let Some(id) = next_instance(frame.page.views.iter().filter_map(|v| v.id))
         {
             let view = ModelView {
@@ -404,7 +418,7 @@ impl SmartViewTool {
             };
             return Some(SmartViewCommit {
                 commit: ToolCommit::AddView { sheet: frame.page_index, view: Box::new(view) },
-                source: Some(source.clone()),
+                source: Some(source_info.source.clone()),
                 is_base: true,
                 parent: None,
             });
@@ -1347,8 +1361,44 @@ fn nearest_projection_side(page: &DrawingPage, parent: &ModelView, point: [f64; 
     }
 }
 
-fn estimate_base_size(page: &DrawingPage, dir: ProjectionDirection, scale: f64) -> [f64; 2] {
+fn projected_bounds_model_mm(bounds: ([f64; 3], [f64; 3]), dir: ProjectionDirection) -> Option<[f64; 2]> {
+    let [x_axis, y_axis, _] = dir.frame().ok()?;
+    let (lo, hi) = bounds;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let p = mcadr_math::Vec3::new(
+                    if ix == 0 { lo[0] } else { hi[0] },
+                    if iy == 0 { lo[1] } else { hi[1] },
+                    if iz == 0 { lo[2] } else { hi[2] },
+                );
+                let px = p.dot(x_axis);
+                let py = p.dot(y_axis);
+                min_x = min_x.min(px);
+                max_x = max_x.max(px);
+                min_y = min_y.min(py);
+                max_y = max_y.max(py);
+            }
+        }
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    (w.is_finite() && h.is_finite() && w > 1e-3 && h > 1e-3).then_some([w, h])
+}
+
+fn resolve_base_scale_and_size(
+    page: &DrawingPage,
+    area: mcadr_drawing::sheet::SheetRect,
+    dir: ProjectionDirection,
+    default_scale: Option<f64>,
+    body_bounds: Option<([f64; 3], [f64; 3])>,
+) -> (f64, [f64; 2]) {
     if let Ok(proj) = page.prepare_projection(dir) {
+        let scale = default_scale.unwrap_or_else(|| proj.initial_scale(page)).max(0.05);
         let probe = ModelView {
             support: None,
             plane: None,
@@ -1367,17 +1417,33 @@ fn estimate_base_size(page: &DrawingPage, dir: ProjectionDirection, scale: f64) 
             id: Some(1),
             direction: dir,
             origin: [0.0, 0.0],
-            scale: scale.max(0.05),
+            scale,
             label_note: None,
             label_offset: None,
             arrow_offset: None,
         };
         let size = proj.view_size(&probe);
         if size[0].is_finite() && size[1].is_finite() && size[0] > 4.0 && size[1] > 4.0 {
-            return size;
+            return (scale, size);
         }
     }
-    DEFAULT_BASE_SIZE_MM
+    if let Some(bounds) = body_bounds
+        && let Some([model_w, model_h]) = projected_bounds_model_mm(bounds, dir)
+    {
+        let max_w = (area.w * 0.85).max(10.0);
+        let max_h = (area.h * 0.85).max(10.0);
+        let scale = default_scale
+            .unwrap_or_else(|| {
+                mcadr_model::drawing::SCALE_DENOMINATORS
+                    .iter()
+                    .copied()
+                    .find(|&s| model_w / s <= max_w && model_h / s <= max_h)
+                    .unwrap_or(*mcadr_model::drawing::SCALE_DENOMINATORS.last().unwrap_or(&200.0))
+            })
+            .max(0.05);
+        return (scale, [(model_w / scale).max(4.0), (model_h / scale).max(4.0)]);
+    }
+    (default_scale.unwrap_or(1.0).max(0.05), DEFAULT_BASE_SIZE_MM)
 }
 
 fn estimate_derived_size(page: &DrawingPage, parent: &ModelView, mode: OutsideMode, default_scale: Option<f64>) -> [f64; 2] {
@@ -1470,7 +1536,7 @@ fn sheet_spec_from_json(sheet: &serde_json::Map<String, serde_json::Value>, temp
     SheetSpec { format, orientation, title_block, gap_mm, properties: std::collections::BTreeMap::new() }
 }
 
-fn resolve_default_source(drawing_path: &Path, doc: &mcadr_model::drawing::DrawingDocument, models: &super::OpenModels) -> Option<ViewSource> {
+fn resolve_default_source(drawing_path: &Path, doc: &mcadr_model::drawing::DrawingDocument, models: &super::OpenModels) -> Option<DefaultSourceInfo> {
     // 1. Reuse an existing view's source if any view is already placed.
     for s in 0..doc.sheets().len() {
         let entries = doc.sheets()[s].get("metadata").and_then(|m| m.get(mcadr_model::drawing::VIEWS_KEY)).and_then(serde_json::Value::as_array);
@@ -1479,28 +1545,31 @@ fn resolve_default_source(drawing_path: &Path, doc: &mcadr_model::drawing::Drawi
                 if let Some(key) = super::metadata_view_key(entry)
                     && let Ok(Some(src)) = doc.view_source(s, key)
                 {
-                    return Some(src);
+                    let model_path = drawing_path.parent().map_or_else(|| std::path::PathBuf::from(&src.document), |p| p.join(&src.document));
+                    let body_bounds =
+                        first_source_from_model(drawing_path, &model_path, src.level.as_deref(), models).and_then(|info| info.body_bounds);
+                    return Some(DefaultSourceInfo { source: src, body_bounds });
                 }
             }
         }
     }
     // 2. Fall back to the document-wide `source` model file.
     if let Some(rel) = doc.source() {
-        let model_path = drawing_path.with_file_name(rel);
-        if let Some(src) = first_source_from_model(drawing_path, &model_path, None, models) {
-            return Some(src);
+        let model_path = drawing_path.parent().map_or_else(|| std::path::PathBuf::from(rel), |p| p.join(rel));
+        if let Some(info) = first_source_from_model(drawing_path, &model_path, None, models) {
+            return Some(info);
         }
     }
     // 3. Fall back to the default / first open model.
     if let Some(open) = models.default_model().or_else(|| models.open_models().first())
-        && let Some(src) = first_source_from_model(drawing_path, &open.path, open.level.as_deref(), models)
+        && let Some(info) = first_source_from_model(drawing_path, &open.path, open.level.as_deref(), models)
     {
-        return Some(src);
+        return Some(info);
     }
     None
 }
 
-fn first_source_from_model(drawing_path: &Path, model_path: &Path, level: Option<&str>, models: &super::OpenModels) -> Option<ViewSource> {
+fn first_source_from_model(drawing_path: &Path, model_path: &Path, level: Option<&str>, models: &super::OpenModels) -> Option<DefaultSourceInfo> {
     let disk;
     let model_doc = if let Some(doc) = models.lookup(model_path) {
         doc
@@ -1509,7 +1578,13 @@ fn first_source_from_model(drawing_path: &Path, model_path: &Path, level: Option
         &disk
     };
     let choices = ViewSource::choices(drawing_path, model_path, model_doc, level).ok()?;
-    choices.outputs.into_iter().next().map(|(_, src, _)| src)
+    choices.outputs.into_iter().next().map(|(_, source, value)| {
+        let body_bounds = value.body().map(|body| {
+            let (lo, hi) = body.bounds();
+            (lo.into(), hi.into())
+        });
+        DefaultSourceInfo { source, body_bounds }
+    })
 }
 
 // ---------------------------------------------------------------------------
