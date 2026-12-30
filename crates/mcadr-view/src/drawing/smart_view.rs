@@ -456,11 +456,12 @@ impl SmartViewTool {
         let cursor = frame.click_paper.or(frame.hover_paper);
         let hovering_inside = frame.hover_paper.is_some_and(|p| inside_parent_local(frame.page, parent_key, p).is_some());
 
-        // Check if cursor clicked inside the parent view bounding box → enter Context 4 (inside points).
-        // When `prefer_inside_mode` is active, handle inside clicks before inclined edge detection.
+        // Check if cursor clicked inside (or near the edge of) the parent view bounding box.
+        // When `prefer_inside_mode` is active, allow a 10 mm margin outside the tight contour so
+        // detail circles on corners and section lines starting outside the contour work smoothly.
         if self.prefer_inside_mode
             && let Some(click) = frame.click_paper
-            && let Some(local) = inside_parent_local(frame.page, parent_key, click)
+            && let Some(local) = inside_parent_local_with_margin(frame.page, parent_key, click, 10.0)
         {
             self.inside_points.push(local);
             self.closed_local_section = false;
@@ -898,40 +899,67 @@ impl SmartViewTool {
             self.space_idx = None;
         }
 
-        // 1st point picked — waiting for 2nd point inside the parent view.
+        // 1st point picked — waiting for 2nd point (allow extending past the tight view bounds so
+        // detail circles on corners and ESKD section cut lines work freely).
         if self.inside_points.len() == 1 {
             let p0 = self.inside_points[0];
             if let Some(click) = frame.click_paper
-                && let Some(local) = inside_parent_local(frame.page, parent_key, click)
+                && let Some(local) = frame.page.view_paper_to_local(parent_key, click)
             {
                 self.inside_points.push(local);
                 self.space_idx = None;
                 return None;
             }
+            let mode = self.active_inside_mode(settings);
+            let next_mode = self.next_inside_mode(settings);
             if let Some(p0_paper) = frame.page.view_local_to_paper(parent_key, p0) {
                 let sp = point(p0_paper);
                 frame.painter.line_segment([sp - Vec2::new(6.0, 0.0), sp + Vec2::new(6.0, 0.0)], Stroke::new(1.5, SELECTED));
                 frame.painter.line_segment([sp - Vec2::new(0.0, 6.0), sp + Vec2::new(0.0, 6.0)], Stroke::new(1.5, SELECTED));
                 if let Some(hover) = frame.hover_paper
-                    && let Some(local) = inside_parent_local(frame.page, parent_key, hover)
+                    && let Some(local) = frame.page.view_paper_to_local(parent_key, hover)
                 {
                     let r = libm::hypot(local[0] - p0[0], local[1] - p0[1]).max(0.5);
-                    paint_detail_callout_on_parent(
-                        frame.page,
-                        parent_key,
-                        parent.scale,
-                        p0,
-                        r,
-                        None,
-                        &frame.page.next_section_letter,
-                        frame.painter,
-                        point,
-                        SELECTED,
-                    );
+                    match mode {
+                        SmartViewInsideMode::Detail | SmartViewInsideMode::DetailSection => {
+                            paint_detail_callout_on_parent(
+                                frame.page,
+                                parent_key,
+                                parent.scale,
+                                p0,
+                                r,
+                                None,
+                                &frame.page.next_section_letter,
+                                frame.painter,
+                                point,
+                                SELECTED,
+                            );
+                        }
+                        SmartViewInsideMode::Local => {
+                            paint_local_boundary_on_parent(frame.page, parent_key, p0, r, LocalBoundary::Wavy, frame.painter, point, SELECTED);
+                        }
+                        SmartViewInsideMode::Section => {
+                            let arrow_dir = perp_unit(p0, local).unwrap_or([0.0, 1.0]);
+                            paint_complex_section_path(
+                                frame.page,
+                                parent_key,
+                                &[p0, local],
+                                arrow_dir,
+                                ComplexKind::Planar,
+                                &frame.page.next_section_letter,
+                                frame.painter,
+                                point,
+                                SELECTED,
+                            );
+                        }
+                        SmartViewInsideMode::Crop | SmartViewInsideMode::PartBreak => {
+                            if let Some(p1_paper) = frame.page.view_local_to_paper(parent_key, local) {
+                                frame.painter.add(egui::Shape::dashed_line(&[sp, point(p1_paper)], Stroke::new(1.4, SELECTED), 5.0, 3.0));
+                            }
+                        }
+                    }
                 }
             }
-            let mode = self.active_inside_mode(settings);
-            let next_mode = self.next_inside_mode(settings);
             let hud = HudInfo {
                 mode: inside_mode_label(mode, frame.lang).to_owned(),
                 next_mode: Some(inside_mode_label(next_mode, frame.lang).to_owned()),
@@ -1496,9 +1524,16 @@ fn paint_hud(painter: &Painter, sheet_rect: Rect, hud: &HudInfo<'_>, dark_mode: 
 }
 
 fn inside_parent_local(page: &DrawingPage, parent_key: DimensionView, paper: [f64; 2]) -> Option<[f64; 2]> {
+    inside_parent_local_with_margin(page, parent_key, paper, 0.0)
+}
+
+fn inside_parent_local_with_margin(page: &DrawingPage, parent_key: DimensionView, paper: [f64; 2], margin_paper_mm: f64) -> Option<[f64; 2]> {
     let local = page.view_paper_to_local(parent_key, paper)?;
     if let Some((lo, hi)) = page.view_local_bounds(parent_key) {
-        (local[0] >= lo[0] && local[0] <= hi[0] && local[1] >= lo[1] && local[1] <= hi[1]).then_some(local)
+        let scale = page.views.iter().find(|v| v.key() == parent_key).map_or(1.0, |v| v.scale.max(0.05));
+        let margin_local = margin_paper_mm * scale;
+        (local[0] >= lo[0] - margin_local && local[0] <= hi[0] + margin_local && local[1] >= lo[1] - margin_local && local[1] <= hi[1] + margin_local)
+            .then_some(local)
     } else {
         Some(local)
     }
