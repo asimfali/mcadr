@@ -3368,6 +3368,10 @@ impl Standalone {
             self.tree = None;
         }
         self.poll_preview();
+        #[cfg(not(test))]
+        if self.pending.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        }
         self.view.pages_generation = self.pages_generation;
         self.view.handle_smart_keys(ui);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -4474,7 +4478,8 @@ impl Preview {
                     pick = Some(DrawingAction::ViewTool(page, commit));
                 }
             }
-            if let Some(tool) = &mut view.smart_view
+            if ui.is_enabled()
+                && let Some(tool) = &mut view.smart_view
                 && view.active_sheet.unwrap_or(0) == index
             {
                 let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
