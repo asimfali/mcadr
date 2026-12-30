@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the files that sit beside the executable: the starter library, lessons, fonts,
-# READMEs, tester notes and licenses. Existing files are preserved and missing ones copied,
-# so repeated installs neither overwrite user files nor nest directories.
+# READMEs, tester notes and licenses. Existing user files are preserved and missing ones copied;
+# bundled fonts in `fonts/` are refreshed from the source tree while extra user fonts stay intact.
 # Usage: install-release-files.sh <source-root> <exe-dir>
 set -euo pipefail
 set -C
@@ -39,10 +39,22 @@ copy_tree() {
   done
 }
 
+sync_tree() {
+  local kind=$1
+  local from="$src/$kind" dest=${2:-$1}
+  [ -d "$from" ] || { echo "missing $kind directory: $from" >&2; exit 1; }
+  find "$from" -type f -print0 | while IFS= read -r -d '' file; do
+    rel=${file#"$from"/}
+    local to="$exe_dir/$dest/$rel"
+    mkdir -p "$(dirname "$to")"
+    cp -f -- "$file" "$to"
+  done
+}
+
 copy_tree examples
 copy_tree tests/models models
 copy_tree lessons
-copy_tree fonts
+sync_tree fonts
 for file in README.md README.ru.md TESTERS.md LICENSE-MIT LICENSE-APACHE; do
   [ -f "$src/$file" ] || { echo "missing release file: $src/$file" >&2; exit 1; }
   copy_file "$src/$file" "$exe_dir/$file"
