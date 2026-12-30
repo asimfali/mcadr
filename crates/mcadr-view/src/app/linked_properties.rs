@@ -10,9 +10,10 @@ use std::path::PathBuf;
 
 use egui::{Color32, Key, RichText, Sense, Stroke, StrokeKind, Vec2};
 use mcadr_model::drawing::{
-    COL_DRAWING, COL_FILE, COL_LEVEL, COL_OVERRIDES, PropertyColumn, PropertyOrigin, PropertyRowPatch, PropertyTableBatchUpdate,
-    PropertyTableProfile, PropertyTableRow, PropertyTableSnapshot, PropertyTarget, PropertyValidationIssue, default_property_target,
-    export_property_table_delimited, is_inherited_origin,
+    COL_DRAWING, COL_FILE, COL_LEVEL, COL_OVERRIDES, DesignationKind, NumberingColors, NumberingConfig, NumberingMode, PropertyColumn,
+    PropertyOrigin, PropertyRowPatch, PropertyTableBatchUpdate, PropertyTableProfile, PropertyTableRow, PropertyTableSnapshot, PropertyTarget,
+    PropertyValidationIssue, classify_designation, default_property_target, export_property_table_delimited, is_inherited_origin,
+    load_numbering_config,
 };
 
 use crate::i18n::I18n;
@@ -33,6 +34,7 @@ pub(super) enum LinkedPropertiesAction {
     Apply(PropertyTableBatchUpdate),
     OpenModel(PathBuf),
     OpenDrawing(PathBuf),
+    SaveNumbering(NumberingConfig),
 }
 
 /// State of the non-blocking linked-properties table window.
@@ -42,6 +44,12 @@ pub(super) struct LinkedPropertiesState {
     pub profiles: Vec<PropertyTableProfile>,
     pub selected_profile: usize,
     pub snapshot: PropertyTableSnapshot,
+    /// Toggle for the inline numbering rules panel in the editor toolbar.
+    pub show_numbering: bool,
+    /// Whether `snapshot.numbering` has unsaved edits relative to the project file.
+    pub numbering_dirty: bool,
+    /// Project path for which `snapshot.numbering` was last loaded.
+    pub numbering_project: Option<PathBuf>,
     /// Unsaved cell edits keyed by `(row_id, col_key)`.
     pub draft_edits: BTreeMap<(String, String), String>,
     /// Cells marked for reset back to inherited/computed values, keyed by `(row_id, col_key)`.
@@ -70,6 +78,9 @@ impl Default for LinkedPropertiesState {
             profiles: Vec::new(),
             selected_profile: 0,
             snapshot: PropertyTableSnapshot::default(),
+            show_numbering: false,
+            numbering_dirty: false,
+            numbering_project: None,
             draft_edits: BTreeMap::new(),
             draft_resets: BTreeSet::new(),
             filter: String::new(),
@@ -129,7 +140,15 @@ impl IssueMaps {
 impl LinkedPropertiesState {
     /// Replaces the current snapshot and profile list, clearing stale drafts and selection.
     pub fn set_snapshot(&mut self, snapshot: PropertyTableSnapshot, profiles: Vec<PropertyTableProfile>) {
+        let same_project = self.snapshot.project_root == snapshot.project_root;
+        let prev_numbering = (same_project && self.numbering_dirty).then(|| self.snapshot.numbering.clone());
         self.snapshot = snapshot;
+        if let Some(num) = prev_numbering {
+            self.snapshot.numbering = num;
+        } else {
+            self.numbering_dirty = false;
+            self.numbering_project = self.snapshot.project_root.clone();
+        }
         if !profiles.is_empty() {
             self.profiles = profiles;
             if self.selected_profile >= self.profiles.len() {
@@ -149,6 +168,28 @@ impl LinkedPropertiesState {
 
     pub fn has_changes(&self) -> bool {
         !self.draft_edits.is_empty() || !self.draft_resets.is_empty()
+    }
+
+    /// Loads numbering rules for `project` when the active project changes and there are no unsaved edits.
+    pub fn sync_numbering_for_project(&mut self, project: Option<&std::path::Path>) {
+        let target = project.map(std::path::Path::to_path_buf);
+        if !self.numbering_dirty && self.numbering_project != target {
+            self.snapshot.numbering = load_numbering_config(project);
+            self.numbering_project = target;
+        }
+    }
+
+    /// Classifies `row`'s live designation and picks its tint RGB, falling back to `tab_colors`
+    /// when the designation is unrecognized.
+    pub fn row_tint(&self, row: &PropertyTableRow, tab_colors: &BTreeMap<String, [u8; 3]>) -> (DesignationKind, Option<[u8; 3]>) {
+        let desig = self.cell_value(row, "designation");
+        let parsed = classify_designation(&desig, &self.snapshot.numbering);
+        let rgb = if parsed.kind == DesignationKind::Unrecognized {
+            tab_colors.get(row.doc_kind.tab_color_key()).copied()
+        } else {
+            self.snapshot.numbering.colors.color_for(parsed.kind)
+        };
+        (parsed.kind, rgb)
     }
 
     pub fn change_count(&self) -> usize {
@@ -539,7 +580,31 @@ impl LinkedPropertiesState {
                         text_input_focused = true;
                     }
                     ui.checkbox(&mut self.only_issues, i18n.t("lp-only-issues", "Only issues"));
+                    ui.separator();
+                    ui.toggle_value(&mut self.show_numbering, i18n.t("num-toggle-btn", "Numbering"));
                 });
+
+                if self.show_numbering {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.push_id("lp_numbering_panel", |ui| {
+                            if show_numbering_settings_ui(ui, &mut self.snapshot.numbering, i18n) {
+                                self.numbering_dirty = true;
+                            }
+                            ui.horizontal(|ui| {
+                                let can_save = has_project && self.numbering_dirty;
+                                if ui.add_enabled(can_save, egui::Button::new(i18n.t("num-save-project", "Save to project"))).clicked() {
+                                    action = Some(LinkedPropertiesAction::SaveNumbering(self.snapshot.numbering.clone()));
+                                }
+                                if !has_project {
+                                    ui.label(RichText::new(i18n.t("num-no-project-hint", "Open a project to save numbering rules")).weak());
+                                }
+                            });
+                        });
+                    });
+                    if ctx.egui_wants_keyboard_input() {
+                        text_input_focused = true;
+                    }
+                }
 
                 let visible_rows = self.visible_row_indices();
 
@@ -747,7 +812,7 @@ impl LinkedPropertiesState {
                     // Data rows.
                     for (vr, &row_idx) in visible_rows.iter().enumerate() {
                         let Some(row) = self.snapshot.rows.get(row_idx).cloned() else { continue };
-                        let kind_rgb = tab_colors.get(row.doc_kind.tab_color_key()).copied();
+                        let (desig_kind, kind_rgb) = self.row_tint(&row, tab_colors);
                         let row_bg = if let Some([r, g, b]) = kind_rgb {
                             let alpha = if row.level.is_some() { 34 } else { 58 };
                             Color32::from_rgba_unmultiplied(r, g, b, alpha)
@@ -756,6 +821,8 @@ impl LinkedPropertiesState {
                         } else {
                             Color32::TRANSPARENT
                         };
+                        let kind_hint = (desig_kind != DesignationKind::Unrecognized)
+                            .then(|| i18n.f("num-tooltip-kind", "Type: { $kind }", &[("kind", designation_kind_label(desig_kind, i18n))]));
 
                         ui.horizontal(|ui| {
                             for (vc, col) in cols.iter().enumerate() {
@@ -788,15 +855,20 @@ impl LinkedPropertiesState {
                                         egui::FontId::proportional(12.5),
                                         color,
                                     );
-                                    let resp = if can_open {
-                                        resp.on_hover_text(i18n.f(
+                                    let file_tip = match (can_open, kind_hint.as_deref()) {
+                                        (true, Some(k)) => Some(format!(
+                                            "{}\n{k}",
+                                            i18n.f("lp-open-model-hint", "Open model: { $path }", &[("path", &row.model_path.display().to_string())])
+                                        )),
+                                        (true, None) => Some(i18n.f(
                                             "lp-open-model-hint",
                                             "Open model: { $path }",
                                             &[("path", &row.model_path.display().to_string())],
-                                        ))
-                                    } else {
-                                        resp
+                                        )),
+                                        (false, Some(k)) => Some(k.to_string()),
+                                        (false, None) => None,
                                     };
+                                    let resp = if let Some(tip) = file_tip { resp.on_hover_text(tip) } else { resp };
                                     if can_open && resp.clicked() {
                                         action = Some(LinkedPropertiesAction::OpenModel(row.model_path.clone()));
                                     }
@@ -933,23 +1005,29 @@ impl LinkedPropertiesState {
                                         text_color,
                                     );
 
-                                    let resp = if is_dup {
+                                    let base_tip = if is_dup {
                                         let dup = &issue_maps.duplicate_rows[&row_idx];
-                                        resp.on_hover_text(i18n.f("lp-dup-designation", "Duplicate designation: { $value }", &[("value", dup)]))
+                                        Some(i18n.f("lp-dup-designation", "Duplicate designation: { $value }", &[("value", dup)]))
                                     } else if is_missing_req {
-                                        resp.on_hover_text(i18n.t("lp-missing-required", "Required property is empty"))
+                                        Some(i18n.t("lp-missing-required", "Required property is empty").to_string())
                                     } else if let Some(orig) = origin {
                                         if is_edited {
-                                            resp.on_hover_text(i18n.t("lp-edited-hint", "Unsaved change"))
+                                            Some(i18n.t("lp-edited-hint", "Unsaved change").to_string())
                                         } else if is_reset {
-                                            resp.on_hover_text(i18n.t("lp-reset-hint", "Will reset to inherited/computed value"))
+                                            Some(i18n.t("lp-reset-hint", "Will reset to inherited/computed value").to_string())
                                         } else {
                                             let label = origin_label(orig, i18n);
-                                            resp.on_hover_text(i18n.f("lp-origin-hint", "Source: { $source }", &[("source", label)]))
+                                            Some(i18n.f("lp-origin-hint", "Source: { $source }", &[("source", label)]))
                                         }
                                     } else {
-                                        resp
+                                        None
                                     };
+                                    let cell_tip = match (base_tip, col.key == "designation", kind_hint.as_deref()) {
+                                        (Some(b), true, Some(k)) => Some(format!("{b}\n{k}")),
+                                        (None, true, Some(k)) => Some(k.to_string()),
+                                        (b, _, _) => b,
+                                    };
+                                    let resp = if let Some(tip) = cell_tip { resp.on_hover_text(tip) } else { resp };
 
                                     if resp.double_clicked() {
                                         self.active_cell = Some((vr, vc));
@@ -1057,6 +1135,143 @@ enum CellNav {
     Tab(usize, usize, bool),
 }
 
+fn designation_kind_label(kind: DesignationKind, i18n: &I18n) -> &str {
+    match kind {
+        DesignationKind::MainAssembly => i18n.t("num-kind-main-assembly", "Main assembly"),
+        DesignationKind::Assembly => i18n.t("num-kind-assembly", "Assembly"),
+        DesignationKind::Part => i18n.t("num-kind-part", "Part"),
+        DesignationKind::Unrecognized => i18n.t("num-kind-unrecognized", "Unrecognized"),
+    }
+}
+
+/// Draws reusable drawing/assembly numbering rules, per-kind row colors, and a live preview strip.
+/// Returns `true` when `cfg` was modified.
+pub(super) fn show_numbering_settings_ui(ui: &mut egui::Ui, cfg: &mut NumberingConfig, i18n: &I18n) -> bool {
+    let mut changed = false;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(i18n.t("num-mode", "Numbering mode:"));
+        changed |= ui.selectable_value(&mut cfg.mode, NumberingMode::DecimalByProduct, i18n.t("num-mode-decimal", "Decimal (per product)")).changed();
+        changed |= ui.selectable_value(&mut cfg.mode, NumberingMode::ThroughFactory, i18n.t("num-mode-factory", "Through-factory")).changed();
+    });
+
+    match cfg.mode {
+        NumberingMode::DecimalByProduct => {
+            egui::Grid::new("num_decimal_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label(i18n.t("num-product-type", "Product type:"));
+                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.product_type).hint_text("КЭВ-П3112W").desired_width(140.0)).changed();
+                ui.end_row();
+
+                ui.label(i18n.t("num-separator", "Separator:"));
+                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.separator).desired_width(80.0)).changed();
+                ui.end_row();
+
+                ui.label(i18n.t("num-decimal-template", "Decimal template:"));
+                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.decimal_template).desired_width(120.0)).changed();
+                ui.end_row();
+
+                ui.label(i18n.t("num-main-assembly-code", "Main assembly code:"));
+                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.main_assembly_code).desired_width(120.0)).changed();
+                ui.end_row();
+
+                ui.label(i18n.t("num-variant-separator", "Variant separator:"));
+                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.variant_separator).desired_width(80.0)).changed();
+                ui.end_row();
+            });
+            changed |= ui.checkbox(&mut cfg.assembly_ends_with_zero, i18n.t("num-ends-with-zero", "Ends with 0 -> assembly, 1-9 -> part")).changed();
+        }
+        NumberingMode::ThroughFactory => {
+            egui::Grid::new("num_factory_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label(i18n.t("num-factory-prefix", "Prefix:"));
+                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.factory_prefix).desired_width(120.0)).changed();
+                ui.end_row();
+
+                ui.label(i18n.t("num-factory-digits", "Digits:"));
+                changed |= ui.add(egui::DragValue::new(&mut cfg.factory_digits).range(1..=12)).changed();
+                ui.end_row();
+
+                ui.label(i18n.t("num-assembly-suffix", "Assembly suffix:"));
+                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.assembly_suffix).desired_width(80.0)).changed();
+                ui.end_row();
+            });
+            changed |= ui.checkbox(&mut cfg.assembly_ends_with_zero, i18n.t("num-factory-ends-with-zero", "Ends with 0 -> assembly")).changed();
+        }
+    }
+
+    ui.separator();
+    ui.label(RichText::new(i18n.t("num-colors-title", "Row colors by type")).strong());
+    let theme_fill = ui.visuals().panel_fill;
+    let theme_rgb = [theme_fill.r(), theme_fill.g(), theme_fill.b()];
+    let follow = i18n.t("num-color-theme", "Match theme");
+    let rows = [
+        (DesignationKind::MainAssembly, &mut cfg.colors.main_assembly),
+        (DesignationKind::Assembly, &mut cfg.colors.assembly),
+        (DesignationKind::Part, &mut cfg.colors.part),
+    ];
+    egui::Grid::new("num_colors_grid").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
+        for (kind, slot) in rows {
+            ui.label(designation_kind_label(kind, i18n));
+            let mut rgb = slot.unwrap_or(theme_rgb);
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                *slot = Some(rgb);
+                changed = true;
+            }
+            if ui.add_enabled(slot.is_some(), egui::Button::new(follow)).clicked() {
+                *slot = None;
+                changed = true;
+            }
+            ui.end_row();
+        }
+    });
+    let default_colors = NumberingColors::default();
+    if ui.add_enabled(cfg.colors != default_colors, egui::Button::new(i18n.t("num-colors-reset", "Reset colors"))).clicked() {
+        cfg.colors = default_colors;
+        changed = true;
+    }
+
+    ui.separator();
+    ui.label(RichText::new(i18n.t("num-preview-title", "Preview")).strong());
+    let samples = match cfg.mode {
+        NumberingMode::DecimalByProduct => {
+            let pt = if cfg.product_type.trim().is_empty() { "КЭВ-П3112W" } else { cfg.product_type.trim() };
+            let sep = &cfg.separator;
+            let main_code = if cfg.main_assembly_code.trim().is_empty() { "00.000" } else { cfg.main_assembly_code.trim() };
+            [format!("{pt}{sep}{main_code}"), format!("{pt}{sep}01.010"), format!("{pt}{sep}00.006")]
+        }
+        NumberingMode::ThroughFactory => {
+            let prefix = cfg.factory_prefix.trim();
+            let suffix = cfg.assembly_suffix.trim();
+            let digits = cfg.factory_digits.clamp(1, 12);
+            [
+                format!("{prefix}{:0width$}{suffix}", 0, width = digits),
+                format!("{prefix}{:0width$}{suffix}", 10, width = digits),
+                format!("{prefix}{:0width$}", 11, width = digits),
+            ]
+        }
+    };
+    let grid_stroke = Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    ui.horizontal_wrapped(|ui| {
+        for sample in &samples {
+            let parsed = classify_designation(sample, cfg);
+            let rgb = cfg.colors.color_for(parsed.kind);
+            let label = format!("{sample} — {}", designation_kind_label(parsed.kind, i18n));
+            let font = egui::FontId::proportional(12.0);
+            let galley = ui.painter().layout_no_wrap(label, font, ui.visuals().text_color());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 22.0), Sense::hover());
+            let bg = rgb.map_or(ui.visuals().faint_bg_color, |[r, g, b]| Color32::from_rgba_unmultiplied(r, g, b, 58));
+            ui.painter().rect_filled(rect, 2.0, bg);
+            if let Some([r, g, b]) = rgb {
+                let stripe = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 4.0, rect.max.y));
+                ui.painter().rect_filled(stripe, 0.0, Color32::from_rgb(r, g, b));
+            }
+            ui.painter().rect_stroke(rect, 2.0, grid_stroke, StrokeKind::Inside);
+            ui.painter().galley(rect.left_center() + Vec2::new(10.0, -galley.size().y * 0.5), galley, ui.visuals().text_color());
+        }
+    });
+
+    changed
+}
+
 fn origin_label(origin: PropertyOrigin, i18n: &I18n) -> &str {
     match origin {
         PropertyOrigin::Project => i18n.t("tb-edit-source-project", "Project"),
@@ -1127,7 +1342,7 @@ mod tests {
             },
         ];
         let issues = validate_property_table(&rows);
-        PropertyTableSnapshot { rows, issues, has_project: true, project_root: Some(PathBuf::from("/p")) }
+        PropertyTableSnapshot { rows, issues, has_project: true, project_root: Some(PathBuf::from("/p")), numbering: NumberingConfig::default() }
     }
 
     #[test]
@@ -1238,6 +1453,107 @@ mod tests {
                 assert_eq!(batch.rows[0].set.get("title").map(String::as_str), Some("Updated Bracket"));
             }
             other => panic!("expected Apply action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn designation_classification_drives_row_tint_with_fallback() {
+        let mut state = LinkedPropertiesState::default();
+        let rows = vec![
+            PropertyTableRow {
+                row_id: "/p/main.json#".into(),
+                doc_kind: mcadr_model::drawing::LinkedDocKind::Part,
+                model_path: PathBuf::from("/p/main.json"),
+                display_file: "main.json".into(),
+                level: None,
+                drawing_path: None,
+                has_drawing_overrides: false,
+                cells: BTreeMap::from([("designation".into(), prop("КЭВ-П3112W.00.000", PropertyOrigin::Model))]),
+            },
+            PropertyTableRow {
+                row_id: "/p/sub.json#".into(),
+                doc_kind: mcadr_model::drawing::LinkedDocKind::Part,
+                model_path: PathBuf::from("/p/sub.json"),
+                display_file: "sub.json".into(),
+                level: None,
+                drawing_path: None,
+                has_drawing_overrides: false,
+                cells: BTreeMap::from([("designation".into(), prop("КЭВ-П3112W.01.010", PropertyOrigin::Model))]),
+            },
+            PropertyTableRow {
+                row_id: "/p/part.json#".into(),
+                doc_kind: mcadr_model::drawing::LinkedDocKind::Assembly,
+                model_path: PathBuf::from("/p/part.json"),
+                display_file: "part.json".into(),
+                level: None,
+                drawing_path: None,
+                has_drawing_overrides: false,
+                cells: BTreeMap::from([("designation".into(), prop("КЭВ-П3112W.00.006", PropertyOrigin::Model))]),
+            },
+            PropertyTableRow {
+                row_id: "/p/unknown.json#".into(),
+                doc_kind: mcadr_model::drawing::LinkedDocKind::Assembly,
+                model_path: PathBuf::from("/p/unknown.json"),
+                display_file: "unknown.json".into(),
+                level: None,
+                drawing_path: None,
+                has_drawing_overrides: false,
+                cells: BTreeMap::from([("designation".into(), prop("MISC", PropertyOrigin::Model))]),
+            },
+        ];
+        let snap = PropertyTableSnapshot {
+            issues: validate_property_table(&rows),
+            rows,
+            has_project: true,
+            project_root: Some(PathBuf::from("/p")),
+            numbering: NumberingConfig { product_type: "КЭВ-П3112W".into(), ..Default::default() },
+        };
+        state.set_snapshot(snap, vec![eskd_default_profile()]);
+        let tab_colors = BTreeMap::from([("part".into(), [10, 20, 30]), ("assembly".into(), [40, 50, 60])]);
+        let defaults = NumberingColors::default();
+
+        assert_eq!(state.row_tint(&state.snapshot.rows[0], &tab_colors), (DesignationKind::MainAssembly, defaults.main_assembly));
+        assert_eq!(state.row_tint(&state.snapshot.rows[1], &tab_colors), (DesignationKind::Assembly, defaults.assembly));
+        assert_eq!(state.row_tint(&state.snapshot.rows[2], &tab_colors), (DesignationKind::Part, defaults.part));
+        // Unrecognized falls back to tab_colors.
+        assert_eq!(state.row_tint(&state.snapshot.rows[3], &tab_colors), (DesignationKind::Unrecognized, Some([40, 50, 60])));
+
+        // Live draft edits update classification immediately.
+        state.set_cell_edit(2, "designation", "КЭВ-П3112W.01.020".into());
+        assert_eq!(state.row_tint(&state.snapshot.rows[2], &tab_colors), (DesignationKind::Assembly, defaults.assembly));
+    }
+
+    #[test]
+    fn kittest_numbering_panel_emits_save_numbering() {
+        struct HarnessState {
+            state: LinkedPropertiesState,
+            i18n: I18n,
+            last_action: Option<LinkedPropertiesAction>,
+        }
+        let mut st = LinkedPropertiesState { open: true, show_numbering: true, ..Default::default() };
+        st.set_snapshot(sample_snapshot(), vec![eskd_default_profile()]);
+
+        let mut h = egui_kittest::Harness::builder().with_size([1160.0, 820.0]).build_ui_state(
+            |ui, s: &mut HarnessState| {
+                let colors = BTreeMap::new();
+                if let Some(act) = s.state.show(ui.ctx(), &s.i18n, true, true, true, &colors) {
+                    s.last_action = Some(act);
+                }
+            },
+            HarnessState { state: st, i18n: I18n::default(), last_action: None },
+        );
+        h.run();
+        h.get_by_label("Through-factory").click();
+        h.run();
+        assert!(h.state().state.numbering_dirty);
+        h.get_by_label("Save to project").click();
+        h.run();
+
+        match h.state().last_action.as_ref() {
+            Some(LinkedPropertiesAction::SaveNumbering(cfg)) => {
+                assert_eq!(cfg.mode, NumberingMode::ThroughFactory);
+            }
+            other => panic!("expected SaveNumbering action, got {other:?}"),
         }
     }
 }

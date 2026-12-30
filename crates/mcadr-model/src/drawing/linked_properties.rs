@@ -241,6 +241,8 @@ pub struct PropertyTableSnapshot {
     pub issues: Vec<PropertyValidationIssue>,
     pub has_project: bool,
     pub project_root: Option<PathBuf>,
+    #[serde(default)]
+    pub numbering: super::numbering::NumberingConfig,
 }
 
 /// Edits to apply to a single `(model_path, level)` target.
@@ -381,8 +383,9 @@ pub fn collect_property_table(scope: &PropertyTableScope, project: Option<&Path>
     // Sort deterministically by display_file then level (`None` before `Some`).
     rows.sort_by(|a, b| a.display_file.cmp(&b.display_file).then_with(|| a.level.cmp(&b.level)));
     let issues = validate_property_table(&rows);
+    let numbering = super::numbering::load_numbering_config(proj_ref);
 
-    Ok(PropertyTableSnapshot { rows, issues, has_project, project_root })
+    Ok(PropertyTableSnapshot { rows, issues, has_project, project_root, numbering })
 }
 
 /// Collects a [`PropertyTableSnapshot`] directly from an in-memory [`levels::Doc`] (root + all levels),
@@ -432,7 +435,8 @@ pub fn collect_in_memory_model_table(doc: &levels::Doc, model_path: Option<&Path
     }
 
     let issues = validate_property_table(&rows);
-    Ok(PropertyTableSnapshot { rows, issues, has_project, project_root })
+    let numbering = super::numbering::load_numbering_config(proj_ref);
+    Ok(PropertyTableSnapshot { rows, issues, has_project, project_root, numbering })
 }
 
 /// Validates a collected table for duplicate designations, missing required ESKD fields, and missing drawings.

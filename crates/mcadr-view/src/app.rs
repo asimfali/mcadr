@@ -12319,6 +12319,10 @@ impl Viewer {
             .then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
         let width = table.as_ref().map_or(780.0, |table| mcadr_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
+        let numbering_project = (section == SettingsSection::Interface).then(|| self.linked_properties_project()).flatten();
+        if section == SettingsSection::Interface {
+            self.linked_properties.sync_numbering_for_project(numbering_project.as_deref());
+        }
         let materials = &self.materials;
         let rules = &self.rules;
         let rule_material = &mut self.rule_material;
@@ -12337,6 +12341,11 @@ impl Viewer {
         let ui_text_color = &mut self.ui_text_color;
         let text_color_dirty = &mut self.text_color_dirty;
         let text_color_error = &mut self.text_color_error;
+        let lp_numbering = &mut self.linked_properties.snapshot.numbering;
+        let lp_numbering_dirty = &mut self.linked_properties.numbering_dirty;
+        let lp_numbering_error = &self.linked_properties.error;
+        let lp_numbering_status = &self.linked_properties.status_message;
+        let mut save_numbering: Option<mcadr_model::drawing::NumberingConfig> = None;
         let mut drawing_saved = false;
         let mut part_result = part_settings::PartSettingsResult::default();
         let (keys, i18n) = (&self.keys, &self.i18n);
@@ -12400,6 +12409,39 @@ impl Viewer {
                             Self::tab_colors_controls(ui, i18n, tab_colors, tab_colors_dirty, tab_colors_error, path);
                             ui.separator();
                             Self::text_color_controls(ui, i18n, ui_text_color, text_color_dirty, text_color_error, path);
+                            ui.separator();
+                            egui::CollapsingHeader::new(i18n.t("num-settings-title", "Drawing & assembly numbering"))
+                                .id_salt("settings_numbering_header")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical().id_salt("settings_numbering_scroll").max_height(260.0).show(ui, |ui| {
+                                        ui.push_id("settings_numbering_panel", |ui| {
+                                            if linked_properties::show_numbering_settings_ui(ui, lp_numbering, i18n) {
+                                                *lp_numbering_dirty = true;
+                                            }
+                                            ui.horizontal(|ui| {
+                                                let can_save = numbering_project.is_some() && *lp_numbering_dirty;
+                                                if ui
+                                                    .add_enabled(can_save, egui::Button::new(i18n.t("num-save-project", "Save to project")))
+                                                    .clicked()
+                                                {
+                                                    save_numbering = Some(lp_numbering.clone());
+                                                }
+                                                if numbering_project.is_none() {
+                                                    ui.label(
+                                                        egui::RichText::new(i18n.t("num-no-project-hint", "Open a project to save numbering rules"))
+                                                            .weak(),
+                                                    );
+                                                }
+                                            });
+                                            if let Some(err) = lp_numbering_error.as_ref() {
+                                                ui.colored_label(ui.visuals().error_fg_color, err);
+                                            } else if let Some(msg) = lp_numbering_status.as_ref() {
+                                                ui.weak(msg);
+                                            }
+                                        });
+                                    });
+                                });
                         });
                     }
                     ui.horizontal(|ui| {
@@ -12456,6 +12498,9 @@ impl Viewer {
                 }
             },
         );
+        if let Some(cfg) = save_numbering {
+            self.save_numbering_to_project(cfg);
+        }
         if let Some(section) = tab {
             self.settings_tab = section;
             self.settings_capture = None;
@@ -17671,6 +17716,27 @@ impl Viewer {
         }
     }
 
+    fn save_numbering_to_project(&mut self, cfg: mcadr_model::drawing::NumberingConfig) {
+        let project = self.linked_properties_project().or_else(|| self.linked_properties.snapshot.project_root.clone());
+        match project {
+            Some(project) => match mcadr_model::drawing::save_numbering_config(&project, &cfg) {
+                Ok(()) => {
+                    self.linked_properties.snapshot.numbering = cfg;
+                    self.linked_properties.numbering_dirty = false;
+                    self.linked_properties.numbering_project = Some(project);
+                    self.linked_properties.status_message = Some(self.i18n.t("num-saved-status", "Numbering rules saved to project").to_owned());
+                    self.linked_properties.error = None;
+                }
+                Err(err) => {
+                    self.linked_properties.error = Some(err);
+                }
+            },
+            None => {
+                self.linked_properties.error = Some(self.i18n.t("num-no-project-hint", "Open a project to save numbering rules").to_owned());
+            }
+        }
+    }
+
     fn show_linked_properties(&mut self, ctx: &egui::Context) {
         if !self.linked_properties.open {
             return;
@@ -17684,6 +17750,7 @@ impl Viewer {
                 linked_properties::LinkedPropertiesAction::Apply(batch) => self.apply_linked_properties(ctx, batch),
                 linked_properties::LinkedPropertiesAction::OpenModel(path) => self.open_path(ctx, path),
                 linked_properties::LinkedPropertiesAction::OpenDrawing(path) => self.open_drawing(ctx, path),
+                linked_properties::LinkedPropertiesAction::SaveNumbering(cfg) => self.save_numbering_to_project(cfg),
             }
         }
     }

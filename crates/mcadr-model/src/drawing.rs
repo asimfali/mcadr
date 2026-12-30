@@ -42,6 +42,7 @@ pub mod deletion;
 pub mod dimensions;
 mod document;
 pub mod linked_properties;
+pub mod numbering;
 pub mod properties;
 pub mod smart_view;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_drawing_with_settings, run_extract_drawing};
@@ -54,6 +55,10 @@ pub use linked_properties::{
     PropertyTableProfile, PropertyTableRow, PropertyTableScope, PropertyTableSnapshot, PropertyValidationIssue, apply_property_table_batch,
     collect_in_memory_model_table, collect_property_table, eskd_compact_profile, eskd_default_profile, export_property_table_delimited,
     is_inherited_origin, load_property_profiles, project_exclude_dirs, validate_property_table,
+};
+pub use numbering::{
+    DesignationKind, NumberingColors, NumberingConfig, NumberingMode, ParsedDesignation, classify_designation, load_numbering_config,
+    save_numbering_config,
 };
 pub use properties::{
     PropertyOrigin, PropertyTarget, ResolvedProperty, TITLE_BLOCK_OVERRIDES_KEY, TitleBlockEdit, TitleBlockModelSource, default_property_target,
