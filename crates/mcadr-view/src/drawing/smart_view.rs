@@ -186,6 +186,8 @@ pub(crate) struct SmartViewTool {
     /// Per-session override for planned number of views on the sheet (1..=6) used by auto-scale.
     /// `None` follows `template.smart_view.planned_view_count`.
     pub(crate) planned_views_override: Option<u8>,
+    /// True when the user explicitly selected an inside-view mode in the panel before picking point 1.
+    pub(crate) prefer_inside_mode: bool,
     /// Cached resolved default `ViewSource` (and 3D bounds) for empty-sheet base view placement.
     cached_source: Option<(u64, Option<DefaultSourceInfo>)>,
     /// Cached active sheet spec and resolved `StandardTemplate`.
@@ -200,10 +202,11 @@ impl SmartViewTool {
     /// Returns `true` when `Esc` was handled internally (tool stays active), or `false` when
     /// the tool should exit completely.
     pub(crate) fn step_back_or_exit(&mut self) -> bool {
-        if !self.inside_points.is_empty() || self.inclined_edge.is_some() || self.closed_local_section {
+        if !self.inside_points.is_empty() || self.inclined_edge.is_some() || self.closed_local_section || self.prefer_inside_mode {
             self.inside_points.clear();
             self.closed_local_section = false;
             self.inclined_edge = None;
+            self.prefer_inside_mode = false;
             self.space_idx = None;
             return true;
         }
@@ -219,6 +222,7 @@ impl SmartViewTool {
         self.inside_points.clear();
         self.closed_local_section = false;
         self.inclined_edge = None;
+        self.prefer_inside_mode = false;
         self.space_idx = None;
     }
 
@@ -448,15 +452,25 @@ impl SmartViewTool {
     }
 
     fn interact_outside(&mut self, frame: &SmartViewFrame<'_>, parent: &ModelView, point: &impl Fn([f64; 2]) -> Pos2) -> Option<SmartViewCommit> {
-        if frame.tab_pressed {
-            self.outside_mode = self.outside_mode.next();
-            self.space_idx = None;
-        }
         let parent_key = parent.key();
         let cursor = frame.click_paper.or(frame.hover_paper);
+        let hovering_inside = frame.hover_paper.is_some_and(|p| inside_parent_local(frame.page, parent_key, p).is_some());
+
+        // Check if cursor clicked inside the parent view bounding box → enter Context 4 (inside points).
+        // When `prefer_inside_mode` is active, handle inside clicks before inclined edge detection.
+        if self.prefer_inside_mode
+            && let Some(click) = frame.click_paper
+            && let Some(local) = inside_parent_local(frame.page, parent_key, click)
+        {
+            self.inside_points.push(local);
+            self.closed_local_section = false;
+            self.space_idx = None;
+            return None;
+        }
 
         // Check inclined edge hover/click before treating click as inside-point or outside placement.
-        if let Some(pos) = cursor
+        if !self.prefer_inside_mode
+            && let Some(pos) = cursor
             && let Some((ep0, ep1, n2d)) = find_inclined_edge(frame.page, parent, pos, INCLINED_EDGE_PICK_MM)
         {
             paint_edge_normal_arrow(frame.painter, ep0, ep1, n2d, point, SELECTED);
@@ -482,6 +496,31 @@ impl SmartViewTool {
             self.closed_local_section = false;
             self.space_idx = None;
             return None;
+        }
+
+        // When hovering inside the selected view (and not actively cycling `Space` slots) or after
+        // explicitly choosing an inside mode in the panel, `Tab` cycles all inside-view modes
+        // immediately before the first click, and HUD shows them!
+        if self.prefer_inside_mode || (hovering_inside && self.space_idx.is_none() && !frame.space_pressed && !frame.enter_pressed) {
+            let cycle = frame.template.smart_view.effective_cycle();
+            if frame.tab_pressed && !cycle.is_empty() {
+                self.inside_mode_idx = (self.inside_mode_idx + 1) % cycle.len();
+            }
+            let mode = self.active_inside_mode(&frame.template.smart_view);
+            let next_mode = cycle[(self.inside_mode_idx + 1) % cycle.len()];
+            let hud = HudInfo {
+                mode: inside_mode_label(mode, frame.lang).to_owned(),
+                next_mode: Some(inside_mode_label(next_mode, frame.lang).to_owned()),
+                slot: None,
+                hint: frame.lang.t("drawing-smart-view-hint-inside-start", "LMB inside view: 1st point • Tab: mode • Esc: back/exit"),
+            };
+            paint_hud(frame.painter, frame.sheet_rect, &hud, frame.dark_mode);
+            return None;
+        }
+
+        if frame.tab_pressed {
+            self.outside_mode = self.outside_mode.next();
+            self.space_idx = None;
         }
 
         let align_projection = self.outside_mode == OutsideMode::Projected;
@@ -517,7 +556,6 @@ impl SmartViewTool {
         let candidates = derived_view_candidates(frame.page, frame.template, parent_key, seed_size, align_projection);
         let active_candidate = self.cycle_space(frame.space_pressed, &candidates);
 
-        let hovering_inside = frame.hover_paper.is_some_and(|p| inside_parent_local(frame.page, parent_key, p).is_some());
         let active_side = active_candidate.and_then(|c| c.candidate.side).unwrap_or(hover_side);
         let direction = derived_direction_for(parent, self.outside_mode, active_side);
         let side_max = available_space_on_side(area, parent_rect, active_side, gap, align_projection);
@@ -2003,13 +2041,35 @@ impl super::Standalone {
                             }
                         }
                     });
-                } else if tool.inside_points.is_empty() {
-                    ui.label(lang.t("drawing-smart-view-mode", "Mode:"));
+                } else {
+                    let inside_cycle = tool
+                        .cached_sheet
+                        .as_ref()
+                        .map(|c| c.template.smart_view.effective_cycle())
+                        .unwrap_or_else(|| SmartViewInsideMode::ALL.to_vec());
+                    let inside_active = tool.prefer_inside_mode || !tool.inside_points.is_empty();
+
+                    ui.label(lang.t("drawing-smart-view-outside-group", "Outside view:"));
                     ui.horizontal_wrapped(|ui| {
                         for mode in [OutsideMode::Projected, OutsideMode::Auxiliary, OutsideMode::Isometric] {
-                            let selected = tool.outside_mode == mode;
+                            let selected = !inside_active && tool.outside_mode == mode;
                             if ui.selectable_label(selected, mode.label(lang)).clicked() {
                                 tool.outside_mode = mode;
+                                tool.prefer_inside_mode = false;
+                                tool.inside_points.clear();
+                                tool.closed_local_section = false;
+                                tool.space_idx = None;
+                            }
+                        }
+                    });
+
+                    ui.label(lang.t("drawing-smart-view-inside-group", "Inside view (by points):"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, mode) in inside_cycle.iter().copied().enumerate() {
+                            let selected = inside_active && (tool.inside_mode_idx % inside_cycle.len()) == idx;
+                            if ui.selectable_label(selected, inside_mode_label(mode, lang)).clicked() {
+                                tool.inside_mode_idx = idx;
+                                tool.prefer_inside_mode = true;
                                 tool.space_idx = None;
                             }
                         }
