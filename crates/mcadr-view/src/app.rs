@@ -17678,7 +17678,7 @@ impl Viewer {
         let has_drawing = self.active_drawing().is_some();
         let has_model = self.docs.get(self.active).is_some_and(|d| d.model.is_some());
         let has_project = self.linked_properties_project().is_some();
-        if let Some(act) = self.linked_properties.show(ctx, &self.i18n, has_drawing, has_model, has_project) {
+        if let Some(act) = self.linked_properties.show(ctx, &self.i18n, has_drawing, has_model, has_project, &self.tab_colors) {
             match act {
                 linked_properties::LinkedPropertiesAction::Reload => self.reload_linked_properties(),
                 linked_properties::LinkedPropertiesAction::Apply(batch) => self.apply_linked_properties(ctx, batch),

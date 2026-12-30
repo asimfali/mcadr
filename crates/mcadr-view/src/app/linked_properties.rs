@@ -472,6 +472,7 @@ impl LinkedPropertiesState {
         has_drawing: bool,
         has_model: bool,
         has_project: bool,
+        tab_colors: &BTreeMap<String, [u8; 3]>,
     ) -> Option<LinkedPropertiesAction> {
         if !self.open {
             return None;
@@ -746,7 +747,15 @@ impl LinkedPropertiesState {
                     // Data rows.
                     for (vr, &row_idx) in visible_rows.iter().enumerate() {
                         let Some(row) = self.snapshot.rows.get(row_idx).cloned() else { continue };
-                        let row_bg = if vr % 2 == 1 { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
+                        let kind_rgb = tab_colors.get(row.doc_kind.tab_color_key()).copied();
+                        let row_bg = if let Some([r, g, b]) = kind_rgb {
+                            let alpha = if row.level.is_some() { 34 } else { 58 };
+                            Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                        } else if vr % 2 == 1 {
+                            ui.visuals().faint_bg_color
+                        } else {
+                            Color32::TRANSPARENT
+                        };
 
                         ui.horizontal(|ui| {
                             for (vc, col) in cols.iter().enumerate() {
@@ -765,11 +774,15 @@ impl LinkedPropertiesState {
                                 if col.key == COL_FILE {
                                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                                     ui.painter().rect_filled(rect, 0.0, row_bg);
+                                    if let Some([r, g, b]) = kind_rgb {
+                                        let stripe = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 4.0, rect.max.y));
+                                        ui.painter().rect_filled(stripe, 0.0, Color32::from_rgb(r, g, b));
+                                    }
                                     ui.painter().rect_stroke(rect, 0.0, grid_stroke, StrokeKind::Inside);
                                     let can_open = !row.model_path.as_os_str().is_empty();
                                     let color = if can_open { ui.visuals().hyperlink_color } else { ui.visuals().text_color() };
                                     ui.painter().with_clip_rect(rect.shrink(3.0)).text(
-                                        rect.left_center() + Vec2::new(5.0, 0.0),
+                                        rect.left_center() + Vec2::new(8.0, 0.0),
                                         egui::Align2::LEFT_CENTER,
                                         &row.display_file,
                                         egui::FontId::proportional(12.5),
@@ -792,7 +805,13 @@ impl LinkedPropertiesState {
 
                                 if col.key == COL_DRAWING {
                                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                                    ui.painter().rect_filled(rect, 0.0, row_bg);
+                                    let drw_rgb = row.drawing_path.as_ref().and_then(|_| tab_colors.get("drawing").copied());
+                                    let drw_bg = drw_rgb.map_or(row_bg, |[r, g, b]| Color32::from_rgba_unmultiplied(r, g, b, 58));
+                                    ui.painter().rect_filled(rect, 0.0, drw_bg);
+                                    if let Some([r, g, b]) = drw_rgb {
+                                        let stripe = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 3.0, rect.max.y));
+                                        ui.painter().rect_filled(stripe, 0.0, Color32::from_rgb(r, g, b));
+                                    }
                                     ui.painter().rect_stroke(rect, 0.0, grid_stroke, StrokeKind::Inside);
                                     if let Some(dpath) = row.drawing_path.as_ref() {
                                         let label =
@@ -1064,6 +1083,7 @@ mod tests {
         let rows = vec![
             PropertyTableRow {
                 row_id: "/p/alpha.json#".into(),
+                doc_kind: mcadr_model::drawing::LinkedDocKind::Part,
                 model_path: PathBuf::from("/p/alpha.json"),
                 display_file: "alpha.json".into(),
                 level: None,
@@ -1079,6 +1099,7 @@ mod tests {
             },
             PropertyTableRow {
                 row_id: "/p/beta.json#".into(),
+                doc_kind: mcadr_model::drawing::LinkedDocKind::Assembly,
                 model_path: PathBuf::from("/p/beta.json"),
                 display_file: "beta.json".into(),
                 level: None,
@@ -1092,6 +1113,7 @@ mod tests {
             },
             PropertyTableRow {
                 row_id: "/p/beta.json#v2".into(),
+                doc_kind: mcadr_model::drawing::LinkedDocKind::Part,
                 model_path: PathBuf::from("/p/beta.json"),
                 display_file: "beta.json".into(),
                 level: Some("v2".into()),
@@ -1198,7 +1220,9 @@ mod tests {
 
         let mut h = egui_kittest::Harness::builder().with_size([1160.0, 700.0]).build_ui_state(
             |ui, s: &mut HarnessState| {
-                if let Some(act) = s.state.show(ui.ctx(), &s.i18n, true, true, true) {
+                let colors =
+                    BTreeMap::from([("part".into(), [40, 120, 200]), ("assembly".into(), [200, 140, 40]), ("drawing".into(), [60, 170, 90])]);
+                if let Some(act) = s.state.show(ui.ctx(), &s.i18n, true, true, true, &colors) {
                     s.last_action = Some(act);
                 }
             },

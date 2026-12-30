@@ -158,11 +158,35 @@ pub enum PropertyTableScope {
     Folder(PathBuf),
 }
 
+/// Document kind of a linked-properties row (matches UI tab color keys: `part`, `assembly`, `drawing`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkedDocKind {
+    #[default]
+    Part,
+    Assembly,
+    Drawing,
+}
+
+impl LinkedDocKind {
+    /// Key matching `ui_tab_colors` in viewer settings (`part`, `assembly`, `drawing`).
+    pub fn tab_color_key(self) -> &'static str {
+        match self {
+            Self::Part => "part",
+            Self::Assembly => "assembly",
+            Self::Drawing => "drawing",
+        }
+    }
+}
+
 /// One row in the linked-properties table (a model root or a specific variant `Level`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PropertyTableRow {
     /// Stable deterministic identifier `"<path>#<level_or_root>"`.
     pub row_id: String,
+    /// Document kind (`part`, `assembly`, `drawing`) for UI color coding.
+    #[serde(default)]
+    pub doc_kind: LinkedDocKind,
     /// Path to the model file on disk (empty if unsaved in-memory model).
     pub model_path: PathBuf,
     /// Relative display path (from project root or file name).
@@ -350,7 +374,8 @@ pub fn collect_property_table(scope: &PropertyTableScope, project: Option<&Path>
         });
 
         let row_id = format!("{}#{}", model_path.display(), level.as_deref().unwrap_or(""));
-        rows.push(PropertyTableRow { row_id, model_path, display_file, level, drawing_path, has_drawing_overrides, cells });
+        let doc_kind = detect_doc_kind(&model_path);
+        rows.push(PropertyTableRow { row_id, doc_kind, model_path, display_file, level, drawing_path, has_drawing_overrides, cells });
     }
 
     // Sort deterministically by display_file then level (`None` before `Some`).
@@ -392,9 +417,11 @@ pub fn collect_in_memory_model_table(doc: &levels::Doc, model_path: Option<&Path
             has_project,
         });
         let path_buf = model_path.map(normalize_path).unwrap_or_default();
+        let doc_kind = detect_doc_kind(&path_buf);
         let row_id = format!("{}#{}", path_buf.display(), level.as_deref().unwrap_or(""));
         rows.push(PropertyTableRow {
             row_id,
+            doc_kind,
             model_path: path_buf,
             display_file: display_file.clone(),
             level,
@@ -508,6 +535,21 @@ pub fn export_property_table_delimited(rows: &[PropertyTableRow], columns: &[Pro
 /// Checks whether a cell's origin represents a manual model/variant value (vs. project/computed).
 pub fn is_inherited_origin(origin: Option<PropertyOrigin>) -> bool {
     matches!(origin, Some(PropertyOrigin::Project | PropertyOrigin::ComputedModel | PropertyOrigin::AutoSheet))
+}
+
+fn detect_doc_kind(path: &Path) -> LinkedDocKind {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("masm") {
+            return LinkedDocKind::Assembly;
+        }
+        if ext.eq_ignore_ascii_case("mdw") {
+            return LinkedDocKind::Drawing;
+        }
+    }
+    if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".drawing.json")) {
+        return LinkedDocKind::Drawing;
+    }
+    LinkedDocKind::Part
 }
 
 fn load_model_doc(path: &Path, lookup: &Lookup<'_>) -> Result<levels::Doc, String> {
