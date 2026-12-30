@@ -1472,10 +1472,11 @@ fn layout_sources(
             return Err(format!("sheet `{}`: the first input must be the previous sheet", node.name));
         }
         let views = node.metadata.get(VIEWS_KEY);
+        let has_views = views.is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty));
         let local = drawing_source.map(|ix| (graph, evaluation, ix, views, models.legacy.as_ref()));
         let external = models.groups(&node.name).map(|(g, e, ix, v, key)| (g, e, ix, Some(v), Some(key)));
         let mut inputs = local.into_iter().chain(external).peekable();
-        if views.is_some() && inputs.peek().is_none() && !models.has_sheet(&node.name) {
+        if has_views && inputs.peek().is_none() && !models.has_sheet(&node.name) {
             return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
         }
         let title_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
@@ -1498,7 +1499,7 @@ fn layout_sources(
             let area = page.view_area;
             let result = match (&source.op, value.as_ref()) {
                 (Op::Unfold { .. }, Feature::Flat(flat)) => {
-                    if views.is_some() {
+                    if views.is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty)) {
                         return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
                     }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
