@@ -1195,6 +1195,39 @@ fn view_rect(page: &DrawingPage, view: &mcadr_model::drawing::DrawingView, point
     Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
 }
 
+/// Picks the best view under screen point `at`: prefers a detail callout rim/shelf hit, then the
+/// smallest-area (or topmost on tie) view whose bounding rectangle contains `at`.
+fn pick_view_at(page: &DrawingPage, at: Pos2, point: impl Fn([f64; 2]) -> Pos2) -> Option<DimensionView> {
+    for v in page.views.iter().rev() {
+        if let Some(callout) = page.detail_callout(v.key()) {
+            let c = point(callout.center);
+            let r_px = (point([callout.center[0] + callout.radius_mm, callout.center[1]]).x - c.x).abs();
+            let d = at.distance(c);
+            let on_rim = (d - r_px).abs() <= 6.0;
+            let on_shelf = path_distance_sq(at, &[point(callout.start), point(callout.knee), point(callout.shelf_end)]) <= 36.0;
+            if on_rim || on_shelf {
+                return Some(v.key());
+            }
+        }
+    }
+    let mut best: Option<(f32, usize, DimensionView)> = None;
+    for (i, v) in page.views.iter().enumerate() {
+        if let Some(rect) = view_rect(page, v, &point)
+            && rect.expand(3.0).contains(at)
+        {
+            let area = rect.width() * rect.height();
+            let better = match best {
+                None => true,
+                Some((best_area, best_i, _)) => area < best_area - 1.0 || ((area - best_area).abs() <= 1.0 && i > best_i),
+            };
+            if better {
+                best = Some((area, i, v.key()));
+            }
+        }
+    }
+    best.map(|(_, _, key)| key)
+}
+
 /// Paper area for display, selection and view placement: views may extend above the top edge.
 fn page_area(canvas: Rect, paper: Rect) -> Rect {
     Rect::from_min_max(egui::pos2(paper.left(), canvas.top().min(paper.top())), paper.max)
@@ -3811,13 +3844,7 @@ impl Preview {
                     .filter(|(sheet, _)| *sheet == index)
                     .map(|(_, key)| key)
                     .filter(|key| page.views.iter().any(|v| v.key() == *key && under(v)));
-                let key = selected.or_else(|| {
-                    let mut hits = page.views.iter().filter(|v| under(v));
-                    match (hits.next(), hits.next()) {
-                        (Some(v), None) => Some(v.key()),
-                        _ => None,
-                    }
-                });
+                let key = selected.or_else(|| pick_view_at(page, origin, point));
                 if let Some(key) = key {
                     let axes = page.views.iter().find(|candidate| candidate.key() == key).map_or_else(BTreeSet::new, |view| linked_axes(page, view));
                     if view.selected_view != Some((index, key)) {
@@ -4123,19 +4150,17 @@ impl Preview {
             }
             if !page.views.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
-                if !hit_break && let Some(at) = select_pointer {
-                    let mut hits = page.views.iter().filter(|v| bounds(v).is_some_and(|rect| rect.expand(3.).contains(at)));
-                    if let Some(v) = hits.next()
-                        && hits.next().is_none()
-                    {
-                        hit_view = true;
-                        if view.selected_view != Some((index, v.key())) {
-                            view.section_offset = None;
-                            view.section_letter = None;
-                            view.selected_modifier = None;
-                        }
-                        view.selected_view = Some((index, v.key()));
+                if !hit_break
+                    && let Some(at) = select_pointer
+                    && let Some(key) = pick_view_at(page, at, point)
+                {
+                    hit_view = true;
+                    if view.selected_view != Some((index, key)) {
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        view.selected_modifier = None;
                     }
+                    view.selected_view = Some((index, key));
                 }
                 if let Some((selected_page, key)) = &view.selected_view
                     && *selected_page == index

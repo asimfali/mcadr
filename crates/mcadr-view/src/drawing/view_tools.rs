@@ -3326,7 +3326,12 @@ impl super::Standalone {
     }
 
     pub(super) fn auxiliary_local_edit_panel(&mut self, ui: &mut egui::Ui, lang: &I18n) {
-        if self.view.creation.is_some() || self.view.dimension.is_some() || self.view.view_tool.is_some() || self.sketch_tool.is_active() {
+        if self.view.creation.is_some()
+            || self.view.dimension.is_some()
+            || self.view.view_tool.is_some()
+            || self.view.smart_view.is_some()
+            || self.sketch_tool.is_active()
+        {
             return;
         }
         let Some((page_index, key)) = self.selection() else { return };
