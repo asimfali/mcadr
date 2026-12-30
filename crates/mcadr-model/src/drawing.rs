@@ -7496,34 +7496,49 @@ fn layout_body(
         let point = |p: Vec2| detail_transform.paper(p.into());
         let wavy_poly = circular_wavy_polygon(center, radius);
         let (clipped_lines, clipped_arcs): (Vec<[Vec2; 2]>, Vec<ProjectedContourArc>) = if let Some(sec) = &detail.as_section {
-            let Ok(plane) = page.section_plane(&parent_view, sec, body) else {
+            if let Ok(plane) = page.section_plane(&parent_view, sec, body)
+                && let Ok(geom) = cache.section_geometry(body, ProjectionDirection::Top, plane.z, sec.kind, sec.rotation_deg, sec.half_side)
+            {
+                let sec_preview = Arc::new(SectionPreview::new(
+                    Arc::clone(&geom),
+                    plane,
+                    body.symmetric_about_z(plane.z),
+                    page.label_margin,
+                    page.label_style.clone(),
+                    page.label_face.clone(),
+                ));
+                page.sections.insert(view, sec_preview);
+                let lines = geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
+                let arcs = geom
+                    .arcs
+                    .iter()
+                    .flat_map(|arc| {
+                        clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                            .into_iter()
+                            .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                    })
+                    .collect();
+                (lines, arcs)
+            } else {
+                // Section plane did not intersect cleanly: record lost support but still render the
+                // parent projection clipped inside the wavy boundary so the view never vanishes.
                 page.lost_supports.insert(view, SupportError::EmptySection);
-                continue;
-            };
-            let Ok(geom) = cache.section_geometry(body, ProjectionDirection::Top, plane.z, sec.kind, sec.rotation_deg, sec.half_side) else {
-                page.lost_supports.insert(view, SupportError::EmptySection);
-                continue;
-            };
-            let sec_preview = Arc::new(SectionPreview::new(
-                Arc::clone(&geom),
-                plane,
-                body.symmetric_about_z(plane.z),
-                page.label_margin,
-                page.label_style.clone(),
-                page.label_face.clone(),
-            ));
-            page.sections.insert(view, sec_preview);
-            let lines = geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
-            let arcs = geom
-                .arcs
-                .iter()
-                .flat_map(|arc| {
-                    clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
-                        .into_iter()
-                        .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
-                })
-                .collect();
-            (lines, arcs)
+                if let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) {
+                    let lines = views[parent_idx].lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
+                    let arcs = views[parent_idx]
+                        .arcs
+                        .iter()
+                        .flat_map(|arc| {
+                            clip_arc_to_polygon([arc.center.x, arc.center.y], arc.radius, arc.start, arc.sweep, &wavy_poly, true)
+                                .into_iter()
+                                .map(move |(start, sweep)| clipped_contour_arc(arc, start, sweep))
+                        })
+                        .collect();
+                    (lines, arcs)
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            }
         } else if let Some(parent_sec) = page.sections.get(&parent_key).cloned() {
             let lines = parent_sec.geometry.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect();
             let arcs = parent_sec

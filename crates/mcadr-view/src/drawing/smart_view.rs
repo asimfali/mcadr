@@ -223,6 +223,7 @@ impl SmartViewTool {
         self.closed_local_section = false;
         self.inclined_edge = None;
         self.prefer_inside_mode = false;
+        self.inside_mode_idx = 0;
         self.space_idx = None;
     }
 
