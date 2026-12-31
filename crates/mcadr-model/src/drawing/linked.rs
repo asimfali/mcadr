@@ -7,11 +7,14 @@ pub const BEND_TABLE_KEY: &str = "drawing.bend_table";
 pub const BEND_TABLE_ORIGIN_KEY: &str = "drawing.bend_table_origin";
 pub const BEND_CALLOUTS_KEY: &str = "drawing.bend_callouts";
 pub const BEND_LS_CALLOUT_KEY: &str = "bend-ls";
+pub const HOLE_TABLE_KEY: &str = "drawing.hole_table";
+pub const HOLE_TABLE_ORIGIN_KEY: &str = "drawing.hole_table_origin";
+pub const HOLE_CALLOUTS_KEY: &str = "drawing.hole_callouts";
 
-/// Manual overrides for one flat-pattern bend callout (or the `ЛС (N)` summary).
+/// Manual overrides for one callout (bend order, hole callout or the `ЛС (N)` summary).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-pub struct BendCalloutOverride {
+pub struct CalloutOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -20,7 +23,10 @@ pub struct BendCalloutOverride {
     pub note: Option<String>,
 }
 
-impl BendCalloutOverride {
+/// Backwards-compatible name for bend callout overrides.
+pub type BendCalloutOverride = CalloutOverride;
+
+impl CalloutOverride {
     fn normalized(mut self) -> Self {
         self.note = self.note.map(|note| note.trim().to_owned()).filter(|note| !note.is_empty());
         self
@@ -31,14 +37,13 @@ impl BendCalloutOverride {
     }
 }
 
-fn valid_bend_callout_override(value: &BendCalloutOverride) -> bool {
+fn valid_callout_override(value: &CalloutOverride) -> bool {
     value.placement.is_none_or(|placement| placement.iter().all(|v| v.is_finite()))
 }
 
-/// Tolerant reader for the `drawing.bend_callouts` sheet metadata map.
-///
-/// Invalid records and empty keys are skipped; a missing value means no overrides.
-pub fn parse_bend_callout_overrides(value: Option<&serde_json::Value>) -> BTreeMap<String, BendCalloutOverride> {
+/// Tolerant reader for a callout override metadata map (`drawing.bend_callouts` or
+/// `drawing.hole_callouts`). Invalid records and empty keys are skipped.
+pub fn parse_callout_overrides(value: Option<&serde_json::Value>) -> BTreeMap<String, CalloutOverride> {
     let mut out = BTreeMap::new();
     let Some(entries) = value.and_then(serde_json::Value::as_object) else {
         return out;
@@ -48,23 +53,23 @@ pub fn parse_bend_callout_overrides(value: Option<&serde_json::Value>) -> BTreeM
         if key.is_empty() {
             continue;
         }
-        let Ok(parsed) = serde_json::from_value::<BendCalloutOverride>(entry.clone()) else {
+        let Ok(parsed) = serde_json::from_value::<CalloutOverride>(entry.clone()) else {
             continue;
         };
         let parsed = parsed.normalized();
-        if valid_bend_callout_override(&parsed) && !parsed.is_default() {
+        if valid_callout_override(&parsed) && !parsed.is_default() {
             out.insert(key.to_owned(), parsed);
         }
     }
     out
 }
 
-/// Serializes overrides for the `drawing.bend_callouts` sheet metadata; `None` when empty.
-pub fn bend_callout_overrides_value(map: &BTreeMap<String, BendCalloutOverride>) -> Option<serde_json::Value> {
+/// Serializes callout overrides for sheet metadata; `None` when empty.
+pub fn callout_overrides_value(map: &BTreeMap<String, CalloutOverride>) -> Option<serde_json::Value> {
     let mut object = serde_json::Map::new();
     for (key, entry) in map {
         let entry = entry.clone().normalized();
-        if key.trim().is_empty() || !valid_bend_callout_override(&entry) || entry.is_default() {
+        if key.trim().is_empty() || !valid_callout_override(&entry) || entry.is_default() {
             continue;
         }
         if let Ok(value) = serde_json::to_value(&entry) {
@@ -72,6 +77,39 @@ pub fn bend_callout_overrides_value(map: &BTreeMap<String, BendCalloutOverride>)
         }
     }
     (!object.is_empty()).then_some(serde_json::Value::Object(object))
+}
+
+/// Tolerant reader for the `drawing.bend_callouts` sheet metadata map.
+pub fn parse_bend_callout_overrides(value: Option<&serde_json::Value>) -> BTreeMap<String, BendCalloutOverride> {
+    parse_callout_overrides(value)
+}
+
+/// Serializes overrides for the `drawing.bend_callouts` sheet metadata; `None` when empty.
+pub fn bend_callout_overrides_value(map: &BTreeMap<String, BendCalloutOverride>) -> Option<serde_json::Value> {
+    callout_overrides_value(map)
+}
+
+/// Stable callout key of one hole circle.
+pub fn hole_callout_key(id: &TopoId) -> String {
+    format!("hole-{id:?}")
+}
+
+/// Coordinate or summary hole table configuration stored in sheet metadata.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct HoleTableConfig {
+    pub view: DimensionView,
+    pub mode: Option<mcadr_drawing::sheet::HoleTableMode>,
+    pub marker: Option<mcadr_drawing::sheet::HoleSummaryMarker>,
+    pub sort_order: Option<mcadr_drawing::sheet::HoleTableSortOrder>,
+    /// Coordinate origin; `None` uses the lower-left corner of the view outline.
+    pub datum: Option<Anchor>,
+}
+
+impl Default for HoleTableConfig {
+    fn default() -> Self {
+        Self { view: DimensionView::Flat, mode: None, marker: None, sort_order: None, datum: None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

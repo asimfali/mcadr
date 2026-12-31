@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::font::{FontFace, TextStyle};
 use crate::pdf::{Geometry, Stroke};
-use crate::sheet::{Align, ChainTightEnd, DimensionArrow, DimensionStyle, DrawingElement, LeaderEnding, LeaderStyle, PlacedText, SheetRect};
+use crate::sheet::{
+    Align, ChainTightEnd, DimensionArrow, DimensionStyle, DrawingElement, HoleSummarySymbol, LeaderEnding, LeaderStyle, PlacedText, SheetRect,
+    summary_symbol_segments,
+};
 
 /// Direction of measurement on the sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1516,6 +1519,56 @@ pub fn callout_with_leaders(
     let mut layout = leader_shelf(start, placement, text, style, leaders, width_mm, text_style, face, strokes);
     layout.arrows = arrows;
     layout
+}
+
+/// Draw a leader ending at `tip` and a hole-summary sign centred at `placement`
+/// (GOST 2.307-2011, fig. 77). Returns the sign's bounding box `[x, y, w, h]`, or
+/// `[0.0; 4]` without drawing anything for non-finite coordinates or a non-positive size.
+#[allow(clippy::too_many_arguments)]
+pub fn callout_with_symbol(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    symbol: HoleSummarySymbol,
+    style: DimensionStyle,
+    leaders: LeaderStyle,
+    width_mm: f64,
+    ending: LeaderEnding,
+    symbol_size: f64,
+    strokes: &mut Vec<Stroke<'static>>,
+) -> [f64; 4] {
+    let finite_point = |p: [f64; 2]| p[0].is_finite() && p[1].is_finite();
+    if !finite_point(tip) || !finite_point(placement) || !symbol_size.is_finite() || symbol_size <= 0.0 {
+        return [0.0; 4];
+    }
+    let half = symbol_size * 0.5;
+    let bbox = [placement[0] - half, placement[1] - half, symbol_size, symbol_size];
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return [0.0; 4];
+    }
+    let dx = placement[0] - tip[0];
+    let dy = placement[1] - tip[1];
+    let len = libm::hypot(dx, dy);
+    if !dx.is_finite() || !dy.is_finite() || !len.is_finite() {
+        return [0.0; 4];
+    }
+    if len > 0.0 {
+        let ray = [dx / len, dy / len];
+        let drawn = draw_leader_ending(strokes, tip, ray, ending, style, leaders.dot_diameter(style.arrow_width_mm), width_mm);
+        if drawn.line_start != placement {
+            line_segment(strokes, drawn.line_start, placement, width_mm);
+        }
+    }
+    for [from, to] in summary_symbol_segments(symbol, placement, symbol_size) {
+        strokes.push(Stroke {
+            element: DrawingElement::DimensionLine,
+            geometry: Geometry::Line { from, to },
+            width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        });
+    }
+    bbox
 }
 
 /// Hole-group callout for a side-on cylinder (GOST 2.307-2011, fig. 61).
@@ -5115,5 +5168,62 @@ mod tests {
         assert_eq!(label.style.angle_deg, 0.0, "shaded-sector dimension must be horizontal on a shelf");
         let Geometry::Line { from, to } = strokes.last().unwrap().geometry else { panic!("expected horizontal shelf") };
         assert!((from[1] - to[1]).abs() < 1e-9, "shelf must be horizontal: {from:?}..{to:?}");
+    }
+
+    #[test]
+    fn callout_with_symbol_draws_leader_and_symbol_segments() {
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle::default();
+        let lines_of = |strokes: &[Stroke<'_>]| -> Vec<([f64; 2], [f64; 2])> {
+            strokes
+                .iter()
+                .map(|stroke| match stroke.geometry {
+                    Geometry::Line { from, to } => (from, to),
+                    _ => panic!("expected only line strokes"),
+                })
+                .collect()
+        };
+
+        let mut strokes = Vec::new();
+        let bbox =
+            callout_with_symbol([0.0, 0.0], [20.0, 10.0], HoleSummarySymbol::Triangle, style, leaders, 0.25, LeaderEnding::None, 4.0, &mut strokes);
+        assert_eq!(bbox, [18.0, 8.0, 4.0, 4.0]);
+        assert!(strokes.len() > 1);
+        assert!(strokes.iter().all(|stroke| matches!(stroke.geometry, Geometry::Line { .. })));
+        assert!(strokes.iter().all(|stroke| stroke.element == DrawingElement::DimensionLine
+            && stroke.width_mm == 0.25
+            && !stroke.round_caps
+            && stroke.dash_mm.is_empty()
+            && stroke.dash_phase_mm == 0.0));
+        let lines = lines_of(&strokes);
+        assert_eq!(lines[0], ([0.0, 0.0], [20.0, 10.0]));
+        assert_eq!(lines.len(), 4);
+
+        let mut repeated = Vec::new();
+        let repeated_bbox =
+            callout_with_symbol([0.0, 0.0], [20.0, 10.0], HoleSummarySymbol::Triangle, style, leaders, 0.25, LeaderEnding::None, 4.0, &mut repeated);
+        assert_eq!(repeated_bbox, bbox);
+        assert_eq!(lines_of(&repeated), lines);
+
+        // A coincident tip and placement draws only the sign.
+        let mut coincident = Vec::new();
+        let coincident_bbox =
+            callout_with_symbol([5.0, 5.0], [5.0, 5.0], HoleSummarySymbol::Square, style, leaders, 0.25, LeaderEnding::Arrow, 2.0, &mut coincident);
+        assert_eq!(coincident_bbox, [4.0, 4.0, 2.0, 2.0]);
+        assert_eq!(lines_of(&coincident).len(), 4);
+
+        for (tip, placement, size) in [
+            ([f64::NAN, 0.0], [1.0, 1.0], 2.0),
+            ([0.0, 0.0], [f64::INFINITY, 1.0], 2.0),
+            ([0.0, 0.0], [1.0, 1.0], 0.0),
+            ([0.0, 0.0], [1.0, 1.0], -2.0),
+            ([0.0, 0.0], [1.0, 1.0], f64::NAN),
+        ] {
+            let mut degenerate = Vec::new();
+            let bbox =
+                callout_with_symbol(tip, placement, HoleSummarySymbol::Circle, style, leaders, 0.25, LeaderEnding::Arrow, size, &mut degenerate);
+            assert_eq!(bbox, [0.0; 4]);
+            assert!(degenerate.is_empty());
+        }
     }
 }

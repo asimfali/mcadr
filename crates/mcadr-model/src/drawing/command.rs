@@ -178,6 +178,39 @@ pub enum DrawingEdit {
     ShowAllBendCallouts {
         index: usize,
     },
+    SetHoleTable {
+        index: usize,
+        #[serde(default)]
+        table: Option<super::HoleTableConfig>,
+    },
+    MoveHoleTable {
+        index: usize,
+        #[serde(default)]
+        origin: Option<[f64; 2]>,
+    },
+    MoveHoleCallout {
+        index: usize,
+        key: String,
+        placement: [f64; 2],
+    },
+    ResetHoleCallout {
+        index: usize,
+        key: String,
+    },
+    SetHoleCalloutNote {
+        index: usize,
+        key: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    SetHoleCalloutHidden {
+        index: usize,
+        key: String,
+        hidden: bool,
+    },
+    ShowAllHoleCallouts {
+        index: usize,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -292,6 +325,27 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             }
             DrawingEdit::ShowAllBendCallouts { index } => {
                 session.show_all_bend_callouts(*index)?;
+            }
+            DrawingEdit::SetHoleTable { index, table } => {
+                session.set_sheet_hole_table(*index, table.clone())?;
+            }
+            DrawingEdit::MoveHoleTable { index, origin } => {
+                session.set_sheet_hole_table_origin(*index, *origin)?;
+            }
+            DrawingEdit::MoveHoleCallout { index, key, placement } => {
+                session.set_sheet_hole_callout_placement(*index, key, Some(*placement))?;
+            }
+            DrawingEdit::ResetHoleCallout { index, key } => {
+                session.set_sheet_hole_callout_placement(*index, key, None)?;
+            }
+            DrawingEdit::SetHoleCalloutNote { index, key, note } => {
+                session.set_sheet_hole_callout_note(*index, key, note.clone())?;
+            }
+            DrawingEdit::SetHoleCalloutHidden { index, key, hidden } => {
+                session.set_sheet_hole_callout_hidden(*index, key, *hidden)?;
+            }
+            DrawingEdit::ShowAllHoleCallouts { index } => {
+                session.show_all_hole_callouts(*index)?;
             }
         }
     }
@@ -1324,6 +1378,160 @@ mod tests {
         let mut preview = crate::drawing::DrawingPreview::default();
         let report = session.check_normcontrol(0, &mut preview, &|_| None).unwrap();
         assert!(report.is_empty(), "{report:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn drawing_command_edits_hole_table_and_callouts_and_rejects_bad_values() {
+        use super::super::{HOLE_CALLOUTS_KEY, HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig};
+        let dir = project_dir("hole-table");
+        let model_path = dir.join("models/sheet_pattern_cuts.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_pattern_cuts.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let doc = crate::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+        let path = dir.join("drawings/pattern.drawing.json");
+        let choice = super::super::ViewSource::flat_choices(&path, &model_path, &doc, None).unwrap().remove(0);
+        let mut setup = DrawingSession::new_empty(&path).unwrap();
+        setup.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        setup
+            .set_sheet_flat(
+                0,
+                Some(super::super::FlatView { source: choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }),
+            )
+            .unwrap();
+        setup.save().unwrap();
+        let mut preview = super::super::DrawingPreview::default();
+        // The table is not requested yet, so hole callouts are absent until configured.
+        let config = HoleTableConfig::default();
+        setup.set_sheet_hole_table(0, Some(config.clone())).unwrap();
+        let page = preview.render(setup.doc()).unwrap().pages.remove(0);
+        let key_a = page.hole_callouts[0].key.clone();
+        let key_b = page.hole_callouts[1].key.clone();
+
+        let parsed: DrawingCommand = serde_json::from_value(json!({
+            "path": path,
+            "edits": [
+                {"op": "set_hole_table", "index": 0, "table": {"view": "flat"}},
+                {"op": "move_hole_table", "index": 0, "origin": [180.0, 60.0]},
+                {"op": "move_hole_callout", "index": 0, "key": "hole-x", "placement": [1.0, 2.0]},
+                {"op": "reset_hole_callout", "index": 0, "key": "hole-x"},
+                {"op": "set_hole_callout_note", "index": 0, "key": "hole-x", "note": null},
+                {"op": "set_hole_callout_hidden", "index": 0, "key": "hole-x", "hidden": true},
+                {"op": "show_all_hole_callouts", "index": 0}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.edits.len(), 7);
+        let parsed_remove: DrawingCommand = serde_json::from_value(json!({
+            "path": path,
+            "edits": [{"op": "set_hole_table", "index": 0}]
+        }))
+        .unwrap();
+        assert!(matches!(parsed_remove.edits[0], DrawingEdit::SetHoleTable { table: None, .. }));
+
+        let result = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![
+                DrawingEdit::SetHoleTable { index: 0, table: Some(config.clone()) },
+                DrawingEdit::MoveHoleTable { index: 0, origin: Some([180.0, 60.0]) },
+                DrawingEdit::MoveHoleCallout { index: 0, key: key_a.clone(), placement: [150.0, 120.0] },
+                DrawingEdit::SetHoleCalloutNote { index: 0, key: key_a.clone(), note: Some("  сноска  ".into()) },
+                DrawingEdit::SetHoleCalloutHidden { index: 0, key: key_b.clone(), hidden: true },
+            ],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        assert_eq!(result["saved"], json!(true));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["metadata"][HOLE_TABLE_KEY]["view"], json!("flat"));
+        assert_eq!(saved["sheets"][0]["metadata"][HOLE_TABLE_ORIGIN_KEY], json!([180.0, 60.0]));
+        let meta = &saved["sheets"][0]["metadata"][HOLE_CALLOUTS_KEY];
+        assert_eq!(meta[key_a.as_str()]["placement"], json!([150.0, 120.0]));
+        assert_eq!(meta[key_a.as_str()]["note"], json!("сноска"));
+        assert_eq!(meta[key_b.as_str()]["hidden"], json!(true));
+
+        let reopened = DrawingDocument::open(&path).unwrap();
+        let mut reopened_preview = super::super::DrawingPreview::default();
+        let page = reopened_preview.render(&reopened).unwrap().pages.remove(0);
+        assert!(page.hole_table_shown);
+        let callout_a = page.hole_callouts.iter().find(|callout| callout.key == key_a).unwrap();
+        assert!(callout_a.is_manual && !callout_a.hidden);
+        assert_eq!(callout_a.placement, [150.0, 120.0]);
+        assert_eq!(callout_a.note.as_deref(), Some("сноска"));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "сноска"));
+        assert!(page.hole_callouts.iter().find(|callout| callout.key == key_b).unwrap().hidden);
+
+        // Preview-only reset and show-all edits leave the file untouched.
+        let bytes_before = fs::read(&path).unwrap();
+        let preview_only = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::ResetHoleCallout { index: 0, key: key_a.clone() }, DrawingEdit::ShowAllHoleCallouts { index: 0 }],
+            save: false,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        assert_eq!(preview_only["saved"], json!(false));
+        let preview_meta = &preview_only["sheets"][0]["metadata"][HOLE_CALLOUTS_KEY];
+        assert!(preview_meta[key_a.as_str()].get("placement").is_none());
+        assert_eq!(preview_meta[key_a.as_str()]["note"], json!("сноска"));
+        assert!(preview_meta.get(key_b.as_str()).is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+
+        // Reset + clear note + show-all removes every override and the metadata key.
+        run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![
+                DrawingEdit::ShowAllHoleCallouts { index: 0 },
+                DrawingEdit::ResetHoleCallout { index: 0, key: key_a.clone() },
+                DrawingEdit::SetHoleCalloutNote { index: 0, key: key_a.clone(), note: None },
+            ],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["sheets"][0]["metadata"].get(HOLE_CALLOUTS_KEY).is_none());
+
+        // Removing the table also removes its manual origin.
+        run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::SetHoleTable { index: 0, table: None }],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["sheets"][0]["metadata"].get(HOLE_TABLE_KEY).is_none());
+        assert!(saved["sheets"][0]["metadata"].get(HOLE_TABLE_ORIGIN_KEY).is_none());
+
+        // Validation rejects empty keys, non-finite values and invalid datum anchors.
+        for edit in [
+            DrawingEdit::MoveHoleCallout { index: 0, key: "  ".into(), placement: [1.0, 2.0] },
+            DrawingEdit::MoveHoleCallout { index: 0, key: key_a.clone(), placement: [f64::NAN, 2.0] },
+            DrawingEdit::MoveHoleTable { index: 0, origin: Some([f64::INFINITY, 1.0]) },
+        ] {
+            let result =
+                run_drawing(&DrawingCommand { path: path.clone(), edits: vec![edit], save: false, pdf: None, monochrome: None, thin_lines: None });
+            assert!(result.is_err());
+        }
+        let bad_config: HoleTableConfig = serde_json::from_value(json!({"view": "flat", "datum": {"id": "not-a-topoid", "kind": "center"}})).unwrap();
+        let result = run_drawing(&DrawingCommand {
+            path,
+            edits: vec![DrawingEdit::SetHoleTable { index: 0, table: Some(bad_config) }],
+            save: false,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        });
+        assert!(result.is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

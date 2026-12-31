@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    BEND_CALLOUTS_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY,
-    ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY, ViewReference, bend_callout_overrides_value, expected_section_side,
-    load_standard, next_free_section_letter, parse_bend_callout_overrides, resolve_standard, resolve_view_links, valid_section_letter,
+    BEND_CALLOUTS_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, CalloutOverride, DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY,
+    HOLE_CALLOUTS_KEY, HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView,
+    VIEWS_KEY, ViewReference, callout_overrides_value, expected_section_side, load_standard, next_free_section_letter, parse_callout_overrides,
+    resolve_standard, resolve_view_links, valid_section_letter,
 };
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
@@ -337,30 +338,78 @@ fn set_sheet_bend_table_origin(sheet: &mut Sheet, origin: Option<[f64; 2]>) -> R
     Ok(())
 }
 
-fn checked_bend_callout_key(key: &str) -> Result<String, String> {
+fn checked_callout_key(key: &str) -> Result<String, String> {
     let key = key.trim();
     if key.is_empty() {
-        return Err("bend callout key must not be empty".into());
+        return Err("callout key must not be empty".into());
     }
     Ok(key.to_owned())
 }
 
-fn update_sheet_bend_callouts(sheet: &mut Sheet, edit: impl FnOnce(&mut BTreeMap<String, BendCalloutOverride>)) -> Result<(), String> {
-    let existing = sheet.get("metadata").and_then(|metadata| metadata.get(BEND_CALLOUTS_KEY));
-    let mut map = parse_bend_callout_overrides(existing);
+fn update_callout_overrides(sheet: &mut Sheet, metadata_key: &str, edit: impl FnOnce(&mut BTreeMap<String, CalloutOverride>)) -> Result<(), String> {
+    let mut map = parse_callout_overrides(sheet.get("metadata").and_then(|metadata| metadata.get(metadata_key)));
     edit(&mut map);
-    let value = bend_callout_overrides_value(&map);
-    let has_key = sheet.get("metadata").is_some_and(|metadata| metadata.get(BEND_CALLOUTS_KEY).is_some());
+    let value = callout_overrides_value(&map);
+    let has_key = sheet.get("metadata").is_some_and(|metadata| metadata.get(metadata_key).is_some());
     if value.is_none() && !has_key {
         return Ok(());
     }
     let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
     match value {
         Some(value) => {
-            metadata.insert(BEND_CALLOUTS_KEY.into(), value);
+            metadata.insert(metadata_key.into(), value);
         }
         None => {
-            metadata.remove(BEND_CALLOUTS_KEY);
+            metadata.remove(metadata_key);
+        }
+    }
+    Ok(())
+}
+
+fn set_sheet_hole_table(sheet: &mut Sheet, table: Option<HoleTableConfig>) -> Result<(), String> {
+    let has_table = sheet.get("metadata").is_some_and(|metadata| metadata.get(HOLE_TABLE_KEY).is_some());
+    let has_origin = sheet.get("metadata").is_some_and(|metadata| metadata.get(HOLE_TABLE_ORIGIN_KEY).is_some());
+    match table {
+        Some(mut table) => {
+            if let Some(anchor) = &mut table.datum {
+                let id = anchor.id.trim().to_owned();
+                if id.is_empty() || mcadr_brep::TopoId::parse(&id).is_none() {
+                    return Err("hole table datum must reference a valid anchor id".into());
+                }
+                anchor.id = id;
+            }
+            let value = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+            let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+            metadata.insert(HOLE_TABLE_KEY.into(), value);
+        }
+        None => {
+            if !has_table && !has_origin {
+                return Ok(());
+            }
+            let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+            metadata.remove(HOLE_TABLE_KEY);
+            metadata.remove(HOLE_TABLE_ORIGIN_KEY);
+        }
+    }
+    Ok(())
+}
+
+fn set_sheet_hole_table_origin(sheet: &mut Sheet, origin: Option<[f64; 2]>) -> Result<(), String> {
+    if origin.is_none() && !sheet.get("metadata").is_some_and(|metadata| metadata.get(HOLE_TABLE_ORIGIN_KEY).is_some()) {
+        return Ok(());
+    }
+    if let Some([x, y]) = origin
+        && (!x.is_finite() || !y.is_finite())
+    {
+        return Err("hole table origin must be finite coordinates".into());
+    }
+    let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+    match origin {
+        None => {
+            metadata.remove(HOLE_TABLE_ORIGIN_KEY);
+        }
+        Some([x, y]) => {
+            metadata.insert(HOLE_TABLE_ORIGIN_KEY.into(), serde_json::json!([x, y]));
         }
     }
     Ok(())
@@ -2826,7 +2875,7 @@ impl DrawingSession {
 
     /// Set or reset (`None`) the manual shelf placement of one bend callout as one history step.
     pub fn set_sheet_bend_callout_placement(&mut self, sheet_index: usize, key: &str, placement: Option<[f64; 2]>) -> Result<(), String> {
-        let key = checked_bend_callout_key(key)?;
+        let key = checked_callout_key(key)?;
         if let Some(placement) = placement
             && !placement.iter().all(|value| value.is_finite())
         {
@@ -2834,7 +2883,7 @@ impl DrawingSession {
         }
         self.edit(|doc| {
             let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
-            update_sheet_bend_callouts(target, |map| {
+            update_callout_overrides(target, BEND_CALLOUTS_KEY, |map| {
                 if placement.is_none() && !map.contains_key(&key) {
                     return;
                 }
@@ -2845,10 +2894,10 @@ impl DrawingSession {
 
     /// Hide or show one bend callout as one history step.
     pub fn set_sheet_bend_callout_hidden(&mut self, sheet_index: usize, key: &str, hidden: bool) -> Result<(), String> {
-        let key = checked_bend_callout_key(key)?;
+        let key = checked_callout_key(key)?;
         self.edit(|doc| {
             let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
-            update_sheet_bend_callouts(target, |map| {
+            update_callout_overrides(target, BEND_CALLOUTS_KEY, |map| {
                 if !hidden && !map.contains_key(&key) {
                     return;
                 }
@@ -2859,11 +2908,11 @@ impl DrawingSession {
 
     /// Set or clear (`None`/blank) the manual note under one bend callout as one history step.
     pub fn set_sheet_bend_callout_note(&mut self, sheet_index: usize, key: &str, note: Option<String>) -> Result<(), String> {
-        let key = checked_bend_callout_key(key)?;
+        let key = checked_callout_key(key)?;
         let note = note.map(|note| note.trim().to_owned()).filter(|note| !note.is_empty());
         self.edit(|doc| {
             let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
-            update_sheet_bend_callouts(target, |map| {
+            update_callout_overrides(target, BEND_CALLOUTS_KEY, |map| {
                 if note.is_none() && !map.contains_key(&key) {
                     return;
                 }
@@ -2876,7 +2925,85 @@ impl DrawingSession {
     pub fn show_all_bend_callouts(&mut self, sheet_index: usize) -> Result<(), String> {
         self.edit(|doc| {
             let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
-            update_sheet_bend_callouts(target, |map| {
+            update_callout_overrides(target, BEND_CALLOUTS_KEY, |map| {
+                for entry in map.values_mut() {
+                    entry.hidden = false;
+                }
+            })
+        })
+    }
+
+    /// Set or remove (`None`) the hole table configuration of sheet `sheet_index` as one history step.
+    /// Removing the table also removes its manual origin.
+    pub fn set_sheet_hole_table(&mut self, sheet_index: usize, table: Option<HoleTableConfig>) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            set_sheet_hole_table(target, table)
+        })
+    }
+
+    /// Override the hole table bottom-left origin in sheet mm (`None` restores automatic placement)
+    /// as one history step.
+    pub fn set_sheet_hole_table_origin(&mut self, sheet_index: usize, origin: Option<[f64; 2]>) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            set_sheet_hole_table_origin(target, origin)
+        })
+    }
+
+    /// Set or reset (`None`) the manual shelf placement of one hole callout as one history step.
+    pub fn set_sheet_hole_callout_placement(&mut self, sheet_index: usize, key: &str, placement: Option<[f64; 2]>) -> Result<(), String> {
+        let key = checked_callout_key(key)?;
+        if let Some(placement) = placement
+            && !placement.iter().all(|value| value.is_finite())
+        {
+            return Err("hole callout placement must be finite".into());
+        }
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_callout_overrides(target, HOLE_CALLOUTS_KEY, |map| {
+                if placement.is_none() && !map.contains_key(&key) {
+                    return;
+                }
+                map.entry(key).or_default().placement = placement;
+            })
+        })
+    }
+
+    /// Hide or show one hole callout as one history step.
+    pub fn set_sheet_hole_callout_hidden(&mut self, sheet_index: usize, key: &str, hidden: bool) -> Result<(), String> {
+        let key = checked_callout_key(key)?;
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_callout_overrides(target, HOLE_CALLOUTS_KEY, |map| {
+                if !hidden && !map.contains_key(&key) {
+                    return;
+                }
+                map.entry(key).or_default().hidden = hidden;
+            })
+        })
+    }
+
+    /// Set or clear (`None`/blank) the manual note under one hole callout as one history step.
+    pub fn set_sheet_hole_callout_note(&mut self, sheet_index: usize, key: &str, note: Option<String>) -> Result<(), String> {
+        let key = checked_callout_key(key)?;
+        let note = note.map(|note| note.trim().to_owned()).filter(|note| !note.is_empty());
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_callout_overrides(target, HOLE_CALLOUTS_KEY, |map| {
+                if note.is_none() && !map.contains_key(&key) {
+                    return;
+                }
+                map.entry(key).or_default().note = note;
+            })
+        })
+    }
+
+    /// Clear the hidden flag on every hole callout override of the sheet as one history step.
+    pub fn show_all_hole_callouts(&mut self, sheet_index: usize) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_callout_overrides(target, HOLE_CALLOUTS_KEY, |map| {
                 for entry in map.values_mut() {
                     entry.hidden = false;
                 }
@@ -5693,5 +5820,118 @@ mod tests {
         assert!(pages[0].views.is_empty());
         assert!(!pages[0].has_flat_view);
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn sheet_hole_table_and_callout_overrides_persist_with_undo_and_render() {
+        use super::super::dimensions::{Anchor, AnchorKind};
+        let dir = temp_dir("hole-callout-overrides");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_pattern_cuts.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_pattern_cuts.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let doc = crate::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+        let drawing_path = drawings.join("pattern.drawing.json");
+        let choice = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        session
+            .set_sheet_flat(0, Some(FlatView { source: choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }))
+            .unwrap();
+        session.save().unwrap();
+        let mut preview = DrawingPreview::default();
+        let base = preview.render(session.doc()).unwrap().pages.remove(0);
+        let view = base.dimension_views.iter().find(|(_, geometry)| !geometry.hole_circles().is_empty()).map(|(&view, _)| view).unwrap();
+        let config = HoleTableConfig { view, mode: Some(mcadr_drawing::sheet::HoleTableMode::Summary), marker: None, sort_order: None, datum: None };
+        session.set_sheet_hole_table(0, Some(config.clone())).unwrap();
+        session.set_sheet_hole_table_origin(0, Some([180.0, 60.0])).unwrap();
+        // Re-setting the table keeps the manual origin.
+        session.set_sheet_hole_table(0, Some(config.clone())).unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][HOLE_TABLE_ORIGIN_KEY], json!([180.0, 60.0]));
+        let page = preview.render(session.doc()).unwrap().pages.remove(0);
+        assert!(page.hole_table_shown);
+        assert_eq!(page.hole_table_mode, Some(mcadr_drawing::sheet::HoleTableMode::Summary));
+        assert_eq!(page.hole_callouts.len(), 6);
+        let key = page.hole_callouts[0].key.clone();
+        let key2 = page.hole_callouts[1].key.clone();
+
+        session.set_sheet_hole_callout_placement(0, &key, Some([150.0, 120.0])).unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][HOLE_CALLOUTS_KEY][key.as_str()]["placement"], json!([150.0, 120.0]));
+        session.set_sheet_hole_callout_note(0, &key, Some("  прим.  ".into())).unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][HOLE_CALLOUTS_KEY][key.as_str()]["note"], json!("прим."));
+        session.set_sheet_hole_callout_hidden(0, &key2, true).unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][HOLE_CALLOUTS_KEY][key2.as_str()]["hidden"], json!(true));
+
+        let rendered = preview.render(session.doc()).unwrap().pages.remove(0);
+        let callout = rendered.hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(callout.is_manual && !callout.hidden);
+        assert_eq!(callout.placement, [150.0, 120.0]);
+        assert_eq!(callout.note.as_deref(), Some("прим."));
+        assert!(rendered.sheet.texts.iter().any(|text| text.text == "прим."));
+        assert!(rendered.hole_callouts.iter().find(|callout| callout.key == key2).unwrap().hidden);
+
+        session.undo().unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][HOLE_CALLOUTS_KEY].get(key2.as_str()).is_none());
+        session.redo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][HOLE_CALLOUTS_KEY][key2.as_str()]["hidden"], json!(true));
+
+        session.show_all_hole_callouts(0).unwrap();
+        let shown = preview.render(session.doc()).unwrap().pages.remove(0);
+        assert!(!shown.hole_callouts.iter().find(|callout| callout.key == key2).unwrap().hidden);
+        assert!(session.doc().sheets()[0]["metadata"][HOLE_CALLOUTS_KEY].get(key2.as_str()).is_none());
+
+        session.set_sheet_hole_callout_placement(0, &key, None).unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][HOLE_CALLOUTS_KEY].get(key.as_str()).is_some());
+        session.set_sheet_hole_callout_note(0, &key, None).unwrap();
+        assert!(session.doc().sheets()[0]["metadata"].get(HOLE_CALLOUTS_KEY).is_none());
+        let normal = preview.render(session.doc()).unwrap().pages.remove(0);
+        assert!(!normal.hole_callouts.iter().find(|callout| callout.key == key).unwrap().is_manual);
+
+        // Blank notes are treated as absent and create no metadata record.
+        session.set_sheet_hole_callout_note(0, &key, Some("   ".into())).unwrap();
+        assert!(session.doc().sheets()[0]["metadata"].get(HOLE_CALLOUTS_KEY).is_none());
+
+        // Validation rejects empty keys, non-finite coordinates, bad anchors and unknown sheets.
+        assert!(session.set_sheet_hole_callout_placement(0, "  ", Some([1.0, 2.0])).is_err());
+        assert!(session.set_sheet_hole_callout_placement(0, &key, Some([f64::NAN, 2.0])).is_err());
+        assert!(session.set_sheet_hole_callout_note(1, &key, Some("x".into())).is_err());
+        assert!(session.show_all_hole_callouts(3).is_err());
+        assert!(session.set_sheet_hole_table_origin(0, Some([f64::INFINITY, 0.0])).is_err());
+        let invalid_anchor = HoleTableConfig { datum: Some(Anchor { id: "not-a-topoid".into(), kind: AnchorKind::Center }), ..config.clone() };
+        assert!(session.set_sheet_hole_table(0, Some(invalid_anchor)).is_err());
+        let empty_anchor = HoleTableConfig { datum: Some(Anchor { id: "   ".into(), kind: AnchorKind::Center }), ..config.clone() };
+        assert!(session.set_sheet_hole_table(0, Some(empty_anchor)).is_err());
+        let valid_anchor = HoleTableConfig {
+            datum: Some(Anchor { id: format!("{:?}", mcadr_brep::TopoId::derive("ok").finish()), kind: AnchorKind::Center }),
+            ..config.clone()
+        };
+        session.set_sheet_hole_table(0, Some(valid_anchor)).unwrap();
+
+        // Removing the table clears its manual origin and restores the default page state.
+        session.set_sheet_hole_table_origin(0, Some([100.0, 40.0])).unwrap();
+        session.set_sheet_hole_table(0, None).unwrap();
+        assert!(session.doc().sheets()[0]["metadata"].get(HOLE_TABLE_KEY).is_none());
+        assert!(session.doc().sheets()[0]["metadata"].get(HOLE_TABLE_ORIGIN_KEY).is_none());
+        let plain = preview.render(session.doc()).unwrap().pages.remove(0);
+        assert!(!plain.hole_table_shown && plain.hole_callouts.is_empty());
+        assert_eq!(plain.hole_table_rows.len(), 0);
+        assert_eq!(plain.hole_table_view, None);
+        assert_eq!(plain.hole_table_config, None);
+
+        // Saved config and overrides survive reopening.
+        session.set_sheet_hole_table(0, Some(config)).unwrap();
+        session.set_sheet_hole_callout_placement(0, &key, Some([100.0, 80.0])).unwrap();
+        session.save().unwrap();
+        let reopened = DrawingDocument::open(&drawing_path).unwrap();
+        assert_eq!(reopened.sheets()[0]["metadata"][HOLE_CALLOUTS_KEY][key.as_str()]["placement"], json!([100.0, 80.0]));
+        let page = preview.render(&reopened).unwrap().pages.remove(0);
+        assert!(page.hole_table_shown);
+        let callout = page.hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(callout.placement, [100.0, 80.0]);
+        assert_eq!(page.hole_table_rows.len(), 1);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

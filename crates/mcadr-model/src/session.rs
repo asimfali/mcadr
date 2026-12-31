@@ -380,7 +380,8 @@ const COMMANDS: &[Command] = &[
         description: "Work on an existing standalone drawing file without touching the model or its history: apply sheet `edits` in order \
                       (`rename_sheet`, `add_sheet`, `remove_sheet`, `update_sheet_format`, `update_sheet_standard`, `project_view`, \
                       `orient_view`, `rename_section`, `add_leader`, `move_bend_callout`, `reset_bend_callout`, `set_bend_callout_note`, \
-                      `set_bend_callout_hidden`, `show_all_bend_callouts`, `index` from 0), optionally `save` it back, and optionally export `pdf` with \
+                      `set_bend_callout_hidden`, `show_all_bend_callouts`, `set_hole_table`, `move_hole_table`, `move_hole_callout`, \
+                      `reset_hole_callout`, `set_hole_callout_note`, `set_hole_callout_hidden`, `show_all_hole_callouts`, `index` from 0), optionally `save` it back, and optionally export `pdf` with \
                       `monochrome`/`thin_lines` overrides. Edits are not written unless `save` is true; PDF of unsaved edits is refused. \
                       Returns `sheets`, `saved` and `pages`.",
         params: || json!(schemars::schema_for!(crate::drawing::DrawingCommand)),

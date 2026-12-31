@@ -1016,6 +1016,120 @@ impl Default for LeaderStyle {
     }
 }
 
+/// Layout mode for the coordinate and summary hole tables (GOST 2.307-2011, fig. 77).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleTableMode {
+    #[default]
+    Coordinate,
+    Summary,
+}
+
+/// How hole groups are marked in the summary table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleSummaryMarker {
+    #[default]
+    Letter,
+    Symbol,
+}
+
+/// Ordering of rows in a hole table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleTableSortOrder {
+    #[default]
+    ByXY,
+    ByDiameterThenXY,
+}
+
+/// Conventional sign marking a hole group (GOST 2.307-2011, fig. 77).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleSummarySymbol {
+    Circle,
+    Triangle,
+    Square,
+    Diamond,
+    Cross,
+}
+
+/// Settings for the coordinate and summary hole tables.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct HoleTableStyle {
+    pub hole_table_mode: HoleTableMode,
+    pub hole_summary_marker: HoleSummaryMarker,
+    pub hole_callout_ending: LeaderEnding,
+    pub hole_show_datum_axes: bool,
+    pub hole_sort_order: HoleTableSortOrder,
+    pub hole_fit_stamp_width: bool,
+}
+
+impl Default for HoleTableStyle {
+    fn default() -> Self {
+        Self {
+            hole_table_mode: HoleTableMode::Coordinate,
+            hole_summary_marker: HoleSummaryMarker::Letter,
+            hole_callout_ending: LeaderEnding::Arrow,
+            hole_show_datum_axes: true,
+            hole_sort_order: HoleTableSortOrder::ByXY,
+            hole_fit_stamp_width: false,
+        }
+    }
+}
+
+impl HoleTableStyle {
+    pub fn valid(&self) -> bool {
+        true
+    }
+}
+
+/// Line segments approximating a hole-summary conditional sign (GOST 2.307-2011, fig. 77)
+/// centred at `center`, with overall width and height `size` in sheet or model millimetres.
+///
+/// The cross sign is the diagonal X across the square. Segments are returned in a stable order.
+pub fn summary_symbol_segments(symbol: HoleSummarySymbol, center: [f64; 2], size: f64) -> Vec<[[f64; 2]; 2]> {
+    if !center[0].is_finite() || !center[1].is_finite() || !size.is_finite() || size <= 0.0 {
+        return Vec::new();
+    }
+    let half = size * 0.5;
+    let point = |x: f64, y: f64| [center[0] + x * half, center[1] + y * half];
+    match symbol {
+        HoleSummarySymbol::Circle => {
+            const SIDES: usize = 16;
+            let vertices: Vec<[f64; 2]> = (0..SIDES)
+                .map(|i| {
+                    let angle = std::f64::consts::TAU * i as f64 / SIDES as f64;
+                    point(libm::cos(angle), libm::sin(angle))
+                })
+                .collect();
+            (0..SIDES).map(|i| [vertices[i], vertices[(i + 1) % SIDES]]).collect()
+        }
+        HoleSummarySymbol::Triangle => {
+            let apex = point(0.0, 1.0);
+            let left = point(-1.0, -1.0);
+            let right = point(1.0, -1.0);
+            vec![[apex, left], [left, right], [right, apex]]
+        }
+        HoleSummarySymbol::Square => {
+            let bottom_left = point(-1.0, -1.0);
+            let bottom_right = point(1.0, -1.0);
+            let top_right = point(1.0, 1.0);
+            let top_left = point(-1.0, 1.0);
+            vec![[bottom_left, bottom_right], [bottom_right, top_right], [top_right, top_left], [top_left, bottom_left]]
+        }
+        HoleSummarySymbol::Diamond => {
+            let top = point(0.0, 1.0);
+            let right = point(1.0, 0.0);
+            let bottom = point(0.0, -1.0);
+            let left = point(-1.0, 0.0);
+            vec![[top, right], [right, bottom], [bottom, left], [left, top]]
+        }
+        HoleSummarySymbol::Cross => vec![[point(-1.0, -1.0), point(1.0, 1.0)], [point(-1.0, 1.0), point(1.0, -1.0)]],
+    }
+}
+
 /// Hatching parameters for section views (GOST 2.306-68).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1326,6 +1440,12 @@ pub struct DrawingAutomationSettings {
     pub bend_check_angle_match_end_view: bool,
     /// Check bend callouts for collisions with other annotations (stage 5).
     pub bend_check_callout_collisions: bool,
+    /// Check that hole table rows and hole callouts stay in sync (stage 3.3).
+    pub hole_check_table_sync: bool,
+    /// Flag duplicate dimensions on holes listed in the hole table (stage 3.3).
+    pub hole_check_duplicate_dims: bool,
+    /// Check hole callouts for collisions with other sheet objects (stage 3.3).
+    pub hole_check_callout_collisions: bool,
 }
 
 impl Default for DrawingAutomationSettings {
@@ -1365,6 +1485,9 @@ impl Default for DrawingAutomationSettings {
             bend_check_table_sync: true,
             bend_check_angle_match_end_view: true,
             bend_check_callout_collisions: true,
+            hole_check_table_sync: true,
+            hole_check_duplicate_dims: true,
+            hole_check_callout_collisions: true,
         }
     }
 }
@@ -1792,6 +1915,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub leaders: LeaderStyle,
     #[serde(default)]
+    pub hole_table: HoleTableStyle,
+    #[serde(default)]
     pub hatch: HatchStyle,
     #[serde(default)]
     pub section_mark: SectionMarkStyle,
@@ -1853,6 +1978,9 @@ impl StandardTemplate {
         }
         if !self.leaders.valid() {
             return Err(SheetError::InvalidTemplate("invalid leader text gap, shelf overrun, minimum length or dot diameter".into()));
+        }
+        if !self.hole_table.valid() {
+            return Err(SheetError::InvalidTemplate("invalid hole table style".into()));
         }
         if !self.hatch.valid() {
             return Err(SheetError::InvalidTemplate(
@@ -2391,6 +2519,21 @@ fn place_table_block(
     lines_out: &mut Vec<SheetLine>,
     texts_out: &mut Vec<PlacedText>,
 ) -> Result<(), SheetError> {
+    place_table_block_with_symbols(template, table_tpl, xform, frame, props, fonts, &BTreeMap::new(), lines_out, texts_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_table_block_with_symbols(
+    template: &StandardTemplate,
+    table_tpl: &TableTemplate,
+    xform: BlockTransform,
+    frame: SheetRect,
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+    symbols: &BTreeMap<(usize, usize), HoleSummarySymbol>,
+    lines_out: &mut Vec<SheetLine>,
+    texts_out: &mut Vec<PlacedText>,
+) -> Result<(), SheetError> {
     let mut table = Table::new(table_tpl.columns_mm.clone(), table_tpl.rows_mm.len());
     for (r, &h) in table_tpl.rows_mm.iter().enumerate() {
         table.set_height(r, h);
@@ -2463,6 +2606,26 @@ fn place_table_block(
             90 | 270 => mcadr_table::Rect { x: 0.0, y: 0.0, w: rect.h, h: rect.w },
             _ => mcadr_table::Rect { x: 0.0, y: 0.0, w: rect.w, h: rect.h },
         };
+
+        // Hole-summary signs are thin solid vector strokes inside unmerged cells; a cell
+        // carrying a sign suppresses its text (GOST 2.307-2011, fig. 77).
+        if cell.row_span == 1
+            && cell.col_span == 1
+            && let Some(&symbol) = symbols.get(&(cell.row, cell.col))
+        {
+            let size = 0.55 * local_rect.w.min(local_rect.h);
+            let center = [local_rect.w * 0.5, local_rect.h * 0.5];
+            for [from, to] in summary_symbol_segments(symbol, center, size) {
+                lines_out.push(SheetLine {
+                    element: DrawingElement::Thin,
+                    from: xform.point(map_cell_point(rect, cell_rot, from)),
+                    to: xform.point(map_cell_point(rect, cell_rot, to)),
+                    stroke: StrokeKind::Thin,
+                    width_mm: thin_mm,
+                });
+            }
+            continue;
+        }
 
         let nominal_wf = cell.width_factor.unwrap_or(template.text.width_factor);
         let min_wf = cell.min_width_factor.unwrap_or(template.text.min_width_factor);
@@ -2876,6 +3039,21 @@ pub fn append_table_above_title_block(
     props: &BTreeMap<String, String>,
     fonts: &FontStore,
 ) -> Result<SheetRect, SheetError> {
+    append_table_above_title_block_with_symbols(sheet, template, spec, table, props, fonts, &BTreeMap::new())
+}
+
+/// Place a table above the title block like [`append_table_above_title_block`], drawing
+/// hole-summary signs in the given `(row, col)` cells.
+#[allow(clippy::too_many_arguments)]
+pub fn append_table_above_title_block_with_symbols(
+    sheet: &mut SheetLayout,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    table: &TableTemplate,
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+    symbols: &BTreeMap<(usize, usize), HoleSummarySymbol>,
+) -> Result<SheetRect, SheetError> {
     validate_table("table", table)?;
     let tb = title_block_rect(template, spec, sheet.frame);
     let table_w = table.total_width_mm();
@@ -2890,7 +3068,7 @@ pub fn append_table_above_title_block(
     let effective_props = merge_properties(&[props, &spec.properties]);
     let mut lines = Vec::new();
     let mut texts = Vec::new();
-    place_table_block(template, table, xform, sheet.frame, &effective_props, fonts, &mut lines, &mut texts)?;
+    place_table_block_with_symbols(template, table, xform, sheet.frame, &effective_props, fonts, symbols, &mut lines, &mut texts)?;
     sheet.lines.extend(lines);
     sheet.append_texts(texts);
     Ok(SheetRect { x: x_left, y: y_bottom, w: table_w, h: table_h })
@@ -2907,6 +3085,22 @@ pub fn append_table_at(
     props: &BTreeMap<String, String>,
     fonts: &FontStore,
 ) -> Result<SheetRect, SheetError> {
+    append_table_at_with_symbols(sheet, template, spec, table, origin_mm, props, fonts, &BTreeMap::new())
+}
+
+/// Place a table at `origin_mm` like [`append_table_at`], drawing hole-summary signs in the
+/// given `(row, col)` cells.
+#[allow(clippy::too_many_arguments)]
+pub fn append_table_at_with_symbols(
+    sheet: &mut SheetLayout,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    table: &TableTemplate,
+    origin_mm: [f64; 2],
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+    symbols: &BTreeMap<(usize, usize), HoleSummarySymbol>,
+) -> Result<SheetRect, SheetError> {
     validate_table("table", table)?;
     let table_w = table.total_width_mm();
     let table_h = table.total_height_mm();
@@ -2922,7 +3116,7 @@ pub fn append_table_at(
     let effective_props = merge_properties(&[props, &spec.properties]);
     let mut lines = Vec::new();
     let mut texts = Vec::new();
-    place_table_block(template, table, xform, sheet.frame, &effective_props, fonts, &mut lines, &mut texts)?;
+    place_table_block_with_symbols(template, table, xform, sheet.frame, &effective_props, fonts, symbols, &mut lines, &mut texts)?;
     sheet.lines.extend(lines);
     sheet.append_texts(texts);
     Ok(target)
@@ -3479,6 +3673,85 @@ mod tests {
         };
         let roundtrip: DrawingAutomationSettings = serde_json::from_value(serde_json::to_value(&custom_automation).unwrap()).unwrap();
         assert_eq!(roundtrip, custom_automation);
+    }
+
+    #[test]
+    fn hole_table_style_defaults_roundtrip_and_validate() {
+        let defaults = HoleTableStyle::default();
+        assert_eq!(defaults.hole_table_mode, HoleTableMode::Coordinate);
+        assert_eq!(defaults.hole_summary_marker, HoleSummaryMarker::Letter);
+        assert_eq!(defaults.hole_callout_ending, LeaderEnding::Arrow);
+        assert!(defaults.hole_show_datum_axes);
+        assert_eq!(defaults.hole_sort_order, HoleTableSortOrder::ByXY);
+        assert!(!defaults.hole_fit_stamp_width);
+        assert!(defaults.valid());
+        assert_eq!(serde_json::from_str::<HoleTableStyle>("{}").unwrap(), defaults);
+        assert!(serde_json::from_str::<HoleTableStyle>(r#"{"unknown":true}"#).is_err());
+
+        let mut value = crate::standard_files::built_in_eskd().unwrap();
+        value.as_object_mut().unwrap().remove("hole_table");
+        let legacy: StandardTemplate = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.hole_table, defaults);
+        legacy.validate().unwrap();
+
+        let custom = HoleTableStyle {
+            hole_table_mode: HoleTableMode::Summary,
+            hole_summary_marker: HoleSummaryMarker::Symbol,
+            hole_callout_ending: LeaderEnding::Dot,
+            hole_show_datum_axes: false,
+            hole_sort_order: HoleTableSortOrder::ByDiameterThenXY,
+            hole_fit_stamp_width: true,
+        };
+        assert!(custom.valid());
+        let json = serde_json::to_value(custom).unwrap();
+        assert_eq!(json["hole_table_mode"], "summary");
+        assert_eq!(json["hole_summary_marker"], "symbol");
+        assert_eq!(json["hole_callout_ending"], "dot");
+        let roundtrip: HoleTableStyle = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, custom);
+
+        let mut template = eskd_template();
+        assert_eq!(template.hole_table, defaults);
+        template.hole_table = custom;
+        let encoded = serde_json::to_string(&template).unwrap();
+        assert_eq!(StandardTemplate::from_json(&encoded).unwrap().hole_table, custom);
+    }
+
+    #[test]
+    fn summary_symbol_segments_are_deterministic_finite_and_bounded() {
+        let center = [12.5, -3.0];
+        let size = 4.0;
+        for symbol in
+            [HoleSummarySymbol::Circle, HoleSummarySymbol::Triangle, HoleSummarySymbol::Square, HoleSummarySymbol::Diamond, HoleSummarySymbol::Cross]
+        {
+            let segments = summary_symbol_segments(symbol, center, size);
+            assert!(!segments.is_empty(), "{symbol:?}");
+            assert_eq!(segments, summary_symbol_segments(symbol, center, size), "{symbol:?}");
+            for [from, to] in &segments {
+                for p in [from, to] {
+                    assert!(p[0].is_finite() && p[1].is_finite(), "{symbol:?}");
+                    assert!((p[0] - center[0]).abs() <= size * 0.5 + 1e-12, "{symbol:?}: {p:?}");
+                    assert!((p[1] - center[1]).abs() <= size * 0.5 + 1e-12, "{symbol:?}: {p:?}");
+                }
+            }
+        }
+
+        let circle = summary_symbol_segments(HoleSummarySymbol::Circle, center, size);
+        assert!(circle.len() >= 16);
+        assert_eq!(circle.first().unwrap()[0], circle.last().unwrap()[1]);
+
+        let cross = summary_symbol_segments(HoleSummarySymbol::Cross, center, size);
+        assert_eq!(cross.len(), 2);
+        for [from, to] in &cross {
+            assert!(((from[0] - to[0]).abs() - size).abs() < 1e-12);
+            assert!(((from[1] - to[1]).abs() - size).abs() < 1e-12);
+            assert!(((from[0] - center[0]) + (to[0] - center[0])).abs() < 1e-12);
+        }
+
+        for bad_size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(summary_symbol_segments(HoleSummarySymbol::Circle, center, bad_size).is_empty());
+        }
+        assert!(summary_symbol_segments(HoleSummarySymbol::Circle, [f64::NAN, 0.0], size).is_empty());
     }
 
     #[test]
@@ -4650,6 +4923,104 @@ mod tests {
         let clamped_high = append_table_at(&mut sheet, &std_tpl, &spec_a3, &table, [1000.0, 1000.0], &BTreeMap::new(), &fonts).unwrap();
         assert!((clamped_high.x - (frame.x + frame.w - tw)).abs() < 1e-6);
         assert!((clamped_high.y - (frame.y + frame.h - th)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn table_symbols_are_drawn_without_text_and_deterministically() {
+        let std_tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let spec = SheetSpec { format: "A4".into(), orientation: None, title_block: Some("form1".into()), gap_mm: None, properties: BTreeMap::new() };
+        let make_cell = |row: usize, col: usize, text: &str| CellTemplate {
+            row,
+            col,
+            row_span: 1,
+            col_span: 1,
+            text: text.into(),
+            rich: None,
+            borders: None,
+            height_mm: Some(2.5),
+            slant: Some(Slant::Slanted),
+            bold: None,
+            width_factor: None,
+            min_width_factor: None,
+            align: Align::Center,
+            angle_deg: 0.0,
+        };
+        let table = TableTemplate {
+            columns_mm: vec![12.0, 12.0],
+            rows_mm: vec![8.0, 8.0],
+            header_rows: 0,
+            auto_merge: false,
+            thin_h: Vec::new(),
+            thin_v: Vec::new(),
+            cells: vec![make_cell(0, 0, ""), make_cell(0, 1, ""), make_cell(1, 0, "X"), make_cell(1, 1, "")],
+        };
+        let origin = [std_tpl.margins_mm.left + 20.0, std_tpl.margins_mm.bottom + 90.0];
+
+        let mut plain = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let plain_rect = append_table_at(&mut plain, &std_tpl, &spec, &table, origin, &BTreeMap::new(), &fonts).unwrap();
+        let mut empty_symbols_sheet = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let empty_rect =
+            append_table_at_with_symbols(&mut empty_symbols_sheet, &std_tpl, &spec, &table, origin, &BTreeMap::new(), &fonts, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(empty_rect, plain_rect);
+        assert_eq!(empty_symbols_sheet.lines, plain.lines);
+        assert_eq!(empty_symbols_sheet.texts, plain.texts);
+        assert_eq!(empty_symbols_sheet.hash, plain.hash);
+
+        let symbols = BTreeMap::from([((1, 0), HoleSummarySymbol::Triangle)]);
+        let mut with_symbol = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let symbol_rect =
+            append_table_at_with_symbols(&mut with_symbol, &std_tpl, &spec, &table, origin, &BTreeMap::new(), &fonts, &symbols).unwrap();
+        assert_eq!(symbol_rect, plain_rect);
+        assert_eq!(with_symbol.lines.len(), plain.lines.len() + 3);
+        assert_eq!(&with_symbol.lines[..plain.lines.len()], &plain.lines[..]);
+        let added = &with_symbol.lines[plain.lines.len()..];
+        assert!(added.iter().all(|line| line.element == DrawingElement::Thin && line.stroke == StrokeKind::Thin));
+        let slanted = added.iter().filter(|l| (l.to[0] - l.from[0]).abs() > 1e-9 && (l.to[1] - l.from[1]).abs() > 1e-9).count();
+        assert_eq!(slanted, 2);
+        assert!(!with_symbol.texts.iter().any(|t| t.text == "X"));
+        assert!(plain.texts.iter().any(|t| t.text == "X"));
+
+        // Entries for missing cells are ignored.
+        let mut ignored = symbols.clone();
+        ignored.insert((5, 0), HoleSummarySymbol::Circle);
+        let mut out_of_range = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        append_table_at_with_symbols(&mut out_of_range, &std_tpl, &spec, &table, origin, &BTreeMap::new(), &fonts, &ignored).unwrap();
+        assert_eq!(out_of_range.lines, with_symbol.lines);
+
+        // Symbols in merged cells are ignored too.
+        let merged = TableTemplate { cells: vec![CellTemplate { row_span: 2, ..make_cell(0, 0, "") }], ..table.clone() };
+        let mut merged_plain = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        append_table_at(&mut merged_plain, &std_tpl, &spec, &merged, origin, &BTreeMap::new(), &fonts).unwrap();
+        let mut merged_symbol = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        append_table_at_with_symbols(
+            &mut merged_symbol,
+            &std_tpl,
+            &spec,
+            &merged,
+            origin,
+            &BTreeMap::new(),
+            &fonts,
+            &BTreeMap::from([((0, 0), HoleSummarySymbol::Circle)]),
+        )
+        .unwrap();
+        assert_eq!(merged_symbol.lines, merged_plain.lines);
+
+        // Repeated calls are deterministic.
+        let mut repeated = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        append_table_at_with_symbols(&mut repeated, &std_tpl, &spec, &table, origin, &BTreeMap::new(), &fonts, &symbols).unwrap();
+        assert_eq!(repeated.lines, with_symbol.lines);
+        assert_eq!(repeated.texts, with_symbol.texts);
+        assert_eq!(repeated.hash, with_symbol.hash);
+
+        // The flush-above-title-block wrapper forwards symbols as well.
+        let mut above = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let above_rect =
+            append_table_above_title_block_with_symbols(&mut above, &std_tpl, &spec, &table, &BTreeMap::new(), &fonts, &symbols).unwrap();
+        assert!(above_rect.w > 0.0 && above_rect.h > 0.0);
+        assert!(!above.texts.iter().any(|t| t.text == "X"));
+        assert!(above.lines.iter().any(|l| (l.to[0] - l.from[0]).abs() > 1e-9 && (l.to[1] - l.from[1]).abs() > 1e-9));
     }
 
     #[test]

@@ -24,8 +24,9 @@ use mcadr_drawing::pdf::{Geometry, Stroke};
 #[cfg(test)]
 use mcadr_drawing::sheet::layout_sheet;
 use mcadr_drawing::sheet::{
-    Align, BendCalloutDirectionMode, DimensionStyle, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle,
-    SheetLayout, SheetRect, SheetSpec, StandardTemplate, TitleCellOverride, ViewCenters, layout_sheet_with_overrides,
+    Align, BendCalloutDirectionMode, CellTemplate, DimensionStyle, DrawingElement, HatchStyle, HoleSummaryMarker, HoleSummarySymbol, HoleTableMode,
+    HoleTableSortOrder, HoleTableStyle, LeaderEnding, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec,
+    StandardTemplate, ThinHorizontal, TitleCellOverride, ViewCenters, append_table_at_with_symbols, layout_sheet_with_overrides,
     layout_technical_requirements_detailed, merge_properties, reserved_rects, title_block_rect, view_area,
 };
 pub use mcadr_drawing::sheet::{PartBreakSettings, PartBreakStyle};
@@ -38,7 +39,9 @@ use serde_json::Value;
 use crate::{library, workspace};
 
 pub mod automation;
-pub use automation::{BendCollisionTarget, NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol, suggest_leader_placement};
+pub use automation::{
+    BendCollisionTarget, HoleCollisionTarget, NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol, suggest_leader_placement,
+};
 mod command;
 pub mod deletion;
 pub mod dimensions;
@@ -81,8 +84,9 @@ use dimensions::{
     chain_ends, clip_segment_to_circle, stagger_sides,
 };
 pub use linked::{
-    BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, TABLE_KEY, bend_callout_overrides_value,
-    parse_bend_callout_overrides,
+    BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, CalloutOverride, HOLE_CALLOUTS_KEY,
+    HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, TABLE_KEY, bend_callout_overrides_value, callout_overrides_value, hole_callout_key,
+    parse_bend_callout_overrides, parse_callout_overrides,
 };
 pub use linked::{
     LinkedTable, TableRow, TableSource, bend_rows_from_resolved, bend_rows_from_resolved_with_angle_mode, bend_table_to_drawing_template,
@@ -252,6 +256,49 @@ pub struct BendTableRowMeta {
     pub faces: Vec<TopoId>,
 }
 
+/// One resolved row of the coordinate or summary hole table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleTableRowInfo {
+    /// Coordinate: hole callout key `hole-...`; summary: group key `dia-<d>`.
+    pub key: String,
+    /// Coordinate: hole number `1..N`; summary: `None`.
+    pub number: Option<u32>,
+    /// Summary letter marker; `None` in symbol mode or coordinate mode.
+    pub marker: Option<String>,
+    pub marker_symbol: Option<HoleSummarySymbol>,
+    /// Coordinate offset from the datum in view model millimetres.
+    pub x_mm: Option<f64>,
+    pub y_mm: Option<f64>,
+    pub diameter_mm: f64,
+    pub count: u32,
+    pub note: Option<String>,
+    /// Stable hole callout keys belonging to this row (one for coordinate mode).
+    pub hole_keys: Vec<String>,
+}
+
+/// One placed coordinate or summary hole callout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedHoleCallout {
+    pub key: String,
+    pub view_key: DimensionView,
+    /// Coordinate: hole number; summary: group sequence number (`1..`).
+    pub number: u32,
+    pub group_marker: Option<String>,
+    pub symbol: Option<HoleSummarySymbol>,
+    /// Displayed text: number/letter or empty for a sign-only callout.
+    pub text: String,
+    pub note: Option<String>,
+    pub tip: [f64; 2],
+    pub placement: [f64; 2],
+    /// Bounding box `[x, y, w, h]` in sheet millimetres.
+    pub rect: [f64; 4],
+    pub is_manual: bool,
+    pub hidden: bool,
+    pub diameter_mm: f64,
+    /// GOST number without the diameter symbol (comma decimal separator).
+    pub diameter_text: String,
+}
+
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
     pub targets: BTreeMap<DimensionView, ViewTarget>,
@@ -293,6 +340,16 @@ pub struct DrawingPage {
     pub bend_table_rows: Vec<BendTableRowMeta>,
     /// Number of physical bends on the flat pattern view.
     pub bend_total_count: u32,
+    pub hole_table_shown: bool,
+    pub hole_table_rect: Option<[f64; 4]>,
+    pub hole_table_view: Option<DimensionView>,
+    pub hole_table_mode: Option<HoleTableMode>,
+    pub hole_table_rows: Vec<HoleTableRowInfo>,
+    pub hole_callouts: Vec<PlacedHoleCallout>,
+    pub hole_table_datum_lost: bool,
+    pub hole_table_config: Option<HoleTableConfig>,
+    /// Hole-table style of the active standard, reused by callout previews.
+    hole_style: HoleTableStyle,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
     pub hatch: HatchStyle,
     /// Section designation style of the sheet standard, reused by draft previews on screen.
@@ -362,6 +419,7 @@ struct DimensionLayers {
     legend: std::ops::Range<usize>,
     tech_req_texts: std::ops::Range<usize>,
     bend_table_texts: std::ops::Range<usize>,
+    hole_table_texts: std::ops::Range<usize>,
     texts_at: usize,
     blocked: Vec<[f64; 2]>,
     reserved_rects: Vec<SheetRect>,
@@ -1280,24 +1338,84 @@ impl DrawingPage {
         }
         let geometry = self.dimension_views.get(&callout.view_key)?;
         let face = fonts.resolve_style(geometry.text_style()).ok()?;
-        let leaders = mcadr_drawing::sheet::LeaderStyle { ending: geometry.leaders.bend_ending, ..geometry.leaders };
         let note = note.map(str::trim).filter(|text| !text.is_empty());
         let mut overlay = DimensionOverlay::default();
         let mut labels = Vec::new();
-        emit_bend_callout(
+        emit_text_callout(
             callout.tip,
             placement,
             &callout.text,
             note,
             geometry.style,
             geometry.leaders.bend_ending,
-            leaders,
+            geometry.leaders,
             geometry.width_mm(),
             geometry.text_style(),
             face,
             &mut overlay.strokes,
             &mut labels,
         );
+        let text_count = labels.len();
+        overlay.texts = labels;
+        overlay.preview_strokes = 0..overlay.strokes.len();
+        overlay.preview_shelf = 0..0;
+        overlay.preview_text = (text_count > 0).then_some(0);
+        overlay.placement = Some(placement);
+        Some(overlay)
+    }
+
+    /// Renders a candidate coordinate/summary hole callout at `placement` with optional `note`
+    /// using the same rules as the regular layout (drag preview).
+    pub fn preview_hole_callout(
+        &self,
+        callout: &PlacedHoleCallout,
+        placement: [f64; 2],
+        note: Option<&str>,
+        fonts: &FontStore,
+    ) -> Option<DimensionOverlay> {
+        if !placement.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let geometry = self.dimension_views.get(&callout.view_key)?;
+        let face = fonts.resolve_style(geometry.text_style()).ok()?;
+        let note = note.map(str::trim).filter(|text| !text.is_empty());
+        let ending = self.hole_style.hole_callout_ending;
+        let mut overlay = DimensionOverlay::default();
+        let mut labels = Vec::new();
+        match callout.symbol {
+            Some(symbol) => {
+                let size = hole_symbol_size(geometry.text_style());
+                emit_symbol_callout(
+                    callout.tip,
+                    placement,
+                    symbol,
+                    size,
+                    ending,
+                    note,
+                    geometry.style,
+                    geometry.leaders,
+                    geometry.width_mm(),
+                    geometry.text_style(),
+                    face,
+                    &mut overlay.strokes,
+                    &mut labels,
+                );
+            }
+            None => emit_text_callout(
+                callout.tip,
+                placement,
+                &callout.text,
+                note,
+                geometry.style,
+                ending,
+                geometry.leaders,
+                geometry.width_mm(),
+                geometry.text_style(),
+                face,
+                &mut overlay.strokes,
+                &mut labels,
+            ),
+        }
         let text_count = labels.len();
         overlay.texts = labels;
         overlay.preview_strokes = 0..overlay.strokes.len();
@@ -1739,6 +1857,15 @@ fn layout_sources(
             bend_callouts: Vec::new(),
             bend_table_rows: Vec::new(),
             bend_total_count: 0,
+            hole_table_shown: false,
+            hole_table_rect: None,
+            hole_table_view: None,
+            hole_table_mode: None,
+            hole_table_rows: Vec::new(),
+            hole_callouts: Vec::new(),
+            hole_table_datum_lost: false,
+            hole_table_config: None,
+            hole_style: template.hole_table,
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -2089,6 +2216,75 @@ fn layout_sources(
                 }
             }
         }
+        let mut hole_table_rect: Option<SheetRect> = None;
+        let mut hole_axis_strokes: Vec<Stroke<'static>> = Vec::new();
+        let hole_callout_overrides = parse_callout_overrides(node.metadata.get(HOLE_CALLOUTS_KEY));
+        if let Some(config) = node.metadata.get(HOLE_TABLE_KEY).and_then(|value| serde_json::from_value::<HoleTableConfig>(value.clone()).ok()) {
+            let style = template.hole_table;
+            let built = page.dimension_views.get(&config.view).and_then(|geometry| {
+                let fit_width = style.hole_fit_stamp_width.then(|| title_block_width_mm(template, &spec, page.sheet.frame));
+                let build = build_hole_table(geometry, &config, style, &hole_callout_overrides, fit_width)?;
+                let datum_paper = geometry.paper_point(build.datum);
+                Some((build, datum_paper))
+            });
+            if let Some((build, datum_paper)) = built {
+                let mode = config.mode.unwrap_or(style.hole_table_mode);
+                page.hole_table_view = Some(config.view);
+                page.hole_table_mode = Some(mode);
+                page.hole_table_rows = build.rows;
+                page.hole_table_config = Some(config.clone());
+                page.hole_table_datum_lost = build.datum_lost;
+                page.hole_style = style;
+                let custom_origin = node.metadata.get(HOLE_TABLE_ORIGIN_KEY).and_then(Value::as_array).filter(|arr| arr.len() == 2).and_then(|arr| {
+                    let x = arr[0].as_f64()?;
+                    let y = arr[1].as_f64()?;
+                    (x.is_finite() && y.is_finite()).then_some([x, y])
+                });
+                let table_text_start = page.sheet.texts.len();
+                if let Some(rect) =
+                    place_hole_table(&mut page, template, &spec, &build.table, &build.symbols, &props, fonts, custom_origin, bend_table_rect)
+                {
+                    page.hole_table_shown = true;
+                    page.hole_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
+                    page.dimensions.hole_table_texts = table_text_start..page.sheet.texts.len();
+                    hole_table_rect = Some(rect);
+                    if style.hole_show_datum_axes && mode == HoleTableMode::Coordinate {
+                        const AXIS_HALF_LEN_MM: f64 = 12.0;
+                        let layer = template.resolved_layer(DrawingElement::Centerline);
+                        for (from, to) in [
+                            ([datum_paper[0] - AXIS_HALF_LEN_MM, datum_paper[1]], [datum_paper[0] + AXIS_HALF_LEN_MM, datum_paper[1]]),
+                            ([datum_paper[0], datum_paper[1] - AXIS_HALF_LEN_MM], [datum_paper[0], datum_paper[1] + AXIS_HALF_LEN_MM]),
+                        ] {
+                            hole_axis_strokes.push(Stroke {
+                                element: DrawingElement::Centerline,
+                                geometry: Geometry::Line { from, to },
+                                width_mm: layer.width_mm,
+                                dash_mm: layer.dash_mm,
+                                dash_phase_mm: 0.0,
+                                round_caps: false,
+                            });
+                        }
+                        let text_style = view_text_style(template);
+                        if let Ok(text_face) = fonts.resolve_style(&text_style) {
+                            let make_label = |text: &str, anchor: [f64; 2]| PlacedText {
+                                element: DrawingElement::Text,
+                                text: text.to_owned(),
+                                anchor,
+                                width_mm: text_face.measure_width_mm(text, text_style.height_mm, text_style.width_factor),
+                                style: text_style.clone(),
+                                align: Align::Left,
+                                compressed: false,
+                            };
+                            page.sheet.append_texts(vec![
+                                make_label("0", [datum_paper[0] + 1.5, datum_paper[1] + 1.5]),
+                                make_label("X", [datum_paper[0] + AXIS_HALF_LEN_MM + 1.0, datum_paper[1] + 1.0]),
+                                make_label("Y", [datum_paper[0] + 1.0, datum_paper[1] + AXIS_HALF_LEN_MM + 1.0]),
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
         let area = page.view_area;
         for (index, dimension) in dimensions.iter().enumerate() {
             if let DrawingAnnotation::Radius(radius) = dimension {
@@ -2125,7 +2321,7 @@ fn layout_sources(
         let req_x_min = page.sheet.frame.x + page.sheet.frame.w - title_width_mm;
         let req_x_max = page.sheet.frame.x + page.sheet.frame.w;
         let mut req_base_y = area.y;
-        for r in page.dimensions.reserved_rects.iter().copied().chain(bend_table_rect) {
+        for r in page.dimensions.reserved_rects.iter().copied().chain(bend_table_rect).chain(hole_table_rect) {
             if r.x < req_x_max && r.x + r.w > req_x_min && r.y <= req_base_y + 20.0 {
                 req_base_y = req_base_y.max(r.y + r.h + 2.0);
             }
@@ -2213,6 +2409,19 @@ fn layout_sources(
         page.strokes.extend(strokes);
         page.sources.resize(page.strokes.len(), None);
         page.dimensions.blocked = blocked;
+        let mut hole_dim_obstacles = Vec::new();
+        if page.hole_table_view.is_some() && !page.hole_table_rows.is_empty() {
+            for stroke in &page.strokes[dimension_stroke_start..] {
+                match stroke.geometry {
+                    Geometry::Triangle { points } => push_triangle_obstacles(points, &mut hole_dim_obstacles),
+                    geometry => {
+                        if let Some(obstacle) = MarkObstacle::from_geometry(geometry) {
+                            hole_dim_obstacles.push(obstacle);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(pending) = pending_bend_marks {
             let face = fonts.resolve_style(&pending.style).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             let dim_strokes = &page.strokes[dimension_stroke_start..];
@@ -2230,6 +2439,7 @@ fn layout_sources(
                 &page.dimension_labels,
                 dim_strokes,
                 bend_table_rect,
+                hole_table_rect,
                 &bend_overrides,
                 &mut mark_strokes,
                 &mut mark_labels,
@@ -2256,6 +2466,41 @@ fn layout_sources(
                     hit.text_end += added_texts;
                 }
                 page.sheet.append_texts(mark_labels);
+                page.sheet.append_texts(tail_texts);
+            }
+        }
+        if let Some(view) = page.hole_table_view
+            && let Some(geometry) = page.dimension_views.get(&view)
+            && !page.hole_table_rows.is_empty()
+        {
+            let face = fonts.resolve_style(geometry.text_style()).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            let mut callout_strokes = Vec::new();
+            let mut hole_labels = Vec::new();
+            let callouts =
+                place_hole_callouts(&page, template, face, &hole_dim_obstacles, &hole_callout_overrides, &mut callout_strokes, &mut hole_labels);
+            page.hole_callouts = callouts;
+            let mut mark_strokes = hole_axis_strokes;
+            mark_strokes.extend(callout_strokes);
+            let added_strokes = mark_strokes.len();
+            if added_strokes > 0 {
+                let legend_end = page.dimensions.legend.end;
+                page.strokes.splice(legend_end..legend_end, mark_strokes);
+                page.sources.splice(legend_end..legend_end, std::iter::repeat_n(None, added_strokes));
+                page.dimensions.legend.end += added_strokes;
+                for hit in &mut page.dimensions.hits {
+                    hit.strokes.start += added_strokes;
+                    hit.strokes.end += added_strokes;
+                }
+            }
+            let added_texts = hole_labels.len();
+            if added_texts > 0 {
+                let tail_texts = page.sheet.texts.split_off(page.dimensions.texts_at);
+                page.dimensions.texts_at += added_texts;
+                for hit in &mut page.dimensions.hits {
+                    hit.text += added_texts;
+                    hit.text_end += added_texts;
+                }
+                page.sheet.append_texts(hole_labels);
                 page.sheet.append_texts(tail_texts);
             }
         }
@@ -9980,17 +10225,70 @@ fn view_has_ls_callout(view_texts: &[PlacedText], sheet_text_start: usize, dimen
     let dim_text_indices: BTreeSet<usize> = dimensions.hits.iter().flat_map(|hit| hit.texts()).collect();
     view_texts.iter().enumerate().any(|(offset, placed)| {
         let abs = sheet_text_start + offset;
-        if dimensions.tech_req_texts.contains(&abs) || dimensions.bend_table_texts.contains(&abs) || dim_text_indices.contains(&abs) {
+        if dimensions.tech_req_texts.contains(&abs)
+            || dimensions.bend_table_texts.contains(&abs)
+            || dimensions.hole_table_texts.contains(&abs)
+            || dim_text_indices.contains(&abs)
+        {
             return false;
         }
         placed.text.trim_start().starts_with("ЛС")
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CalloutShape {
+    Text,
+    Symbol { size: f64 },
+}
+
 struct CalloutMetrics {
+    shape: CalloutShape,
     shelf_w: f64,
     box_h: f64,
     below_extra: f64,
+}
+
+const HOLE_SYMBOL_PADDING_MM: f64 = 2.0;
+
+fn hole_symbol_size(style: &TextStyle) -> f64 {
+    (style.height_mm * 1.6).max(3.0)
+}
+
+fn callout_metrics(
+    shape: CalloutShape,
+    text: &str,
+    note: Option<&str>,
+    style: &TextStyle,
+    leaders: mcadr_drawing::sheet::LeaderStyle,
+    face: &mcadr_drawing::font::FontFace,
+) -> CalloutMetrics {
+    let height = style.height_mm;
+    let below_extra = match note {
+        Some(note) => {
+            let _ = face.measure_width_mm(note, height, style.width_factor);
+            leaders.below_text_gap(height) + height
+        }
+        None => 0.0,
+    };
+    match shape {
+        CalloutShape::Text => {
+            let gap = leaders.text_gap(height);
+            let left_over = leaders.shelf_overrun_left(height);
+            let right_over = leaders.shelf_overrun_right(height);
+            let mut label_w = face.measure_width_mm(text, height, style.width_factor);
+            if let Some(note) = note {
+                label_w = label_w.max(face.measure_width_mm(note, height, style.width_factor));
+            }
+            let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
+            CalloutMetrics { shape, shelf_w, box_h: height + gap + 0.8 + below_extra + 0.5, below_extra }
+        }
+        CalloutShape::Symbol { size } => {
+            let grid = size + HOLE_SYMBOL_PADDING_MM;
+            let note_w = note.map_or(0.0, |note| face.measure_width_mm(note, height, style.width_factor));
+            CalloutMetrics { shape, shelf_w: grid.max(note_w), box_h: grid + below_extra, below_extra }
+        }
+    }
 }
 
 fn callout_shelf_metrics(
@@ -10000,20 +10298,30 @@ fn callout_shelf_metrics(
     leaders: mcadr_drawing::sheet::LeaderStyle,
     face: &mcadr_drawing::font::FontFace,
 ) -> CalloutMetrics {
-    let height = style.height_mm;
-    let gap = leaders.text_gap(height);
-    let left_over = leaders.shelf_overrun_left(height);
-    let right_over = leaders.shelf_overrun_right(height);
-    let mut label_w = face.measure_width_mm(text, height, style.width_factor);
-    let below_extra = match note {
-        Some(note) => {
-            label_w = label_w.max(face.measure_width_mm(note, height, style.width_factor));
-            leaders.below_text_gap(height) + height
+    callout_metrics(CalloutShape::Text, text, note, style, leaders, face)
+}
+
+/// Bounding box `[x0, y0, x1, y1]` of a callout placed at `placement`.
+fn callout_box(tip: [f64; 2], placement: [f64; 2], metrics: &CalloutMetrics) -> [f64; 4] {
+    match metrics.shape {
+        CalloutShape::Text => {
+            let x0 = if placement[0] >= tip[0] { placement[0] } else { placement[0] - metrics.shelf_w };
+            let y0 = placement[1] - 0.5 - metrics.below_extra;
+            [x0, y0, x0 + metrics.shelf_w, y0 + metrics.box_h]
         }
-        None => 0.0,
-    };
-    let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
-    CalloutMetrics { shelf_w, box_h: height + gap + 0.8 + below_extra + 0.5, below_extra }
+        CalloutShape::Symbol { size } => {
+            let grid = size + HOLE_SYMBOL_PADDING_MM;
+            let x0 = placement[0] - metrics.shelf_w * 0.5;
+            let y0 = placement[1] - grid * 0.5 - metrics.below_extra;
+            [x0, y0, x0 + metrics.shelf_w, y0 + metrics.box_h]
+        }
+    }
+}
+
+/// Bounding box `[x, y, w, h]` of a callout placed at `placement`.
+fn callout_rect(tip: [f64; 2], placement: [f64; 2], metrics: &CalloutMetrics) -> [f64; 4] {
+    let [x0, y0, x1, y1] = callout_box(tip, placement, metrics);
+    [x0, y0, x1 - x0, y1 - y0]
 }
 
 fn bend_callout_rect(
@@ -10026,9 +10334,7 @@ fn bend_callout_rect(
     face: &mcadr_drawing::font::FontFace,
 ) -> [f64; 4] {
     let metrics = callout_shelf_metrics(text, note, style, leaders, face);
-    let x0 = if placement[0] >= tip[0] { placement[0] } else { placement[0] - metrics.shelf_w };
-    let y0 = placement[1] - 0.5 - metrics.below_extra;
-    [x0, y0, metrics.shelf_w, metrics.box_h]
+    callout_rect(tip, placement, &metrics)
 }
 
 fn bend_callout_text(order: u32, direction: Option<mcadr_bends::BendDirection>, mode: BendCalloutDirectionMode) -> String {
@@ -10043,13 +10349,13 @@ fn bend_callout_text(order: u32, direction: Option<mcadr_bends::BendDirection>, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_bend_callout(
+fn emit_text_callout(
     tip: [f64; 2],
     placement: [f64; 2],
     text: &str,
     note: Option<&str>,
     dim_style: DimensionStyle,
-    bend_ending: mcadr_drawing::sheet::LeaderEnding,
+    ending: LeaderEnding,
     leaders: mcadr_drawing::sheet::LeaderStyle,
     dim_line_width: f64,
     style: &TextStyle,
@@ -10057,9 +10363,10 @@ fn emit_bend_callout(
     strokes: &mut Vec<Stroke<'static>>,
     labels: &mut Vec<PlacedText>,
 ) {
+    let leaders = mcadr_drawing::sheet::LeaderStyle { ending, ..leaders };
     if let Some(note) = note {
         let callout = LeaderCallout {
-            tips: vec![LeaderTip { point: tip, ending: bend_ending, bend: None }],
+            tips: vec![LeaderTip { point: tip, ending, bend: None }],
             placement,
             shelf_side: LeaderShelfSide::Auto,
             kind: LeaderKind::Note,
@@ -10077,24 +10384,50 @@ fn emit_bend_callout(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_symbol_callout(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    symbol: HoleSummarySymbol,
+    symbol_size: f64,
+    ending: LeaderEnding,
+    note: Option<&str>,
+    dim_style: DimensionStyle,
+    leaders: mcadr_drawing::sheet::LeaderStyle,
+    dim_line_width: f64,
+    style: &TextStyle,
+    face: &mcadr_drawing::font::FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+    labels: &mut Vec<PlacedText>,
+) {
+    let leaders = mcadr_drawing::sheet::LeaderStyle { ending, ..leaders };
+    mcadr_drawing::dimension::callout_with_symbol(tip, placement, symbol, dim_style, leaders, dim_line_width, ending, symbol_size, strokes);
+    if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
+        let height = style.height_mm;
+        let width_mm = face.measure_width_mm(note, height, style.width_factor);
+        let gap = leaders.below_text_gap(height);
+        labels.push(PlacedText {
+            element: DrawingElement::DimensionText,
+            text: note.to_owned(),
+            anchor: [placement[0] - width_mm * 0.5, placement[1] - symbol_size * 0.5 - gap - height],
+            width_mm,
+            style: TextStyle { angle_deg: 0.0, ..style.clone() },
+            align: Align::Center,
+            compressed: false,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn find_best_callout_placement(
     tip: [f64; 2],
-    text: &str,
-    note: Option<&str>,
+    metrics: &CalloutMetrics,
     view_center: [f64; 2],
     default_dirs: [[f64; 2]; 4],
     area: SheetRect,
-    leaders: mcadr_drawing::sheet::LeaderStyle,
-    style: &TextStyle,
-    face: &mcadr_drawing::font::FontFace,
     placed_boxes: &[[f64; 4]],
     obstacles: &[MarkObstacle],
 ) -> ([f64; 2], [f64; 4]) {
     const RADII: [f64; 5] = [5.0, 8.0, 11.5, 15.5, 20.0];
-    let metrics = callout_shelf_metrics(text, note, style, leaders, face);
-    let shelf_w = metrics.shelf_w;
-    let box_h = metrics.box_h;
-    let below_extra = metrics.below_extra;
 
     // GOST leader legs always leave at 45 deg (never 0 or 90 deg), preferring outward from the view center.
     let mut dirs = default_dirs;
@@ -10106,17 +10439,13 @@ fn find_best_callout_placement(
     });
 
     let mut best_placement = [tip[0] + dirs[0][0] * RADII[0], tip[1] + dirs[0][1] * RADII[0]];
-    let best_y0 = best_placement[1] - 0.5 - below_extra;
-    let mut best_rect = [best_placement[0], best_y0, best_placement[0] + shelf_w, best_y0 + box_h];
+    let mut best_rect = callout_box(tip, best_placement, metrics);
     let mut best_score = f64::INFINITY;
 
     for &r in &RADII {
         for &dir in &dirs {
             let cand = [tip[0] + dir[0] * r, tip[1] + dir[1] * r];
-            let x0 = if cand[0] >= tip[0] { cand[0] } else { cand[0] - shelf_w };
-            let x1 = x0 + shelf_w;
-            let y0 = cand[1] - 0.5 - below_extra;
-            let rect = [x0, y0, x1, y0 + box_h];
+            let rect = callout_box(tip, cand, metrics);
 
             let mut score = r * 0.25;
             if rect[0] < area.x + 1.0 || rect[2] > area.x + area.w - 1.0 || rect[1] < area.y + 1.0 || rect[3] > area.y + area.h - 1.0 {
@@ -10192,24 +10521,14 @@ fn place_one_bend_callout(
             (placement, rect, [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]])
         }
         None => {
-            let (placement, placed_box) = find_best_callout_placement(
-                tip,
-                &text,
-                note.as_deref(),
-                view_center,
-                default_dirs,
-                pending.area,
-                leaders,
-                &pending.style,
-                face,
-                placed_boxes,
-                obstacles,
-            );
+            let metrics = callout_shelf_metrics(&text, note.as_deref(), &pending.style, leaders, face);
+            let (placement, placed_box) =
+                find_best_callout_placement(tip, &metrics, view_center, default_dirs, pending.area, placed_boxes, obstacles);
             let rect = [placed_box[0], placed_box[1], placed_box[2] - placed_box[0], placed_box[3] - placed_box[1]];
             (placement, rect, placed_box)
         }
     };
-    emit_bend_callout(
+    emit_text_callout(
         tip,
         placement,
         &text,
@@ -10254,6 +10573,7 @@ fn place_flat_bend_order_marks(
     dimension_labels: &BTreeMap<usize, DimensionLabelMark>,
     dim_strokes: &[Stroke<'static>],
     bend_table_rect: Option<SheetRect>,
+    hole_table_rect: Option<SheetRect>,
     overrides: &BTreeMap<String, BendCalloutOverride>,
     strokes: &mut Vec<Stroke<'static>>,
     labels: &mut Vec<PlacedText>,
@@ -10296,7 +10616,7 @@ fn place_flat_bend_order_marks(
     for placed in view_texts {
         placed_boxes.push(placed_text_rect(placed));
     }
-    if let Some(r) = bend_table_rect {
+    for r in [bend_table_rect, hole_table_rect].into_iter().flatten() {
         placed_boxes.push([r.x, r.y, r.x + r.w, r.y + r.h]);
     }
     if dimension_labels.is_empty() {
@@ -10374,6 +10694,466 @@ fn place_flat_bend_order_marks(
                 labels,
                 &mut callouts,
             );
+        }
+    }
+    callouts
+}
+
+const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+const DIAGONAL_DIRECTIONS: [[f64; 2]; 4] =
+    [[INV_SQRT_2, INV_SQRT_2], [-INV_SQRT_2, INV_SQRT_2], [INV_SQRT_2, -INV_SQRT_2], [-INV_SQRT_2, -INV_SQRT_2]];
+
+/// Russian alphabet letters allowed for hole group markers: Й, О, Х, Ъ, Ы, Ь are excluded.
+const HOLE_MARKER_ALPHABET: &str = "АБВГДЕЁЖЗИКЛМНПРСТУФЦЧШЩЭЮЯ";
+const HOLE_SYMBOL_CYCLE: [HoleSummarySymbol; 5] =
+    [HoleSummarySymbol::Circle, HoleSummarySymbol::Triangle, HoleSummarySymbol::Square, HoleSummarySymbol::Diamond, HoleSummarySymbol::Cross];
+
+fn hole_marker_letter(index: usize) -> String {
+    let letters: Vec<char> = HOLE_MARKER_ALPHABET.chars().collect();
+    if index < letters.len() { letters[index].to_string() } else { format!("А{}", index - letters.len() + 1) }
+}
+
+fn hole_group_symbol(index: usize) -> HoleSummarySymbol {
+    HOLE_SYMBOL_CYCLE[index % HOLE_SYMBOL_CYCLE.len()]
+}
+
+fn normalized_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+fn scaled_hole_widths(base: &[f64], target: Option<f64>) -> Vec<f64> {
+    let Some(target) = target.filter(|target| target.is_finite() && *target > 0.0) else {
+        return base.to_vec();
+    };
+    let total: f64 = base.iter().copied().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return base.to_vec();
+    }
+    let mut out = Vec::with_capacity(base.len());
+    let mut sum = 0.0;
+    for (index, &width) in base.iter().enumerate() {
+        if index + 1 == base.len() {
+            out.push((target - sum).max(0.0));
+        } else {
+            let scaled = width * target / total;
+            sum += scaled;
+            out.push(scaled);
+        }
+    }
+    if out.iter().any(|width| !width.is_finite() || *width <= 0.0) {
+        return base.to_vec();
+    }
+    out
+}
+
+fn hole_table_template(headers: &[&str], rows: &[Vec<String>], columns_mm: Vec<f64>) -> TableTemplate {
+    let columns = headers.len();
+    let make_cell = |row: usize, col: usize, text: String| CellTemplate {
+        text,
+        height_mm: Some(2.5),
+        slant: Some(mcadr_drawing::font::Slant::Slanted),
+        align: Align::Center,
+        ..CellTemplate::empty(row, col)
+    };
+    let mut cells = Vec::with_capacity((1 + rows.len()) * columns);
+    for (col, header) in headers.iter().enumerate() {
+        cells.push(make_cell(0, col, (*header).to_owned()));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        for col in 0..columns {
+            cells.push(make_cell(1 + index, col, row.get(col).cloned().unwrap_or_default()));
+        }
+    }
+    TableTemplate {
+        columns_mm,
+        rows_mm: vec![6.0; 1 + rows.len()],
+        header_rows: 1,
+        auto_merge: false,
+        thin_h: vec![ThinHorizontal { row: 1, col_start: 0, col_end: columns }],
+        thin_v: Vec::new(),
+        cells,
+    }
+}
+
+struct HoleEntry {
+    id: TopoId,
+    key: String,
+    x: f64,
+    y: f64,
+    diameter: f64,
+    diameter_text: String,
+    note: Option<String>,
+}
+
+struct HoleTableBuild {
+    table: TableTemplate,
+    symbols: BTreeMap<(usize, usize), HoleSummarySymbol>,
+    rows: Vec<HoleTableRowInfo>,
+    datum: [f64; 2],
+    datum_lost: bool,
+}
+
+fn build_hole_table(
+    geometry: &DimensionGeometry,
+    config: &HoleTableConfig,
+    style: HoleTableStyle,
+    overrides: &BTreeMap<String, CalloutOverride>,
+    fit_width: Option<f64>,
+) -> Option<HoleTableBuild> {
+    let circles = geometry.hole_circles();
+    if circles.is_empty() {
+        return None;
+    }
+    let datum_resolved = geometry.datum_point(config.datum.as_ref());
+    let datum_lost = config.datum.is_some() && datum_resolved.is_none();
+    let datum = datum_resolved.or_else(|| geometry.datum_point(None))?;
+    let mut entries: Vec<HoleEntry> = circles
+        .into_iter()
+        .map(|(id, center, radius)| {
+            let key = hole_callout_key(&id);
+            let x = normalized_zero(center[0] - datum[0]);
+            let y = normalized_zero(center[1] - datum[1]);
+            let diameter = normalized_zero(2.0 * radius);
+            let diameter_text = mcadr_bends::format_gost_number(diameter);
+            let note = overrides.get(&key).and_then(|entry| entry.note.clone());
+            HoleEntry { id, key, x, y, diameter, diameter_text, note }
+        })
+        .collect();
+    let mode = config.mode.unwrap_or(style.hole_table_mode);
+    let marker_mode = config.marker.unwrap_or(style.hole_summary_marker);
+    let sort = config.sort_order.unwrap_or(style.hole_sort_order);
+    let sort_xy_id = |a: &HoleEntry, b: &HoleEntry| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)).then_with(|| a.id.cmp(&b.id));
+    let sort_diameter_xy_id = |a: &HoleEntry, b: &HoleEntry| a.diameter.total_cmp(&b.diameter).then_with(|| sort_xy_id(a, b));
+    match mode {
+        HoleTableMode::Coordinate => {
+            match sort {
+                HoleTableSortOrder::ByXY => entries.sort_by(sort_xy_id),
+                HoleTableSortOrder::ByDiameterThenXY => entries.sort_by(sort_diameter_xy_id),
+            }
+            let mut rows = Vec::with_capacity(entries.len());
+            let mut table_rows = Vec::with_capacity(entries.len());
+            for (index, entry) in entries.iter().enumerate() {
+                let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                rows.push(HoleTableRowInfo {
+                    key: entry.key.clone(),
+                    number: Some(number),
+                    marker: None,
+                    marker_symbol: None,
+                    x_mm: Some(entry.x),
+                    y_mm: Some(entry.y),
+                    diameter_mm: entry.diameter,
+                    count: 1,
+                    note: entry.note.clone(),
+                    hole_keys: vec![entry.key.clone()],
+                });
+                table_rows.push(vec![
+                    number.to_string(),
+                    mcadr_bends::format_gost_number(entry.x),
+                    mcadr_bends::format_gost_number(entry.y),
+                    format!("⌀{}", entry.diameter_text),
+                    entry.note.clone().unwrap_or_else(|| "-".to_owned()),
+                ]);
+            }
+            let columns_mm = scaled_hole_widths(&[16.0, 24.0, 24.0, 24.0, 28.0], fit_width);
+            let table = hole_table_template(&["№ отв.", "X", "Y", "Размер", "Примеч."], &table_rows, columns_mm);
+            Some(HoleTableBuild { table, symbols: BTreeMap::new(), rows, datum, datum_lost })
+        }
+        HoleTableMode::Summary => {
+            let mut grouped: BTreeMap<String, Vec<HoleEntry>> = BTreeMap::new();
+            for entry in entries {
+                grouped.entry(entry.diameter_text.clone()).or_default().push(entry);
+            }
+            let mut groups: Vec<(String, Vec<HoleEntry>)> = grouped.into_iter().collect();
+            for (_, holes) in &mut groups {
+                holes.sort_by(sort_xy_id);
+            }
+            match sort {
+                HoleTableSortOrder::ByDiameterThenXY => groups.sort_by(|(key_a, group_a), (key_b, group_b)| {
+                    let a = &group_a[0];
+                    let b = &group_b[0];
+                    a.diameter
+                        .total_cmp(&b.diameter)
+                        .then_with(|| a.x.total_cmp(&b.x))
+                        .then_with(|| a.y.total_cmp(&b.y))
+                        .then_with(|| key_a.cmp(key_b))
+                }),
+                HoleTableSortOrder::ByXY => groups.sort_by(|(key_a, group_a), (key_b, group_b)| {
+                    let a = &group_a[0];
+                    let b = &group_b[0];
+                    a.x.total_cmp(&b.x)
+                        .then_with(|| a.y.total_cmp(&b.y))
+                        .then_with(|| a.id.cmp(&b.id))
+                        .then_with(|| a.diameter.total_cmp(&b.diameter))
+                        .then_with(|| key_a.cmp(key_b))
+                }),
+            }
+            let mut rows = Vec::with_capacity(groups.len());
+            let mut table_rows = Vec::with_capacity(groups.len());
+            let mut symbols = BTreeMap::new();
+            for (group_index, (diameter_text, holes)) in groups.iter().enumerate() {
+                let first = &holes[0];
+                let marker = match marker_mode {
+                    HoleSummaryMarker::Letter => Some(hole_marker_letter(group_index)),
+                    HoleSummaryMarker::Symbol => None,
+                };
+                let symbol = match marker_mode {
+                    HoleSummaryMarker::Letter => None,
+                    HoleSummaryMarker::Symbol => Some(hole_group_symbol(group_index)),
+                };
+                let mut notes = BTreeSet::new();
+                for hole in holes {
+                    if let Some(note) = &hole.note {
+                        notes.insert(note.clone());
+                    }
+                }
+                let note = (!notes.is_empty()).then(|| notes.into_iter().collect::<Vec<_>>().join(", "));
+                rows.push(HoleTableRowInfo {
+                    key: format!("dia-{diameter_text}"),
+                    number: None,
+                    marker: marker.clone(),
+                    marker_symbol: symbol,
+                    x_mm: None,
+                    y_mm: None,
+                    diameter_mm: first.diameter,
+                    count: u32::try_from(holes.len()).unwrap_or(u32::MAX),
+                    note: note.clone(),
+                    hole_keys: holes.iter().map(|hole| hole.key.clone()).collect(),
+                });
+                if let Some(symbol) = symbol {
+                    symbols.insert((1 + group_index, 0), symbol);
+                }
+                table_rows.push(vec![
+                    marker.unwrap_or_default(),
+                    format!("⌀{diameter_text}"),
+                    holes.len().to_string(),
+                    note.unwrap_or_else(|| "-".to_owned()),
+                ]);
+            }
+            let columns_mm = scaled_hole_widths(&[18.0, 24.0, 16.0, 28.0], fit_width);
+            let table = hole_table_template(&["Обозн.", "Размер", "Кол.", "Примеч."], &table_rows, columns_mm);
+            Some(HoleTableBuild { table, symbols, rows, datum, datum_lost })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_hole_table(
+    page: &mut DrawingPage,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    table: &TableTemplate,
+    symbols: &BTreeMap<(usize, usize), HoleSummarySymbol>,
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+    custom_origin: Option<[f64; 2]>,
+    bend_table_rect: Option<SheetRect>,
+) -> Option<SheetRect> {
+    let frame = page.sheet.frame;
+    let table_w = table.total_width_mm();
+    let table_h = table.total_height_mm();
+    if let Some(origin) = custom_origin {
+        return append_table_at_with_symbols(&mut page.sheet, template, spec, table, origin, props, fonts, symbols).ok();
+    }
+    let area = view_area(template, spec, frame);
+    let tb = title_block_rect(template, spec, frame);
+    let y_bottom = tb.map_or(frame.y, |rect| rect.y + rect.h);
+    let x_left = frame.x + frame.w - table_w;
+    let mut origin_y = y_bottom;
+    if let Some(bend) = bend_table_rect {
+        let default_box = [x_left, origin_y, x_left + table_w, origin_y + table_h];
+        let bend_box = [bend.x, bend.y, bend.x + bend.w, bend.y + bend.h];
+        if rects_overlap(default_box, bend_box) {
+            origin_y = bend.y + bend.h + 2.0;
+        }
+    }
+    let fits_default = x_left >= frame.x - 1e-6 && origin_y + table_h <= frame.y + frame.h + 1e-6;
+    if fits_default && let Ok(rect) = append_table_at_with_symbols(&mut page.sheet, template, spec, table, [x_left, origin_y], props, fonts, symbols)
+    {
+        return Some(rect);
+    }
+    if table_w <= area.w + 1e-6 && table_h <= area.h + 1e-6 {
+        let fallback = [area.x, area.y + area.h - table_h];
+        if let Ok(rect) = append_table_at_with_symbols(&mut page.sheet, template, spec, table, fallback, props, fonts, symbols) {
+            return Some(rect);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_hole_callouts(
+    page: &DrawingPage,
+    template: &StandardTemplate,
+    face: &FontFace,
+    dim_obstacles: &[MarkObstacle],
+    overrides: &BTreeMap<String, CalloutOverride>,
+    strokes: &mut Vec<Stroke<'static>>,
+    labels: &mut Vec<PlacedText>,
+) -> Vec<PlacedHoleCallout> {
+    let Some(view) = page.hole_table_view else { return Vec::new() };
+    let Some(geometry) = page.dimension_views.get(&view) else { return Vec::new() };
+    if page.hole_table_rows.is_empty() {
+        return Vec::new();
+    }
+    let lookup: BTreeMap<String, ([f64; 2], f64, String)> = geometry
+        .hole_circles()
+        .into_iter()
+        .map(|(id, center, radius)| {
+            let diameter = normalized_zero(2.0 * radius);
+            (hole_callout_key(&id), (center, diameter, mcadr_bends::format_gost_number(diameter)))
+        })
+        .collect();
+    let mut obstacles = dim_obstacles.to_vec();
+    let mut bounds: Option<[f64; 4]> = None;
+    if let Some((_, range)) = page.dimensions.contour_views.iter().find(|(key, _)| *key == view) {
+        for (stroke, _) in &page.dimensions.contours[range.clone()] {
+            match stroke.geometry {
+                Geometry::Triangle { points } => push_triangle_obstacles(points, &mut obstacles),
+                geometry => {
+                    if let Some(obstacle) = MarkObstacle::from_geometry(geometry) {
+                        obstacles.push(obstacle);
+                    }
+                }
+            }
+            if let Some(rect) = stroke_paper_rect(stroke.geometry) {
+                bounds = Some(match bounds {
+                    Some(current) => {
+                        [current[0].min(rect.x), current[1].min(rect.y), current[2].max(rect.x + rect.w), current[3].max(rect.y + rect.h)]
+                    }
+                    None => [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h],
+                });
+            }
+        }
+    }
+    let view_center = bounds.map_or([page.view_area.x + page.view_area.w * 0.5, page.view_area.y + page.view_area.h * 0.5], |b| {
+        [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5]
+    });
+
+    let mut placed_boxes: Vec<[f64; 4]> = Vec::new();
+    for mark in page.dimension_labels.values() {
+        placed_boxes.push([
+            mark.center[0] - mark.width_mm * 0.5,
+            mark.center[1] - mark.height_mm * 0.5,
+            mark.center[0] + mark.width_mm * 0.5,
+            mark.center[1] + mark.height_mm * 0.5,
+        ]);
+    }
+    for text in &page.sheet.texts {
+        placed_boxes.push(placed_text_rect(text));
+    }
+    for rect in page.dimensions.reserved_rects.iter().copied() {
+        placed_boxes.push([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h]);
+    }
+    for rect in [page.bend_table_rect, page.hole_table_rect].into_iter().flatten() {
+        placed_boxes.push([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]]);
+    }
+    for callout in page.bend_callouts.iter().filter(|callout| !callout.hidden) {
+        let [x, y, w, h] = callout.rect;
+        placed_boxes.push([x, y, x + w, y + h]);
+    }
+
+    let style = page.hole_style;
+    let ending = style.hole_callout_ending;
+    let view_style = geometry.text_style();
+    let symbol_size = hole_symbol_size(view_style);
+    let dim_line_width = template.resolved_layer(DrawingElement::DimensionLine).width_mm;
+    let area = page.view_area;
+    let mut callouts = Vec::new();
+    for (row_index, row) in page.hole_table_rows.iter().enumerate() {
+        let group_number = u32::try_from(row_index + 1).unwrap_or(u32::MAX);
+        for key in &row.hole_keys {
+            let Some((center, diameter, diameter_text)) = lookup.get(key) else { continue };
+            let tip = geometry.paper_point(*center);
+            let override_entry = overrides.get(key);
+            let note = override_entry.and_then(|entry| entry.note.clone());
+            let manual = override_entry.and_then(|entry| entry.placement);
+            let hidden = override_entry.is_some_and(|entry| entry.hidden);
+            let (number, text, symbol, group_marker) = match row.number {
+                Some(number) => (number, number.to_string(), None, None),
+                None => (group_number, row.marker.clone().unwrap_or_default(), row.marker_symbol, row.marker.clone()),
+            };
+            let shape = symbol.map_or(CalloutShape::Text, |_| CalloutShape::Symbol { size: symbol_size });
+            let metrics = callout_metrics(shape, &text, note.as_deref(), view_style, geometry.leaders, face);
+            if hidden {
+                let placement = manual.unwrap_or(tip);
+                callouts.push(PlacedHoleCallout {
+                    key: key.clone(),
+                    view_key: view,
+                    number,
+                    group_marker,
+                    symbol,
+                    text,
+                    note,
+                    tip,
+                    placement,
+                    rect: callout_rect(tip, placement, &metrics),
+                    is_manual: manual.is_some(),
+                    hidden: true,
+                    diameter_mm: *diameter,
+                    diameter_text: diameter_text.clone(),
+                });
+                continue;
+            }
+            let (placement, rect, placed_box) = match manual {
+                Some(placement) => {
+                    let rect = callout_rect(tip, placement, &metrics);
+                    (placement, rect, [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]])
+                }
+                None => {
+                    let (placement, placed_box) =
+                        find_best_callout_placement(tip, &metrics, view_center, DIAGONAL_DIRECTIONS, area, &placed_boxes, &obstacles);
+                    let rect = [placed_box[0], placed_box[1], placed_box[2] - placed_box[0], placed_box[3] - placed_box[1]];
+                    (placement, rect, placed_box)
+                }
+            };
+            match symbol {
+                Some(symbol) => emit_symbol_callout(
+                    tip,
+                    placement,
+                    symbol,
+                    symbol_size,
+                    ending,
+                    note.as_deref(),
+                    template.dimensions,
+                    geometry.leaders,
+                    dim_line_width,
+                    view_style,
+                    face,
+                    strokes,
+                    labels,
+                ),
+                None => emit_text_callout(
+                    tip,
+                    placement,
+                    &text,
+                    note.as_deref(),
+                    template.dimensions,
+                    ending,
+                    geometry.leaders,
+                    dim_line_width,
+                    view_style,
+                    face,
+                    strokes,
+                    labels,
+                ),
+            }
+            placed_boxes.push(placed_box);
+            callouts.push(PlacedHoleCallout {
+                key: key.clone(),
+                view_key: view,
+                number,
+                group_marker,
+                symbol,
+                text,
+                note,
+                tip,
+                placement,
+                rect,
+                is_manual: manual.is_some(),
+                hidden: false,
+                diameter_mm: *diameter,
+                diameter_text: diameter_text.clone(),
+            });
         }
     }
     callouts
@@ -10815,6 +11595,7 @@ mod tests {
 
     use mcadr_drawing::dimension::text_gap_mm;
     use mcadr_graph::Evaluator;
+    use serde_json::json;
 
     use super::*;
 
@@ -21030,6 +21811,15 @@ mod tests {
             bend_callouts: Vec::new(),
             bend_table_rows: Vec::new(),
             bend_total_count: 0,
+            hole_table_shown: false,
+            hole_table_rect: None,
+            hole_table_view: None,
+            hole_table_mode: None,
+            hole_table_rows: Vec::new(),
+            hole_callouts: Vec::new(),
+            hole_table_datum_lost: false,
+            hole_table_config: None,
+            hole_style: template.hole_table,
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -21255,6 +22045,7 @@ mod tests {
                 &BTreeMap::new(),
                 &[],
                 None,
+                None,
                 &BTreeMap::new(),
                 &mut strokes,
                 &mut labels,
@@ -21449,6 +22240,548 @@ mod tests {
             let (pdf_n, texts_n) = pool.install(render);
             assert_eq!(pdf_n, pdf_1, "bend callout PDF differs at {threads} threads");
             assert_eq!(texts_n, texts_1, "bend callout texts differ at {threads} threads");
+        }
+    }
+    fn hole_session(holes: &[([f64; 2], f64)]) -> crate::Session {
+        let mut session = crate::Session::default();
+        session
+            .execute(
+                "add",
+                &json!({
+                    "name": "plate", "op": "prism",
+                    "polygon": [[0, 0], [100, 0], [100, 60], [0, 60]], "z0": 0, "z1": 5
+                }),
+            )
+            .unwrap();
+        let top =
+            session.execute("query_faces", &json!({"name": "plate", "normal": [0, 0, 1]})).unwrap()["faces"][0]["id"].as_str().unwrap().to_owned();
+        let mut points = serde_json::Map::new();
+        let mut circles = serde_json::Map::new();
+        for (index, (center, diameter)) in holes.iter().enumerate() {
+            points.insert(format!("c{index}"), json!(center));
+            circles.insert(format!("h{index}"), json!({"center": format!("c{index}"), "diameter": diameter}));
+        }
+        session
+            .execute(
+                "add",
+                &json!({
+                    "name": "holes", "op": "sketch", "inputs": ["plate"], "face": top,
+                    "sketch": {"points": points, "circles": circles}
+                }),
+            )
+            .unwrap();
+        session.execute("extrude", &json!({"name": "part", "sketch": "holes", "mode": "cut", "through": true})).unwrap();
+        session
+            .execute(
+                "add",
+                &json!({
+                    "name": "drawing", "op": "drawing_sheet", "inputs": ["part"],
+                    "standard": "ESKD", "format": "A3", "orientation": "landscape"
+                }),
+            )
+            .unwrap();
+        session
+    }
+
+    fn set_drawing_metadata(session: &mut crate::Session, set: Value) {
+        session.execute("edit_metadata", &json!({"name": "drawing", "target": "feature", "set": set})).unwrap();
+    }
+
+    fn drawing_page(session: &crate::Session) -> DrawingPage {
+        session.drawing_pages().unwrap().0.into_iter().find(|page| page.name == "drawing").unwrap()
+    }
+
+    fn hole_view(page: &DrawingPage) -> DimensionView {
+        page.dimension_views.iter().find(|(_, geometry)| !geometry.hole_circles().is_empty()).map(|(&view, _)| view).unwrap()
+    }
+
+    fn hole_table_meta(view: DimensionView, extra: Value) -> Value {
+        let mut config = json!({"view": view});
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                config[key] = value.clone();
+            }
+        }
+        json!({ (HOLE_TABLE_KEY): config })
+    }
+
+    #[test]
+    fn coordinate_hole_table_lists_xy_and_callouts_with_datum_changes() {
+        use dimensions::AnchorKind;
+        let fonts = repo_fonts();
+        let holes = [([20.0, 15.0], 10.0), ([50.0, 30.0], 6.0), ([70.0, 45.0], 10.0)];
+        let mut session = hole_session(&holes);
+        let base = drawing_page(&session);
+        let view = hole_view(&base);
+        let circles = base.dimension_views[&view].hole_circles();
+        assert_eq!(circles.len(), 3);
+        let datum_none = base.dimension_views[&view].datum_point(None).unwrap();
+        set_drawing_metadata(&mut session, hole_table_meta(view, json!({})));
+        let page = drawing_page(&session);
+        assert!(page.hole_table_shown);
+        let rect = page.hole_table_rect.expect("hole table rect");
+        assert_eq!(rect[2], 116.0);
+        assert_eq!(rect[3], 24.0);
+        assert_eq!(page.hole_table_view, Some(view));
+        assert_eq!(page.hole_table_mode, Some(HoleTableMode::Coordinate));
+        assert_eq!(page.hole_table_config.as_ref().map(|config| config.view), Some(view));
+        assert!(!page.hole_table_datum_lost);
+        assert_eq!(page.hole_table_rows.len(), 3);
+
+        let mut expected: Vec<(String, f64, f64, f64)> = circles
+            .iter()
+            .map(|(id, center, radius)| {
+                (hole_callout_key(id), normalized_zero(center[0] - datum_none[0]), normalized_zero(center[1] - datum_none[1]), 2.0 * radius)
+            })
+            .collect();
+        expected.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
+        for (index, row) in page.hole_table_rows.iter().enumerate() {
+            let number = u32::try_from(index + 1).unwrap();
+            assert_eq!(row.number, Some(number));
+            assert_eq!(row.key, expected[index].0);
+            assert_eq!(row.x_mm, Some(expected[index].1));
+            assert_eq!(row.y_mm, Some(expected[index].2));
+            assert_eq!(row.diameter_mm, expected[index].3);
+            assert_eq!(row.count, 1);
+            assert_eq!(row.hole_keys, vec![row.key.clone()]);
+        }
+        let table_texts: Vec<&str> = page.sheet.texts[page.dimensions.hole_table_texts.clone()].iter().map(|text| text.text.as_str()).collect();
+        for header in ["№ отв.", "X", "Y", "Размер", "Примеч."] {
+            assert!(table_texts.contains(&header), "missing header `{header}` in {table_texts:?}");
+        }
+        for (_, x, y, diameter) in &expected {
+            assert!(table_texts.contains(&mcadr_bends::format_gost_number(*x).as_str()), "{table_texts:?}");
+            assert!(table_texts.contains(&mcadr_bends::format_gost_number(*y).as_str()), "{table_texts:?}");
+            assert!(table_texts.contains(&format!("⌀{}", mcadr_bends::format_gost_number(*diameter)).as_str()), "{table_texts:?}");
+        }
+        assert_eq!(page.hole_callouts.len(), 3);
+        for callout in &page.hole_callouts {
+            assert_eq!(callout.view_key, view);
+            assert!(!callout.hidden && !callout.is_manual);
+            assert!(callout.symbol.is_none());
+            assert!(callout.group_marker.is_none());
+            assert_eq!(callout.text, callout.number.to_string());
+            assert!(callout.key.starts_with("hole-"));
+            assert!(callout.rect[2] > 0.0 && callout.rect[3] > 0.0);
+            assert!(callout.tip.iter().all(|value| value.is_finite()));
+            let (_, center, _) = circles.iter().find(|(id, ..)| hole_callout_key(id) == callout.key).unwrap();
+            assert_eq!(callout.tip, base.dimension_views[&view].paper_point(*center));
+        }
+        let centerlines = page
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.element == DrawingElement::Centerline && matches!(stroke.geometry, Geometry::Line { .. }))
+            .count();
+        assert!(centerlines >= 2, "datum axes must be drawn as centerlines");
+        assert!(page.sheet.texts.iter().filter(|text| text.text == "X").count() >= 2, "axis X label plus table header");
+        assert!(page.sheet.texts.iter().any(|text| text.text == "Y"));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "0"));
+
+        // Manual overrides survive a datum change keyed by the hole circle id.
+        let key1 = page.hole_table_rows[0].key.clone();
+        let key2 = page.hole_table_rows[1].key.clone();
+        let key3 = page.hole_table_rows[2].key.clone();
+        let overrides = json!({
+            (key1.clone()): {"placement": [190.0, 100.0], "note": "  прим.  "},
+            (key2.clone()): {"note": "скрыто"},
+            (key3.clone()): {"hidden": true},
+        });
+        let mut meta = hole_table_meta(view, json!({}));
+        meta[HOLE_CALLOUTS_KEY] = overrides.clone();
+        set_drawing_metadata(&mut session, meta);
+        let with_overrides = drawing_page(&session);
+        let manual = with_overrides.hole_callouts.iter().find(|callout| callout.key == key1).unwrap();
+        assert!(manual.is_manual && !manual.hidden);
+        assert_eq!(manual.placement, [190.0, 100.0]);
+        assert_eq!(manual.note.as_deref(), Some("прим."));
+        assert!(with_overrides.sheet.texts.iter().any(|text| text.text == "прим."));
+        let noted = with_overrides.hole_callouts.iter().find(|callout| callout.key == key2).unwrap();
+        assert_eq!(noted.note.as_deref(), Some("скрыто"));
+        assert!(!noted.hidden);
+        let hidden = with_overrides.hole_callouts.iter().find(|callout| callout.key == key3).unwrap();
+        assert!(hidden.hidden && !hidden.is_manual);
+        assert_eq!(hidden.placement, hidden.tip);
+        assert_eq!(
+            with_overrides.sheet.texts.iter().filter(|text| text.text == hidden.number.to_string()).count(),
+            1,
+            "hidden callout number must appear only in the table"
+        );
+
+        let datum_hole = *circles.last().unwrap();
+        let datum_anchor = Anchor { id: format!("{:?}", datum_hole.0), kind: AnchorKind::Center };
+        let mut meta = hole_table_meta(view, json!({"datum": datum_anchor}));
+        meta[HOLE_CALLOUTS_KEY] = overrides.clone();
+        set_drawing_metadata(&mut session, meta);
+        let moved = drawing_page(&session);
+        assert!(moved.hole_table_shown && !moved.hole_table_datum_lost);
+        let moved_geometry = &moved.dimension_views[&view];
+        let datum = moved_geometry.datum_point(Some(&datum_anchor)).unwrap();
+        assert_eq!(datum, [datum_hole.1[0], datum_hole.1[1]]);
+        for row in &moved.hole_table_rows {
+            let (_, center, _) = moved_geometry.hole_circles().into_iter().find(|(id, ..)| hole_callout_key(id) == row.key).unwrap();
+            assert_eq!(row.x_mm, Some(normalized_zero(center[0] - datum[0])));
+            assert_eq!(row.y_mm, Some(normalized_zero(center[1] - datum[1])));
+        }
+        let manual_again = moved.hole_callouts.iter().find(|callout| callout.key == key1).unwrap();
+        assert!(manual_again.is_manual && !manual_again.hidden);
+        assert_eq!(manual_again.placement, [190.0, 100.0]);
+        assert_eq!(manual_again.note.as_deref(), Some("прим."));
+        assert_eq!(moved.hole_callouts.iter().find(|callout| callout.key == key2).unwrap().note.as_deref(), Some("скрыто"));
+        assert!(moved.hole_callouts.iter().find(|callout| callout.key == key3).unwrap().hidden);
+
+        // Missing datum anchor marks the datum lost and keeps the lower-left fallback.
+        let missing_anchor = format!("{:?}", TopoId::derive("missing.hole.datum").finish());
+        let mut meta = hole_table_meta(view, json!({"datum": {"id": missing_anchor, "kind": "center"}}));
+        meta[HOLE_CALLOUTS_KEY] = overrides.clone();
+        set_drawing_metadata(&mut session, meta);
+        let lost = drawing_page(&session);
+        assert!(lost.hole_table_shown && lost.hole_table_datum_lost);
+        let lost_geometry = &lost.dimension_views[&view];
+        let fallback = lost_geometry.datum_point(None).unwrap();
+        for row in &lost.hole_table_rows {
+            let (_, center, _) = lost_geometry.hole_circles().into_iter().find(|(id, ..)| hole_callout_key(id) == row.key).unwrap();
+            assert_eq!(row.x_mm, Some(normalized_zero(center[0] - fallback[0])));
+            assert_eq!(row.y_mm, Some(normalized_zero(center[1] - fallback[1])));
+        }
+        let _ = fonts;
+    }
+    #[test]
+    fn summary_hole_table_groups_by_diameter_letters_and_symbols() {
+        let holes = [([20.0, 15.0], 10.0), ([70.0, 45.0], 10.0), ([40.0, 10.0], 6.0), ([50.0, 30.0], 6.0)];
+        let mut session = hole_session(&holes);
+        let base = drawing_page(&session);
+        let view = hole_view(&base);
+        let key_for = |target: [f64; 2]| {
+            let (id, ..) = base.dimension_views[&view]
+                .hole_circles()
+                .into_iter()
+                .find(|(_, center, _)| (center[0] - target[0]).abs() < 1e-9 && (center[1] - target[1]).abs() < 1e-9)
+                .expect("hole at target");
+            hole_callout_key(&id)
+        };
+        let key_20 = key_for([20.0, 15.0]);
+        let key_70 = key_for([70.0, 45.0]);
+        let key_40 = key_for([40.0, 10.0]);
+        let key_50 = key_for([50.0, 30.0]);
+        let notes = json!({
+            (key_40.clone()): {"note": "  b  ", "placement": [160.0, 110.0]},
+            (key_50.clone()): {"note": "a"},
+            (key_20.clone()): {"note": "b"},
+            (key_70.clone()): {"note": "b", "hidden": true},
+        });
+
+        let mut letter_meta = hole_table_meta(view, json!({"mode": "summary", "marker": "letter", "sort_order": "by_diameter_then_x_y"}));
+        letter_meta[HOLE_CALLOUTS_KEY] = notes.clone();
+        set_drawing_metadata(&mut session, letter_meta);
+        let letter_page = drawing_page(&session);
+        assert!(
+            letter_page.hole_table_shown,
+            "view={view:?} config={:?} rows={} mode={:?} datum_lost={} rect={:?}",
+            letter_page.hole_table_config,
+            letter_page.hole_table_rows.len(),
+            letter_page.hole_table_mode,
+            letter_page.hole_table_datum_lost,
+            letter_page.hole_table_rect
+        );
+        assert_eq!(letter_page.hole_table_mode, Some(HoleTableMode::Summary));
+        assert_eq!(letter_page.hole_table_rows.len(), 2);
+        let row0 = &letter_page.hole_table_rows[0];
+        assert_eq!(row0.key, "dia-6");
+        assert_eq!(row0.marker.as_deref(), Some("А"));
+        assert!(row0.marker_symbol.is_none());
+        assert_eq!(row0.count, 2);
+        assert_eq!(row0.diameter_mm, 6.0);
+        assert_eq!(row0.x_mm, None);
+        assert_eq!(row0.hole_keys, vec![key_40.clone(), key_50.clone()]);
+        assert_eq!(row0.note.as_deref(), Some("a, b"));
+        let row1 = &letter_page.hole_table_rows[1];
+        assert_eq!(row1.key, "dia-10");
+        assert_eq!(row1.marker.as_deref(), Some("Б"));
+        assert_eq!(row1.count, 2);
+        assert_eq!(row1.hole_keys, vec![key_20.clone(), key_70.clone()]);
+        assert_eq!(row1.note.as_deref(), Some("b"));
+        let table_texts: Vec<&str> =
+            letter_page.sheet.texts[letter_page.dimensions.hole_table_texts.clone()].iter().map(|t| t.text.as_str()).collect();
+        for header in ["Обозн.", "Размер", "Кол.", "Примеч."] {
+            assert!(table_texts.contains(&header), "{table_texts:?}");
+        }
+        for value in ["А", "Б", "⌀6", "⌀10", "2", "a, b"] {
+            assert!(table_texts.contains(&value), "{table_texts:?}");
+        }
+        assert_eq!(letter_page.hole_callouts.len(), 4);
+        assert_eq!(letter_page.hole_callouts.iter().map(|c| c.number).collect::<Vec<_>>(), vec![1, 1, 2, 2]);
+        assert_eq!(letter_page.hole_callouts.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), vec!["А", "А", "Б", "Б"]);
+        assert!(letter_page.hole_callouts.iter().all(|c| c.group_marker.is_some() && c.symbol.is_none()));
+        let summary_manual = letter_page.hole_callouts.iter().find(|c| c.key == key_40).unwrap();
+        assert!(summary_manual.is_manual && !summary_manual.hidden);
+        assert_eq!(summary_manual.placement, [160.0, 110.0]);
+        assert_eq!(summary_manual.note.as_deref(), Some("b"));
+        assert_eq!(letter_page.hole_callouts.iter().find(|c| c.key == key_50).unwrap().note.as_deref(), Some("a"));
+        let summary_hidden = letter_page.hole_callouts.iter().find(|c| c.key == key_70).unwrap();
+        assert!(summary_hidden.hidden && !summary_hidden.is_manual);
+        assert_eq!(summary_hidden.placement, summary_hidden.tip);
+
+        let mut xy_meta = hole_table_meta(view, json!({"mode": "summary", "marker": "letter", "sort_order": "by_x_y"}));
+        xy_meta[HOLE_CALLOUTS_KEY] = notes.clone();
+        set_drawing_metadata(&mut session, xy_meta);
+        let xy = drawing_page(&session);
+        assert_eq!(xy.hole_table_rows[0].key, "dia-10");
+        assert_eq!(xy.hole_table_rows[0].marker.as_deref(), Some("А"));
+        assert_eq!(xy.hole_table_rows[1].key, "dia-6");
+        assert_eq!(xy.hole_table_rows[1].marker.as_deref(), Some("Б"));
+        let xy_again = drawing_page(&session);
+        assert_eq!(xy.hole_table_rows, xy_again.hole_table_rows);
+        assert_eq!(xy.sheet, xy_again.sheet);
+
+        let mut symbol_meta = hole_table_meta(view, json!({"mode": "summary", "marker": "symbol", "sort_order": "by_diameter_then_x_y"}));
+        symbol_meta[HOLE_CALLOUTS_KEY] = notes;
+        set_drawing_metadata(&mut session, symbol_meta);
+        let symbol_page = drawing_page(&session);
+        assert_eq!(symbol_page.hole_table_rows.len(), 2);
+        assert!(symbol_page.hole_table_rows[0].marker.is_none());
+        assert_eq!(symbol_page.hole_table_rows[0].marker_symbol, Some(HoleSummarySymbol::Circle));
+        assert_eq!(symbol_page.hole_table_rows[1].marker_symbol, Some(HoleSummarySymbol::Triangle));
+        let symbol_table_texts: Vec<&str> =
+            symbol_page.sheet.texts[symbol_page.dimensions.hole_table_texts.clone()].iter().map(|t| t.text.as_str()).collect();
+        assert!(!symbol_table_texts.contains(&"А") && !symbol_table_texts.contains(&"Б"));
+        assert!(symbol_page.sheet.lines.len() > letter_page.sheet.lines.len(), "summary symbols must add vector table strokes");
+        assert_eq!(symbol_page.hole_callouts.len(), 4);
+        assert!(symbol_page.hole_callouts.iter().all(|c| c.symbol.is_some() && c.text.is_empty() && c.group_marker.is_none()));
+        assert_eq!(
+            symbol_page.hole_callouts.iter().map(|c| c.symbol.unwrap()).collect::<Vec<_>>(),
+            vec![HoleSummarySymbol::Circle, HoleSummarySymbol::Circle, HoleSummarySymbol::Triangle, HoleSummarySymbol::Triangle]
+        );
+        let dimension_lines = |page: &DrawingPage| {
+            page.strokes
+                .iter()
+                .filter(|stroke| stroke.element == DrawingElement::DimensionLine && matches!(stroke.geometry, Geometry::Line { .. }))
+                .count()
+        };
+        assert!(dimension_lines(&symbol_page) > dimension_lines(&letter_page), "symbol callouts must draw vector strokes beyond leaders");
+        let fonts = repo_fonts();
+        let symbol_callout = symbol_page.hole_callouts.first().unwrap();
+        let overlay = symbol_page.preview_hole_callout(symbol_callout, [170.0, 100.0], Some("знак"), &fonts).unwrap();
+        assert_eq!(overlay.placement, Some([170.0, 100.0]));
+        assert!(!overlay.strokes.is_empty());
+        assert!(overlay.texts.iter().any(|text| text.text == "знак"));
+        assert!(symbol_page.preview_strokes(&overlay).any(|(_, _, active)| active));
+
+        let alphabet: Vec<String> = (0..27).map(hole_marker_letter).collect();
+        assert_eq!(alphabet.len(), 27);
+        for forbidden in ['Й', 'О', 'Х', 'Ъ', 'Ы', 'Ь'] {
+            assert!(alphabet.iter().all(|letter| !letter.contains(forbidden)), "forbidden letter {forbidden}");
+        }
+        assert_eq!(alphabet[0], "А");
+        assert_eq!(hole_marker_letter(27), "А1");
+        assert_eq!(hole_marker_letter(28), "А2");
+        assert_eq!(hole_group_symbol(5), HoleSummarySymbol::Circle);
+        assert_eq!(hole_group_symbol(6), HoleSummarySymbol::Triangle);
+    }
+
+    #[test]
+    fn flat_pattern_hole_table_manual_origin_overrides_and_preview() {
+        let fonts = repo_fonts();
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_pattern_cuts.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["blank"],
+            "standard": "ESKD", "format": "A4", "orientation": "landscape",
+            "metadata": { (HOLE_TABLE_KEY): {"view": "flat"} }
+        }));
+        let render = |model: &Value| {
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let page = render(&model);
+        assert!(page.hole_table_shown);
+        assert_eq!(page.hole_table_view, Some(DimensionView::Flat));
+        assert_eq!(page.hole_table_rows.len(), 6);
+        assert!(page.hole_table_rows.iter().all(|row| row.number.is_some() && row.count == 1 && row.diameter_mm > 0.0));
+        assert_eq!(page.hole_callouts.len(), 6);
+        let keys: Vec<String> = page.hole_table_rows.iter().map(|row| row.key.clone()).collect();
+        assert!(keys.iter().all(|key| key.starts_with("hole-")));
+        let key_a = keys[0].clone();
+        let key_b = keys[1].clone();
+        let metadata = json!({
+            (HOLE_TABLE_KEY): {"view": "flat"},
+            (HOLE_TABLE_ORIGIN_KEY): [200.0, 60.0],
+            (HOLE_CALLOUTS_KEY): {
+                (key_a.clone()): {"placement": [150.0, 120.0], "note": "  ручная  "},
+                (key_b.clone()): {"hidden": true},
+            }
+        });
+        model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = metadata;
+        let manual = render(&model);
+        let rect = manual.hole_table_rect.expect("hole table rect");
+        let frame = manual.sheet.frame;
+        let expected_x = 200.0f64.clamp(frame.x, (frame.x + frame.w - rect[2]).max(frame.x));
+        let expected_y = 60.0f64.clamp(frame.y, (frame.y + frame.h - rect[3]).max(frame.y));
+        assert_eq!(rect, [expected_x, expected_y, rect[2], rect[3]]);
+        let callout_a = manual.hole_callouts.iter().find(|callout| callout.key == key_a).unwrap();
+        assert!(callout_a.is_manual && !callout_a.hidden);
+        assert_eq!(callout_a.placement, [150.0, 120.0]);
+        assert_eq!(callout_a.note.as_deref(), Some("ручная"));
+        let callout_b = manual.hole_callouts.iter().find(|callout| callout.key == key_b).unwrap();
+        assert!(callout_b.hidden && !callout_b.is_manual);
+        assert_eq!(callout_b.placement, callout_b.tip);
+        assert!(callout_b.rect[2] > 0.0 && callout_b.rect[3] > 0.0);
+        let again = render(&model);
+        assert_eq!(again.hole_table_rect, manual.hole_table_rect);
+        assert_eq!(again.hole_callouts, manual.hole_callouts);
+        let overlay = manual.preview_hole_callout(callout_a, [160.0, 100.0], Some("проба"), &fonts).expect("hole callout preview");
+        assert_eq!(overlay.placement, Some([160.0, 100.0]));
+        assert!(!overlay.strokes.is_empty());
+        assert!(overlay.texts.iter().any(|text| text.text == callout_a.text));
+        assert!(overlay.texts.iter().any(|text| text.text == "проба"));
+        assert!(overlay.texts.iter().any(|text| text.anchor[1] < 100.0), "preview note must be below the shelf");
+        assert!(manual.preview_strokes(&overlay).any(|(_, _, active)| active));
+        assert!(manual.preview_texts(&overlay).any(|(_, active)| active));
+    }
+
+    #[test]
+    fn projected_hole_view_exposes_hole_circle_for_table() {
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/projected_hole.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["drilled"],
+            "standard": "ESKD", "format": "A4", "orientation": "landscape",
+            "metadata": { (HOLE_TABLE_KEY): {"view": "top"} }
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let page = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &repo_fonts()).unwrap().remove(0);
+        let geometry = &page.dimension_views[&DimensionView::Top];
+        let circles = geometry.hole_circles();
+        assert_eq!(circles.len(), 1);
+        assert!(page.hole_table_shown);
+        assert_eq!(page.hole_table_view, Some(DimensionView::Top));
+        assert_eq!(page.hole_table_rows.len(), 1);
+        assert!(mcadr_ops::within_rounding(page.hole_table_rows[0].diameter_mm - 5.0, 5.0));
+        let table_texts: Vec<&str> = page.sheet.texts[page.dimensions.hole_table_texts.clone()].iter().map(|t| t.text.as_str()).collect();
+        assert!(table_texts.contains(&"⌀5"), "{table_texts:?}");
+    }
+
+    #[test]
+    fn hole_table_fit_stamp_width_and_bend_table_avoidance() {
+        let fonts = repo_fonts();
+        let mut session = hole_session(&[([20.0, 15.0], 10.0), ([50.0, 30.0], 6.0)]);
+        let base = drawing_page(&session);
+        let view = hole_view(&base);
+        let standard = eskd_with_leaders(|template| {
+            template.hole_table.hole_fit_stamp_width = true;
+        });
+        set_drawing_metadata(
+            &mut session,
+            json!({
+                STANDARD_KEY: standard,
+                (HOLE_TABLE_KEY): {"view": view},
+            }),
+        );
+        let page = drawing_page(&session);
+        assert!(page.hole_table_shown);
+        let rect = page.hole_table_rect.expect("fitted table rect");
+        assert!((rect[2] - 185.0).abs() < 1e-6, "fitted to title block width, got {}", rect[2]);
+
+        // Unit-level collision handling: the default bottom-right position is lifted above the bend table.
+        let template = load_standard("ESKD", None).unwrap();
+        let spec = SheetSpec {
+            format: "A4".into(),
+            orientation: Some(mcadr_drawing::sheet::Orientation::Landscape),
+            title_block: None,
+            gap_mm: None,
+            properties: BTreeMap::new(),
+        };
+        let mut page = v_tabs_page(&fonts, None, None, |_| {});
+        let bend_arr = page.bend_table_rect.expect("bend table rect");
+        let bend = SheetRect { x: bend_arr[0], y: bend_arr[1], w: bend_arr[2], h: bend_arr[3] };
+        let table = hole_table_template(
+            &["№ отв.", "X", "Y", "Размер", "Примеч."],
+            &[vec!["1".into(), "0".into(), "0".into(), "⌀6".into(), "-".into()]],
+            scaled_hole_widths(&[16.0, 24.0, 24.0, 24.0, 28.0], None),
+        );
+        let placed = place_hole_table(&mut page, &template, &spec, &table, &BTreeMap::new(), &BTreeMap::new(), &fonts, None, Some(bend))
+            .expect("placed hole table");
+        assert!(
+            !rects_overlap([placed.x, placed.y, placed.x + placed.w, placed.y + placed.h], [bend.x, bend.y, bend.x + bend.w, bend.y + bend.h]),
+            "hole table must not overlap the bend table"
+        );
+        let custom =
+            place_hole_table(&mut page, &template, &spec, &table, &BTreeMap::new(), &BTreeMap::new(), &fonts, Some([30.0, 20.0]), Some(bend))
+                .expect("custom origin");
+        assert_eq!((custom.x, custom.y), (30.0, 20.0));
+    }
+
+    #[test]
+    fn hole_edit_updates_table_and_preserves_remaining_override() {
+        let holes = [([20.0, 15.0], 10.0), ([50.0, 30.0], 6.0), ([70.0, 45.0], 10.0)];
+        let mut session = hole_session(&holes);
+        let base = drawing_page(&session);
+        let view = hole_view(&base);
+        let key_at = |page: &DrawingPage, target: [f64; 2]| {
+            let (id, ..) = page.dimension_views[&view]
+                .hole_circles()
+                .into_iter()
+                .find(|(_, center, _)| (center[0] - target[0]).abs() < 1e-9 && (center[1] - target[1]).abs() < 1e-9)
+                .expect("hole at target");
+            hole_callout_key(&id)
+        };
+        let key_a = key_at(&base, [20.0, 15.0]);
+        let key_c = key_at(&base, [70.0, 45.0]);
+        let mut meta = hole_table_meta(view, json!({}));
+        meta[HOLE_CALLOUTS_KEY] = json!({
+            (key_a.clone()): {"placement": [180.0, 90.0], "note": "держим"},
+            (key_c.clone()): {"note": "удаляемая"},
+        });
+        set_drawing_metadata(&mut session, meta);
+        let before = drawing_page(&session);
+        assert_eq!(before.hole_table_rows.len(), 3);
+
+        // Remove one hole and shift another; the remaining hole keeps its override by key.
+        session.execute("edit_sketch", &json!({"name": "holes", "circles": {"h2": null}})).unwrap();
+        session
+            .execute("edit_sketch", &json!({"name": "holes", "points": {"c1": [55.0, 35.0]}, "circles": {"h1": {"center": "c1", "diameter": 6.0}}}))
+            .unwrap();
+        let after = drawing_page(&session);
+        assert_eq!(after.hole_table_rows.len(), 2);
+        let row_a = after.hole_table_rows.iter().find(|row| row.key == key_a).expect("hole a survives");
+        assert_eq!(row_a.x_mm, Some(20.0));
+        assert_eq!(row_a.note.as_deref(), Some("держим"));
+        let callout_a = after.hole_callouts.iter().find(|callout| callout.key == key_a).expect("callout a");
+        assert!(callout_a.is_manual);
+        assert_eq!(callout_a.placement, [180.0, 90.0]);
+        assert_eq!(callout_a.note.as_deref(), Some("держим"));
+        assert!(!after.hole_callouts.iter().any(|callout| callout.key == key_c));
+        assert!(after.hole_table_rows.iter().any(|row| row.x_mm != Some(20.0)), "moved hole updates X away from 20 mm");
+        let moved_row = after.hole_table_rows.iter().find(|row| row.key != key_a).unwrap();
+        assert_eq!(moved_row.y_mm, Some(35.0 - after.dimension_views[&view].datum_point(None).unwrap()[1]));
+    }
+
+    #[test]
+    fn hole_table_pdf_is_deterministic_across_thread_counts() {
+        let build = || {
+            let fonts = repo_fonts();
+            let mut session = hole_session(&[([20.0, 15.0], 10.0), ([50.0, 30.0], 6.0), ([70.0, 45.0], 10.0)]);
+            let base = drawing_page(&session);
+            let view = hole_view(&base);
+            let key = hole_callout_key(&base.dimension_views[&view].hole_circles()[0].0);
+            let mut meta = hole_table_meta(view, json!({"mode": "summary", "marker": "symbol"}));
+            meta[HOLE_TABLE_ORIGIN_KEY] = json!([180.0, 60.0]);
+            meta[HOLE_CALLOUTS_KEY] = json!({ (key.clone()): {"placement": [170.0, 100.0], "note": "ручная"} });
+            set_drawing_metadata(&mut session, meta);
+            let page = drawing_page(&session);
+            let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+            (pdf, page.sheet, page.strokes.len(), page.hole_callouts)
+        };
+        let (pdf_1, sheet_1, strokes_len_1, callouts_1) = build();
+        assert!(!pdf_1.is_empty());
+        assert!(sheet_1.texts.iter().any(|text| text.text.contains('⌀')), "PDF table text must include sizes");
+        assert!(callouts_1.iter().all(|callout| callout.symbol.is_some()));
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let (pdf_n, sheet_n, strokes_len_n, callouts_n) = pool.install(build);
+            assert_eq!(pdf_n, pdf_1, "hole table PDF differs at {threads} threads");
+            assert_eq!(sheet_n, sheet_1, "hole table sheet texts/lines differ at {threads} threads");
+            assert_eq!(strokes_len_n, strokes_len_1, "hole callout strokes differ at {threads} threads");
+            assert_eq!(callouts_n, callouts_1);
         }
     }
 }
