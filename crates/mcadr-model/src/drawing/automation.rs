@@ -3517,13 +3517,13 @@ fn sheet_mark_flags(page: &DrawingPage, settings: &DrawingAutomationSettings) ->
     (has_reference, has_controlled)
 }
 
-fn tt_note_flags(page: &DrawingPage, settings: &DrawingAutomationSettings) -> (bool, bool, bool) {
+fn tt_note_flags(lines: &[String], settings: &DrawingAutomationSettings) -> (bool, bool, bool) {
     let ref_suffix = if settings.reference_suffix.trim().is_empty() { "*" } else { settings.reference_suffix.trim() };
     let ctrl_suffix = if settings.controlled_suffix.trim().is_empty() { "**" } else { settings.controlled_suffix.trim() };
     let mut reference_mark = false;
     let mut controlled_mark = false;
     let mut controlled_phrase = false;
-    for line in &page.technical_requirements {
+    for line in lines {
         let body = strip_tt_item_number(line);
         let lower = body.to_lowercase();
         let is_controlled_mark = !ctrl_suffix.is_empty() && body.starts_with(ctrl_suffix);
@@ -3659,10 +3659,20 @@ fn annotation_leader_and_dimension_lines(page: &DrawingPage) -> (LeaderLineMap, 
 
 /// Checks technical requirement references, letter links and leader intersections on a sheet.
 pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
+    analyze_leaders_and_tt_normcontrol_with_lines(page, settings, &page.technical_requirements)
+}
+
+/// Same norm-control report, but evaluating an edited technical-requirements list before it is
+/// saved to the sheet (used by the live editor preview).
+pub fn analyze_leaders_and_tt_normcontrol_with_lines(
+    page: &DrawingPage,
+    settings: &DrawingAutomationSettings,
+    lines: &[String],
+) -> NormcontrolReport {
     let mut issues = Vec::new();
     if settings.tt_check_reference_sync {
         let (has_reference, has_controlled) = sheet_mark_flags(page, settings);
-        let (reference_mark, controlled_mark, controlled_phrase) = tt_note_flags(page, settings);
+        let (reference_mark, controlled_mark, controlled_phrase) = tt_note_flags(lines, settings);
         if has_reference && !reference_mark {
             issues.push(NormcontrolIssue::MissingReferenceNote);
         }
@@ -3679,7 +3689,7 @@ pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &Drawing
     if settings.tt_check_letter_links {
         let sheet_letters = sheet_designation_letters(page);
         let mut seen = BTreeSet::new();
-        for (line_index, line) in page.technical_requirements.iter().enumerate() {
+        for (line_index, line) in lines.iter().enumerate() {
             for letter in extract_designation_letters(line) {
                 if !sheet_letters.contains(&letter) && seen.insert((letter, line_index)) {
                     issues.push(NormcontrolIssue::DanglingLetterLink { letter: letter.to_string(), line_index });

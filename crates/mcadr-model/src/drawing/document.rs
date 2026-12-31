@@ -2605,6 +2605,45 @@ impl DrawingSession {
         Ok(super::automation::analyze_leaders_and_tt_normcontrol(page, &template.automation))
     }
 
+    /// Set technical requirements lines on standalone drawing sheet `index` as one undoable edit.
+    pub fn set_technical_requirements(&mut self, index: usize, lines: Vec<String>) -> Result<(), String> {
+        use super::dimensions::TECHNICAL_REQUIREMENTS_KEY;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            let metadata =
+                sheet.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            let cleaned: Vec<String> = lines.into_iter().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect();
+            if cleaned.is_empty() {
+                metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
+            } else {
+                metadata.insert(TECHNICAL_REQUIREMENTS_KEY.into(), serde_json::to_value(cleaned).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
+    /// Remove one annotation from standalone drawing sheet `index` as one undoable edit.
+    pub fn remove_annotation(&mut self, index: usize, annotation: &super::dimensions::DrawingAnnotation) -> Result<(), String> {
+        use super::dimensions::METADATA_KEY;
+        let expected = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            let metadata = sheet.get_mut("metadata").and_then(Value::as_object_mut).ok_or("sheet metadata is missing")?;
+            let annotations = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing annotations are missing")?;
+            let position = annotations
+                .iter()
+                .position(|entry| {
+                    serde_json::from_value::<super::dimensions::DrawingAnnotation>(entry.clone())
+                        .ok()
+                        .and_then(|parsed| serde_json::to_value(parsed).ok())
+                        .is_some_and(|value| value == expected)
+                })
+                .ok_or("the annotation was not found on the sheet")?;
+            annotations.remove(position);
+            Ok(())
+        })
+    }
+
     /// Add a leader/note annotation to sheet `index` as one undoable edit after verifying its
     /// supports resolve on the rendered sheet.
     pub fn add_leader(

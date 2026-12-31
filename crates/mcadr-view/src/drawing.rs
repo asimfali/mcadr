@@ -9,7 +9,7 @@ use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use mcadr_brep::TopoId;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
-use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
+use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use mcadr_model::drawing::{
     BreakAxis, CropSide, DimensionOverlay, DrawingPage, LocalSection, PartBreak, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
 };
@@ -21,6 +21,7 @@ use crate::canvas::Canvas;
 
 mod creation;
 mod dimensions;
+mod leaders;
 mod placement;
 mod sketch_view;
 mod smart_dimension;
@@ -359,6 +360,7 @@ enum LabelHit {
     View { page_index: usize, view_key: DimensionView },
     Dimension { page_index: usize, dim_index: usize },
     BendTable { page_index: usize },
+    TechnicalRequirements { page_index: usize },
 }
 
 enum InlineNoteEdit {
@@ -434,6 +436,61 @@ fn open_inline_dimension_note(view: &mut DrawingView, page: &DrawingPage, page_i
     });
 }
 
+/// What a click on the drawing sheet may pick when elements overlap (D520).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DrawingSelectionMode {
+    #[default]
+    All,
+    Views,
+    Dimensions,
+    Leaders,
+    Tables,
+}
+
+impl DrawingSelectionMode {
+    pub(crate) const ALL: [Self; 5] = [Self::All, Self::Views, Self::Dimensions, Self::Leaders, Self::Tables];
+
+    pub(crate) fn allows_views(self) -> bool {
+        matches!(self, Self::All | Self::Views)
+    }
+
+    pub(crate) fn allows_dimensions(self) -> bool {
+        matches!(self, Self::All | Self::Dimensions)
+    }
+
+    pub(crate) fn allows_leaders(self) -> bool {
+        matches!(self, Self::All | Self::Leaders)
+    }
+
+    pub(crate) fn allows_tables(self) -> bool {
+        matches!(self, Self::All | Self::Tables)
+    }
+}
+
+fn open_leader_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize, index: usize) {
+    let Some(annotation) = page.annotations().get(index) else { return };
+    let Some(editor) = leaders::LeaderEditor::open(page, page_index, index, annotation) else { return };
+    view.selected_leader = Some((page_index, index));
+    view.selected_view = None;
+    view.selected_dimension = None;
+    view.selected_requirements = None;
+    view.selected_table = None;
+    view.highlighted_view_label = None;
+    view.label_context_menu = None;
+    view.leader_editor = Some(editor);
+}
+
+fn open_requirements_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize) {
+    view.selected_requirements = Some(page_index);
+    view.selected_view = None;
+    view.selected_dimension = None;
+    view.selected_leader = None;
+    view.selected_table = None;
+    view.highlighted_view_label = None;
+    view.label_context_menu = None;
+    view.requirements_editor = Some(leaders::RequirementsEditor::open(page, page_index));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewModifierKind {
     Crop,
@@ -455,6 +512,13 @@ pub(crate) struct DrawingView {
     selected_break: Option<(usize, DimensionView, BreakAxis, f64, f64)>,
     selected_modifier: Option<(usize, DimensionView, ViewModifierKind)>,
     selected_dimension: Option<(usize, usize)>,
+    selected_leader: Option<(usize, usize)>,
+    selected_requirements: Option<usize>,
+    selected_table: Option<(usize, usize)>,
+    selection_mode: DrawingSelectionMode,
+    leader_tool: Option<leaders::LeaderTool>,
+    leader_editor: Option<leaders::LeaderEditor>,
+    requirements_editor: Option<leaders::RequirementsEditor>,
     highlighted_view_label: Option<(usize, DimensionView)>,
     focus_target_mm: Option<[f64; 2]>,
     inline_note_edit: Option<InlineNoteEdit>,
@@ -521,6 +585,41 @@ impl DrawingView {
         self.selected_dimension
     }
 
+    /// The leader picked from the tree or canvas: its page and annotation index.
+    #[cfg(test)]
+    pub(crate) fn selected_leader(&self) -> Option<(usize, usize)> {
+        self.selected_leader
+    }
+
+    /// The sheet page whose technical requirements block is selected.
+    #[cfg(test)]
+    pub(crate) fn selected_requirements(&self) -> Option<usize> {
+        self.selected_requirements
+    }
+
+    pub(crate) fn selection_mode(&self) -> DrawingSelectionMode {
+        self.selection_mode
+    }
+
+    pub(crate) fn set_selection_mode(&mut self, mode: DrawingSelectionMode) {
+        self.selection_mode = mode;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leader_tool_active(&self) -> bool {
+        self.leader_tool.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leader_editor_open(&self) -> bool {
+        self.leader_editor.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requirements_editor_open(&self) -> bool {
+        self.requirements_editor.is_some()
+    }
+
     /// The view label highlighted from the tree or canvas: its page and view key.
     #[cfg(test)]
     pub(crate) fn highlighted_view_label(&self) -> Option<(usize, DimensionView)> {
@@ -552,6 +651,7 @@ pub(crate) enum DrawingAction<'a> {
     SelectSheet(&'a DrawingPage),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
+    SetTechnicalRequirements(&'a DrawingPage, Vec<String>),
     SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
     MoveFlat { sheet_index: usize, origin: [f64; 2] },
     EditPartBreak { page_index: usize, view: DimensionView, axis: BreakAxis, start: f64, end: f64 },
@@ -929,6 +1029,8 @@ struct SheetRow {
     has_flat: bool,
     views: Vec<ViewRow>,
     dimensions: Vec<DimensionRow>,
+    leaders: Vec<DimensionRow>,
+    tables: Vec<DimensionRow>,
     requirements: Option<Vec<String>>,
 }
 
@@ -1079,39 +1181,56 @@ fn preview_layout(page: &DrawingPage, lang: &crate::i18n::I18n) -> Vec<ViewEntry
         .collect()
 }
 
-fn dimension_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &crate::i18n::I18n) -> Vec<DimensionRow> {
-    metadata
-        .and_then(|metadata| metadata.get(METADATA_KEY))
-        .and_then(Value::as_array)
-        .map(|dimensions| {
-            dimensions
+fn annotation_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &crate::i18n::I18n) -> (Vec<DimensionRow>, Vec<DimensionRow>) {
+    let mut dimensions = Vec::new();
+    let mut leaders = Vec::new();
+    let entries = metadata.and_then(|metadata| metadata.get(METADATA_KEY)).and_then(Value::as_array);
+    for (index, value) in entries.into_iter().flatten().enumerate() {
+        let Ok(annotation) = DrawingAnnotation::deserialize(value) else {
+            dimensions.push(DimensionRow { index, label: format!("{}: ?", index + 1) });
+            continue;
+        };
+        let view = dimensions::view_label(lang, annotation.view());
+        if let DrawingAnnotation::Leader(leader) = &annotation {
+            let text = leader
+                .text_above
                 .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    let Ok(annotation) = DrawingAnnotation::deserialize(value) else {
-                        return DimensionRow { index, label: format!("{}: ?", index + 1) };
-                    };
-                    let kind = dimensions::annotation_label(lang, &annotation);
-                    let view = dimensions::view_label(lang, annotation.view());
-                    let label = if let Some(mark) = page.and_then(|p| p.dimension_label(index)) {
-                        format!("{}: {kind} {} ({view})", index + 1, mark.text)
-                    } else if let Some(note) = annotation.note() {
-                        format!("{}: {kind} {note} ({view})", index + 1)
-                    } else {
-                        format!("{}: {kind} ({view})", index + 1)
-                    };
-                    DimensionRow { index, label }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+                .chain(&leader.text_below)
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim())
+                .unwrap_or_else(|| lang.t("drawing-leader-untitled", "Leader"));
+            let label = lang.f(
+                "drawing-leader-row",
+                "{ $index }: Leader “{ $text }” ({ $view })",
+                &[("index", &(index + 1).to_string()), ("text", text), ("view", &view)],
+            );
+            leaders.push(DimensionRow { index, label });
+            continue;
+        }
+        let kind = dimensions::annotation_label(lang, &annotation);
+        let label = if let Some(mark) = page.and_then(|p| p.dimension_label(index)) {
+            format!("{}: {kind} {} ({view})", index + 1, mark.text)
+        } else if let Some(note) = annotation.note() {
+            format!("{}: {kind} {note} ({view})", index + 1)
+        } else {
+            format!("{}: {kind} ({view})", index + 1)
+        };
+        dimensions.push(DimensionRow { index, label });
+    }
+    (dimensions, leaders)
+}
+
+#[cfg(test)]
+fn dimension_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &crate::i18n::I18n) -> Vec<DimensionRow> {
+    annotation_rows(metadata, page, lang).0
 }
 
 fn requirement_lines(metadata: Option<&Value>) -> Option<Vec<String>> {
     metadata
         .and_then(|metadata| metadata.get(TECHNICAL_REQUIREMENTS_KEY))
         .and_then(Value::as_array)
-        .map(|lines| lines.iter().map(|line| line.as_str().map(str::to_owned).unwrap_or_else(|| line.to_string())).collect())
+        .map(|lines| lines.iter().map(|line| line.as_str().map(str::to_owned).unwrap_or_else(|| line.to_string())).collect::<Vec<_>>())
+        .filter(|lines| !lines.is_empty())
 }
 
 fn linked_view_keys(page: &DrawingPage, view: DimensionView) -> BTreeSet<DimensionView> {
@@ -2020,7 +2139,11 @@ impl Standalone {
     }
 
     pub(crate) fn command_active(&self) -> bool {
-        self.view.dimension.is_some() || self.view.creation.is_some() || self.view.view_tool.is_some() || self.view.smart_view.is_some()
+        self.view.dimension.is_some()
+            || self.view.creation.is_some()
+            || self.view.view_tool.is_some()
+            || self.view.smart_view.is_some()
+            || self.view.leader_tool.is_some()
     }
 
     pub(crate) fn cancel_command(&mut self) {
@@ -2033,6 +2156,7 @@ impl Standalone {
         self.view.pending_smart_view_tab = false;
         self.view.pending_smart_view_space = false;
         self.view.pending_smart_view_enter = false;
+        self.view.leader_tool = None;
         self.view.move_drag = None;
         self.view.dimension_drag = None;
         self.view.bend_table_drag = None;
@@ -2108,6 +2232,9 @@ impl Standalone {
         let selected_view = self.view.selected_view;
         let selected_modifier = self.view.selected_modifier;
         let selected_dimension = self.view.selected_dimension;
+        let selected_leader = self.view.selected_leader;
+        let selected_requirements = self.view.selected_requirements;
+        let selected_table = self.view.selected_table;
         let highlighted_view_label = self.view.highlighted_view_label;
         let mut sheet_click = None;
         let mut view_click = None;
@@ -2119,6 +2246,12 @@ impl Standalone {
         let mut modifier_double_click = None;
         let mut dim_click = None;
         let mut dim_double_click = None;
+        let mut leader_click = None;
+        let mut leader_double_click = None;
+        let mut req_click = None;
+        let mut req_double_click = None;
+        let mut table_click = None;
+        let mut table_double_click = None;
         let tree_height = (ui.available_height() * 0.35).clamp(120.0, 360.0);
         egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
             for (index, row) in rows.iter().enumerate() {
@@ -2126,7 +2259,13 @@ impl Standalone {
                 if selectable_wrapped(ui, selected == index, &title).clicked() {
                     sheet_click = Some(index);
                 }
-                if row.views.is_empty() && !row.has_flat && row.dimensions.is_empty() && row.requirements.is_none() {
+                if row.views.is_empty()
+                    && !row.has_flat
+                    && row.dimensions.is_empty()
+                    && row.leaders.is_empty()
+                    && row.tables.is_empty()
+                    && row.requirements.is_none()
+                {
                     continue;
                 }
                 ui.indent(("drawing-sheet-details", index), |ui| {
@@ -2206,10 +2345,41 @@ impl Standalone {
                             }
                         }
                     }
+                    if !row.leaders.is_empty() {
+                        ui.label(format!("{}: {}", lang.t("drawing-leaders", "Leaders & notes"), row.leaders.len()));
+                        for leader in &row.leaders {
+                            let on = row.page_index.is_some_and(|page| selected_leader == Some((page, leader.index)));
+                            let resp = selectable_wrapped(ui, on, &leader.label);
+                            if resp.double_clicked() {
+                                leader_double_click = Some((index, row.page_index, leader.index));
+                            } else if resp.clicked() {
+                                leader_click = Some((index, row.page_index, leader.index));
+                            }
+                        }
+                    }
                     if let Some(requirements) = &row.requirements {
-                        ui.label(format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len()));
+                        let heading = format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len());
+                        let on = row.page_index.is_some_and(|page| selected_requirements == Some(page));
+                        let resp = selectable_wrapped(ui, on, &heading);
+                        if resp.double_clicked() {
+                            req_double_click = Some((index, row.page_index));
+                        } else if resp.clicked() {
+                            req_click = Some((index, row.page_index));
+                        }
                         for line in requirements {
                             weak_wrapped(ui, line);
+                        }
+                    }
+                    if !row.tables.is_empty() {
+                        ui.label(format!("{}: {}", lang.t("drawing-tables-group", "Tables"), row.tables.len()));
+                        for table in &row.tables {
+                            let on = row.page_index.is_some_and(|page| selected_table == Some((page, table.index)));
+                            let resp = selectable_wrapped(ui, on, &table.label);
+                            if resp.double_clicked() {
+                                table_double_click = Some((index, row.page_index, table.index));
+                            } else if resp.clicked() {
+                                table_click = Some((index, row.page_index, table.index));
+                            }
                         }
                     }
                 });
@@ -2234,6 +2404,9 @@ impl Standalone {
             self.view.selected_view = page_index.map(|page| (page, key));
             self.view.selected_modifier = None;
             self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
             self.view.highlighted_view_label = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
@@ -2310,6 +2483,9 @@ impl Standalone {
             self.view.highlighted_view_label = None;
             self.view.selected_edge = None;
             self.view.selected_dimension = page_index.map(|page| (page, dim_index));
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
                 let mark = page.dimension_label(dim_index)?;
@@ -2326,6 +2502,76 @@ impl Standalone {
             {
                 open_inline_dimension_note(&mut self.view, page, pi, dim_index);
             }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, annotation_index)) = leader_click.or(leader_double_click) {
+            let open_editor = leader_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_leader = page_index.map(|page| (page, annotation_index));
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let mark = page.dimension_label(annotation_index)?;
+                Some([mark.center[0] + page.sheet.origin_x_mm, mark.center[1]])
+            });
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_leader_editor(&mut self.view, page, pi, annotation_index);
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index)) = req_click.or(req_double_click) {
+            let open_editor = req_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_table = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_requirements = page_index;
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_requirements_editor(&mut self.view, page, pi);
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, table_index)) = table_click.or(table_double_click) {
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_table = page_index.map(|page| (page, table_index));
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let [x, y, w, h] = page.bend_table_rect?;
+                Some([x + w * 0.5 + page.sheet.origin_x_mm, y + h * 0.5])
+            });
             self.rename = None;
         }
         self.clamp_selected_sheet();
@@ -2617,14 +2863,22 @@ impl Standalone {
         });
     }
 
-    /// The "Decoration" section: per-sheet tables and decorations.
+    /// The "Decoration" section: per-sheet tables, leaders and technical requirements.
     pub(crate) fn decoration_section(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, mut sources: impl FnMut() -> OpenModels) {
         let selected = self.selected_sheet();
-        let selected_name = self.doc().and_then(|doc| doc.sheets().get(selected)).and_then(|sheet| sheet["name"].as_str());
-        let page = self.pages().iter().find(|p| selected_name == Some(p.name.as_str())).or_else(|| self.pages().get(selected));
-        let has_flat_view = page.is_some_and(|p| p.has_flat_view);
-        let bend_table_shown = page.is_some_and(|p| p.bend_table_shown);
+        let selected_name = self.doc().and_then(|doc| doc.sheets().get(selected)).and_then(|sheet| sheet["name"].as_str()).map(str::to_owned);
+        let page_index = self
+            .pages()
+            .iter()
+            .position(|p| selected_name.as_deref() == Some(p.name.as_str()))
+            .or_else(|| (selected < self.pages().len()).then_some(selected));
+        let (page_name, has_flat_view, bend_table_shown) = match page_index.and_then(|index| self.pages().get(index)) {
+            Some(page) => (page.name.clone(), page.has_flat_view, page.bend_table_shown),
+            None => (selected_name.unwrap_or_else(|| "sheet".into()), false, false),
+        };
         let mut toggle_bend_table = None;
+        let mut start_leader = false;
+        let mut open_requirements = false;
 
         ui.group(|ui| {
             ui.strong(lang.t("drawing-tables-group", "Tables"));
@@ -2642,8 +2896,61 @@ impl Standalone {
             });
         });
 
+        ui.separator();
+        ui.group(|ui| {
+            ui.strong(lang.t("drawing-leaders-group", "Leaders & notes"));
+            ui.horizontal_wrapped(|ui| {
+                let leader_label = lang.t("drawing-leader-tool-button", "Leader / note");
+                let on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet() == page_name);
+                if crate::icons::tile(ui, leader_label, leader_label, on, true, |p, c, colour| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Dimension, colour)
+                })
+                .clicked()
+                {
+                    start_leader = true;
+                }
+                let tr_label = lang.t("drawing-tr-editor-button", "Technical requirements");
+                if crate::icons::tile(ui, tr_label, tr_label, self.view.requirements_editor.is_some(), true, |p, c, colour| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Edit, colour)
+                })
+                .clicked()
+                {
+                    open_requirements = true;
+                }
+            });
+        });
+
         if let Some(show) = toggle_bend_table {
             self.set_sheet_bend_table(selected, Some(show), ui.ctx().clone(), sources());
+        }
+        if start_leader {
+            self.cancel_command();
+            self.view.leader_tool = Some(leaders::LeaderTool::new(page_name.clone()));
+            self.view.selected_leader = None;
+            self.view.selected_dimension = None;
+        }
+        if open_requirements {
+            let lines = page_index.and_then(|index| self.pages().get(index)).map(|page| page.technical_requirements.clone()).unwrap_or_default();
+            if let Some(index) = page_index {
+                self.view.requirements_editor =
+                    Some(leaders::RequirementsEditor { page_index: index, text: lines.join("\n"), focus_requested: true });
+            }
+        }
+        let panel_action = match self.view.leader_tool.as_mut().filter(|tool| tool.sheet() == page_name) {
+            Some(tool) => tool.panel(ui, lang, &page_name),
+            None => None,
+        };
+        match panel_action {
+            Some(leaders::LeaderPanelAction::Commit(annotation)) => {
+                let models = sources();
+                if let Err(error) = self.add_leader(&page_name, annotation, models) {
+                    self.error = Some(error);
+                } else {
+                    self.view.leader_tool = None;
+                }
+            }
+            Some(leaders::LeaderPanelAction::Cancel) => self.view.leader_tool = None,
+            None => {}
         }
     }
 
@@ -2841,6 +3148,40 @@ impl Standalone {
         });
     }
 
+    fn sheet_index(&self, name: &str) -> Option<usize> {
+        self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name)))
+    }
+
+    pub(crate) fn add_leader(&mut self, sheet_name: &str, leader: LeaderAnnotation, sources: OpenModels) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        let new_index = self.pages().iter().find(|page| page.name == sheet_name).map_or(0, |page| page.annotations().len());
+        let mut preview = DrawingPreview::default();
+        let flat_display = self.flat_display;
+        preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
+        let result = self.session_edit(|session| session.add_leader(index, leader.clone(), &mut preview, &|path| sources.lookup(path)));
+        if result.is_ok() {
+            self.selected_sheet = index;
+            if let Some(page_index) = self.pages().iter().position(|page| page.name == sheet_name) {
+                self.view.selected_leader = Some((page_index, new_index));
+                self.view.selected_view = None;
+                self.view.selected_dimension = None;
+                self.view.selected_requirements = None;
+                self.view.selected_table = None;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn set_technical_requirements(&mut self, sheet_name: &str, lines: Vec<String>) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_technical_requirements(index, lines))
+    }
+
+    pub(crate) fn remove_annotation(&mut self, sheet_name: &str, annotation: &DrawingAnnotation) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.remove_annotation(index, annotation))
+    }
+
     fn add_dimension(&mut self, name: &str, dimension: DrawingAnnotation) -> Result<(), String> {
         let key = dimension.view();
         let page = self.pages().iter().position(|p| p.name == name && p.dimension_views.contains_key(&key)).ok_or("missing drawing view")?;
@@ -2904,7 +3245,17 @@ impl Standalone {
             })
         })?;
         self.selected_sheet = sheet;
-        self.view.selected_view = Some((page, key));
+        if matches!(dimension, DrawingAnnotation::Leader(_)) {
+            let index = self
+                .pages()
+                .get(page)
+                .and_then(|p| p.annotations().iter().position(|a| serde_json::to_value(a).ok() == serde_json::to_value(&dimension).ok()));
+            self.view.selected_leader = index.map(|idx| (page, idx));
+            self.view.selected_dimension = None;
+            self.view.selected_view = None;
+        } else {
+            self.view.selected_view = Some((page, key));
+        }
         Ok(())
     }
 
@@ -3201,6 +3552,9 @@ impl Standalone {
         self.view.selected_break = None;
         self.view.selected_modifier = None;
         self.view.selected_dimension = None;
+        self.view.selected_leader = None;
+        self.view.selected_requirements = None;
+        self.view.selected_table = None;
         self.view.highlighted_view_label = None;
         self.view.focus_target_mm = None;
         self.view.selected_edge = None;
@@ -3226,6 +3580,16 @@ impl Standalone {
                     Some(views) => nested_views(metadata_layout(views, page, lang)),
                     None => page.map_or_else(Vec::new, |page| nested_views(preview_layout(page, lang))),
                 };
+                let (dimensions, leaders) = annotation_rows(metadata, page, lang);
+                let mut tables = Vec::new();
+                if let Some(page) = page {
+                    if page.bend_table_shown {
+                        tables.push(DimensionRow { index: 0, label: lang.t("drawing-bend-table", "Bend table").to_owned() });
+                    }
+                    if page.linked_table.is_some() {
+                        tables.push(DimensionRow { index: 1, label: lang.t("drawing-table-linked", "Linked table").to_owned() });
+                    }
+                }
                 SheetRow {
                     standard: sheet.get("standard").and_then(Value::as_str).unwrap_or_default().to_string(),
                     format: sheet.get("format").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -3233,7 +3597,9 @@ impl Standalone {
                     page_index,
                     has_flat,
                     views,
-                    dimensions: dimension_rows(metadata, page, lang),
+                    dimensions,
+                    leaders,
+                    tables,
                     requirements: requirement_lines(metadata),
                 }
             })
@@ -3241,7 +3607,15 @@ impl Standalone {
     }
 
     fn sync_selected_sheet(&mut self) {
-        let Some((page_index, _)) = self.view.selected_view else { return };
+        let page_index = self
+            .view
+            .selected_view
+            .map(|(page, _)| page)
+            .or_else(|| self.view.selected_dimension.map(|(page, _)| page))
+            .or_else(|| self.view.selected_leader.map(|(page, _)| page))
+            .or(self.view.selected_requirements)
+            .or_else(|| self.view.selected_table.map(|(page, _)| page));
+        let Some(page_index) = page_index else { return };
         let name = self.current().and_then(|drawing| drawing.preview.pages.get(page_index)).map(|page| page.name.clone());
         if let Some(name) = name {
             let sheet =
@@ -3249,6 +3623,14 @@ impl Standalone {
             self.selected_sheet = sheet.unwrap_or(page_index);
             self.clamp_selected_sheet();
         }
+    }
+
+    pub(crate) fn drawing_selection_mode(&self) -> DrawingSelectionMode {
+        self.view.selection_mode()
+    }
+
+    pub(crate) fn set_drawing_selection_mode(&mut self, mode: DrawingSelectionMode) {
+        self.view.set_selection_mode(mode);
     }
 
     pub(crate) fn selection(&self) -> Option<(usize, mcadr_model::drawing::dimensions::DimensionView)> {
@@ -3305,9 +3687,73 @@ impl Standalone {
             || self.view.creation.is_some()
             || self.view.view_tool.is_some()
             || self.view.smart_view.is_some()
+            || self.view.leader_tool.is_some()
+            || self.view.leader_editor.is_some()
+            || self.view.requirements_editor.is_some()
             || self.rename.is_some()
             || ui.ctx().text_edit_focused()
         {
+            return;
+        }
+        if let Some((page_index, annotation_index)) = self.view.selected_leader.or(self.view.selected_dimension) {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone()) else {
+                self.view.selected_leader = None;
+                self.view.selected_dimension = None;
+                return;
+            };
+            let Some(annotation) = self.pages().get(page_index).and_then(|page| page.annotations().get(annotation_index)).cloned() else {
+                self.view.selected_leader = None;
+                self.view.selected_dimension = None;
+                return;
+            };
+            if let Err(error) = self.remove_annotation(&page_name, &annotation) {
+                self.error = Some(error);
+            }
+            self.view.selected_leader = None;
+            self.view.selected_dimension = None;
+            return;
+        }
+        if let Some(page_index) = self.view.selected_requirements {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            if let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone())
+                && let Err(error) = self.set_technical_requirements(&page_name, Vec::new())
+            {
+                self.error = Some(error);
+            }
+            self.view.selected_requirements = None;
+            return;
+        }
+        if let Some((page_index, table_index)) = self.view.selected_table {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            let sheet_index = self.pages().get(page_index).and_then(|page| {
+                self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(page.name.as_str())))
+            });
+            if let Some(sheet_index) = sheet_index {
+                let result = match table_index {
+                    0 => self.session_edit(|session| session.set_sheet_bend_table(sheet_index, Some(false))),
+                    1 => self.session_edit(|session| {
+                        session.edit(|doc| {
+                            let sheet = doc.sheets_mut().get_mut(sheet_index).ok_or("missing drawing sheet")?;
+                            if let Some(metadata) = sheet.get_mut("metadata").and_then(Value::as_object_mut) {
+                                metadata.remove(TABLE_KEY);
+                            }
+                            Ok(())
+                        })
+                    }),
+                    _ => Ok(()),
+                };
+                if let Err(error) = result {
+                    self.error = Some(error);
+                }
+            }
+            self.view.selected_table = None;
             return;
         }
         if let Some((page_index, view_key, axis, start, end)) = self.view.selected_break {
@@ -3484,6 +3930,11 @@ impl Standalone {
                         self.cancel_command();
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::SetTechnicalRequirements(page, lines)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_technical_requirements(&name, lines) {
+                        self.error = Some(error);
+                    }
                 } else if let Some(DrawingAction::SetBendTableOrigin { sheet_index, origin }) = action {
                     self.set_sheet_bend_table_origin(sheet_index, origin, ui.ctx().clone(), sources());
                 } else if let Some(DrawingAction::MoveFlat { sheet_index, origin }) = action {
@@ -3613,6 +4064,23 @@ impl Preview {
             {
                 return Some(LabelHit::BendTable { page_index: index });
             }
+            for rect in &page.tech_req_rects {
+                let rect = [rect.x, rect.y, rect.w, rect.h];
+                if paper_rect_screen(rect, point).expand(2.0).contains(pos) {
+                    return Some(LabelHit::TechnicalRequirements { page_index: index });
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_annotation_at(&self, view: &DrawingView, rect: Rect, pos: Pos2) -> Option<(usize, usize)> {
+        for (index, page) in self.pages.iter().enumerate() {
+            let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
+            let local = view.canvas.local(rect, pos, [page.sheet.origin_x_mm, 0.0]);
+            if let Some(hit) = dimension_hit(page, local, &point, view.canvas.scale as f32) {
+                return Some((index, hit.annotation));
+            }
         }
         None
     }
@@ -3655,11 +4123,13 @@ impl Preview {
         let view_tool_active = view.view_tool.is_some();
         let smart_view_active = view.smart_view.is_some();
         let editing_tb = view.title_block_editor.is_some();
+        let leader_tool_active = view.leader_tool.is_some();
         let command_active = editing_tb
             || view.dimension.is_some()
             || view.creation.is_some()
             || view_tool_active
             || smart_view_active
+            || leader_tool_active
             || view.placement.is_some()
             || view.fragment_place.is_some()
             || view.sketch_place.is_some();
@@ -3669,6 +4139,11 @@ impl Preview {
         let double_click_label = if double_click_tb.is_none() { double_click_pos.and_then(|pos| self.hit_label_at(view, rect, pos)) } else { None };
         let double_click_break = if double_click_tb.is_none() && double_click_label.is_none() {
             double_click_pos.and_then(|pos| self.hit_break_at(view, rect, pos))
+        } else {
+            None
+        };
+        let double_click_annotation = if double_click_tb.is_none() && double_click_label.is_none() && double_click_break.is_none() {
+            double_click_pos.and_then(|pos| self.hit_annotation_at(view, rect, pos))
         } else {
             None
         };
@@ -3709,6 +4184,9 @@ impl Preview {
             view.selected_break = None;
             view.selected_modifier = None;
             view.selected_dimension = None;
+            view.selected_leader = None;
+            view.selected_requirements = None;
+            view.selected_table = None;
             view.highlighted_view_label = None;
             view.selected_edge = None;
             view.section_offset = None;
@@ -3734,13 +4212,30 @@ impl Preview {
                 }
                 LabelHit::Dimension { page_index, dim_index } => {
                     if let Some(page) = self.pages.get(page_index) {
-                        open_inline_dimension_note(view, page, page_index, dim_index);
+                        if matches!(page.annotations().get(dim_index), Some(DrawingAnnotation::Leader(_))) {
+                            open_leader_editor(view, page, page_index, dim_index);
+                        } else {
+                            open_inline_dimension_note(view, page, page_index, dim_index);
+                        }
                         ui.ctx().request_repaint();
                     }
                 }
                 LabelHit::BendTable { page_index } => {
                     pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
                 }
+                LabelHit::TechnicalRequirements { page_index } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        open_requirements_editor(view, page, page_index);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        } else if let Some((page_index, annotation_index)) = double_click_annotation {
+            if let Some(page) = self.pages.get(page_index)
+                && matches!(page.annotations().get(annotation_index), Some(DrawingAnnotation::Leader(_)))
+            {
+                open_leader_editor(view, page, page_index, annotation_index);
+                ui.ctx().request_repaint();
             }
         } else if let Some((page_index, view_key, axis, start, end)) = double_click_break {
             if view.selected_view != Some((page_index, view_key)) {
@@ -4218,6 +4713,7 @@ impl Preview {
                     && !placing
                     && !placing_fragment
                     && !smart_view_active
+                    && view.leader_tool.is_none()
                     && (!view_tool_active || view.selected_view.is_none())
             });
             if placing_fragment
@@ -4233,6 +4729,17 @@ impl Preview {
             {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 pick = Some(DrawingAction::PlaceSketchView(page, local));
+            }
+            let tool_click_local = pointer
+                .filter(|at| paper.contains(*at) && !response.double_clicked())
+                .map(|at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+            if let Some(local) = tool_click_local
+                && let Some(tool) = view.leader_tool.as_mut().filter(|tool| tool.sheet() == page.name)
+            {
+                let shift = ui.input(|i| i.modifiers.shift);
+                if tool.click(page, local, shift, scale) {
+                    ui.ctx().request_repaint();
+                }
             }
             let mut hit_view = false;
             let mut hit_break = false;
@@ -4252,9 +4759,92 @@ impl Preview {
                 view.selected_view = Some((index, view_key));
                 view.selected_break = Some((index, view_key, axis, start, end));
             }
+            let mut hit_annotation = false;
+            let selection_mode = view.selection_mode;
+            let view_under_pointer = selection_mode == DrawingSelectionMode::All
+                && select_pointer.is_some_and(|at| {
+                    (!page.views.is_empty() && pick_view_at(page, at, point).is_some())
+                        || page.flat_rect().is_some_and(|flat| paper_rect_screen(flat, point).expand(3.0).contains(at))
+                });
+            if !hit_break
+                && !view_under_pointer
+                && view.leader_tool.is_none()
+                && let Some(at) = select_pointer
+            {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                if let Some(hit) = dimension_hit(page, local, &point, scale) {
+                    let allowed = match page.annotations().get(hit.annotation) {
+                        Some(DrawingAnnotation::Leader(_)) => selection_mode.allows_leaders(),
+                        _ => selection_mode.allows_dimensions(),
+                    };
+                    if allowed {
+                        hit_annotation = true;
+                        view.selected_view = None;
+                        view.selected_break = None;
+                        view.selected_modifier = None;
+                        view.selected_edge = None;
+                        view.highlighted_view_label = None;
+                        view.selected_requirements = None;
+                        view.selected_table = None;
+                        match page.annotations().get(hit.annotation) {
+                            Some(DrawingAnnotation::Leader(_)) => {
+                                view.selected_dimension = None;
+                                view.selected_leader = Some((index, hit.annotation));
+                            }
+                            _ => {
+                                view.selected_leader = None;
+                                view.selected_dimension = Some((index, hit.annotation));
+                            }
+                        }
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if !hit_annotation
+                    && selection_mode.allows_tables()
+                    && let Some(bt) = page.bend_table_rect
+                    && paper_rect_screen(bt, point).contains(at)
+                {
+                    hit_annotation = true;
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.selected_table = Some((index, 0));
+                    ui.ctx().request_repaint();
+                }
+                if !hit_annotation
+                    && selection_mode.allows_tables()
+                    && page.tech_req_rects.iter().any(|rect| paper_rect_screen([rect.x, rect.y, rect.w, rect.h], point).expand(2.0).contains(at))
+                {
+                    hit_annotation = true;
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_table = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.selected_requirements = Some(index);
+                    ui.ctx().request_repaint();
+                }
+                if !hit_annotation && selection_mode.allows_views() {
+                    // ordinary view / flat selection below
+                } else if hit_annotation {
+                    view.selected_edge = None;
+                }
+            }
             if !page.views.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
                 if !hit_break
+                    && !hit_annotation
+                    && view.selection_mode.allows_views()
                     && let Some(at) = select_pointer
                     && let Some(key) = pick_view_at(page, at, point)
                 {
@@ -4276,6 +4866,8 @@ impl Preview {
             if let Some(flat_rect_mm) = page.flat_rect() {
                 let flat_screen = paper_rect_screen(flat_rect_mm, point);
                 if !hit_view
+                    && !hit_annotation
+                    && view.selection_mode.allows_views()
                     && let Some(at) = select_pointer
                     && flat_screen.expand(3.).contains(at)
                 {
@@ -4329,6 +4921,13 @@ impl Preview {
                 let candidate = drag.candidate();
                 overlay = page.preview_replacement(drag.annotation, &candidate, &self.fonts);
             }
+            if overlay.is_none()
+                && let Some(tool) = view.leader_tool.as_ref().filter(|tool| tool.sheet() == page.name)
+                && let Some(annotation) = tool.annotation()
+            {
+                overlay = page.preview_annotation(&DrawingAnnotation::Leader(annotation), &self.fonts);
+            }
+            let select_pointer = if hit_annotation { None } else { select_pointer };
             let contour =
                 view.selected_view.filter(|(sheet, _)| *sheet == index).and_then(|(_, key)| page.targets.get(&key)).map(|target| &target.contour);
             if let Some(id) = self.paint_page(
@@ -4619,6 +5218,26 @@ impl Preview {
                 let label_rect = dimension_label_screen_rect(page, dim_index, label, &point).expand(2.5);
                 painter.rect_stroke(label_rect, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
             }
+            if let Some((selected_page, annotation_index)) = view.selected_leader
+                && selected_page == index
+                && let Some(label) = page.dimension_label(annotation_index)
+            {
+                let label_rect = dimension_label_screen_rect(page, annotation_index, label, &point).expand(2.5);
+                painter.rect_stroke(label_rect, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
+            if view.selected_requirements == Some(index) {
+                for rect in &page.tech_req_rects {
+                    let r = paper_rect_screen([rect.x, rect.y, rect.w, rect.h], point).expand(2.0);
+                    painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+                }
+            }
+            if let Some((selected_page, _)) = view.selected_table
+                && selected_page == index
+                && let Some(bt) = page.bend_table_rect
+            {
+                let r = paper_rect_screen(bt, point).expand(2.0);
+                painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
             let blocked = overlay.as_ref().map_or_else(|| page.blocked_dimensions(), |overlay| overlay.blocked.as_slice());
             for &placement in page.unresolved_dimensions.iter().chain(blocked) {
                 painter.text(point(placement), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), ui.visuals().error_fg_color);
@@ -4644,7 +5263,7 @@ impl Preview {
                     .get(page_index)
                     .and_then(|p| p.views.iter().find(|v| v.key() == view_key))
                     .is_some_and(|v| v.label_offset.is_some() || v.arrow_offset.is_some()),
-                LabelHit::Dimension { .. } | LabelHit::BendTable { .. } => false,
+                LabelHit::Dimension { .. } | LabelHit::BendTable { .. } | LabelHit::TechnicalRequirements { .. } => false,
             };
             let area_resp =
                 egui::Area::new(egui::Id::new("drawing-label-context-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
@@ -4657,7 +5276,7 @@ impl Preview {
                                     close_menu = true;
                                 }
                             }
-                            LabelHit::View { .. } | LabelHit::Dimension { .. } => {
+                            LabelHit::View { .. } | LabelHit::Dimension { .. } | LabelHit::TechnicalRequirements { .. } => {
                                 if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
                                     match hit {
                                         LabelHit::View { page_index, view_key } => {
@@ -4671,6 +5290,11 @@ impl Preview {
                                             }
                                         }
                                         LabelHit::BendTable { .. } => {}
+                                        LabelHit::TechnicalRequirements { page_index } => {
+                                            if let Some(page) = self.pages.get(page_index) {
+                                                open_requirements_editor(view, page, page_index);
+                                            }
+                                        }
                                     }
                                     close_menu = true;
                                 }
@@ -4782,6 +5406,28 @@ impl Preview {
                 }
             } else if !cancel {
                 view.inline_note_edit = Some(edit);
+            }
+        }
+        if let Some(mut editor) = view.leader_editor.take() {
+            match editor.show(ui, lang) {
+                Some(leaders::LeaderEditorOutcome::Commit(updated)) => {
+                    if let Some(page) = self.pages.get(editor.page_index) {
+                        pick = Some(DrawingAction::MoveDimension(page, editor.original.clone(), updated));
+                    }
+                }
+                Some(leaders::LeaderEditorOutcome::Cancel) => {}
+                None => view.leader_editor = Some(editor),
+            }
+        }
+        if let Some(mut editor) = view.requirements_editor.take()
+            && let Some(page) = self.pages.get(editor.page_index)
+        {
+            match editor.show(ui, lang, page) {
+                Some(leaders::RequirementsOutcome::Commit(lines)) => {
+                    pick = Some(DrawingAction::SetTechnicalRequirements(page, lines));
+                }
+                Some(leaders::RequirementsOutcome::Cancel) => {}
+                None => view.requirements_editor = Some(editor),
             }
         }
         if let Some(mut editor) = view.title_block_editor.take() {
@@ -7020,5 +7666,305 @@ mod tests {
         assert_eq!(drawing.view.selected_break(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn leader_test_annotation(page: &DrawingPage, view: DimensionView) -> LeaderAnnotation {
+        let frame = page.sheet.frame;
+        LeaderAnnotation {
+            view,
+            tips: vec![mcadr_model::drawing::dimensions::LeaderTipSpec {
+                target: mcadr_model::drawing::dimensions::LeaderTarget::Point { point: [frame.x + 25.0, frame.y + frame.h - 45.0] },
+                ending: None,
+                bend: None,
+            }],
+            kind: mcadr_drawing::leader::LeaderKind::Note,
+            text_above: vec!["Метка".into()],
+            text_below: Vec::new(),
+            placement: [frame.x + 55.0, frame.y + frame.h - 40.0],
+            shelf_side: mcadr_drawing::leader::LeaderShelfSide::Right,
+        }
+    }
+
+    fn run_drawing_events(drawing: &mut Standalone, ctx: &egui::Context, screen: Rect, events: Vec<egui::Event>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TIME: AtomicU64 = AtomicU64::new(1);
+        let lang = crate::i18n::I18n::of("ru");
+        let time = TIME.fetch_add(1, Ordering::Relaxed) as f64 * 0.05;
+        let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            drawing.show(ui, &Default::default(), &lang, OpenModels::default);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn click_events(pos: Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ]
+    }
+
+    #[test]
+    fn leader_selection_mode_delete_drag_and_editors() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_flange_drawing("leader-ui", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let sheet = drawing.doc().unwrap().sheets()[0]["name"].as_str().unwrap().to_owned();
+        let view = drawing.pages()[0].views[0].key();
+        let leader = leader_test_annotation(&drawing.pages()[0], view);
+        drawing.add_leader(&sheet, leader, OpenModels::default()).unwrap();
+        drawing.set_technical_requirements(&sheet, vec!["* Размеры для справок.".into()]).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let (label_center, origin_x) = {
+            let page = &drawing.pages()[0];
+            let label = page.dimension_label(0).expect("leader label").clone();
+            (label.center, page.sheet.origin_x_mm)
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        // First frame lays out the canvas and fixes its fit scale.
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Views);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let label_pos = drawing.view.canvas.screen(screen, [label_center[0] + origin_x, label_center[1]]);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(label_pos));
+        assert_eq!(drawing.view.selected_leader(), None, "Views mode must not pick a leader");
+        // A click far away resets egui's double-click counter before clicking the leader again.
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(Pos2::new(1050.0, 700.0)));
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Leaders);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(label_pos));
+        assert_eq!(drawing.view.selected_leader(), Some((0, 0)), "Leaders mode must pick the leader label");
+
+        // Delete removes the leader as one undoable step.
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].annotations().is_empty(), "Delete removes selected leader");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.pages()[0].annotations().len(), 1, "Undo restores the leader");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].annotations().is_empty(), "Redo removes it again");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        // Drag the leader shelf/label and keep the manual placement.
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let before = drawing.pages()[0].annotations()[0].placement();
+        let start = drawing.view.canvas.screen(screen, [label_center[0] + origin_x, label_center[1]]);
+        let target = start + Vec2::new(30.0, 20.0);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(target)]);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let after = drawing.pages()[0].annotations()[0].placement();
+        assert_ne!(after, before, "dragging the leader updates its stored placement");
+
+        // Double click opens the leader editor.
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        let (label_center, origin_x) = {
+            let page = &drawing.pages()[0];
+            let label = page.dimension_label(0).expect("leader label").clone();
+            (label.center, page.sheet.origin_x_mm)
+        };
+        let pos = drawing.view.canvas.screen(screen, [label_center[0] + origin_x, label_center[1]]);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert!(drawing.view.leader_editor_open(), "double click on leader opens its editor");
+        drawing.view.leader_editor = None;
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+
+        // Tree shows leader and TT rows, and double click on TT opens the technical requirements editor.
+        let lang = crate::i18n::I18n::of("ru");
+        let mut tree = egui_kittest::Harness::builder().with_size([420.0, 700.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show_tree(ui, &lang);
+            },
+            drawing,
+        );
+        tree.run();
+        assert!(tree.query_by_label("Выноски и надписи: 1").is_some());
+        assert!(tree.query_by_label("Технические требования: 1").is_some());
+        let mut drawing = tree.into_state();
+        let page_index = 0;
+        let center = {
+            let page = &drawing.pages()[page_index];
+            let rect = page.tech_req_rects[0];
+            [rect.x + rect.w * 0.5, rect.y + rect.h * 0.5]
+        };
+        let pos = drawing.view.canvas.screen(screen, [center[0] + drawing.pages()[page_index].sheet.origin_x_mm, center[1]]);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert!(drawing.view.requirements_editor_open(), "double click on TT opens its editor");
+
+        // Selecting the TT block on the sheet and pressing Delete clears it, with Undo/Redo.
+        drawing.view.requirements_editor = None;
+        drawing.view.selected_requirements = None;
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::All);
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_requirements(), Some(0), "clicking the TT block selects its tree row");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].technical_requirements.is_empty(), "Delete clears the selected TT block");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.pages()[0].technical_requirements, vec!["* Размеры для справок."], "Undo restores TT");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].technical_requirements.is_empty(), "Redo clears TT again");
+        let _ = dir;
+    }
+
+    fn harness_wait_ready(h: &mut egui_kittest::Harness<'_, Standalone>) {
+        h.state_mut().wait_preview();
+        assert!(h.state().preview_ready(), "preview did not finish");
+        h.run();
+    }
+
+    fn harness_texts(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &h.output().shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn leader_tool_and_requirements_editor_commit_via_sections() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_flange_drawing("leader-tool-ui", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([460.0, 900.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.decoration_section(ui, &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("Выноска / Надпись").click();
+        h.run();
+        assert!(h.state().view.leader_tool_active(), "tool button starts the leader tool");
+        h.get_by_label("Добавить указатель").click();
+        h.run();
+        assert!(h.state().view.leader_tool.as_ref().is_some_and(|tool| tool.add_pointer), "add-pointer button arms another pointer");
+        let (point, shelf) = {
+            let page = &h.state().pages()[0];
+            let frame = page.sheet.frame;
+            ([frame.x + 25.0, frame.y + frame.h - 45.0], [frame.x + 55.0, frame.y + frame.h - 40.0])
+        };
+        {
+            let mut tool = h.state_mut().view.leader_tool.take().expect("leader tool active");
+            let page = &h.state().pages()[0];
+            assert!(tool.click(page, point, false, 1.0), "first click picks the view and pointer");
+            assert_eq!(tool.tips.len(), 1);
+            assert!(tool.click(page, [point[0] + 4.0, point[1] - 4.0], true, 1.0), "Shift-click adds an extra pointer");
+            assert_eq!(tool.tips.len(), 2);
+            tool.text_above = "Метка".into();
+            assert!(tool.click(page, shelf, false, 1.0), "second ordinary click places the shelf");
+            assert!(tool.annotation().is_some());
+            h.state_mut().view.leader_tool = Some(tool);
+        }
+        h.run();
+        h.get_by_label("Разместить выноску").click();
+        h.run();
+        if h.state().pending.is_none() && h.state().render_needed {
+            h.state_mut().start_render(ctx.clone(), OpenModels::default());
+        }
+        harness_wait_ready(&mut h);
+        assert!(!h.state().view.leader_tool_active(), "commit closes the tool");
+        assert_eq!(h.state().view.selected_leader(), Some((0, 0)), "new leader is selected");
+        let added = h.state().pages()[0].annotations().first().cloned().expect("leader created");
+        let mcadr_model::drawing::dimensions::DrawingAnnotation::Leader(leader) = added else { panic!("expected leader annotation") };
+        assert_eq!(leader.text_above, vec!["Метка"]);
+        assert_eq!(leader.tips.len(), 2);
+        let _ = dir;
+
+        // Open the TT editor from the same section and verify templates, live norm control and save.
+        let (dir, path) = make_sheet_flange_drawing("leader-tr-ui", false);
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let sheet = drawing.doc().unwrap().sheets()[0]["name"].as_str().unwrap().to_owned();
+        drawing.set_technical_requirements(&sheet, vec!["* Размеры для справок.".into()]).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let lang2 = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &Default::default(), &lang2, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.state_mut().view.requirements_editor = Some(leaders::RequirementsEditor::open(&h.state().pages()[0], 0));
+        h.run();
+        let texts = harness_texts(&h);
+        for template in leaders::TECHNICAL_REQUIREMENT_TEMPLATES {
+            assert!(texts.iter().any(|text| text == template), "missing GOST template button `{template}`: {texts:?}");
+        }
+        assert!(texts.iter().any(|text| text.contains("нет справочных размеров")), "norm-control Russian explanation missing: {texts:?}");
+        h.get_by_label("Острые кромки притупить.").click();
+        h.run();
+        assert!(h.state().view.requirements_editor.as_ref().is_some_and(|editor| editor.text.contains("Острые кромки притупить.")));
+        h.get_by_label("Применить").click();
+        h.run();
+        harness_wait_ready(&mut h);
+        assert!(!h.state().view.requirements_editor_open(), "Apply closes the TT editor");
+        assert_eq!(
+            h.state().pages()[0].technical_requirements,
+            vec!["* Размеры для справок.".to_owned(), "Острые кромки притупить.".to_owned()],
+            "TT editor saves through set_technical_requirements"
+        );
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].technical_requirements, vec!["* Размеры для справок."], "Undo restores previous TT");
+        let _ = dir;
     }
 }

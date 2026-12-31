@@ -7768,14 +7768,16 @@ impl Viewer {
                     let combo = ui.spacing().combo_width;
                     let gap = ui.spacing().item_spacing.x;
                     let tile = ui.spacing().interact_size.y.max(20.0) * crate::icons::scale(ui.ctx());
-                    let drawing_width = body_text_width(ui, self.i18n.t("drawing-scale", "Scale"))
+                    let drawing_width = body_text_width(ui, self.i18n.t("drawing-selection-mode-label", "Selection mode"))
+                        + body_text_width(ui, self.i18n.t("drawing-scale", "Scale"))
                         + body_text_width(ui, self.i18n.t("drawing-format", "Format"))
-                        + combo * 2.0
+                        + combo * 3.0
                         + tile * 2.0
-                        + gap * 6.0
+                        + gap * 8.0
                         + 12.0;
                     wrap_before(ui, drawing_width);
                     self.drawing_sheet_fields(ui);
+                    self.drawing_selection_mode_menu(ui);
                 }
             },
         );
@@ -7979,6 +7981,48 @@ impl Viewer {
             {
                 d.model_selection
                     .extend(edges.filter(|id| model.edge_segments(body, *id).is_some()).map(|id| ModelSelection::Edge(body.to_owned(), id)));
+            }
+        }
+    }
+
+    /// Top toolbar selection-mode filter for conflicting drawing elements (D520).
+    fn drawing_selection_mode_menu(&mut self, ui: &mut egui::Ui) {
+        use crate::drawing::DrawingSelectionMode;
+        let standalone = self.drawing_environment_active() && self.drawings.get(self.active_drawing).is_some();
+        let before = if standalone {
+            self.drawings[self.active_drawing].drawing_selection_mode()
+        } else {
+            self.docs[self.active].drawing_view.selection_mode()
+        };
+        let mut mode = before;
+        let labels: Vec<(DrawingSelectionMode, String)> = DrawingSelectionMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let label = match mode {
+                    DrawingSelectionMode::All => self.i18n.t("drawing-selection-mode-all", "All"),
+                    DrawingSelectionMode::Views => self.i18n.t("drawing-selection-mode-views", "Views"),
+                    DrawingSelectionMode::Dimensions => self.i18n.t("drawing-selection-mode-dimensions", "Dimensions"),
+                    DrawingSelectionMode::Leaders => self.i18n.t("drawing-selection-mode-leaders", "Leaders"),
+                    DrawingSelectionMode::Tables => self.i18n.t("drawing-selection-mode-tables", "Tables"),
+                };
+                (mode, label.to_owned())
+            })
+            .collect();
+        let label_text = self.i18n.t("drawing-selection-mode-label", "Selection mode");
+        let selected = labels.iter().find(|(m, _)| *m == before).map_or("", |(_, label)| label.as_str());
+        ui.label(label_text);
+        egui::ComboBox::from_id_salt("drawing-selection-mode").selected_text(selected).show_ui(ui, |ui| {
+            for (candidate, label) in &labels {
+                if ui.selectable_label(mode == *candidate, label).clicked() {
+                    mode = *candidate;
+                }
+            }
+        });
+        if mode != before {
+            if standalone {
+                self.drawings[self.active_drawing].set_drawing_selection_mode(mode);
+            } else {
+                self.docs[self.active].drawing_view.set_selection_mode(mode);
             }
         }
     }
@@ -18257,6 +18301,10 @@ impl Viewer {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
                 self.send(Request::Command("update_drawing_dimension", params));
             }
+            Some(crate::drawing::DrawingAction::SetTechnicalRequirements(page, lines)) => {
+                let params = json!({"sheet": page.name, "lines": lines});
+                self.send(Request::Command("set_technical_requirements", params));
+            }
             Some(crate::drawing::DrawingAction::EditTitleBlock(edit)) => {
                 self.send(Request::EditTitleBlock(edit));
             }
@@ -24163,7 +24211,7 @@ mod tests {
         assert!(h.query_by_label("Format").is_some());
         assert!(h.query_by_label("Portrait").is_some());
         assert!(h.query_by_label("Landscape").is_some());
-        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 2, "only the drawing fields remain");
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3, "selection mode and the drawing fields");
 
         h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
         h.run();
@@ -24252,7 +24300,7 @@ mod tests {
         assert!(h.state().embedded_drawing_focused());
         assert!(h.query_by_label("Scale").is_some());
         assert!(h.query_by_label("Format").is_some());
-        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 2);
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3);
         h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
         h.run();
         h.get_by_label("1:1").click();
@@ -27827,7 +27875,7 @@ mod tests {
         assert!(top.query_by_label("Format").is_some());
         assert!(top.query_by_label("Portrait").is_some());
         assert!(top.query_by_label("Landscape").is_some());
-        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 2);
+        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3);
         top.state_mut().activate(0);
         top.run();
         assert!(!top.state().drawing_active());
@@ -28035,7 +28083,7 @@ mod tests {
         let v = side.into_state();
         let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         top.run();
-        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 2);
+        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 3);
         top.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
         top.run();
         top.get_by_label("A3").click();
@@ -29299,9 +29347,10 @@ mod tests {
             assert!(h.query_by_label(field).is_some(), "{field} stays in the split top bar");
         }
         assert!(h.query_by_label("New sketch").is_some(), "the part's top bar has its global commands");
-        for field in ["Material", "Rule", "Selection mode"] {
+        for field in ["Material", "Rule"] {
             assert!(h.query_by_label(field).is_some(), "{field} in the part's top bar");
         }
+        assert!(h.query_all_by_label("Selection mode").next().is_some(), "Selection mode in the part's top bar");
         assert!(!h.state().available(Act::DrawingDimension.action()), "D does not belong to the part environment");
         h.key_press(egui::Key::D);
         h.run();
@@ -29714,10 +29763,11 @@ mod tests {
             assert!(h.query_by_label(field).is_some(), "{field} stays in the split top bar");
         }
         assert!(h.query_by_label("New sketch").is_some());
-        for field in ["Material", "Rule", "Selection mode"] {
+        for field in ["Material", "Rule"] {
             assert!(h.query_by_label(field).is_some(), "{field} in the split top bar");
         }
-        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 5, "part selects and drawing fields");
+        assert!(h.query_all_by_label("Selection mode").next().is_some(), "Selection mode in the split top bar");
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 6, "part selects and drawing fields");
         h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
         h.run();
         h.get_by_label("A3").click();

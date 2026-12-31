@@ -373,6 +373,11 @@ impl DimensionOverlay {
 }
 
 impl DrawingPage {
+    /// Drawing automation settings carried by the view geometries of this sheet.
+    pub fn automation_settings(&self) -> mcadr_drawing::sheet::DrawingAutomationSettings {
+        self.dimension_views.values().next().map(|geometry| geometry.automation.clone()).unwrap_or_default()
+    }
+
     pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
         self.dimensions.lost_indices.iter().map(|&index| &self.dimensions.annotations[index])
     }

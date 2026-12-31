@@ -2800,6 +2800,11 @@ impl DimensionGeometry {
         counts.into_values().max_by(|(r_a, c_a), (r_b, c_b)| c_a.cmp(c_b).then_with(|| r_b.total_cmp(r_a)))
     }
 
+    /// First visible face ID on this view, if any (used by the interactive leader pointer picker).
+    pub fn any_visible_face(&self) -> Option<String> {
+        self.data.faces.iter().next().map(|id| format!("{id:?}"))
+    }
+
     /// Model-space point of a linear anchor, for closed-chain detection.
     pub(super) fn anchor_point(&self, anchor: &Anchor) -> Option<[f64; 2]> {
         let points = self.data.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
