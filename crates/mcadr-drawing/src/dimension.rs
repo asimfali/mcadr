@@ -2156,6 +2156,30 @@ impl DimensionArc {
     }
 }
 
+/// Builds the optional second text row below a placed dimension number. Lines keep the
+/// number's rotation and are centred under its primary text, separated by the leader style's
+/// below-text gap and line spacing.
+pub fn below_note_texts(label: &PlacedText, note_below: Option<&str>, face: &FontFace, leaders: LeaderStyle) -> Vec<PlacedText> {
+    let Some(note) = note_below.map(str::trim).filter(|note| !note.is_empty()) else { return Vec::new() };
+    let (sin, cos) = libm::sincos(label.style.angle_deg.to_radians());
+    let along = [cos, sin];
+    let down = [sin, -cos];
+    let line_height = label.style.height_mm;
+    let gap = leaders.below_text_gap(line_height);
+    let spacing = if leaders.line_spacing_factor.is_finite() && leaders.line_spacing_factor > 1.0 { leaders.line_spacing_factor } else { 1.35 };
+    let mut texts = Vec::new();
+    let mut baseline_drop = line_height + gap;
+    for line in note.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let style = TextStyle { height_mm: line_height, angle_deg: label.style.angle_deg, ..label.style.clone() };
+        let width_mm = face.measure_width_mm(line, line_height, style.width_factor);
+        let shift = (label.width_mm - width_mm) * 0.5;
+        let anchor = [label.anchor[0] + along[0] * shift + down[0] * baseline_drop, label.anchor[1] + along[1] * shift + down[1] * baseline_drop];
+        texts.push(PlacedText { element: label.element, text: line.to_owned(), anchor, width_mm, style, align: label.align, compressed: false });
+        baseline_drop += line_height * spacing;
+    }
+    texts
+}
+
 fn append_note(mut text: String, note: Option<&str>) -> String {
     if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
         if !note.starts_with('*') {
@@ -3533,6 +3557,37 @@ mod tests {
         check(large, 5, "5 отв. ⌀8", [20.0, 10.0], false);
         let small = DiameterLine::Inside { center: [0.0; 2], radius_mm: 2.0, direction: [-1.0, 0.0], placement: [20.0, -10.0], nominal_mm: 4.0 };
         check(small, 6, "6 отв. ⌀4", [20.0, -10.0], true);
+    }
+
+    #[test]
+    fn below_note_text_is_centered_under_the_primary_dimension_text() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let dimension = LinearDimension {
+            anchors: [[0.0, 0.0], [40.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [20.0, 10.0],
+            nominal_mm: 40.0,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: None,
+        };
+        let (_, label) = layout(dimension);
+        let leaders = LeaderStyle::default();
+        let below = below_note_texts(&label, Some("Примечание"), face, leaders);
+        assert_eq!(below.len(), 1);
+        let note = &below[0];
+        assert_eq!(note.text, "Примечание");
+        assert_eq!(note.style.angle_deg, label.style.angle_deg);
+        let label_center = [label.anchor[0] + label.width_mm * 0.5, label.anchor[1]];
+        let note_center = [note.anchor[0] + note.width_mm * 0.5, note.anchor[1]];
+        assert!((note_center[0] - label_center[0]).abs() < 1e-9, "below note is centred under the number");
+        let expected_drop = label.style.height_mm + leaders.below_text_gap(label.style.height_mm);
+        assert!((label_center[1] - note_center[1] - expected_drop).abs() < 1e-9, "below note sits under the text by the below gap");
+        let multiline = below_note_texts(&label, Some("Первая\nВторая"), face, leaders);
+        assert_eq!(multiline.iter().map(|text| text.text.as_str()).collect::<Vec<_>>(), ["Первая", "Вторая"]);
+        assert!(multiline[1].anchor[1] < multiline[0].anchor[1]);
     }
 
     #[test]

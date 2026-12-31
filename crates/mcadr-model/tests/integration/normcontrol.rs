@@ -438,3 +438,53 @@ fn leader_avoidance_pdf_is_deterministic_on_rayon_thread_counts() {
     assert_eq!(run_thread(4), one);
     assert_eq!(run_thread(16), one);
 }
+
+#[test]
+fn dimension_note_below_renders_second_row_in_pdf_and_is_deterministic() {
+    let run_thread = |threads: usize, note_below: Option<&str>| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut s = single_view_plate();
+            let mut dimension = linear_dimension(&s, false, Some("прим."));
+            if let Some(note_below) = note_below {
+                dimension["note_below"] = json!(note_below);
+            }
+            run(&mut s, "add_drawing_dimension", json!({"sheet": "drawing", "dimension": dimension}));
+            let p = page(&s);
+            let hit = &p.dimension_hits()[0];
+            let texts: Vec<String> = hit.texts().filter_map(|index| p.sheet.texts.get(index)).map(|text| text.text.clone()).collect();
+            let pdf = export_pdf_bytes(&mut s, &format!("below-{threads}-{}", note_below.is_some()));
+            (texts, pdf)
+        })
+    };
+    let (plain_texts, plain_pdf) = run_thread(1, None);
+    assert_eq!(plain_texts.len(), 1, "no note_below keeps one text row: {plain_texts:?}");
+    let (one_texts, one_pdf) = run_thread(1, Some("Второй ряд"));
+    assert_eq!(one_texts.len(), 2, "note_below adds a second placed text row: {one_texts:?}");
+    assert_eq!(one_texts[1], "Второй ряд");
+    assert!(one_pdf.starts_with(b"%PDF-"));
+    assert_ne!(one_pdf, plain_pdf, "note_below changes the exported PDF");
+    for threads in [4, 16] {
+        let (texts, pdf) = run_thread(threads, Some("Второй ряд"));
+        assert_eq!(texts, one_texts);
+        assert_eq!(pdf, one_pdf, "note_below PDF is deterministic on {threads} threads");
+    }
+}
+
+#[test]
+fn legacy_dimension_json_without_note_below_deserializes() {
+    let json = json!({
+        "view": "front",
+        "anchors": [
+            {"id": "00000000000000000000000000000001", "kind": "vertex"},
+            {"id": "00000000000000000000000000000002", "kind": "vertex"}
+        ],
+        "direction": "horizontal",
+        "placement": [20.0, 10.0]
+    });
+    let dimension: mcadr_model::drawing::dimensions::DrawingDimension = serde_json::from_value(json).unwrap();
+    assert_eq!(dimension.note, None);
+    assert_eq!(dimension.note_below, None);
+    let annotation = mcadr_model::drawing::dimensions::DrawingAnnotation::Linear(dimension);
+    assert_eq!(annotation.note_below(), None);
+}

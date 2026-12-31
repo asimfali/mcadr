@@ -88,6 +88,8 @@ pub struct DrawingDimension {
     pub label_offset: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -104,6 +106,8 @@ pub struct AngularDimension {
     pub reference: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -115,6 +119,8 @@ pub struct ArcLengthDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -141,6 +147,8 @@ pub struct RadiusDimension {
     pub sphere: SpherePrefix,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -162,6 +170,8 @@ pub struct DiameterDimension {
     pub label_offset: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -174,6 +184,8 @@ pub struct RectSectionDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -187,6 +199,8 @@ pub struct ChamferDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -204,6 +218,8 @@ pub struct SlopeDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 /// Support a leader pointer attaches to.
@@ -362,6 +378,55 @@ impl DrawingAnnotation {
             Self::Leader(_) => {}
         }
         updated
+    }
+
+    /// Optional second text row below the dimension line/shelf.
+    pub fn note_below(&self) -> Option<&str> {
+        let raw = match self {
+            Self::Linear(dimension) => dimension.note_below.as_deref(),
+            Self::Angular(dimension) => dimension.note_below.as_deref(),
+            Self::ArcLength(dimension) => dimension.note_below.as_deref(),
+            Self::Radius(dimension) => dimension.note_below.as_deref(),
+            Self::Diameter(dimension) => dimension.note_below.as_deref(),
+            Self::RectSection(dimension) => dimension.note_below.as_deref(),
+            Self::Chamfer(dimension) => dimension.note_below.as_deref(),
+            Self::Slope(dimension) => dimension.note_below.as_deref(),
+            Self::Leader(_) => None,
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn set_note_below(&mut self, note_below: Option<String>) {
+        let normalized = note_below.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        match self {
+            Self::Linear(dimension) => dimension.note_below = normalized,
+            Self::Angular(dimension) => dimension.note_below = normalized,
+            Self::ArcLength(dimension) => dimension.note_below = normalized,
+            Self::Radius(dimension) => dimension.note_below = normalized,
+            Self::Diameter(dimension) => dimension.note_below = normalized,
+            Self::RectSection(dimension) => dimension.note_below = normalized,
+            Self::Chamfer(dimension) => dimension.note_below = normalized,
+            Self::Slope(dimension) => dimension.note_below = normalized,
+            Self::Leader(_) => {}
+        }
+    }
+
+    pub fn with_note_below(&self, note_below: Option<String>) -> Self {
+        let mut updated = self.clone();
+        updated.set_note_below(note_below);
+        updated
+    }
+
+    /// Whether this annotation has a reference-weight flag editable in the UI.
+    pub fn reference(&self) -> Option<bool> {
+        match self {
+            Self::Linear(dimension) => Some(dimension.reference),
+            Self::Angular(dimension) => Some(dimension.reference),
+            _ => None,
+        }
     }
 }
 
@@ -4275,6 +4340,7 @@ mod hole_pattern_tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
         assert!(resolved.nominal_mm > 0.0);

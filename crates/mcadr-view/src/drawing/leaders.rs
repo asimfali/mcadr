@@ -71,26 +71,367 @@ fn target_at(page: &DrawingPage, view: DimensionView, paper: [f64; 2], scale: f3
     LeaderTarget::Point { point: paper }
 }
 
+fn shelf_right_of_placement(shelf_side: LeaderShelfSide, tips: &[LeaderTipSpec], placement: [f64; 2]) -> bool {
+    match shelf_side {
+        LeaderShelfSide::Left => false,
+        LeaderShelfSide::Right => true,
+        LeaderShelfSide::Auto => {
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            for tip in tips {
+                let point = match &tip.target {
+                    LeaderTarget::Contour { .. } => continue,
+                    LeaderTarget::Surface { point, .. } | LeaderTarget::Point { point } => *point,
+                };
+                if point.iter().all(|coordinate| coordinate.is_finite()) {
+                    sum += point[0];
+                    count += 1;
+                }
+            }
+            count == 0 || sum / count as f64 <= placement[0]
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TwoRowFocus {
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TwoRowAnchorSide {
+    Left,
+    Right,
+    Center,
+}
+
+pub(crate) enum TwoRowOutcome {
+    Continue,
+    Commit,
+    Cancel,
+}
+
+pub(crate) enum TwoRowMini<'a> {
+    Leader { kind: &'a mut LeaderKind, shelf_side: &'a mut LeaderShelfSide, ending: &'a mut Option<LeaderEnding> },
+    Dimension { reference: Option<&'a mut bool> },
+}
+
+/// Shared two-row inline editor used for leaders, dimensions and new leader creation.
+/// Top field lies above the shelf/line, bottom field below it; the line between them is also
+/// the visual separator/shelf.
+pub(crate) struct TwoRowInlineEditor {
+    pub(crate) top: String,
+    pub(crate) bottom: String,
+    focus: TwoRowFocus,
+    pub(crate) focus_requested: bool,
+    just_opened: bool,
+    popup_open_prev: bool,
+}
+
+const TWO_ROW_CARD_WIDTH: f32 = 320.0;
+const TWO_ROW_INNER_WIDTH: f32 = 306.0;
+const TWO_ROW_FIELD_HEIGHT: f32 = 40.0;
+const TWO_ROW_SEPARATOR_HEIGHT: f32 = 12.0;
+const TWO_ROW_MINI_HEIGHT: f32 = 34.0;
+
+impl TwoRowInlineEditor {
+    pub(crate) fn new(top: String, bottom: String) -> Self {
+        Self { top, bottom, focus: TwoRowFocus::Top, focus_requested: true, just_opened: true, popup_open_prev: false }
+    }
+
+    fn top_id() -> egui::Id {
+        egui::Id::new("two-row-inline-top")
+    }
+
+    fn bottom_id() -> egui::Id {
+        egui::Id::new("two-row-inline-bottom")
+    }
+
+    fn active_id(&self) -> egui::Id {
+        match self.focus {
+            TwoRowFocus::Top => Self::top_id(),
+            TwoRowFocus::Bottom => Self::bottom_id(),
+        }
+    }
+
+    fn char_count(text: &str) -> usize {
+        text.chars().count()
+    }
+
+    fn cursor_at_start(&self, ctx: &egui::Context) -> bool {
+        egui::TextEdit::load_state(ctx, self.active_id()).and_then(|state| state.cursor.char_range()).is_some_and(|range| {
+            let start: usize = range.primary.index.min(range.secondary.index).into();
+            let end: usize = range.primary.index.max(range.secondary.index).into();
+            start == 0 && end == 0
+        })
+    }
+
+    fn cursor_at_end(&self, ctx: &egui::Context) -> bool {
+        let len = match self.focus {
+            TwoRowFocus::Top => Self::char_count(&self.top),
+            TwoRowFocus::Bottom => Self::char_count(&self.bottom),
+        };
+        egui::TextEdit::load_state(ctx, self.active_id()).and_then(|state| state.cursor.char_range()).is_some_and(|range| {
+            let start: usize = range.primary.index.min(range.secondary.index).into();
+            let end: usize = range.primary.index.max(range.secondary.index).into();
+            start == len && end == len
+        })
+    }
+
+    fn insert_symbol(&mut self, ctx: &egui::Context, snippet: &str) {
+        let id = self.active_id();
+        let (text, is_top) = match self.focus {
+            TwoRowFocus::Top => (&mut self.top, true),
+            TwoRowFocus::Bottom => (&mut self.bottom, false),
+        };
+        let inserted = if let Some(mut state) = egui::TextEdit::load_state(ctx, id)
+            && let Some(range) = state.cursor.char_range()
+        {
+            let start: usize = range.primary.index.min(range.secondary.index).into();
+            let end: usize = range.primary.index.max(range.secondary.index).into();
+            let byte_start = char_to_byte(text, start);
+            let byte_end = char_to_byte(text, end);
+            text.replace_range(byte_start..byte_end, snippet);
+            let new_idx = start + snippet.chars().count();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(new_idx))));
+            state.store(ctx, id);
+            true
+        } else {
+            false
+        };
+        if !inserted {
+            let _ = is_top;
+            text.push_str(snippet);
+        }
+        self.focus_requested = true;
+    }
+
+    fn switch_focus(&mut self) {
+        self.focus = match self.focus {
+            TwoRowFocus::Top => TwoRowFocus::Bottom,
+            TwoRowFocus::Bottom => TwoRowFocus::Top,
+        };
+        self.focus_requested = true;
+    }
+
+    fn anchor_side_ok(side: TwoRowAnchorSide) -> (bool, f32) {
+        match side {
+            TwoRowAnchorSide::Right => (true, 0.0),
+            TwoRowAnchorSide::Left => (false, -TWO_ROW_CARD_WIDTH),
+            TwoRowAnchorSide::Center => (true, -TWO_ROW_CARD_WIDTH * 0.5),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport: Rect,
+        anchor: Pos2,
+        side: TwoRowAnchorSide,
+        nominal: Option<&str>,
+        field_hints: (&str, &str),
+        lang: &I18n,
+        mini: &mut TwoRowMini<'_>,
+    ) -> TwoRowOutcome {
+        let ctx = ui.ctx().clone();
+        if let Some(focused) = ui.memory(|memory| memory.focused()) {
+            if focused == Self::top_id() {
+                self.focus = TwoRowFocus::Top;
+            } else if focused == Self::bottom_id() {
+                self.focus = TwoRowFocus::Bottom;
+            }
+        }
+        let (esc, commit, tab_next, tab_prev) = ui.input_mut(|input| {
+            let shift_enter = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift
+                )
+            });
+            let esc = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            let commit = !shift_enter && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let tab_prev = input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+            let tab_next = !tab_prev && input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            (esc, commit, tab_next, tab_prev)
+        });
+        if esc {
+            return TwoRowOutcome::Cancel;
+        }
+        if commit {
+            return TwoRowOutcome::Commit;
+        }
+        if tab_next || tab_prev {
+            self.switch_focus();
+        }
+        // Up/Down across the shared boundary: Down at the end of the top field enters the
+        // bottom field, Up at the start of the bottom field returns to the top field.
+        if self.focus == TwoRowFocus::Top
+            && self.cursor_at_end(&ctx)
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+        {
+            self.focus = TwoRowFocus::Bottom;
+            self.focus_requested = true;
+        } else if self.focus == TwoRowFocus::Bottom
+            && self.cursor_at_start(&ctx)
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+        {
+            self.focus = TwoRowFocus::Top;
+            self.focus_requested = true;
+        }
+
+        let nominal_height = if nominal.is_some() { 18.0 } else { 0.0 };
+        let total_height = 12.0 + nominal_height + TWO_ROW_FIELD_HEIGHT + TWO_ROW_SEPARATOR_HEIGHT + TWO_ROW_FIELD_HEIGHT + 6.0 + TWO_ROW_MINI_HEIGHT;
+        let (_, x_offset) = Self::anchor_side_ok(side);
+        let x = (anchor.x + x_offset).clamp(viewport.left() + 4.0, (viewport.right() - TWO_ROW_CARD_WIDTH - 4.0).max(viewport.left() + 4.0));
+        let y_center_offset = 6.0 + nominal_height + TWO_ROW_FIELD_HEIGHT + TWO_ROW_SEPARATOR_HEIGHT * 0.5;
+        let y = (anchor.y - y_center_offset).clamp(viewport.top() + 4.0, (viewport.bottom() - total_height - 4.0).max(viewport.top() + 4.0));
+        let mut clicked_symbol: Option<&'static str> = None;
+        let area =
+            egui::Area::new(egui::Id::new("two-row-inline-editor")).order(egui::Order::Foreground).fixed_pos(Pos2::new(x, y)).show(&ctx, |ui| {
+                let frame = egui::Frame::NONE
+                    .fill(Color32::from_rgb(252, 252, 249))
+                    .stroke(Stroke::new(1.8, ACCENT_COLOR))
+                    .inner_margin(egui::Margin::symmetric(6, 4));
+                frame.show(ui, |ui| {
+                    ui.set_min_width(TWO_ROW_INNER_WIDTH);
+                    ui.set_max_width(TWO_ROW_INNER_WIDTH);
+                    if let Some(nominal) = nominal {
+                        ui.label(egui::RichText::new(nominal).strong().color(Color32::from_rgb(20, 24, 30)));
+                    }
+                    let top_resp = ui.add_sized(
+                        Vec2::new(TWO_ROW_INNER_WIDTH, TWO_ROW_FIELD_HEIGHT),
+                        egui::TextEdit::multiline(&mut self.top)
+                            .id(Self::top_id())
+                            .font(FontId::proportional(14.0))
+                            .text_color(Color32::from_rgb(20, 24, 30))
+                            .frame(egui::Frame::NONE)
+                            .hint_text(field_hints.0),
+                    );
+                    if self.focus_requested && self.focus == TwoRowFocus::Top {
+                        top_resp.request_focus();
+                        self.focus_requested = false;
+                    }
+                    let (separator_rect, _) = ui.allocate_exact_size(Vec2::new(TWO_ROW_INNER_WIDTH, TWO_ROW_SEPARATOR_HEIGHT), egui::Sense::hover());
+                    let line_y = separator_rect.center().y;
+                    ui.painter().line_segment(
+                        [Pos2::new(separator_rect.left(), line_y), Pos2::new(separator_rect.right(), line_y)],
+                        Stroke::new(2.0, ACCENT_COLOR),
+                    );
+                    let bottom_resp = ui.add_sized(
+                        Vec2::new(TWO_ROW_INNER_WIDTH, TWO_ROW_FIELD_HEIGHT),
+                        egui::TextEdit::multiline(&mut self.bottom)
+                            .id(Self::bottom_id())
+                            .font(FontId::proportional(14.0))
+                            .text_color(Color32::from_rgb(20, 24, 30))
+                            .frame(egui::Frame::NONE)
+                            .hint_text(field_hints.1),
+                    );
+                    if self.focus_requested && self.focus == TwoRowFocus::Bottom {
+                        bottom_resp.request_focus();
+                        self.focus_requested = false;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for &(symbol, name) in QUICK_SYMBOLS {
+                            if ui.add(egui::Button::new(symbol)).on_hover_text(name).clicked() {
+                                clicked_symbol = Some(symbol);
+                            }
+                        }
+                        match mini {
+                            TwoRowMini::Leader { kind, shelf_side, ending } => {
+                                ui.label(lang.t("drawing-leader-tool-kind", "Kind"));
+                                egui::ComboBox::from_id_salt("two-row-leader-kind")
+                                    .width(86.0)
+                                    .selected_text(match *kind {
+                                        LeaderKind::Note => lang.t("drawing-leader-kind-note", "Note"),
+                                        LeaderKind::Position => lang.t("drawing-leader-kind-position", "Position"),
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(*kind, LeaderKind::Note, lang.t("drawing-leader-kind-note", "Note"));
+                                        ui.selectable_value(*kind, LeaderKind::Position, lang.t("drawing-leader-kind-position", "Position"));
+                                    });
+                                ui.label(lang.t("drawing-leader-tool-side", "Shelf side"));
+                                egui::ComboBox::from_id_salt("two-row-leader-side")
+                                    .width(74.0)
+                                    .selected_text(match *shelf_side {
+                                        LeaderShelfSide::Auto => lang.t("drawing-leader-side-auto", "Auto"),
+                                        LeaderShelfSide::Left => lang.t("drawing-leader-side-left", "Left"),
+                                        LeaderShelfSide::Right => lang.t("drawing-leader-side-right", "Right"),
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(*shelf_side, LeaderShelfSide::Auto, lang.t("drawing-leader-side-auto", "Auto"));
+                                        ui.selectable_value(*shelf_side, LeaderShelfSide::Left, lang.t("drawing-leader-side-left", "Left"));
+                                        ui.selectable_value(*shelf_side, LeaderShelfSide::Right, lang.t("drawing-leader-side-right", "Right"));
+                                    });
+                                ui.label(lang.t("drawing-leader-tool-ending", "Ending"));
+                                let ending_label = match *ending {
+                                    None => lang.t("drawing-leader-ending-auto", "Auto by support"),
+                                    Some(LeaderEnding::Arrow) => lang.t("drawing-settings-leader-ending-arrow", "Arrow"),
+                                    Some(LeaderEnding::Dot) => lang.t("drawing-settings-mark-dot", "Dot"),
+                                    Some(LeaderEnding::None) => lang.t("drawing-settings-leader-ending-none", "None"),
+                                };
+                                egui::ComboBox::from_id_salt("two-row-leader-ending").width(112.0).selected_text(ending_label).show_ui(ui, |ui| {
+                                    ui.selectable_value(*ending, None, lang.t("drawing-leader-ending-auto", "Auto by support"));
+                                    ui.selectable_value(*ending, Some(LeaderEnding::Arrow), lang.t("drawing-settings-leader-ending-arrow", "Arrow"));
+                                    ui.selectable_value(*ending, Some(LeaderEnding::Dot), lang.t("drawing-settings-mark-dot", "Dot"));
+                                    ui.selectable_value(*ending, Some(LeaderEnding::None), lang.t("drawing-settings-leader-ending-none", "None"));
+                                });
+                            }
+                            TwoRowMini::Dimension { reference } => {
+                                if let Some(reference) = reference {
+                                    ui.checkbox(reference, lang.t("drawing-inline-reference", "Reference (*)"))
+                                        .on_hover_text(lang.t("add-reference-hint", "Measured, constrains nothing"));
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        let area_rect = area.response.rect;
+        if let Some(symbol) = clicked_symbol {
+            self.insert_symbol(&ctx, symbol);
+        }
+        let pointer_clicked = !self.just_opened && ui.input(|input| input.pointer.primary_clicked());
+        let click_pos = ui.input(|input| input.pointer.interact_pos());
+        let any_popup_now = egui::Popup::is_any_open(ui.ctx());
+        let clicked_outside = pointer_clicked
+            && !self.popup_open_prev
+            && !any_popup_now
+            && click_pos.is_some_and(|pos| !area_rect.contains(pos) && viewport.contains(pos));
+        self.popup_open_prev = any_popup_now;
+        self.just_opened = false;
+        if clicked_outside { TwoRowOutcome::Commit } else { TwoRowOutcome::Continue }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LeaderTool {
     pub(crate) sheet_name: String,
     pub(crate) view: Option<DimensionView>,
     pub(crate) tips: Vec<LeaderTipSpec>,
     pub(crate) placement: Option<[f64; 2]>,
-    pub(crate) text_above: String,
-    pub(crate) text_below: String,
     pub(crate) kind: LeaderKind,
     pub(crate) shelf_side: LeaderShelfSide,
     pub(crate) ending: Option<LeaderEnding>,
     pub(crate) add_pointer: bool,
+    inline: TwoRowInlineEditor,
 }
 
-pub(crate) enum LeaderPanelAction {
+pub(crate) enum LeaderToolEditorOutcome {
     Commit(LeaderAnnotation),
     Cancel,
 }
 
 pub(crate) enum LeaderEditorOutcome {
+    Continue,
+    Commit(DrawingAnnotation),
+    Cancel,
+}
+
+pub(crate) enum DimensionEditorOutcome {
+    Continue,
     Commit(DrawingAnnotation),
     Cancel,
 }
@@ -101,6 +442,12 @@ pub(crate) enum RequirementsOutcome {
     Cancel,
 }
 
+impl Default for TwoRowInlineEditor {
+    fn default() -> Self {
+        Self::new(String::new(), String::new())
+    }
+}
+
 impl LeaderTool {
     pub(crate) fn new(sheet_name: String) -> Self {
         Self {
@@ -108,20 +455,46 @@ impl LeaderTool {
             view: None,
             tips: Vec::new(),
             placement: None,
-            text_above: String::new(),
-            text_below: String::new(),
             kind: LeaderKind::Note,
             shelf_side: LeaderShelfSide::Auto,
             ending: None,
             add_pointer: false,
+            inline: TwoRowInlineEditor::new(String::new(), String::new()),
         }
     }
 
-    pub(crate) fn sheet(&self) -> &str {
-        &self.sheet_name
+    pub(crate) fn sheet_matches(&self, name: &str) -> bool {
+        self.sheet_name.is_empty() || self.sheet_name == name
+    }
+
+    pub(crate) fn editor_active(&self) -> bool {
+        self.placement.is_some()
+    }
+
+    pub(crate) fn view(&self) -> Option<DimensionView> {
+        self.view
+    }
+
+    pub(crate) fn pointer_count(&self) -> usize {
+        self.tips.len()
+    }
+
+    pub(crate) fn placement(&self) -> Option<[f64; 2]> {
+        self.placement
+    }
+
+    pub(crate) fn reset_current(&mut self) {
+        self.view = None;
+        self.tips.clear();
+        self.placement = None;
+        self.add_pointer = false;
+        self.inline = TwoRowInlineEditor::new(String::new(), String::new());
     }
 
     pub(crate) fn click(&mut self, page: &DrawingPage, paper: [f64; 2], shift: bool, scale: f32) -> bool {
+        if self.sheet_name.is_empty() {
+            self.sheet_name = page.name.clone();
+        }
         if self.view.is_none() {
             self.view = view_at(page, paper);
         }
@@ -133,6 +506,7 @@ impl LeaderTool {
             return true;
         }
         self.placement = Some(paper);
+        self.inline = TwoRowInlineEditor::new(String::new(), String::new());
         true
     }
 
@@ -150,112 +524,43 @@ impl LeaderTool {
             view,
             tips,
             kind: self.kind,
-            text_above: split_lines(&self.text_above),
-            text_below: split_lines(&self.text_below),
+            text_above: split_lines(&self.inline.top),
+            text_below: split_lines(&self.inline.bottom),
             placement,
             shelf_side: self.shelf_side,
         })
     }
 
-    pub(crate) fn panel(&mut self, ui: &mut egui::Ui, lang: &I18n, page_name: &str) -> Option<LeaderPanelAction> {
-        let mut action = None;
-        ui.group(|ui| {
-            ui.strong(lang.t("drawing-leader-tool-title", "Leader / note"));
-            if let Some(view) = self.view {
-                let status = if self.tips.is_empty() {
-                    lang.t("drawing-leader-tool-pick-support", "click a contour, surface or point").to_owned()
-                } else if self.placement.is_some() {
-                    lang.f("drawing-leader-tool-pointers", "{ $n } pointer(s), shelf placed", &[("n", &self.tips.len().to_string())])
-                } else {
-                    lang.t("drawing-leader-tool-pick-shelf", "click the shelf position").to_owned()
-                };
-                ui.weak(format!("{}: {} · {status}", lang.t("drawing-leader-tool-view", "View"), crate::drawing::view_label(lang, view)));
-            } else {
-                ui.weak(lang.t("drawing-leader-tool-pick-support", "click a contour, surface or point"));
-            }
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::selectable(self.add_pointer, lang.t("drawing-leader-tool-add-pointer", "Add pointer"))).clicked() {
-                    self.add_pointer = true;
-                }
-                ui.label(lang.t("drawing-leader-tool-text-above", "Text above"));
-            });
-            ui.add(egui::TextEdit::multiline(&mut self.text_above).desired_rows(2).desired_width(f32::INFINITY));
-            ui.label(lang.t("drawing-leader-tool-text-below", "Text below"));
-            ui.add(egui::TextEdit::multiline(&mut self.text_below).desired_rows(2).desired_width(f32::INFINITY));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.t("drawing-leader-tool-kind", "Kind"));
-                egui::ComboBox::from_id_salt("leader-tool-kind")
-                    .selected_text(match self.kind {
-                        LeaderKind::Note => lang.t("drawing-leader-kind-note", "Note"),
-                        LeaderKind::Position => lang.t("drawing-leader-kind-position", "Position"),
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.kind, LeaderKind::Note, lang.t("drawing-leader-kind-note", "Note"));
-                        ui.selectable_value(&mut self.kind, LeaderKind::Position, lang.t("drawing-leader-kind-position", "Position"));
-                    });
-                ui.label(lang.t("drawing-leader-tool-side", "Shelf side"));
-                egui::ComboBox::from_id_salt("leader-tool-side")
-                    .selected_text(match self.shelf_side {
-                        LeaderShelfSide::Auto => lang.t("drawing-leader-side-auto", "Auto"),
-                        LeaderShelfSide::Left => lang.t("drawing-leader-side-left", "Left"),
-                        LeaderShelfSide::Right => lang.t("drawing-leader-side-right", "Right"),
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.shelf_side, LeaderShelfSide::Auto, lang.t("drawing-leader-side-auto", "Auto"));
-                        ui.selectable_value(&mut self.shelf_side, LeaderShelfSide::Left, lang.t("drawing-leader-side-left", "Left"));
-                        ui.selectable_value(&mut self.shelf_side, LeaderShelfSide::Right, lang.t("drawing-leader-side-right", "Right"));
-                    });
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.t("drawing-leader-tool-ending", "Ending"));
-                let label = match self.ending {
-                    None => lang.t("drawing-leader-ending-auto", "Auto by support"),
-                    Some(LeaderEnding::Arrow) => lang.t("drawing-settings-leader-ending-arrow", "Arrow"),
-                    Some(LeaderEnding::Dot) => lang.t("drawing-settings-mark-dot", "Dot"),
-                    Some(LeaderEnding::None) => lang.t("drawing-settings-leader-ending-none", "None"),
-                };
-                egui::ComboBox::from_id_salt("leader-tool-ending").selected_text(label).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.ending, None, lang.t("drawing-leader-ending-auto", "Auto by support"));
-                    ui.selectable_value(&mut self.ending, Some(LeaderEnding::Arrow), lang.t("drawing-settings-leader-ending-arrow", "Arrow"));
-                    ui.selectable_value(&mut self.ending, Some(LeaderEnding::Dot), lang.t("drawing-settings-mark-dot", "Dot"));
-                    ui.selectable_value(&mut self.ending, Some(LeaderEnding::None), lang.t("drawing-settings-leader-ending-none", "None"));
-                });
-            });
-            let ready = self.annotation().is_some();
-            ui.horizontal_wrapped(|ui| {
-                if crate::icons::button(
-                    ui,
-                    crate::icons::Icon::Done,
-                    lang.t("drawing-leader-tool-place", "Place leader"),
-                    lang.t("drawing-leader-tool-place-hint", "Place the shelf and text on the sheet"),
-                    ready,
-                )
-                .clicked()
-                    && let Some(annotation) = self.annotation()
-                {
-                    action = Some(LeaderPanelAction::Commit(annotation));
-                }
-                if crate::icons::button(ui, crate::icons::Icon::Failed, lang.t("cancel", "Cancel"), lang.t("cancel", "Cancel"), true).clicked() {
-                    action = Some(LeaderPanelAction::Cancel);
-                }
-            });
-            if let Some([x, y]) = self.placement {
-                ui.weak(format!("{}: {x:.1}, {y:.1} — {page_name}", lang.t("drawing-leader-tool-shelf", "Shelf")));
-            }
-        });
-        action
+    pub(crate) fn show_inline_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport: Rect,
+        canvas: &Canvas,
+        lang: &I18n,
+        page: &DrawingPage,
+    ) -> Option<LeaderToolEditorOutcome> {
+        let placement = self.placement?;
+        let anchor = canvas.screen(viewport, [page.sheet.origin_x_mm + placement[0], placement[1]]);
+        let side = if shelf_right_of_placement(self.shelf_side, &self.tips, placement) { TwoRowAnchorSide::Right } else { TwoRowAnchorSide::Left };
+        let hints = (lang.t("drawing-leader-tool-text-above", "Text above"), lang.t("drawing-leader-tool-text-below", "Text below"));
+        let mut mini = TwoRowMini::Leader { kind: &mut self.kind, shelf_side: &mut self.shelf_side, ending: &mut self.ending };
+        match self.inline.show(ui, viewport, anchor, side, None, hints, lang, &mut mini) {
+            TwoRowOutcome::Continue => None,
+            TwoRowOutcome::Commit => self.annotation().map(LeaderToolEditorOutcome::Commit),
+            TwoRowOutcome::Cancel => Some(LeaderToolEditorOutcome::Cancel),
+        }
     }
 }
 
 pub(crate) struct LeaderEditor {
     pub(crate) page_index: usize,
     pub(crate) original: DrawingAnnotation,
-    pub(crate) text_above: String,
-    pub(crate) text_below: String,
-    pub(crate) kind: LeaderKind,
-    pub(crate) shelf_side: LeaderShelfSide,
-    pub(crate) ending: Option<LeaderEnding>,
-    pub(crate) focus_requested: bool,
+    anchor_mm: [f64; 2],
+    side: TwoRowAnchorSide,
+    kind: LeaderKind,
+    shelf_side: LeaderShelfSide,
+    ending: Option<LeaderEnding>,
+    inline: TwoRowInlineEditor,
 }
 
 impl LeaderEditor {
@@ -263,24 +568,28 @@ impl LeaderEditor {
         let DrawingAnnotation::Leader(leader) = annotation else { return None };
         let ending = leader.tips.first().and_then(|tip| tip.ending);
         let all_same = leader.tips.iter().all(|tip| tip.ending == ending);
-        let _ = (page, index);
+        let mark = page.dimension_label(index);
+        let anchor_mm = mark.map_or([page.sheet.origin_x_mm + leader.placement[0], leader.placement[1]], |mark| {
+            [mark.center[0] + page.sheet.origin_x_mm, mark.center[1]]
+        });
+        let right = shelf_right_of_placement(leader.shelf_side, &leader.tips, leader.placement);
         Some(Self {
             page_index,
             original: annotation.clone(),
-            text_above: leader.text_above.join("\n"),
-            text_below: leader.text_below.join("\n"),
+            anchor_mm,
+            side: if right { TwoRowAnchorSide::Right } else { TwoRowAnchorSide::Left },
             kind: leader.kind,
             shelf_side: leader.shelf_side,
             ending: all_same.then_some(ending).flatten(),
-            focus_requested: true,
+            inline: TwoRowInlineEditor::new(leader.text_above.join("\n"), leader.text_below.join("\n")),
         })
     }
 
     pub(crate) fn updated(&self) -> Option<DrawingAnnotation> {
         let mut updated = self.original.clone();
         let DrawingAnnotation::Leader(leader) = &mut updated else { return None };
-        leader.text_above = split_lines(&self.text_above);
-        leader.text_below = split_lines(&self.text_below);
+        leader.text_above = split_lines(&self.inline.top);
+        leader.text_below = split_lines(&self.inline.bottom);
         leader.kind = self.kind;
         leader.shelf_side = self.shelf_side;
         for tip in &mut leader.tips {
@@ -289,84 +598,58 @@ impl LeaderEditor {
         Some(updated)
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, lang: &I18n) -> Option<LeaderEditorOutcome> {
-        let mut outcome = None;
-        let mut open = true;
-        egui::Window::new(lang.t("drawing-leader-editor-title", "Edit leader / note"))
-            .id(egui::Id::new("drawing-leader-editor"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                ui.label(lang.t("drawing-leader-tool-text-above", "Text above"));
-                let r = ui.add(egui::TextEdit::multiline(&mut self.text_above).desired_rows(2).desired_width(260.0));
-                if self.focus_requested {
-                    r.request_focus();
-                    self.focus_requested = false;
-                }
-                ui.label(lang.t("drawing-leader-tool-text-below", "Text below"));
-                ui.add(egui::TextEdit::multiline(&mut self.text_below).desired_rows(2).desired_width(260.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(lang.t("drawing-leader-tool-kind", "Kind"));
-                    egui::ComboBox::from_id_salt("leader-editor-kind")
-                        .selected_text(match self.kind {
-                            LeaderKind::Note => lang.t("drawing-leader-kind-note", "Note"),
-                            LeaderKind::Position => lang.t("drawing-leader-kind-position", "Position"),
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.kind, LeaderKind::Note, lang.t("drawing-leader-kind-note", "Note"));
-                            ui.selectable_value(&mut self.kind, LeaderKind::Position, lang.t("drawing-leader-kind-position", "Position"));
-                        });
-                    ui.label(lang.t("drawing-leader-tool-side", "Shelf side"));
-                    egui::ComboBox::from_id_salt("leader-editor-side")
-                        .selected_text(match self.shelf_side {
-                            LeaderShelfSide::Auto => lang.t("drawing-leader-side-auto", "Auto"),
-                            LeaderShelfSide::Left => lang.t("drawing-leader-side-left", "Left"),
-                            LeaderShelfSide::Right => lang.t("drawing-leader-side-right", "Right"),
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.shelf_side, LeaderShelfSide::Auto, lang.t("drawing-leader-side-auto", "Auto"));
-                            ui.selectable_value(&mut self.shelf_side, LeaderShelfSide::Left, lang.t("drawing-leader-side-left", "Left"));
-                            ui.selectable_value(&mut self.shelf_side, LeaderShelfSide::Right, lang.t("drawing-leader-side-right", "Right"));
-                        });
-                });
-                let label = match self.ending {
-                    None => lang.t("drawing-leader-ending-auto", "Auto by support"),
-                    Some(LeaderEnding::Arrow) => lang.t("drawing-settings-leader-ending-arrow", "Arrow"),
-                    Some(LeaderEnding::Dot) => lang.t("drawing-settings-mark-dot", "Dot"),
-                    Some(LeaderEnding::None) => lang.t("drawing-settings-leader-ending-none", "None"),
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(lang.t("drawing-leader-tool-ending", "Ending"));
-                    egui::ComboBox::from_id_salt("leader-editor-ending").selected_text(label).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.ending, None, lang.t("drawing-leader-ending-auto", "Auto by support"));
-                        ui.selectable_value(&mut self.ending, Some(LeaderEnding::Arrow), lang.t("drawing-settings-leader-ending-arrow", "Arrow"));
-                        ui.selectable_value(&mut self.ending, Some(LeaderEnding::Dot), lang.t("drawing-settings-mark-dot", "Dot"));
-                        ui.selectable_value(&mut self.ending, Some(LeaderEnding::None), lang.t("drawing-settings-leader-ending-none", "None"));
-                    });
-                });
-                ui.horizontal(|ui| {
-                    if crate::icons::button(
-                        ui,
-                        crate::icons::Icon::Done,
-                        lang.t("drawing-view-apply", "Apply"),
-                        lang.t("drawing-view-apply", "Apply"),
-                        true,
-                    )
-                    .clicked()
-                        && let Some(updated) = self.updated()
-                    {
-                        outcome = Some(LeaderEditorOutcome::Commit(updated));
-                    }
-                    if crate::icons::button(ui, crate::icons::Icon::Failed, lang.t("cancel", "Cancel"), lang.t("cancel", "Cancel"), true).clicked() {
-                        outcome = Some(LeaderEditorOutcome::Cancel);
-                    }
-                });
-            });
-        if !open && outcome.is_none() {
-            outcome = Some(LeaderEditorOutcome::Cancel);
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, viewport: Rect, canvas: &Canvas, lang: &I18n) -> LeaderEditorOutcome {
+        let anchor = canvas.screen(viewport, self.anchor_mm);
+        let hints = (lang.t("drawing-leader-tool-text-above", "Text above"), lang.t("drawing-leader-tool-text-below", "Text below"));
+        let mut mini = TwoRowMini::Leader { kind: &mut self.kind, shelf_side: &mut self.shelf_side, ending: &mut self.ending };
+        match self.inline.show(ui, viewport, anchor, self.side, None, hints, lang, &mut mini) {
+            TwoRowOutcome::Continue => LeaderEditorOutcome::Continue,
+            TwoRowOutcome::Commit => self.updated().map_or(LeaderEditorOutcome::Continue, LeaderEditorOutcome::Commit),
+            TwoRowOutcome::Cancel => LeaderEditorOutcome::Cancel,
         }
-        outcome
+    }
+}
+
+pub(crate) struct DimensionEditor {
+    pub(crate) page_index: usize,
+    pub(crate) original: DrawingAnnotation,
+    anchor_mm: [f64; 2],
+    nominal: String,
+    reference: Option<bool>,
+    inline: TwoRowInlineEditor,
+}
+
+impl DimensionEditor {
+    pub(crate) fn open(page: &DrawingPage, page_index: usize, annotation_index: usize, original: DrawingAnnotation, nominal: String) -> Self {
+        let anchor_mm =
+            page.dimension_label(annotation_index).map_or([page.sheet.origin_x_mm + original.placement()[0], original.placement()[1]], |mark| {
+                [mark.center[0] + page.sheet.origin_x_mm, mark.center[1]]
+            });
+        let reference = original.reference();
+        let inline = TwoRowInlineEditor::new(original.note().unwrap_or("").to_owned(), original.note_below().unwrap_or("").to_owned());
+        Self { page_index, original, anchor_mm, nominal, reference, inline }
+    }
+
+    pub(crate) fn updated(&self) -> DrawingAnnotation {
+        let top = self.inline.top.trim();
+        let bottom = self.inline.bottom.trim();
+        let mut updated =
+            self.original.with_note((!top.is_empty()).then(|| top.to_owned())).with_note_below((!bottom.is_empty()).then(|| bottom.to_owned()));
+        if let Some(reference) = self.reference {
+            updated.set_reference(reference);
+        }
+        updated
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, viewport: Rect, canvas: &Canvas, lang: &I18n) -> DimensionEditorOutcome {
+        let anchor = canvas.screen(viewport, self.anchor_mm);
+        let hints = (lang.t("drawing-inline-note-top", "Dimension note"), lang.t("drawing-inline-note-bottom", "Text below the dimension line"));
+        let mut mini = TwoRowMini::Dimension { reference: self.reference.as_mut() };
+        match self.inline.show(ui, viewport, anchor, TwoRowAnchorSide::Center, Some(&self.nominal), hints, lang, &mut mini) {
+            TwoRowOutcome::Continue => DimensionEditorOutcome::Continue,
+            TwoRowOutcome::Commit => DimensionEditorOutcome::Commit(self.updated()),
+            TwoRowOutcome::Cancel => DimensionEditorOutcome::Cancel,
+        }
     }
 }
 
@@ -770,8 +1053,8 @@ mod tests {
         assert_eq!(tool.tips.len(), 2);
         assert!(tool.placement.is_none(), "shift-click adds a pointer without placing the shelf");
         assert!(tool.click(&page, placement, false, 1.0));
-        tool.text_above = "Метка".into();
-        tool.text_below = "низ".into();
+        tool.inline.top = "Метка".into();
+        tool.inline.bottom = "низ".into();
         tool.kind = LeaderKind::Position;
         tool.shelf_side = LeaderShelfSide::Left;
         tool.ending = Some(LeaderEnding::Dot);
@@ -782,7 +1065,7 @@ mod tests {
         let original = DrawingAnnotation::Leader(annotation.clone());
         let mut editor = LeaderEditor::open(&page, 0, 0, &original).expect("leader editor opens for a leader");
         assert_eq!(editor.ending, Some(LeaderEnding::Dot));
-        editor.text_above = "Новый текст".into();
+        editor.inline.top = "Новый текст".into();
         editor.kind = LeaderKind::Note;
         editor.shelf_side = LeaderShelfSide::Right;
         editor.ending = None;

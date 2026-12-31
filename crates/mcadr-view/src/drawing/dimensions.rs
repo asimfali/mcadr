@@ -1048,6 +1048,7 @@ impl DimensionTool {
             shared_arcs: Vec::new(),
             sphere: self.sphere,
             note: None,
+            note_below: None,
         })
     }
 
@@ -1070,6 +1071,7 @@ impl DimensionTool {
             hole_group,
             label_offset: None,
             note: None,
+            note_below: None,
         })
     }
 
@@ -1168,6 +1170,7 @@ impl DimensionTool {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         }))
     }
 
@@ -1188,6 +1191,7 @@ impl DimensionTool {
                     no_removal: false,
                     label_offset: None,
                     note: None,
+                    note_below: None,
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
@@ -1200,6 +1204,7 @@ impl DimensionTool {
                     from_zero,
                     reference: self.reference,
                     note: None,
+                    note_below: None,
                 }))
             }
             (Mode::Chamfer, Target::Edge(id), None) => Some(DrawingAnnotation::Chamfer(ChamferDimension {
@@ -1208,9 +1213,10 @@ impl DimensionTool {
                 chamfer_edge: format!("{id:?}"),
                 placement,
                 note: None,
+                note_below: None,
             })),
             (Mode::ArcLength, Target::Arc(id), None) => {
-                Some(DrawingAnnotation::ArcLength(ArcLengthDimension { view, arc: format!("{id:?}"), placement, note: None }))
+                Some(DrawingAnnotation::ArcLength(ArcLengthDimension { view, arc: format!("{id:?}"), placement, note: None, note_below: None }))
             }
             _ => None,
         }
@@ -1673,6 +1679,7 @@ impl DimensionTool {
                     shared_arcs: vec![RadiusAnchor { arc: format!("{:?}", second.0), fraction: second.1 }],
                     sphere: SpherePrefix::None,
                     note: None,
+                    note_below: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -1692,6 +1699,7 @@ impl DimensionTool {
                     placement,
                     format,
                     note: None,
+                    note_below: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -1702,6 +1710,7 @@ impl DimensionTool {
                     fraction: *fraction,
                     placement,
                     note: None,
+                    note_below: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -3019,6 +3028,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
 

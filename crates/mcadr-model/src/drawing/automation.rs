@@ -1636,6 +1636,7 @@ pub fn synthesize_flat_dimensions(
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x, y: placement[1] - pad_h, w: w.max(20.0), h: pad_h * 2.4 });
@@ -1662,6 +1663,7 @@ pub fn synthesize_flat_dimensions(
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x: placement[0] - pad_h, y, w: pad_h * 2.4, h: h.max(20.0) });
@@ -1853,6 +1855,7 @@ pub fn synthesize_flat_dimensions(
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(bbox);
@@ -2711,6 +2714,7 @@ fn build_flange_dimension(
         no_removal: false,
         label_offset: None,
         note,
+        note_below: None,
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -2778,6 +2782,7 @@ fn build_angle_dimension(
                     from_zero: false,
                     reference,
                     note: note.clone(),
+                    note_below: None,
                 };
                 let Some(resolved) = geom.resolve_angle(&dim) else { continue };
                 if (resolved.sweep_rad - expected).abs().to_degrees() > 0.6 {
@@ -2860,7 +2865,15 @@ fn build_angle_dimension(
                     for tier in 0..8u32 {
                         let radius = first_off + (tier as f64) * step;
                         let placement = [origin[0] + c * radius, origin[1] + s * radius];
-                        let dim = AngularDimension { view, edges: pair.clone(), placement, from_zero: false, reference, note: note.clone() };
+                        let dim = AngularDimension {
+                            view,
+                            edges: pair.clone(),
+                            placement,
+                            from_zero: false,
+                            reference,
+                            note: note.clone(),
+                            note_below: None,
+                        };
                         let Some(line) = geom.resolve_angle(&dim) else { continue };
                         if (line.sweep_rad.to_degrees() - bend.angle_deg).abs() > 0.6 {
                             continue;
@@ -2940,6 +2953,7 @@ fn build_radius_dimension(
                 shared_arcs: Vec::new(),
                 sphere: SpherePrefix::None,
                 note: note.clone(),
+                note_below: None,
             };
             if geom.resolve_radius(&dim).is_none() {
                 continue;
@@ -3146,6 +3160,7 @@ fn build_thickness_dimension(
             no_removal: true,
             label_offset: None,
             note: note.clone(),
+            note_below: None,
         };
         if geom.resolve(&dim).is_some() {
             *side_tiers.entry((view, exit.chosen_side)).or_insert(0) += 1;
@@ -3220,6 +3235,7 @@ fn build_thickness_dimension(
         no_removal: true,
         label_offset: None,
         note,
+        note_below: None,
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -3325,6 +3341,7 @@ fn build_overall_dimension(
         no_removal: false,
         label_offset: None,
         note,
+        note_below: None,
     };
     let resolved = geom.resolve(&dim)?;
     if (resolved.nominal_mm - item.nominal).abs() > 0.35 {

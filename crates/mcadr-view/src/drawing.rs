@@ -384,17 +384,6 @@ enum InlineNoteEdit {
         origin_x_mm: f64,
         focus_requested: bool,
     },
-    Dimension {
-        sheet_name: String,
-        page_index: usize,
-        dim_index: usize,
-        original: DrawingAnnotation,
-        title: String,
-        note: String,
-        anchor_mm: [f64; 2],
-        origin_x_mm: f64,
-        focus_requested: bool,
-    },
 }
 
 fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index: usize, view_key: DimensionView) {
@@ -420,30 +409,28 @@ fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index:
     });
 }
 
-fn open_inline_dimension_note(view: &mut DrawingView, page: &DrawingPage, page_index: usize, dim_index: usize) {
+fn open_dimension_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize, dim_index: usize) {
     let Some(original) = page.annotations().get(dim_index).cloned() else { return };
-    let Some(mark) = page.dimension_label(dim_index) else { return };
-    let note = original.note();
-    let title = strip_trailing_note(&mark.text, note);
-    let anchor_mm = [mark.center[0], mark.center[1] - mark.height_mm * 0.5];
+    if matches!(original, DrawingAnnotation::Leader(_)) {
+        open_leader_editor(view, page, page_index, dim_index);
+        return;
+    }
+    let nominal = page
+        .dimension_label(dim_index)
+        .map(|mark| strip_trailing_note(&mark.text, original.note()))
+        .unwrap_or_else(|| crate::drawing::dimensions::annotation_label(&crate::i18n::I18n::of("ru"), &original).to_owned());
+    let editor = leaders::DimensionEditor::open(page, page_index, dim_index, original, nominal);
     view.selected_view = None;
     view.highlighted_view_label = None;
     view.selected_break = None;
     view.selected_modifier = None;
     view.selected_edge = None;
     view.selected_dimension = Some((page_index, dim_index));
+    view.selected_leader = None;
+    view.selected_requirements = None;
+    view.selected_table = None;
     view.label_context_menu = None;
-    view.inline_note_edit = Some(InlineNoteEdit::Dimension {
-        sheet_name: page.name.clone(),
-        page_index,
-        dim_index,
-        original: original.clone(),
-        title,
-        note: note.unwrap_or_default().to_owned(),
-        anchor_mm,
-        origin_x_mm: page.sheet.origin_x_mm,
-        focus_requested: true,
-    });
+    view.dimension_editor = Some(editor);
 }
 
 /// What a click on the drawing sheet may pick when elements overlap (D520).
@@ -530,6 +517,7 @@ pub(crate) struct DrawingView {
     selection_mode: DrawingSelectionMode,
     leader_tool: Option<leaders::LeaderTool>,
     leader_editor: Option<leaders::LeaderEditor>,
+    dimension_editor: Option<leaders::DimensionEditor>,
     requirements_editor: Option<leaders::RequirementsEditor>,
     last_viewport: Option<Rect>,
     highlighted_view_label: Option<(usize, DimensionView)>,
@@ -618,14 +606,44 @@ impl DrawingView {
         self.selection_mode = mode;
     }
 
-    #[cfg(test)]
     pub(crate) fn leader_tool_active(&self) -> bool {
         self.leader_tool.is_some()
+    }
+
+    pub(crate) fn toggle_leader_tool(&mut self, sheet_name: String) {
+        if self.leader_tool.take().is_some() {
+            return;
+        }
+        self.leader_editor = None;
+        self.dimension_editor = None;
+        self.inline_note_edit = None;
+        self.label_context_menu = None;
+        self.dimension = None;
+        self.repair = None;
+        self.creation = None;
+        self.view_tool = None;
+        self.placement = None;
+        self.smart_view = None;
+        self.move_drag = None;
+        self.dimension_drag = None;
+        self.bend_table_drag = None;
+        self.flat_drag = None;
+        self.break_drag = None;
+        self.detail_shelf_drag = None;
+        self.view_callout_drag = None;
+        self.leader_tool = Some(leaders::LeaderTool::new(sheet_name));
+        self.selected_leader = None;
+        self.selected_dimension = None;
     }
 
     #[cfg(test)]
     pub(crate) fn leader_editor_open(&self) -> bool {
         self.leader_editor.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dimension_editor_open(&self) -> bool {
+        self.dimension_editor.is_some()
     }
 
     #[cfg(test)]
@@ -652,7 +670,11 @@ impl DrawingView {
     }
 
     pub(crate) fn is_editing_title_block(&self) -> bool {
-        self.title_block_editor.is_some() || self.requirements_editor.is_some()
+        self.title_block_editor.is_some()
+            || self.requirements_editor.is_some()
+            || self.leader_editor.is_some()
+            || self.dimension_editor.is_some()
+            || self.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active)
     }
 }
 
@@ -663,6 +685,7 @@ pub(crate) enum DrawingAction<'a> {
     Select(&'a DrawingPage, TopoId),
     SelectSheet(&'a DrawingPage),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
+    AddLeader(&'a DrawingPage, LeaderAnnotation),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     SetTechnicalRequirements(&'a DrawingPage, Vec<String>),
     SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
@@ -2177,6 +2200,8 @@ impl Standalone {
         self.view.break_drag = None;
         self.view.inline_note_edit = None;
         self.view.label_context_menu = None;
+        self.view.leader_editor = None;
+        self.view.dimension_editor = None;
         if let Some(editor) = self.view.title_block_editor.take()
             && let Some((center, scale)) = editor.prev_canvas()
         {
@@ -2518,7 +2543,7 @@ impl Standalone {
                     .or_else(|| self.loaded.as_ref()?.as_ref().ok())
                     .and_then(|d| d.preview.pages.get(pi))
             {
-                open_inline_dimension_note(&mut self.view, page, pi, dim_index);
+                open_dimension_editor(&mut self.view, page, pi, dim_index);
             }
             self.rename = None;
         }
@@ -2907,11 +2932,12 @@ impl Standalone {
         });
 
         ui.separator();
+        let mut arm_pointer = false;
         ui.group(|ui| {
             ui.strong(lang.t("drawing-leaders-group", "Leaders & notes"));
             ui.horizontal_wrapped(|ui| {
                 let leader_label = lang.t("drawing-leader-tool-button", "Leader / note");
-                let on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet() == page_name);
+                let on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
                 if crate::icons::tile(ui, leader_label, leader_label, on, true, |p, c, colour| {
                     crate::icons::paint(p, c, crate::icons::Icon::Dimension, colour)
                 })
@@ -2928,38 +2954,59 @@ impl Standalone {
                     open_requirements = true;
                 }
             });
+            if let Some(tool) = self.view.leader_tool.as_ref().filter(|tool| tool.sheet_matches(&page_name)) {
+                let status = if tool.editor_active() {
+                    format!(
+                        "{} — {}",
+                        lang.t("drawing-leader-tool-place", "Place leader"),
+                        lang.t("drawing-leader-tool-place-hint", "Place the shelf and text on the sheet")
+                    )
+                } else if tool.pointer_count() == 0 {
+                    lang.t("drawing-leader-tool-pick-support", "click a contour, surface or point").to_owned()
+                } else {
+                    format!(
+                        "{} · {}",
+                        lang.f("drawing-leader-tool-pointers", "{ $n } pointer(s), shelf placed", &[("n", &tool.pointer_count().to_string())]),
+                        lang.t("drawing-leader-tool-pick-shelf", "click the shelf position")
+                    )
+                };
+                let shelf_text =
+                    tool.placement().map(|[x, y]| format!(" · {}: {x:.1}, {y:.1}", lang.t("drawing-leader-tool-shelf", "Shelf"))).unwrap_or_default();
+                let view_text = tool
+                    .view()
+                    .map(|view| format!(" · {}: {}", lang.t("drawing-leader-tool-view", "View"), view_label(lang, view)))
+                    .unwrap_or_default();
+                ui.weak(format!("{} · {status}{shelf_text}{view_text}", lang.t("drawing-leader-tool-title", "Leader / note")));
+                if !tool.editor_active()
+                    && ui.add(egui::Button::selectable(tool.add_pointer, lang.t("drawing-leader-tool-add-pointer", "Add pointer (N)"))).clicked()
+                {
+                    arm_pointer = true;
+                }
+            }
         });
 
         if let Some(show) = toggle_bend_table {
             self.set_sheet_bend_table(selected, Some(show), ui.ctx().clone(), sources());
         }
+        if arm_pointer && let Some(tool) = self.view.leader_tool.as_mut() {
+            tool.add_pointer = true;
+        }
         if start_leader {
-            self.cancel_command();
-            self.view.leader_tool = Some(leaders::LeaderTool::new(page_name.clone()));
-            self.view.selected_leader = None;
-            self.view.selected_dimension = None;
+            let active = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
+            if active {
+                self.view.leader_tool = None;
+            } else {
+                self.cancel_command();
+                self.view.leader_tool = Some(leaders::LeaderTool::new(page_name.clone()));
+                self.view.selected_leader = None;
+                self.view.selected_dimension = None;
+            }
         }
         if open_requirements
             && self.view.requirements_editor.is_none()
             && let Some(index) = page_index
         {
             self.open_requirements_editor_at(index);
-        }
-        let panel_action = match self.view.leader_tool.as_mut().filter(|tool| tool.sheet() == page_name) {
-            Some(tool) => tool.panel(ui, lang, &page_name),
-            None => None,
-        };
-        match panel_action {
-            Some(leaders::LeaderPanelAction::Commit(annotation)) => {
-                let models = sources();
-                if let Err(error) = self.add_leader(&page_name, annotation, models) {
-                    self.error = Some(error);
-                } else {
-                    self.view.leader_tool = None;
-                }
-            }
-            Some(leaders::LeaderPanelAction::Cancel) => self.view.leader_tool = None,
-            None => {}
         }
     }
 
@@ -3155,6 +3202,27 @@ impl Standalone {
                 self.show(ui, colors, lang, &mut sources)
             });
         });
+    }
+
+    pub(crate) fn leader_tool_active(&self) -> bool {
+        self.view.leader_tool.is_some()
+    }
+
+    pub(crate) fn toggle_leader_tool(&mut self) {
+        if self.view.leader_tool.is_some() {
+            self.view.leader_tool = None;
+            return;
+        }
+        self.cancel_command();
+        let sheet = self
+            .doc()
+            .and_then(|doc| doc.sheets().get(self.selected_sheet()))
+            .and_then(|sheet| sheet.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(sheet) = sheet {
+            self.view.toggle_leader_tool(sheet);
+        }
     }
 
     fn sheet_index(&self, name: &str) -> Option<usize> {
@@ -3714,6 +3782,7 @@ impl Standalone {
             || self.view.smart_view.is_some()
             || self.view.leader_tool.is_some()
             || self.view.leader_editor.is_some()
+            || self.view.dimension_editor.is_some()
             || self.view.requirements_editor.is_some()
             || self.rename.is_some()
             || ui.ctx().text_edit_focused()
@@ -3898,7 +3967,11 @@ impl Standalone {
         }
         self.view.pages_generation = self.pages_generation;
         self.view.has_project = mcadr_model::workspace::project_root(&self.path).is_some();
-        let editing_title_block = self.view.title_block_editor.is_some() || self.view.requirements_editor.is_some();
+        let editing_title_block = self.view.title_block_editor.is_some()
+            || self.view.requirements_editor.is_some()
+            || self.view.leader_editor.is_some()
+            || self.view.dimension_editor.is_some()
+            || self.view.leader_tool.is_some();
         if !editing_title_block {
             self.view.handle_smart_keys(ui);
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -3947,6 +4020,11 @@ impl Standalone {
                     let name = page.name.clone();
                     if let Err(error) = self.add_dimension(&name, dimension) {
                         self.cancel_command();
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::AddLeader(page, leader)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.add_leader(&name, leader, sources()) {
                         self.error = Some(error);
                     }
                 } else if let Some(DrawingAction::MoveDimension(page, previous, dimension)) = action {
@@ -4141,6 +4219,10 @@ impl Preview {
             .fold([0.0_f64; 2], |size, page| [size[0].max(page.sheet.origin_x_mm + page.sheet.size_mm[0]), size[1].max(page.sheet.size_mm[1])]);
         let (rect, response) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), egui::Sense::click_and_drag());
         view.last_viewport = Some(rect);
+        if view.leader_tool.as_ref().is_some_and(|tool| !tool.editor_active()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.leader_tool = None;
+            ui.ctx().request_repaint();
+        }
         if (view.fragment_place.is_some() || view.sketch_place.is_some()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.fragment_place = None;
             view.sketch_place = None;
@@ -4166,8 +4248,18 @@ impl Preview {
         let smart_view_active = view.smart_view.is_some();
         let editing_tb = view.title_block_editor.is_some();
         let editing_tt = view.requirements_editor.is_some();
-        let editing_overlay = editing_tb || editing_tt;
         let leader_tool_active = view.leader_tool.is_some();
+        let editing_leader_tool = view.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active);
+        let editing_overlay = editing_tb || editing_tt || editing_leader_tool || view.leader_editor.is_some() || view.dimension_editor.is_some();
+        if leader_tool_active
+            && !editing_overlay
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::N))
+            && let Some(tool) = view.leader_tool.as_mut()
+        {
+            tool.add_pointer = true;
+            ui.ctx().request_repaint();
+        }
         let command_active = editing_overlay
             || view.dimension.is_some()
             || view.creation.is_some()
@@ -4183,7 +4275,7 @@ impl Preview {
         // anywhere over the sheet (even when another widget consumed the canvas response) and
         // hit-test the actual placed text lines as well as their column rectangles.
         let pointer_double_clicked = ui.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary));
-        let double_click_tt_pos = (!editing_overlay && (response.double_clicked() || pointer_double_clicked))
+        let double_click_tt_pos = (!editing_overlay && !leader_tool_active && (response.double_clicked() || pointer_double_clicked))
             .then(|| response.interact_pointer_pos().or_else(|| ui.input(|input| input.pointer.interact_pos())).or(latest_pointer))
             .flatten()
             .filter(|pos| rect.contains(*pos));
@@ -4283,7 +4375,7 @@ impl Preview {
                         if matches!(page.annotations().get(dim_index), Some(DrawingAnnotation::Leader(_))) {
                             open_leader_editor(view, page, page_index, dim_index);
                         } else {
-                            open_inline_dimension_note(view, page, page_index, dim_index);
+                            open_dimension_editor(view, page, page_index, dim_index);
                         }
                         ui.ctx().request_repaint();
                     }
@@ -4354,6 +4446,7 @@ impl Preview {
         let drag_enabled = !editing_overlay
             && view.title_block_editor.is_none()
             && view.requirements_editor.is_none()
+            && view.leader_tool.is_none()
             && view.creation.is_none()
             && view.dimension.is_none()
             && view.placement.is_none()
@@ -4841,7 +4934,7 @@ impl Preview {
                 .filter(|at| paper.contains(*at) && !response.double_clicked())
                 .map(|at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
             if let Some(local) = tool_click_local
-                && let Some(tool) = view.leader_tool.as_mut().filter(|tool| tool.sheet() == page.name)
+                && let Some(tool) = view.leader_tool.as_mut().filter(|tool| tool.sheet_matches(&page.name) && !tool.editor_active())
             {
                 let shift = ui.input(|i| i.modifiers.shift);
                 if tool.click(page, local, shift, scale) {
@@ -5029,9 +5122,13 @@ impl Preview {
                 overlay = page.preview_replacement(drag.annotation, &candidate, &self.fonts);
             }
             if overlay.is_none()
-                && let Some(tool) = view.leader_tool.as_ref().filter(|tool| tool.sheet() == page.name)
-                && let Some(annotation) = tool.annotation()
+                && let Some(tool) = view.leader_tool.as_ref().filter(|tool| tool.sheet_matches(&page.name))
+                && let Some(mut annotation) = tool.annotation()
             {
+                if tool.editor_active() {
+                    annotation.text_above.clear();
+                    annotation.text_below.clear();
+                }
                 overlay = page.preview_annotation(&DrawingAnnotation::Leader(annotation), &self.fonts);
             }
             let select_pointer = if hit_annotation { None } else { select_pointer };
@@ -5393,7 +5490,11 @@ impl Preview {
                                         }
                                         LabelHit::Dimension { page_index, dim_index } => {
                                             if let Some(page) = self.pages.get(page_index) {
-                                                open_inline_dimension_note(view, page, page_index, dim_index);
+                                                if matches!(page.annotations().get(dim_index), Some(DrawingAnnotation::Leader(_))) {
+                                                    open_leader_editor(view, page, page_index, dim_index);
+                                                } else {
+                                                    open_dimension_editor(view, page, page_index, dim_index);
+                                                }
                                             }
                                         }
                                         LabelHit::BendTable { .. } => {}
@@ -5438,12 +5539,8 @@ impl Preview {
             }
         }
         if let Some(mut edit) = view.inline_note_edit.take() {
-            let (title, anchor_mm, origin_x_mm, focus_requested, note_ref) = match &mut edit {
-                InlineNoteEdit::View { title, anchor_mm, origin_x_mm, focus_requested, note, .. }
-                | InlineNoteEdit::Dimension { title, anchor_mm, origin_x_mm, focus_requested, note, .. } => {
-                    (title.as_str(), *anchor_mm, *origin_x_mm, focus_requested, note)
-                }
-            };
+            let InlineNoteEdit::View { title, anchor_mm, origin_x_mm, focus_requested, note, .. } = &mut edit;
+            let (title, anchor_mm, origin_x_mm, focus_requested, note_ref) = (title.as_str(), *anchor_mm, *origin_x_mm, focus_requested, note);
             let screen_anchor = view.canvas.screen(rect, [anchor_mm[0] + origin_x_mm, anchor_mm[1]]);
             let popup_pos = egui::pos2(
                 (screen_anchor.x - 100.0).clamp(rect.left() + 4.0, (rect.right() - 220.0).max(rect.left() + 4.0)),
@@ -5477,53 +5574,72 @@ impl Preview {
                 });
             });
             if commit && !cancel {
-                match edit {
-                    InlineNoteEdit::View { sheet_name, page_index, view_key, note, .. } => {
-                        if let Some(page) = self.pages.get(page_index).filter(|p| p.name == sheet_name)
-                            && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
-                        {
-                            let trimmed = note.trim();
-                            let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                            if next_note != model_view.label_note {
-                                pick = Some(DrawingAction::ViewTool(
-                                    page,
-                                    view_tools::ToolCommit::SetViewCallout {
-                                        sheet: 0,
-                                        view: view_key,
-                                        label_note: next_note,
-                                        label_offset: model_view.label_offset,
-                                        arrow_offset: model_view.arrow_offset,
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                    InlineNoteEdit::Dimension { sheet_name, page_index, dim_index, original, note, .. } => {
-                        if let Some(page) = self.pages.get(page_index).filter(|p| p.name == sheet_name)
-                            && page.annotations().get(dim_index).is_some_and(|a| serde_json::to_value(a).ok() == serde_json::to_value(&original).ok())
-                        {
-                            let trimmed = note.trim();
-                            let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                            if next_note.as_deref() != original.note() {
-                                let updated = original.with_note(next_note);
-                                pick = Some(DrawingAction::MoveDimension(page, original, updated));
-                            }
-                        }
+                let InlineNoteEdit::View { sheet_name, page_index, view_key, note, .. } = edit;
+                if let Some(page) = self.pages.get(page_index).filter(|p| p.name == sheet_name)
+                    && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
+                {
+                    let trimmed = note.trim();
+                    let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    if next_note != model_view.label_note {
+                        pick = Some(DrawingAction::ViewTool(
+                            page,
+                            view_tools::ToolCommit::SetViewCallout {
+                                sheet: 0,
+                                view: view_key,
+                                label_note: next_note,
+                                label_offset: model_view.label_offset,
+                                arrow_offset: model_view.arrow_offset,
+                            },
+                        ));
                     }
                 }
             } else if !cancel {
                 view.inline_note_edit = Some(edit);
             }
         }
+        if view.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active)
+            && let Some(mut tool) = view.leader_tool.take()
+        {
+            let page = self.pages.iter().find(|page| tool.sheet_matches(&page.name));
+            match page {
+                Some(page) => match tool.show_inline_editor(ui, rect, &view.canvas, lang, page) {
+                    None => view.leader_tool = Some(tool),
+                    Some(leaders::LeaderToolEditorOutcome::Commit(annotation)) => {
+                        tool.reset_current();
+                        view.leader_tool = Some(tool);
+                        pick = Some(DrawingAction::AddLeader(page, annotation));
+                    }
+                    Some(leaders::LeaderToolEditorOutcome::Cancel) => {
+                        tool.reset_current();
+                        view.leader_tool = Some(tool);
+                        ui.ctx().request_repaint();
+                    }
+                },
+                None => view.leader_tool = Some(tool),
+            }
+        }
         if let Some(mut editor) = view.leader_editor.take() {
-            match editor.show(ui, lang) {
-                Some(leaders::LeaderEditorOutcome::Commit(updated)) => {
+            match editor.show(ui, rect, &view.canvas, lang) {
+                leaders::LeaderEditorOutcome::Continue => view.leader_editor = Some(editor),
+                leaders::LeaderEditorOutcome::Commit(updated) => {
                     if let Some(page) = self.pages.get(editor.page_index) {
                         pick = Some(DrawingAction::MoveDimension(page, editor.original.clone(), updated));
                     }
                 }
-                Some(leaders::LeaderEditorOutcome::Cancel) => {}
-                None => view.leader_editor = Some(editor),
+                leaders::LeaderEditorOutcome::Cancel => {}
+            }
+        }
+        if let Some(mut editor) = view.dimension_editor.take()
+            && let Some(page) = self.pages.get(editor.page_index)
+        {
+            match editor.show(ui, rect, &view.canvas, lang) {
+                leaders::DimensionEditorOutcome::Continue => view.dimension_editor = Some(editor),
+                leaders::DimensionEditorOutcome::Commit(updated) => {
+                    if serde_json::to_value(&updated).ok() != serde_json::to_value(&editor.original).ok() {
+                        pick = Some(DrawingAction::MoveDimension(page, editor.original.clone(), updated));
+                    }
+                }
+                leaders::DimensionEditorOutcome::Cancel => {}
             }
         }
         if let Some(mut editor) = view.requirements_editor.take()
@@ -8143,59 +8259,10 @@ mod tests {
     }
 
     #[test]
-    fn leader_tool_and_requirements_editor_commit_via_sections() {
+    fn requirements_editor_commit_via_section() {
         use egui_kittest::kittest::Queryable;
-        let (dir, path) = make_sheet_flange_drawing("leader-tool-ui", false);
         let ctx = egui::Context::default();
-        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
-        wait_for_preview(&mut drawing);
-        let lang = crate::i18n::I18n::of("ru");
-        let mut h = egui_kittest::Harness::builder().with_size([460.0, 900.0]).build_ui_state(
-            |ui, drawing: &mut Standalone| {
-                drawing.decoration_section(ui, &lang, OpenModels::default);
-            },
-            drawing,
-        );
-        h.run();
-        h.get_by_label("Выноска / Надпись").click();
-        h.run();
-        assert!(h.state().view.leader_tool_active(), "tool button starts the leader tool");
-        h.get_by_label("Добавить указатель").click();
-        h.run();
-        assert!(h.state().view.leader_tool.as_ref().is_some_and(|tool| tool.add_pointer), "add-pointer button arms another pointer");
-        let (point, shelf) = {
-            let page = &h.state().pages()[0];
-            let frame = page.sheet.frame;
-            ([frame.x + 25.0, frame.y + frame.h - 45.0], [frame.x + 55.0, frame.y + frame.h - 40.0])
-        };
-        {
-            let mut tool = h.state_mut().view.leader_tool.take().expect("leader tool active");
-            let page = &h.state().pages()[0];
-            assert!(tool.click(page, point, false, 1.0), "first click picks the view and pointer");
-            assert_eq!(tool.tips.len(), 1);
-            assert!(tool.click(page, [point[0] + 4.0, point[1] - 4.0], true, 1.0), "Shift-click adds an extra pointer");
-            assert_eq!(tool.tips.len(), 2);
-            tool.text_above = "Метка".into();
-            assert!(tool.click(page, shelf, false, 1.0), "second ordinary click places the shelf");
-            assert!(tool.annotation().is_some());
-            h.state_mut().view.leader_tool = Some(tool);
-        }
-        h.run();
-        h.get_by_label("Разместить выноску").click();
-        h.run();
-        if h.state().pending.is_none() && h.state().render_needed {
-            h.state_mut().start_render(ctx.clone(), OpenModels::default());
-        }
-        harness_wait_ready(&mut h);
-        assert!(!h.state().view.leader_tool_active(), "commit closes the tool");
-        assert_eq!(h.state().view.selected_leader(), Some((0, 0)), "new leader is selected");
-        let added = h.state().pages()[0].annotations().first().cloned().expect("leader created");
-        let mcadr_model::drawing::dimensions::DrawingAnnotation::Leader(leader) = added else { panic!("expected leader annotation") };
-        assert_eq!(leader.text_above, vec!["Метка"]);
-        assert_eq!(leader.tips.len(), 2);
-        let _ = dir;
-
-        // Open the TT editor from the same section and verify templates, live norm control and save.
+        // Open the TT editor from the section and verify templates, live norm control and save.
         let (dir, path) = make_sheet_flange_drawing("leader-tr-ui", false);
         let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
         wait_for_preview(&mut drawing);
@@ -8415,6 +8482,204 @@ mod tests {
             vec!["Первый пункт.".to_owned(), "Второй пункт.".to_owned()],
             "Ctrl+Enter saves the TT lines"
         );
+        let _ = dir;
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn leader_tool_continuous_inline_creation_enter_mouse_commit_and_escape() {
+        let (dir, path) = make_sheet_flange_drawing("leader-continuous", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        drawing.toggle_leader_tool();
+        assert!(drawing.view.leader_tool_active(), "hotkey/button helper arms the leader tool");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let frame = drawing.pages()[0].sheet.frame;
+        let origin_x = drawing.pages()[0].sheet.origin_x_mm;
+        let screen_pos = |drawing: &Standalone, point: [f64; 2]| drawing.view.canvas.screen(screen, [point[0] + origin_x, point[1]]);
+
+        // First leader: support click -> shelf click -> inline top text -> Tab -> bottom text -> Enter.
+        let support1 = [frame.x + 25.0, frame.y + frame.h - 45.0];
+        let shelf1 = [frame.x + 55.0, frame.y + frame.h - 40.0];
+        let support1_pos = screen_pos(&drawing, support1);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(support1_pos));
+        let shelf1_pos = screen_pos(&drawing, shelf1);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(shelf1_pos));
+        assert!(drawing.view.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active), "shelf click opens the inline editor");
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Верх1".into())]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Enter, egui::Modifiers::SHIFT)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Верх2".into())]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Низ".into())]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.view.leader_tool_active(), "Enter commits but keeps the tool active");
+        let first = drawing.pages()[0].annotations().first().cloned().expect("first leader");
+        let DrawingAnnotation::Leader(first) = first else { panic!("expected leader") };
+        assert_eq!(first.text_above, vec!["Верх1", "Верх2"], "Shift+Enter breaks the line inside the top field");
+        assert_eq!(first.text_below, vec!["Низ"]);
+
+        // Second leader: mouse click outside the inline editor commits and keeps the tool active.
+        let support2 = [frame.x + 25.0, frame.y + frame.h - 70.0];
+        let shelf2 = [frame.x + 55.0, frame.y + frame.h - 65.0];
+        let support2_pos = screen_pos(&drawing, support2);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(support2_pos));
+        let shelf2_pos = screen_pos(&drawing, shelf2);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(shelf2_pos));
+        assert!(drawing.view.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Мышь".into())]);
+        let anchor = screen_pos(&drawing, shelf2);
+        let outside = Pos2::new(if anchor.x < 550.0 { 1080.0 } else { 20.0 }, 730.0);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(outside));
+        wait_for_preview(&mut drawing);
+        assert!(drawing.view.leader_tool_active(), "outside click commits and keeps the tool active");
+        assert_eq!(drawing.pages()[0].annotations().len(), 2, "two leaders created by the continuous tool");
+        let DrawingAnnotation::Leader(second) = drawing.pages()[0].annotations()[1].clone() else { panic!("expected leader") };
+        assert_eq!(second.text_above, vec!["Мышь"]);
+
+        // Esc in the text cancels the unfinished leader; the second Esc closes the tool.
+        let support3 = [frame.x + 25.0, frame.y + frame.h - 95.0];
+        let shelf3 = [frame.x + 55.0, frame.y + frame.h - 90.0];
+        let support3_pos = screen_pos(&drawing, support3);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(support3_pos));
+        let shelf3_pos = screen_pos(&drawing, shelf3);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(shelf3_pos));
+        assert!(drawing.view.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(drawing.view.leader_tool_active(), "first Esc only cancels the unfinished leader");
+        assert!(!drawing.view.leader_tool.as_ref().unwrap().editor_active(), "the inline editor closes after cancelling");
+        assert_eq!(drawing.pages()[0].annotations().len(), 2, "cancelled leader is not added");
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(!drawing.view.leader_tool_active(), "second Esc closes the tool");
+        let _ = dir;
+    }
+
+    #[test]
+    fn leader_tool_n_key_arms_an_extra_pointer() {
+        let (dir, path) = make_sheet_flange_drawing("leader-extra-n", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        drawing.toggle_leader_tool();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let frame = drawing.pages()[0].sheet.frame;
+        let origin_x = drawing.pages()[0].sheet.origin_x_mm;
+        let screen_pos = |drawing: &Standalone, point: [f64; 2]| drawing.view.canvas.screen(screen, [point[0] + origin_x, point[1]]);
+        let first = [frame.x + 25.0, frame.y + frame.h - 45.0];
+        let second = [frame.x + 75.0, frame.y + frame.h - 55.0];
+        let first_pos = screen_pos(&drawing, first);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(first_pos));
+        assert_eq!(drawing.view.leader_tool.as_ref().map(leaders::LeaderTool::pointer_count), Some(1));
+        assert!(!drawing.view.leader_tool.as_ref().unwrap().add_pointer);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::N, egui::Modifiers::NONE)]);
+        assert!(drawing.view.leader_tool.as_ref().unwrap().add_pointer, "N arms another pointer while the tool waits for support/shelf clicks");
+        let second_pos = screen_pos(&drawing, second);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(second_pos));
+        assert_eq!(drawing.view.leader_tool.as_ref().map(leaders::LeaderTool::pointer_count), Some(2), "next click adds the second tip");
+        assert!(!drawing.view.leader_tool.as_ref().unwrap().add_pointer, "the armed pointer resets after the click");
+        let _ = dir;
+    }
+
+    #[test]
+    fn double_click_leader_opens_inline_two_row_editor_with_tab_and_undo_redo() {
+        let (dir, path) = make_sheet_flange_drawing("leader-inline-edit", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let sheet = drawing.doc().unwrap().sheets()[0]["name"].as_str().unwrap().to_owned();
+        let view = drawing.pages()[0].views[0].key();
+        let mut leader = leader_test_annotation(&drawing.pages()[0], view);
+        leader.text_above = vec!["Верх".into()];
+        leader.text_below = vec!["Низ".into()];
+        drawing.add_leader(&sheet, leader, OpenModels::default()).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let pos = {
+            let page = &drawing.pages()[0];
+            let mark = page.dimension_label(0).expect("leader label").clone();
+            drawing.view.canvas.screen(screen, [mark.center[0] + page.sheet.origin_x_mm, mark.center[1]])
+        };
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert!(drawing.view.leader_editor_open(), "double click opens the inline leader editor");
+        let select_all = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::A, select_all)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Новый верх".into())]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::A, select_all)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Новый низ".into())]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.view.leader_editor_open(), "Enter closes the inline leader editor");
+        let DrawingAnnotation::Leader(updated) = drawing.pages()[0].annotations()[0].clone() else { panic!("expected leader") };
+        assert_eq!(updated.text_above, vec!["Новый верх"]);
+        assert_eq!(updated.text_below, vec!["Новый низ"]);
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let DrawingAnnotation::Leader(undone) = drawing.pages()[0].annotations()[0].clone() else { panic!("expected leader") };
+        assert_eq!(undone.text_above, vec!["Верх"]);
+        assert_eq!(undone.text_below, vec!["Низ"]);
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let DrawingAnnotation::Leader(redone) = drawing.pages()[0].annotations()[0].clone() else { panic!("expected leader") };
+        assert_eq!(redone.text_above, vec!["Новый верх"]);
+        assert_eq!(redone.text_below, vec!["Новый низ"]);
+        let _ = dir;
+    }
+
+    #[test]
+    fn double_click_dimension_opens_inline_two_row_editor_with_tab_note_below_and_undo_redo() {
+        let (dir, path) = make_sheet_flange_drawing("dimension-inline-edit", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        add_test_horizontal_dimension(&mut drawing);
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let pos = {
+            let page = &drawing.pages()[0];
+            let mark = page.dimension_label(0).expect("dimension label").clone();
+            drawing.view.canvas.screen(screen, [mark.center[0] + page.sheet.origin_x_mm, mark.center[1]])
+        };
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert!(drawing.view.dimension_editor_open(), "double click opens the inline dimension editor");
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Примечание".into())]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::Text("Второй ряд".into())]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.view.dimension_editor_open(), "Enter closes the inline dimension editor");
+        let updated = drawing.pages()[0].annotations()[0].clone();
+        assert_eq!(updated.note(), Some("Примечание"));
+        assert_eq!(updated.note_below(), Some("Второй ряд"));
+        let hit = drawing.pages()[0].dimension_hits()[0].clone();
+        assert_eq!(hit.texts().count(), 2, "dimension hit covers both text rows");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let undone = drawing.pages()[0].annotations()[0].clone();
+        assert_eq!(undone.note(), None);
+        assert_eq!(undone.note_below(), None);
+        assert_eq!(drawing.pages()[0].dimension_hits()[0].texts().count(), 1);
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let redone = drawing.pages()[0].annotations()[0].clone();
+        assert_eq!(redone.note(), Some("Примечание"));
+        assert_eq!(redone.note_below(), Some("Второй ряд"));
         let _ = dir;
     }
 }

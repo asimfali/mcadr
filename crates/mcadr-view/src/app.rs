@@ -16759,6 +16759,9 @@ impl Viewer {
                 Act::DrawingDimension => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::dimension_ready);
                 }
+                Act::DrawingLeader => {
+                    return !self.local_sketch_editing() && self.active_drawing().is_some_and(|drawing| drawing.session().is_some());
+                }
                 Act::DrawingSplit => return true,
                 Act::DrawingSplitAxis => return self.workspace_mode == WorkspaceMode::Split,
                 Act::DrawingForPart => return self.drawing_for_part_available(),
@@ -16800,8 +16803,8 @@ impl Viewer {
         }
         let here = match a.context {
             Context::Anywhere => true,
-            Context::Model => self.docs[self.active].sketch.is_none(),
-            Context::Sketch => self.docs[self.active].sketch.is_some(),
+            Context::Model => !self.embedded_drawing_focused() && self.docs[self.active].sketch.is_none(),
+            Context::Sketch => !self.embedded_drawing_focused() && self.docs[self.active].sketch.is_some(),
             Context::ModelOrSketch => !self.embedded_drawing_focused(),
             Context::Drawing => self.embedded_drawing_focused(),
         };
@@ -16825,6 +16828,9 @@ impl Viewer {
             Act::DrawingFromModel => self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
             Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload => false,
             Act::DrawingDimension => self.embedded_dimension_ready(),
+            Act::DrawingLeader => {
+                self.embedded_preview_result().is_some_and(|result| result.as_ref().as_ref().is_ok_and(|preview| !preview.pages.is_empty()))
+            }
             Act::DrawingSplit => self.drawing_present(),
             Act::DrawingSplitAxis => self.workspace_mode == WorkspaceMode::Split && self.drawing_present(),
             Act::DrawingForPart => self.drawing_for_part_available(),
@@ -16934,6 +16940,15 @@ impl Viewer {
                     false
                 }
             }
+            Act::DrawingLeader => {
+                if self.drawing_active() {
+                    self.active_drawing().is_some_and(crate::drawing::Standalone::leader_tool_active)
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.leader_tool_active()
+                } else {
+                    false
+                }
+            }
             Act::DrawingViewAuxiliary => {
                 self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Auxiliary))
             }
@@ -17022,6 +17037,15 @@ impl Viewer {
                     }
                 } else if self.embedded_drawing_focused() {
                     self.docs[self.active].drawing_view.toggle_smart_dimension();
+                }
+            }
+            Act::DrawingLeader => {
+                if self.drawing_active() {
+                    if let Some(drawing) = self.active_drawing_mut() {
+                        drawing.toggle_leader_tool();
+                    }
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.toggle_leader_tool(String::new());
                 }
             }
             Act::Save => {
@@ -18296,6 +18320,10 @@ impl Viewer {
                     "add_drawing_dimension"
                 };
                 self.send(Request::Command(command, params));
+            }
+            Some(crate::drawing::DrawingAction::AddLeader(page, leader)) => {
+                let params = json!({"sheet": page.name, "leader": leader});
+                self.send(Request::Command("add_leader", params));
             }
             Some(crate::drawing::DrawingAction::MoveDimension(page, previous, dimension)) => {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
@@ -28401,6 +28429,26 @@ mod tests {
     }
 
     #[test]
+    fn drawing_leader_shortcut_toggles_leader_tool() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert!(h.state().available(Act::DrawingLeader.action()));
+        h.key_press(egui::Key::L);
+        h.run();
+        assert!(h.state().shown_drawing().unwrap().leader_tool_active(), "L arms the leader tool in a drawing");
+        assert!(h.state().checked(Act::DrawingLeader));
+        h.key_press(egui::Key::L);
+        h.run();
+        assert!(!h.state().shown_drawing().unwrap().leader_tool_active(), "L again disarms the leader tool");
+        assert!(!h.state().checked(Act::DrawingLeader));
+    }
+
+    #[test]
     fn drawing_side_commands_wrap_in_rows() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
         let (mut v, _inbox) = viewer("symmetric_plate.json");
@@ -29335,6 +29383,13 @@ mod tests {
         assert!(h.query_by_label("Material").is_some());
         assert!(h.state().available(Act::DrawingDimension.action()), "D is available for the embedded drawing");
         assert!(h.query_by_label("Dimension").is_some(), "and the smart tile is in the dimensions section");
+        assert!(h.state().available(Act::DrawingLeader.action()), "L is available for the embedded drawing");
+        h.key_press(egui::Key::L);
+        h.run();
+        assert!(h.state().docs[0].drawing_view.leader_tool_active(), "L arms the leader tool in the embedded drawing");
+        h.key_press(egui::Key::L);
+        h.run();
+        assert!(!h.state().docs[0].drawing_view.leader_tool_active(), "L disarms the embedded leader tool");
 
         h.get_by_label(&part_label).click();
         h.run();
