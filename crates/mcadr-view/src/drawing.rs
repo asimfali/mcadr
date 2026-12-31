@@ -313,28 +313,22 @@ fn paper_rect_screen(rect_mm: [f64; 4], point: impl Fn([f64; 2]) -> Pos2) -> Rec
     Rect::from_two_pos(point([rect_mm[0], rect_mm[1]]), point([rect_mm[0] + rect_mm[2], rect_mm[1] + rect_mm[3]]))
 }
 
-/// Visible callout under `pos`: its shelf box first, then its leader leg.
-fn callout_hit<'a, T>(
-    callouts: &'a [T],
-    pos: Pos2,
-    point: &impl Fn([f64; 2]) -> Pos2,
-    hidden: impl Fn(&T) -> bool,
-    rect: impl Fn(&T) -> [f64; 4],
-    leg: impl Fn(&T) -> [[f64; 2]; 2],
-) -> Option<&'a T> {
+const CALLOUT_RECT_PADDING_PX: f32 = 2.5;
+
+/// Visible bend callout under `pos`: its shelf box first, then its leader leg.
+fn bend_callout_hit<'a>(page: &'a DrawingPage, pos: Pos2, point: &impl Fn([f64; 2]) -> Pos2) -> Option<&'a PlacedBendCallout> {
     const LEG_TOLERANCE_PX: f32 = 6.0;
-    for callout in callouts {
-        if !hidden(callout) && paper_rect_screen(rect(callout), point).expand(2.5).contains(pos) {
+    for callout in &page.bend_callouts {
+        if !callout.hidden && paper_rect_screen(callout.rect, point).expand(CALLOUT_RECT_PADDING_PX).contains(pos) {
             return Some(callout);
         }
     }
-    let mut best: Option<(f32, &'a T)> = None;
-    for callout in callouts {
-        if hidden(callout) {
+    let mut best: Option<(f32, &'a PlacedBendCallout)> = None;
+    for callout in &page.bend_callouts {
+        if callout.hidden {
             continue;
         }
-        let [tip, placement] = leg(callout);
-        let distance = path_distance_sq(pos, &[point(tip), point(placement)]);
+        let distance = path_distance_sq(pos, &[point(callout.tip), point(callout.placement)]);
         if distance <= LEG_TOLERANCE_PX * LEG_TOLERANCE_PX && best.is_none_or(|(best_distance, _)| distance < best_distance) {
             best = Some((distance, callout));
         }
@@ -342,41 +336,35 @@ fn callout_hit<'a, T>(
     best.map(|(_, callout)| callout)
 }
 
-/// Visible bend callout under `pos`: its shelf box first, then its leader leg.
-fn bend_callout_hit<'a>(page: &'a DrawingPage, pos: Pos2, point: &impl Fn([f64; 2]) -> Pos2) -> Option<&'a PlacedBendCallout> {
-    callout_hit(&page.bend_callouts, pos, point, |callout| callout.hidden, |callout| callout.rect, |callout| [callout.tip, callout.placement])
-}
-
-/// Visible hole callout under `pos`: its shelf box first, then its leader leg.
+/// Visible hole designation under `pos`: its frame only, since designations have no leader.
 fn hole_callout_hit<'a>(page: &'a DrawingPage, pos: Pos2, point: &impl Fn([f64; 2]) -> Pos2) -> Option<&'a PlacedHoleCallout> {
-    callout_hit(&page.hole_callouts, pos, point, |callout| callout.hidden, |callout| callout.rect, |callout| [callout.tip, callout.placement])
+    page.hole_callouts.iter().find(|callout| !callout.hidden && paper_rect_screen(callout.rect, point).expand(CALLOUT_RECT_PADDING_PX).contains(pos))
 }
 
 /// Localized label of a hole summary sign.
 fn hole_symbol_label(lang: &crate::i18n::I18n, symbol: HoleSummarySymbol) -> &str {
     match symbol {
-        HoleSummarySymbol::Circle => lang.t("drawing-hole-symbol-circle", "circle"),
-        HoleSummarySymbol::Triangle => lang.t("drawing-hole-symbol-triangle", "triangle"),
-        HoleSummarySymbol::Square => lang.t("drawing-hole-symbol-square", "square"),
-        HoleSummarySymbol::Diamond => lang.t("drawing-hole-symbol-diamond", "diamond"),
-        HoleSummarySymbol::Cross => lang.t("drawing-hole-symbol-cross", "cross"),
+        HoleSummarySymbol::Quadrant => lang.t("drawing-hole-symbol-quadrant", "quadrant (top-right)"),
+        HoleSummarySymbol::Half => lang.t("drawing-hole-symbol-half", "right half"),
+        HoleSummarySymbol::ThreeQuarters => lang.t("drawing-hole-symbol-three-quarters", "three quarters (except top-left)"),
+        HoleSummarySymbol::Diagonals => lang.t("drawing-hole-symbol-diagonals", "diagonals (top-left & bottom-right)"),
     }
 }
 
-/// Header and tree row text of one placed hole callout.
+/// Header and tree row text of one placed hole designation.
 fn hole_callout_label(lang: &crate::i18n::I18n, callout: &PlacedHoleCallout) -> String {
     if callout.symbol.is_some() {
         return hole_callout_title(lang, callout);
     }
     let text = if callout.text.trim().is_empty() { callout.number.to_string() } else { callout.text.clone() };
-    lang.f("drawing-hole-callout-row", "{ $text } — hole callout", &[("text", text.as_str())])
+    lang.f("drawing-hole-callout-row", "{ $text } — hole designation", &[("text", text.as_str())])
 }
 
-/// Short title of one hole callout inside the note editor heading.
+/// Short title of one hole designation inside the note editor heading.
 fn hole_callout_title(lang: &crate::i18n::I18n, callout: &PlacedHoleCallout) -> String {
     if let Some(symbol) = callout.symbol {
         let symbol = hole_symbol_label(lang, symbol);
-        return lang.f("drawing-hole-callout-row-symbol", "Hole callout: { $symbol }", &[("symbol", symbol)]);
+        return lang.f("drawing-hole-callout-row-symbol", "Hole designation: { $symbol }", &[("symbol", symbol)]);
     }
     if !callout.text.trim().is_empty() { callout.text.clone() } else { callout.number.to_string() }
 }
@@ -3084,7 +3072,7 @@ impl Standalone {
                         }
                     }
                     if !row.hole_callouts.is_empty() {
-                        ui.label(format!("{}: {}", lang.t("drawing-hole-callouts", "Hole callouts"), row.hole_callouts.len()));
+                        ui.label(format!("{}: {}", lang.t("drawing-hole-callouts", "Hole designations"), row.hole_callouts.len()));
                         for callout in &row.hole_callouts {
                             let on = row.page_index.is_some_and(|page| {
                                 selected_hole_callout.as_ref().is_some_and(|(selected_page, key)| *selected_page == page && *key == callout.key)
@@ -3116,7 +3104,7 @@ impl Standalone {
                                         });
                                         ui.close();
                                     }
-                                    if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole callouts")).clicked() {
+                                    if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
                                         hole_callout_action = Some(HoleCalloutTreeAction::ShowAll { sheet_index: index });
                                         ui.close();
                                     }
@@ -3869,9 +3857,12 @@ impl Standalone {
                 {
                     show_hidden_bend_callouts = true;
                 }
-                let show_all_hole_hint = lang.t("drawing-hole-callout-show-all-hint", "No hidden hole callouts on this sheet");
+                let show_all_hole_hint = lang.t("drawing-hole-callout-show-all-hint", "No hidden hole designations on this sheet");
                 if ui
-                    .add_enabled(has_hidden_hole_callouts, egui::Button::new(lang.t("drawing-hole-callout-show-all", "Show hidden hole callouts")))
+                    .add_enabled(
+                        has_hidden_hole_callouts,
+                        egui::Button::new(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")),
+                    )
                     .on_disabled_hover_text(show_all_hole_hint)
                     .clicked()
                 {
@@ -7422,7 +7413,7 @@ impl Preview {
                                         Some(HoleCalloutAction::Hidden { page_index: *page_index, key: key.clone(), hidden: true });
                                     close_menu = true;
                                 }
-                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole callouts")).clicked() {
+                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
                                     pending_hole_callout = Some(HoleCalloutAction::ShowAll { page_index: *page_index });
                                     close_menu = true;
                                 }
@@ -7436,7 +7427,7 @@ impl Preview {
                                     pending_callout = Some(BendCalloutAction::ShowAll { page_index: *page_index });
                                     close_menu = true;
                                 }
-                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole callouts")).clicked() {
+                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
                                     pending_hole_callout = Some(HoleCalloutAction::ShowAll { page_index: *page_index });
                                     close_menu = true;
                                 }
@@ -7454,7 +7445,7 @@ impl Preview {
                                     }
                                     close_menu = true;
                                 }
-                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole callouts")).clicked() {
+                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
                                     pending_hole_callout = Some(HoleCalloutAction::ShowAll { page_index: *page_index });
                                     close_menu = true;
                                 }
@@ -7635,7 +7626,7 @@ impl Preview {
                     mut focus_requested,
                     mut is_manual,
                 } => {
-                    let kind_label = lang.t("drawing-hole-callout-note", "Hole callout note");
+                    let kind_label = lang.t("drawing-hole-callout-note", "Hole designation note");
                     let hint = lang.t("drawing-hole-callout-note-hint", "Note");
                     let reset_label = lang.t("drawing-hole-callout-reset-position", "Reset to auto position");
                     let apply_label = lang.t("drawing-view-apply", "Apply");
@@ -10727,6 +10718,14 @@ mod tests {
         }
     }
 
+    fn collect_selected_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_selected_texts(shape, out)),
+            egui::Shape::Text(text) if text.fallback_color == SELECTED => out.push(text.galley.text().to_owned()),
+            _ => {}
+        }
+    }
+
     fn collect_accent_rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_accent_rects(shape, out)),
@@ -12147,16 +12146,15 @@ mod tests {
         let callout = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).expect("hole callout");
         if let Some(symbol) = callout.symbol {
             let symbol_label = match symbol {
-                HoleSummarySymbol::Circle => lang.t("drawing-hole-symbol-circle", "circle"),
-                HoleSummarySymbol::Triangle => lang.t("drawing-hole-symbol-triangle", "triangle"),
-                HoleSummarySymbol::Square => lang.t("drawing-hole-symbol-square", "square"),
-                HoleSummarySymbol::Diamond => lang.t("drawing-hole-symbol-diamond", "diamond"),
-                HoleSummarySymbol::Cross => lang.t("drawing-hole-symbol-cross", "cross"),
+                HoleSummarySymbol::Quadrant => lang.t("drawing-hole-symbol-quadrant", "quadrant (top-right)"),
+                HoleSummarySymbol::Half => lang.t("drawing-hole-symbol-half", "right half"),
+                HoleSummarySymbol::ThreeQuarters => lang.t("drawing-hole-symbol-three-quarters", "three quarters (except top-left)"),
+                HoleSummarySymbol::Diagonals => lang.t("drawing-hole-symbol-diagonals", "diagonals (top-left & bottom-right)"),
             };
-            return lang.f("drawing-hole-callout-row-symbol", "Hole callout: { $symbol }", &[("symbol", symbol_label)]);
+            return lang.f("drawing-hole-callout-row-symbol", "Hole designation: { $symbol }", &[("symbol", symbol_label)]);
         }
         let text = if callout.text.trim().is_empty() { callout.number.to_string() } else { callout.text.clone() };
-        lang.f("drawing-hole-callout-row", "{ $text } — hole callout", &[("text", text.as_str())])
+        lang.f("drawing-hole-callout-row", "{ $text } — hole designation", &[("text", text.as_str())])
     }
 
     #[test]
@@ -12462,7 +12460,7 @@ mod tests {
         h.run();
         assert!(h.state().pages()[0].hole_table_shown, "Undo restores the hole table");
         assert!(h.state().pages()[0].hole_table_rect.is_some(), "Undo restores the hole table rect");
-        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "№ отв."));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Номер отв."));
         assert!(h.state().doc().unwrap().sheets()[0]["metadata"].get("drawing.hole_table").is_some());
         assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_table_origin"].is_array());
 
@@ -12499,8 +12497,8 @@ mod tests {
         assert!(h.query_by_label(lang.t("drawing-hole-table-editor-title", "Hole table")).is_some());
 
         // Mode: Coordinate -> Summary changes the table texts.
-        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "№ отв."));
-        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Обозн."));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Номер отв."));
+        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Обозначение отверстий"));
         h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("mode combo").click();
         h.run();
         h.get_by_label(lang.t("drawing-hole-table-mode-summary", "Summary")).click();
@@ -12508,8 +12506,9 @@ mod tests {
         harness_wait_ready(&mut h);
         h.run();
         assert_eq!(h.state().pages()[0].hole_table_mode, Some(HoleTableMode::Summary));
-        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Обозн."));
-        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "№ отв."));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Обозначение отверстий"));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Кол."));
+        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Номер отв."));
         assert!(h.state().view.hole_table_editor_open(), "mode change keeps the editor open");
 
         // Marker: letters -> symbols adds vector sign strokes.
@@ -12735,6 +12734,24 @@ mod tests {
         run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
         assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())), "All mode selects a hole callout");
         assert_eq!(drawing.view.selected_view(), None);
+        // Designations have no leader: the hole centre itself must not hit the designation frame.
+        let tip_pos = {
+            let page = &drawing.pages()[0];
+            let callout = page.hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+            let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+            point(callout.tip)
+        };
+        drawing.clear_selection();
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(tip_pos));
+        assert_eq!(
+            drawing.view.selected_hole_callout(),
+            None,
+            "clicking the hole centre between the hole and its designation must not select the designation"
+        );
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())));
         let expected = {
             let page = &drawing.pages()[0];
             let callout = page.hole_callouts.iter().find(|callout| callout.key == key).unwrap();
@@ -12783,7 +12800,7 @@ mod tests {
             .with_size([420.0, 900.0])
             .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
         h.run();
-        let heading = format!("{}: 3", lang.t("drawing-hole-callouts", "Hole callouts"));
+        let heading = format!("{}: 3", lang.t("drawing-hole-callouts", "Hole designations"));
         assert!(h.query_by_label(&heading).is_some(), "tree heading `{heading}` missing");
         let row = hole_callout_row_label(&lang, h.state(), &key);
         assert_eq!(
@@ -12821,6 +12838,7 @@ mod tests {
         run_drawing_events(&mut drawing, &ctx, screen, vec![]);
         let key = first_visible_hole_callout_key(&drawing);
         let before = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().placement;
+        let callout_text = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().text.clone();
         let from = hole_callout_screen_center(&drawing, screen, &key);
         let to = from + Vec2::new(36.0, 24.0);
         drawing.clear_selection();
@@ -12850,11 +12868,11 @@ mod tests {
         );
         let mut output = step_drawing(&mut drawing, &ctx, screen, vec![]);
         output.textures_delta.clear();
-        let mut lines = Vec::new();
+        let mut texts = Vec::new();
         for clipped in &output.shapes {
-            collect_selected_line_segments(&clipped.shape, &mut lines);
+            collect_selected_texts(&clipped.shape, &mut texts);
         }
-        assert!(!lines.is_empty(), "live drag preview draws hole callout strokes");
+        assert!(texts.iter().any(|text| text == &callout_text), "live drag preview draws hole designation text: {texts:?}");
         run_drawing_events(
             &mut drawing,
             &ctx,
@@ -12998,7 +13016,7 @@ mod tests {
         let key = first_visible_hole_callout_key(&drawing);
         let pos = hole_callout_screen_center(&drawing, screen, &key);
         let lang = crate::i18n::I18n::of("ru");
-        let show_all_label = lang.t("drawing-hole-callout-show-all", "Show hidden hole callouts");
+        let show_all_label = lang.t("drawing-hole-callout-show-all", "Show hidden hole designations");
         {
             let mut h = egui_kittest::Harness::builder()
                 .with_size([420.0, 900.0])
@@ -13031,7 +13049,7 @@ mod tests {
             after_page.sheet.texts.iter().filter(|text| text.text == callout_text).count() < before_texts,
             "hidden hole callout text is no longer drawn"
         );
-        assert!(after_page.strokes.len() < before_strokes, "hidden hole callout strokes are no longer drawn");
+        assert_eq!(after_page.strokes.len(), before_strokes, "hole centre marks stay drawn when the designation is hidden");
         drawing.undo().unwrap();
         drawing.start_render(ctx.clone(), OpenModels::default());
         wait_for_preview(&mut drawing);
@@ -13234,7 +13252,7 @@ mod tests {
         assert!(h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "context menu hides the hole callout");
 
         // The hole table menu offers showing hidden hole callouts.
-        let show_all_label = lang.t("drawing-hole-callout-show-all", "Show hidden hole callouts");
+        let show_all_label = lang.t("drawing-hole-callout-show-all", "Show hidden hole designations");
         h.state_mut().view.label_context_menu = Some((LabelHit::HoleTable { page_index: 0 }, Pos2::new(120.0, 120.0)));
         h.run();
         h.get_by_label(show_all_label).click();

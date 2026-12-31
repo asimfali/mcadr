@@ -1043,15 +1043,19 @@ pub enum HoleTableSortOrder {
     ByDiameterThenXY,
 }
 
-/// Conventional sign marking a hole group (GOST 2.307-2011, fig. 77).
+/// Conventional sign marking a hole group (GOST 2.307-2011, fig. 76, 77):
+/// a circle with centreline cross and filled quadrants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HoleSummarySymbol {
-    Circle,
-    Triangle,
-    Square,
-    Diamond,
-    Cross,
+    /// Upper-right quadrant filled.
+    Quadrant,
+    /// Right half filled (upper-right and lower-right quadrants).
+    Half,
+    /// Three quadrants filled, only upper-left left white.
+    ThreeQuarters,
+    /// Upper-left and lower-right quadrants filled.
+    Diagonals,
 }
 
 /// Settings for the coordinate and summary hole tables.
@@ -1060,7 +1064,6 @@ pub enum HoleSummarySymbol {
 pub struct HoleTableStyle {
     pub hole_table_mode: HoleTableMode,
     pub hole_summary_marker: HoleSummaryMarker,
-    pub hole_callout_ending: LeaderEnding,
     pub hole_show_datum_axes: bool,
     pub hole_sort_order: HoleTableSortOrder,
     pub hole_fit_stamp_width: bool,
@@ -1071,7 +1074,6 @@ impl Default for HoleTableStyle {
         Self {
             hole_table_mode: HoleTableMode::Coordinate,
             hole_summary_marker: HoleSummaryMarker::Letter,
-            hole_callout_ending: LeaderEnding::Arrow,
             hole_show_datum_axes: true,
             hole_sort_order: HoleTableSortOrder::ByXY,
             hole_fit_stamp_width: false,
@@ -1085,49 +1087,50 @@ impl HoleTableStyle {
     }
 }
 
-/// Line segments approximating a hole-summary conditional sign (GOST 2.307-2011, fig. 77)
-/// centred at `center`, with overall width and height `size` in sheet or model millimetres.
+/// Line segments drawing a hole-summary conditional sign (GOST 2.307-2011, fig. 76, 77)
+/// centred at `center`, with overall circle diameter `size` in sheet or model millimetres.
 ///
-/// The cross sign is the diagonal X across the square. Segments are returned in a stable order.
+/// Each sign consists of a 16-gon circle, a centreline cross extending 25% beyond the circle,
+/// and a dense fan of radial strokes filling the black quadrants. Segments are returned in a
+/// stable order: circle, cross, then fills by quadrant (NE, SE, SW, NW).
 pub fn summary_symbol_segments(symbol: HoleSummarySymbol, center: [f64; 2], size: f64) -> Vec<[[f64; 2]; 2]> {
     if !center[0].is_finite() || !center[1].is_finite() || !size.is_finite() || size <= 0.0 {
         return Vec::new();
     }
-    let half = size * 0.5;
-    let point = |x: f64, y: f64| [center[0] + x * half, center[1] + y * half];
-    match symbol {
-        HoleSummarySymbol::Circle => {
-            const SIDES: usize = 16;
-            let vertices: Vec<[f64; 2]> = (0..SIDES)
-                .map(|i| {
-                    let angle = std::f64::consts::TAU * i as f64 / SIDES as f64;
-                    point(libm::cos(angle), libm::sin(angle))
-                })
-                .collect();
-            (0..SIDES).map(|i| [vertices[i], vertices[(i + 1) % SIDES]]).collect()
-        }
-        HoleSummarySymbol::Triangle => {
-            let apex = point(0.0, 1.0);
-            let left = point(-1.0, -1.0);
-            let right = point(1.0, -1.0);
-            vec![[apex, left], [left, right], [right, apex]]
-        }
-        HoleSummarySymbol::Square => {
-            let bottom_left = point(-1.0, -1.0);
-            let bottom_right = point(1.0, -1.0);
-            let top_right = point(1.0, 1.0);
-            let top_left = point(-1.0, 1.0);
-            vec![[bottom_left, bottom_right], [bottom_right, top_right], [top_right, top_left], [top_left, bottom_left]]
-        }
-        HoleSummarySymbol::Diamond => {
-            let top = point(0.0, 1.0);
-            let right = point(1.0, 0.0);
-            let bottom = point(0.0, -1.0);
-            let left = point(-1.0, 0.0);
-            vec![[top, right], [right, bottom], [bottom, left], [left, top]]
-        }
-        HoleSummarySymbol::Cross => vec![[point(-1.0, -1.0), point(1.0, 1.0)], [point(-1.0, 1.0), point(1.0, -1.0)]],
+    let radius = size * 0.5;
+    let point = |angle: f64, r: f64| [center[0] + libm::cos(angle) * r, center[1] + libm::sin(angle) * r];
+    let mut segments = Vec::new();
+
+    const SIDES: usize = 16;
+    let vertices: Vec<[f64; 2]> = (0..SIDES)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * i as f64 / SIDES as f64;
+            point(angle, radius)
+        })
+        .collect();
+    for i in 0..SIDES {
+        segments.push([vertices[i], vertices[(i + 1) % SIDES]]);
     }
+
+    let arm = radius * 1.25;
+    segments.push([[center[0] - arm, center[1]], [center[0] + arm, center[1]]]);
+    segments.push([[center[0], center[1] - arm], [center[0], center[1] + arm]]);
+
+    const FAN_RAYS: usize = 20;
+    let quadrants: &[(f64, f64)] = match symbol {
+        HoleSummarySymbol::Quadrant => &[(0.0, 90.0)],
+        HoleSummarySymbol::Half => &[(0.0, 90.0), (-90.0, 0.0)],
+        HoleSummarySymbol::ThreeQuarters => &[(0.0, 90.0), (-90.0, 0.0), (-180.0, -90.0)],
+        HoleSummarySymbol::Diagonals => &[(-90.0, 0.0), (90.0, 180.0)],
+    };
+    for &(start_deg, end_deg) in quadrants {
+        for i in 0..FAN_RAYS {
+            let t = i as f64 / (FAN_RAYS - 1) as f64;
+            let angle = (start_deg + (end_deg - start_deg) * t).to_radians();
+            segments.push([center, point(angle, radius)]);
+        }
+    }
+    segments
 }
 
 /// Hatching parameters for section views (GOST 2.306-68).
@@ -3680,7 +3683,6 @@ mod tests {
         let defaults = HoleTableStyle::default();
         assert_eq!(defaults.hole_table_mode, HoleTableMode::Coordinate);
         assert_eq!(defaults.hole_summary_marker, HoleSummaryMarker::Letter);
-        assert_eq!(defaults.hole_callout_ending, LeaderEnding::Arrow);
         assert!(defaults.hole_show_datum_axes);
         assert_eq!(defaults.hole_sort_order, HoleTableSortOrder::ByXY);
         assert!(!defaults.hole_fit_stamp_width);
@@ -3697,7 +3699,6 @@ mod tests {
         let custom = HoleTableStyle {
             hole_table_mode: HoleTableMode::Summary,
             hole_summary_marker: HoleSummaryMarker::Symbol,
-            hole_callout_ending: LeaderEnding::Dot,
             hole_show_datum_axes: false,
             hole_sort_order: HoleTableSortOrder::ByDiameterThenXY,
             hole_fit_stamp_width: true,
@@ -3706,7 +3707,6 @@ mod tests {
         let json = serde_json::to_value(custom).unwrap();
         assert_eq!(json["hole_table_mode"], "summary");
         assert_eq!(json["hole_summary_marker"], "symbol");
-        assert_eq!(json["hole_callout_ending"], "dot");
         let roundtrip: HoleTableStyle = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip, custom);
 
@@ -3721,37 +3721,68 @@ mod tests {
     fn summary_symbol_segments_are_deterministic_finite_and_bounded() {
         let center = [12.5, -3.0];
         let size = 4.0;
-        for symbol in
-            [HoleSummarySymbol::Circle, HoleSummarySymbol::Triangle, HoleSummarySymbol::Square, HoleSummarySymbol::Diamond, HoleSummarySymbol::Cross]
-        {
+        let symbols = [HoleSummarySymbol::Quadrant, HoleSummarySymbol::Half, HoleSummarySymbol::ThreeQuarters, HoleSummarySymbol::Diagonals];
+        let mut all = Vec::new();
+        for symbol in symbols {
             let segments = summary_symbol_segments(symbol, center, size);
             assert!(!segments.is_empty(), "{symbol:?}");
             assert_eq!(segments, summary_symbol_segments(symbol, center, size), "{symbol:?}");
+            assert!(segments.len() >= 18, "{symbol:?}");
             for [from, to] in &segments {
                 for p in [from, to] {
                     assert!(p[0].is_finite() && p[1].is_finite(), "{symbol:?}");
-                    assert!((p[0] - center[0]).abs() <= size * 0.5 + 1e-12, "{symbol:?}: {p:?}");
-                    assert!((p[1] - center[1]).abs() <= size * 0.5 + 1e-12, "{symbol:?}: {p:?}");
+                    assert!((p[0] - center[0]).abs() <= size * 0.625 + 1e-12, "{symbol:?}: {p:?}");
+                    assert!((p[1] - center[1]).abs() <= size * 0.625 + 1e-12, "{symbol:?}: {p:?}");
                 }
+            }
+            all.push(segments);
+        }
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "signs {i} and {j} must differ");
             }
         }
 
-        let circle = summary_symbol_segments(HoleSummarySymbol::Circle, center, size);
-        assert!(circle.len() >= 16);
-        assert_eq!(circle.first().unwrap()[0], circle.last().unwrap()[1]);
+        // Circle first (closed 16-gon), then the centreline cross.
+        let quadrant = summary_symbol_segments(HoleSummarySymbol::Quadrant, center, size);
+        assert_eq!(quadrant[..16].iter().map(|_| 1).sum::<usize>(), 16);
+        assert_eq!(quadrant[15][1], quadrant[0][0]);
+        let arm = size * 0.625;
+        assert_eq!(quadrant[16], [[center[0] - arm, center[1]], [center[0] + arm, center[1]]]);
+        assert_eq!(quadrant[17], [[center[0], center[1] - arm], [center[0], center[1] + arm]]);
 
-        let cross = summary_symbol_segments(HoleSummarySymbol::Cross, center, size);
-        assert_eq!(cross.len(), 2);
-        for [from, to] in &cross {
-            assert!(((from[0] - to[0]).abs() - size).abs() < 1e-12);
-            assert!(((from[1] - to[1]).abs() - size).abs() < 1e-12);
-            assert!(((from[0] - center[0]) + (to[0] - center[0])).abs() < 1e-12);
-        }
+        // Filled quadrants by orientation of the fan rays (angles in drawing coordinates, Y up).
+        let fill = |symbol| summary_symbol_segments(symbol, center, size)[18..].to_vec();
+        let in_ne = |p: [f64; 2]| p[0] >= center[0] - 1e-12 && p[1] >= center[1] - 1e-12;
+        let in_se = |p: [f64; 2]| p[0] >= center[0] - 1e-12 && p[1] <= center[1] + 1e-12;
+        let in_sw = |p: [f64; 2]| p[0] <= center[0] + 1e-12 && p[1] <= center[1] + 1e-12;
+        let in_nw = |p: [f64; 2]| p[0] <= center[0] + 1e-12 && p[1] >= center[1] - 1e-12;
+
+        let quarter = fill(HoleSummarySymbol::Quadrant);
+        assert_eq!(quarter.len(), 20);
+        assert!(quarter.iter().all(|[_, to]| in_ne(*to)));
+
+        let half = fill(HoleSummarySymbol::Half);
+        assert_eq!(half.len(), 40);
+        assert!(half.iter().all(|[_, to]| in_ne(*to) || in_se(*to)));
+
+        let three = fill(HoleSummarySymbol::ThreeQuarters);
+        assert_eq!(three.len(), 60);
+        assert!(three.iter().all(|[_, to]| in_ne(*to) || in_se(*to) || in_sw(*to)));
+        assert!(three.iter().any(|[_, to]| in_sw(*to)));
+
+        let diagonals = fill(HoleSummarySymbol::Diagonals);
+        assert_eq!(diagonals.len(), 40);
+        assert!(diagonals.iter().all(|[_, to]| in_se(*to) || in_nw(*to)));
+        assert!(diagonals.iter().any(|[_, to]| to[0] > center[0] && to[1] < center[1]));
+        assert!(diagonals.iter().any(|[_, to]| to[0] < center[0] && to[1] > center[1]));
+        assert!(!diagonals.iter().any(|[_, to]| to[0] > center[0] && to[1] > center[1]));
+        assert!(!diagonals.iter().any(|[_, to]| to[0] < center[0] && to[1] < center[1]));
 
         for bad_size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(summary_symbol_segments(HoleSummarySymbol::Circle, center, bad_size).is_empty());
+            assert!(summary_symbol_segments(HoleSummarySymbol::Quadrant, center, bad_size).is_empty());
         }
-        assert!(summary_symbol_segments(HoleSummarySymbol::Circle, [f64::NAN, 0.0], size).is_empty());
+        assert!(summary_symbol_segments(HoleSummarySymbol::Quadrant, [f64::NAN, 0.0], size).is_empty());
     }
 
     #[test]
@@ -4968,23 +4999,25 @@ mod tests {
         assert_eq!(empty_symbols_sheet.texts, plain.texts);
         assert_eq!(empty_symbols_sheet.hash, plain.hash);
 
-        let symbols = BTreeMap::from([((1, 0), HoleSummarySymbol::Triangle)]);
+        let symbols = BTreeMap::from([((1, 0), HoleSummarySymbol::Quadrant)]);
         let mut with_symbol = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
         let symbol_rect =
             append_table_at_with_symbols(&mut with_symbol, &std_tpl, &spec, &table, origin, &BTreeMap::new(), &fonts, &symbols).unwrap();
         assert_eq!(symbol_rect, plain_rect);
-        assert_eq!(with_symbol.lines.len(), plain.lines.len() + 3);
+        let expected_segments = summary_symbol_segments(HoleSummarySymbol::Quadrant, [6.0, 4.0], 0.55 * 8.0).len();
+        assert_eq!(expected_segments, 38);
+        assert_eq!(with_symbol.lines.len(), plain.lines.len() + expected_segments);
         assert_eq!(&with_symbol.lines[..plain.lines.len()], &plain.lines[..]);
         let added = &with_symbol.lines[plain.lines.len()..];
         assert!(added.iter().all(|line| line.element == DrawingElement::Thin && line.stroke == StrokeKind::Thin));
         let slanted = added.iter().filter(|l| (l.to[0] - l.from[0]).abs() > 1e-9 && (l.to[1] - l.from[1]).abs() > 1e-9).count();
-        assert_eq!(slanted, 2);
+        assert!(slanted > 2, "quadrant sign must include diagonal fan strokes, got {slanted}");
         assert!(!with_symbol.texts.iter().any(|t| t.text == "X"));
         assert!(plain.texts.iter().any(|t| t.text == "X"));
 
         // Entries for missing cells are ignored.
         let mut ignored = symbols.clone();
-        ignored.insert((5, 0), HoleSummarySymbol::Circle);
+        ignored.insert((5, 0), HoleSummarySymbol::Half);
         let mut out_of_range = layout_sheet(&std_tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
         append_table_at_with_symbols(&mut out_of_range, &std_tpl, &spec, &table, origin, &BTreeMap::new(), &fonts, &ignored).unwrap();
         assert_eq!(out_of_range.lines, with_symbol.lines);
@@ -5002,7 +5035,7 @@ mod tests {
             origin,
             &BTreeMap::new(),
             &fonts,
-            &BTreeMap::from([((0, 0), HoleSummarySymbol::Circle)]),
+            &BTreeMap::from([((0, 0), HoleSummarySymbol::Quadrant)]),
         )
         .unwrap();
         assert_eq!(merged_symbol.lines, merged_plain.lines);

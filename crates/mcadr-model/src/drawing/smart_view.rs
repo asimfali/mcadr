@@ -360,7 +360,6 @@ mod tests {
             hole_callouts: Vec::new(),
             hole_table_datum_lost: false,
             hole_table_config: None,
-            hole_style: template.hole_table,
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,

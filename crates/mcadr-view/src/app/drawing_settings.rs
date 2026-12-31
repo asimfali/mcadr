@@ -2146,29 +2146,8 @@ impl DrawingSettings {
             );
             grid.row(
                 ui,
-                "hole_callout_ending",
-                i18n.t("drawing-settings-hole-callout-ending", "Hole callout ending"),
-                |h| &mut h.hole_callout_ending,
-                |ui, v| {
-                    let arrow = i18n.t("drawing-settings-leader-ending-arrow", "Arrow");
-                    let dot = i18n.t("drawing-settings-mark-dot", "Dot");
-                    let none = i18n.t("drawing-settings-leader-ending-none", "None");
-                    let selected = match *v {
-                        LeaderEnding::Arrow => arrow,
-                        LeaderEnding::Dot => dot,
-                        LeaderEnding::None => none,
-                    };
-                    egui::ComboBox::from_id_salt("hole-callout-ending").selected_text(selected).show_ui(ui, |ui| {
-                        ui.selectable_value(v, LeaderEnding::Arrow, arrow);
-                        ui.selectable_value(v, LeaderEnding::Dot, dot);
-                        ui.selectable_value(v, LeaderEnding::None, none);
-                    });
-                },
-            );
-            grid.row(
-                ui,
                 "hole_show_datum_axes",
-                i18n.t("drawing-settings-hole-datum-axes", "Show datum axes 0, X, Y"),
+                i18n.t("drawing-settings-hole-datum-axes", "Show datum axes X, Y"),
                 |h| &mut h.hole_show_datum_axes,
                 |ui, v| {
                     ui.checkbox(v, "");
@@ -2206,22 +2185,22 @@ impl DrawingSettings {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
         let style = self.draft.hole_table;
-        let diameter = i18n.t("drawing-settings-hole-sample-diameter", "d12");
+        let diameter = i18n.t("drawing-settings-hole-sample-diameter", "diameter 12");
         let sample = match style.hole_table_mode {
-            HoleTableMode::Coordinate => format!("1   X 25   Y 40   {diameter}"),
+            HoleTableMode::Coordinate => format!("1 | {diameter} | x 20 | y 16"),
             HoleTableMode::Summary => match style.hole_summary_marker {
-                HoleSummaryMarker::Letter => format!("А   {diameter}   x4"),
+                HoleSummaryMarker::Letter => format!("А | 2 | {diameter}"),
                 HoleSummaryMarker::Symbol => {
-                    let signs = i18n.t("drawing-settings-hole-sample-signs", "circle, triangle, square, diamond, cross");
-                    format!("{signs}   {diameter}   x4")
+                    let signs = i18n.t(
+                        "drawing-settings-hole-sample-signs",
+                        "quadrant (top-right), half, three quarters (except top-left), diagonals (top-left & bottom-right)",
+                    );
+                    format!("{signs} | 4 | {diameter}")
                 }
             },
         };
         ui.weak(i18n.f("drawing-settings-hole-preview", "Hole table row sample: { $sample }", &[("sample", &sample)]));
-        ui.weak(i18n.t(
-            "drawing-settings-hole-hint",
-            "Datum 0 and axes X, Y are common for all holes; rows follow the selected sorting, and the callout ending applies to hole leaders.",
-        ));
+        ui.weak(i18n.t("drawing-settings-hole-hint", "Datum and axes X, Y are common for all holes; rows follow the selected sorting."));
     }
 
     fn show_hatch_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -2951,7 +2930,7 @@ impl DrawingSettings {
                 grid.row(
                     ui,
                     "hole_check_table_sync",
-                    i18n.t("drawing-settings-auto-hole-table-sync", "Check hole callouts and hole table sync"),
+                    i18n.t("drawing-settings-auto-hole-table-sync", "Check hole designations and hole table sync"),
                     |a| &mut a.hole_check_table_sync,
                     |ui, v| {
                         ui.checkbox(v, "");
@@ -2969,7 +2948,7 @@ impl DrawingSettings {
                 grid.row(
                     ui,
                     "hole_check_callout_collisions",
-                    i18n.t("drawing-settings-auto-hole-callout-collisions", "Check hole callout collisions"),
+                    i18n.t("drawing-settings-auto-hole-callout-collisions", "Check hole designation collisions"),
                     |a| &mut a.hole_check_callout_collisions,
                     |ui, v| {
                         ui.checkbox(v, "");
@@ -4729,7 +4708,6 @@ mod tests {
         parent.name = "HoleParent".into();
         parent.hole_table.hole_table_mode = HoleTableMode::Summary;
         parent.hole_table.hole_summary_marker = HoleSummaryMarker::Symbol;
-        parent.hole_table.hole_callout_ending = LeaderEnding::Dot;
         parent.hole_table.hole_show_datum_axes = false;
         parent.hole_table.hole_sort_order = HoleTableSortOrder::ByDiameterThenXY;
         parent.hole_table.hole_fit_stamp_width = true;
@@ -4749,7 +4727,6 @@ mod tests {
         settings.select(child_idx, false);
         assert_eq!(settings.draft.hole_table.hole_table_mode, HoleTableMode::Summary);
         assert_eq!(settings.draft.hole_table.hole_summary_marker, HoleSummaryMarker::Symbol);
-        assert_eq!(settings.draft.hole_table.hole_callout_ending, LeaderEnding::Dot);
         assert!(!settings.draft.hole_table.hole_show_datum_axes);
         assert_eq!(settings.draft.hole_table.hole_sort_order, HoleTableSortOrder::ByDiameterThenXY);
         assert!(settings.draft.hole_table.hole_fit_stamp_width);
@@ -4760,7 +4737,6 @@ mod tests {
         let inherited = Some(ValueOrigin::Inherited("HoleParent".into()));
         assert_eq!(settings.field_origin(&["hole_table", "hole_table_mode"], &json!("summary")), inherited);
         assert_eq!(settings.field_origin(&["hole_table", "hole_summary_marker"], &json!("symbol")), inherited);
-        assert_eq!(settings.field_origin(&["hole_table", "hole_callout_ending"], &json!("dot")), inherited);
         assert_eq!(settings.field_origin(&["hole_table", "hole_show_datum_axes"], &json!(false)), inherited);
         assert_eq!(settings.field_origin(&["hole_table", "hole_sort_order"], &json!("by_diameter_then_x_y")), inherited);
         assert_eq!(settings.field_origin(&["hole_table", "hole_fit_stamp_width"], &json!(true)), inherited);
@@ -4781,7 +4757,6 @@ mod tests {
         let defaults = HoleTableStyle::default();
         assert_eq!(defaults.hole_table_mode, HoleTableMode::Coordinate);
         assert_eq!(defaults.hole_summary_marker, HoleSummaryMarker::Letter);
-        assert_eq!(defaults.hole_callout_ending, LeaderEnding::Arrow);
         assert!(defaults.hole_show_datum_axes);
         assert_eq!(defaults.hole_sort_order, HoleTableSortOrder::ByXY);
         assert!(!defaults.hole_fit_stamp_width);
@@ -4796,7 +4771,6 @@ mod tests {
 
         settings.draft.hole_table.hole_table_mode = HoleTableMode::Coordinate;
         settings.draft.hole_table.hole_summary_marker = HoleSummaryMarker::Letter;
-        settings.draft.hole_table.hole_callout_ending = LeaderEnding::None;
         settings.draft.hole_table.hole_show_datum_axes = true;
         settings.draft.hole_table.hole_sort_order = HoleTableSortOrder::ByXY;
         settings.draft.hole_table.hole_fit_stamp_width = false;
@@ -4806,7 +4780,6 @@ mod tests {
         let overridden = [
             (["hole_table", "hole_table_mode"], json!("coordinate")),
             (["hole_table", "hole_summary_marker"], json!("letter")),
-            (["hole_table", "hole_callout_ending"], json!("none")),
             (["hole_table", "hole_show_datum_axes"], json!(true)),
             (["hole_table", "hole_sort_order"], json!("by_x_y")),
             (["hole_table", "hole_fit_stamp_width"], json!(false)),
@@ -4817,7 +4790,7 @@ mod tests {
         for (path, value) in &overridden {
             assert_eq!(settings.field_origin(path, value), Some(ValueOrigin::Overridden), "path {path:?}");
         }
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::HoleTable), 6);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::HoleTable), 5);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 3);
 
         let parent_template = settings.provenance.as_ref().unwrap().base_template().unwrap().clone();
@@ -4843,7 +4816,6 @@ mod tests {
                     };
                     grid.row(ui, "hole_table_mode", "mode", |h| &mut h.hole_table_mode, |_, _| {});
                     grid.row(ui, "hole_summary_marker", "marker", |h| &mut h.hole_summary_marker, |_, _| {});
-                    grid.row(ui, "hole_callout_ending", "ending", |h| &mut h.hole_callout_ending, |_, _| {});
                     grid.row(ui, "hole_show_datum_axes", "axes", |h| &mut h.hole_show_datum_axes, |_, _| {});
                     grid.row(ui, "hole_sort_order", "sort", |h| &mut h.hole_sort_order, |_, _| {});
                     grid.row(ui, "hole_fit_stamp_width", "stamp", |h| &mut h.hole_fit_stamp_width, |_, _| {});
@@ -4898,12 +4870,6 @@ mod tests {
             |d: &mut StandardTemplate| d.hole_table.hole_summary_marker = HoleSummaryMarker::Letter,
             |d: &StandardTemplate| d.hole_table.hole_summary_marker,
             HoleSummaryMarker::Symbol
-        );
-        reset_via_inherit!(
-            ["hole_table", "hole_callout_ending"],
-            |d: &mut StandardTemplate| d.hole_table.hole_callout_ending = LeaderEnding::None,
-            |d: &StandardTemplate| d.hole_table.hole_callout_ending,
-            LeaderEnding::Dot
         );
         reset_via_inherit!(
             ["hole_table", "hole_show_datum_axes"],
@@ -4975,35 +4941,32 @@ mod tests {
         };
 
         let texts = render(&mut state);
-        for label in [
-            "Hole table mode",
-            "Summary group marker",
-            "Hole callout ending",
-            "Show datum axes 0, X, Y",
-            "Row sorting",
-            "Fit table width to title block stamp (185 mm)",
-        ] {
+        for label in
+            ["Hole table mode", "Summary group marker", "Show datum axes X, Y", "Row sorting", "Fit table width to title block stamp (185 mm)"]
+        {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
         }
-        assert!(texts.iter().any(|text| text == "Hole table row sample: 1   X 25   Y 40   d12"), "default preview missing: {texts:?}");
-        assert!(texts.iter().any(|text| text.contains("Datum 0 and axes X, Y are common")), "hint missing: {texts:?}");
+        assert!(texts.iter().any(|text| text == "Hole table row sample: 1 | diameter 12 | x 20 | y 16"), "default preview missing: {texts:?}");
+        assert!(texts.iter().any(|text| text.contains("Datum and axes X, Y are common")), "hint missing: {texts:?}");
 
         let settings = state.as_mut().unwrap();
         settings.draft.hole_table.hole_table_mode = HoleTableMode::Summary;
         let texts = render(&mut state);
-        assert!(texts.iter().any(|text| text == "Hole table row sample: А   d12   x4"), "summary letter preview missing: {texts:?}");
+        assert!(texts.iter().any(|text| text == "Hole table row sample: А | 2 | diameter 12"), "summary letter preview missing: {texts:?}");
 
         let settings = state.as_mut().unwrap();
         settings.draft.hole_table.hole_summary_marker = HoleSummaryMarker::Symbol;
         let texts = render(&mut state);
         assert!(
-            texts.iter().any(|text| text == "Hole table row sample: circle, triangle, square, diamond, cross   d12   x4"),
+            texts.iter().any(|text| {
+                text == "Hole table row sample: quadrant (top-right), half, three quarters (except top-left), diagonals (top-left & bottom-right) | 4 | diameter 12"
+            }),
             "summary symbol preview missing: {texts:?}"
         );
 
         state.as_mut().unwrap().section = DrawingSettingsSection::AutomationLeaders;
         let texts = render(&mut state);
-        for label in ["Check hole callouts and hole table sync", "Check duplicate hole dimensions", "Check hole callout collisions"] {
+        for label in ["Check hole designations and hole table sync", "Check duplicate hole dimensions", "Check hole designation collisions"] {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
         }
     }

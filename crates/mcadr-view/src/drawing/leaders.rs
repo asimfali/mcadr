@@ -826,17 +826,17 @@ fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
         }
         NormcontrolIssue::HoleCalloutMissingRow { key, label } => lang.f(
             "drawing-tr-issue-hole-callout-row",
-            "Hole callout { $label } ({ $key }) has no row in the hole table.",
+            "Hole designation { $label } ({ $key }) has no row in the hole table.",
             &[("label", label), ("key", key)],
         ),
         NormcontrolIssue::HoleTableRowMissingCallout { key, label } => lang.f(
             "drawing-tr-issue-hole-row-callout",
-            "Hole table row { $label } ({ $key }) has no callout on the sheet.",
+            "Hole table row { $label } ({ $key }) has no designation on the sheet.",
             &[("label", label), ("key", key)],
         ),
         NormcontrolIssue::HoleNumberMismatch { key, callout_number, row_number } => lang.f(
             "drawing-tr-issue-hole-number",
-            "Hole callout { $number } ({ $key }) does not match hole table row { $row }.",
+            "Hole designation { $number } ({ $key }) does not match hole table row { $row }.",
             &[("number", &callout_number.to_string()), ("key", key), ("row", &row_number.to_string())],
         ),
         NormcontrolIssue::HoleSummaryCountMismatch { group_key, marker, shown, actual } => lang.f(
@@ -858,10 +858,14 @@ fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
                 HoleCollisionTarget::Contour => lang.t("drawing-tr-issue-hole-target-contour", "contour").to_owned(),
                 HoleCollisionTarget::HoleTable => lang.t("drawing-tr-issue-hole-target-table", "hole table").to_owned(),
             };
-            lang.f("drawing-tr-issue-hole-collision", "Hole callout { $key } collides with { $target }.", &[("key", key), ("target", &target_text)])
+            lang.f(
+                "drawing-tr-issue-hole-collision",
+                "Hole designation { $key } collides with { $target }.",
+                &[("key", key), ("target", &target_text)],
+            )
         }
         NormcontrolIssue::HoleCalloutOverlap { first, second } => {
-            lang.f("drawing-tr-issue-hole-overlap", "Hole callouts { $first } and { $second } overlap.", &[("first", first), ("second", second)])
+            lang.f("drawing-tr-issue-hole-overlap", "Hole designations { $first } and { $second } overlap.", &[("first", first), ("second", second)])
         }
     }
 }

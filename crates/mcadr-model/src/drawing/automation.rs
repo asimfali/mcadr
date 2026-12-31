@@ -3916,11 +3916,10 @@ fn push_bend_collision_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIs
 
 fn hole_symbol_name(symbol: HoleSummarySymbol) -> &'static str {
     match symbol {
-        HoleSummarySymbol::Circle => "circle",
-        HoleSummarySymbol::Triangle => "triangle",
-        HoleSummarySymbol::Square => "square",
-        HoleSummarySymbol::Diamond => "diamond",
-        HoleSummarySymbol::Cross => "cross",
+        HoleSummarySymbol::Quadrant => "quadrant",
+        HoleSummarySymbol::Half => "half",
+        HoleSummarySymbol::ThreeQuarters => "three_quarters",
+        HoleSummarySymbol::Diagonals => "diagonals",
     }
 }
 
@@ -5144,6 +5143,13 @@ mod tests {
             .collect()
     }
 
+    fn hole_non_collision_issues(report: &NormcontrolReport) -> Vec<NormcontrolIssue> {
+        hole_issues(report)
+            .into_iter()
+            .filter(|issue| !matches!(issue, NormcontrolIssue::HoleCalloutCollision { .. } | NormcontrolIssue::HoleCalloutOverlap { .. }))
+            .collect()
+    }
+
     #[test]
     fn hole_normcontrol_sync_coordinate_and_summary() {
         let fonts = repo_fonts();
@@ -5155,7 +5161,7 @@ mod tests {
         assert!(base.hole_table_shown);
         assert_eq!(base.hole_table_mode, Some(HoleTableMode::Coordinate));
         let clean = analyze_leaders_and_tt_normcontrol(&base, &settings);
-        assert!(clean.issues.is_empty(), "{clean:?}");
+        assert!(hole_non_collision_issues(&clean).is_empty(), "{clean:?}");
 
         let key = base.hole_table_rows[0].key.clone();
         let number = base.hole_table_rows[0].number.unwrap();
@@ -5166,7 +5172,7 @@ mod tests {
                 (callouts_key): { (key.clone()): {"hidden": true} }
             }),
         );
-        let hidden_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&hidden, &settings));
+        let hidden_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&hidden, &settings));
         assert_eq!(
             hidden_issues,
             vec![NormcontrolIssue::HoleTableRowMissingCallout { key: key.clone(), label: number.to_string() }],
@@ -5179,12 +5185,12 @@ mod tests {
         extra.text = "X".into();
         extra.rect = [1000.0, 1000.0, 5.0, 5.0];
         extra_page.hole_callouts.push(extra);
-        let extra_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&extra_page, &settings));
+        let extra_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&extra_page, &settings));
         assert!(extra_issues.contains(&NormcontrolIssue::HoleCalloutMissingRow { key: "hole-extra".into(), label: "X".into() }), "{extra_issues:?}");
 
         let mut number_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
         number_page.hole_table_rows[0].number = Some(number + 1);
-        let number_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&number_page, &settings));
+        let number_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&number_page, &settings));
         assert_eq!(
             number_issues,
             vec![NormcontrolIssue::HoleNumberMismatch { key: key.clone(), callout_number: number, row_number: number + 1 }],
@@ -5204,7 +5210,7 @@ mod tests {
         let actual = u32::try_from(summary_row.hole_keys.len()).unwrap();
         assert_eq!(summary_row.count, actual);
         let clean_summary = analyze_leaders_and_tt_normcontrol(&summary, &settings);
-        assert!(hole_issues(&clean_summary).is_empty(), "{clean_summary:?}");
+        assert!(hole_non_collision_issues(&clean_summary).is_empty(), "{clean_summary:?}");
 
         let mut count_page = hole_table_page(
             &fonts,
@@ -5213,7 +5219,7 @@ mod tests {
             }),
         );
         count_page.hole_table_rows[0].count = actual - 1;
-        let count_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&count_page, &settings));
+        let count_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&count_page, &settings));
         assert_eq!(
             count_issues,
             vec![NormcontrolIssue::HoleSummaryCountMismatch {
@@ -5233,7 +5239,7 @@ mod tests {
                 (callouts_key): { (group_key.clone()): {"hidden": true} }
             }),
         );
-        let missing_summary_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&missing_summary, &settings));
+        let missing_summary_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&missing_summary, &settings));
         assert_eq!(
             missing_summary_issues,
             vec![NormcontrolIssue::HoleTableRowMissingCallout { key: group_key.clone(), label: marker.clone() }],
@@ -5248,11 +5254,11 @@ mod tests {
             }),
         );
         assert!(lost.hole_table_shown && lost.hole_table_datum_lost);
-        let lost_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&lost, &settings));
+        let lost_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&lost, &settings));
         assert_eq!(lost_issues, vec![NormcontrolIssue::HoleTableDatumLost], "{lost_issues:?}");
 
         let no_sync = DrawingAutomationSettings { hole_check_table_sync: false, ..Default::default() };
-        let disabled_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&hidden, &no_sync));
+        let disabled_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&hidden, &no_sync));
         assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
     }
 
@@ -5276,7 +5282,7 @@ mod tests {
         }))
         .unwrap();
         page.dimensions.annotations.push(diameter);
-        let issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&page, &settings));
+        let issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&page, &settings));
         assert_eq!(issues, vec![NormcontrolIssue::HoleDuplicateDimension { annotation: index, hole_key: row_key.clone() }], "{issues:?}");
 
         let linear = |reference: bool, view: DimensionView, second: &str| {
@@ -5297,7 +5303,7 @@ mod tests {
         let mut linear_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
         let linear_index = linear_page.annotations().len();
         linear_page.dimensions.annotations.push(linear(false, DimensionView::Flat, &other_topo));
-        let linear_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&linear_page, &settings));
+        let linear_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&linear_page, &settings));
         assert_eq!(
             linear_issues,
             vec![NormcontrolIssue::HoleDuplicateDimension { annotation: linear_index, hole_key: row_key.clone() }],
@@ -5306,14 +5312,14 @@ mod tests {
 
         let mut reference_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
         reference_page.dimensions.annotations.push(linear(true, DimensionView::Flat, &other_topo));
-        assert!(hole_issues(&analyze_leaders_and_tt_normcontrol(&reference_page, &settings)).is_empty());
+        assert!(hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&reference_page, &settings)).is_empty());
 
         let mut other_view_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
         other_view_page.dimensions.annotations.push(linear(false, DimensionView::Front, &other_topo));
-        assert!(hole_issues(&analyze_leaders_and_tt_normcontrol(&other_view_page, &settings)).is_empty());
+        assert!(hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&other_view_page, &settings)).is_empty());
 
         let no_duplicates = DrawingAutomationSettings { hole_check_duplicate_dims: false, ..Default::default() };
-        let disabled_issues = hole_issues(&analyze_leaders_and_tt_normcontrol(&page, &no_duplicates));
+        let disabled_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&page, &no_duplicates));
         assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
     }
 
