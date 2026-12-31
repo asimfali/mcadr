@@ -1,9 +1,13 @@
 //! Norm-control checks for technical requirements, letter links and leader intersections.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use mcadr_drawing::dimension::{stroke_inside_rect, stroke_intersects_rect};
+use mcadr_drawing::pdf::Geometry;
+use mcadr_drawing::sheet::{DrawingAutomationSettings, DrawingElement};
 use mcadr_model::Session;
-use mcadr_model::drawing::automation::NormcontrolIssue;
+use mcadr_model::drawing::automation::{NormcontrolIssue, suggest_leader_placement};
 use mcadr_model::drawing::dimensions::DimensionView;
+use mcadr_model::drawing::dimensions::LeaderAnnotation;
 use mcadr_model::drawing::{DrawingPage, STANDARD_KEY};
 use serde_json::{Value, json};
 
@@ -189,6 +193,7 @@ fn normcontrol_letter_links_match_leader_labels_and_ignore_standard_acronyms() {
 #[test]
 fn normcontrol_detects_leader_intersections_and_ignores_shared_tips() {
     let mut s = single_view_plate();
+    set_automation_flag(&mut s, "leader_avoid_obstacles", false);
     let p = page(&s);
     let view = p.views[0].key();
     let frame = p.sheet.frame;
@@ -273,6 +278,164 @@ fn normcontrol_report_is_deterministic_on_rayon_thread_counts() {
     };
     let one = run_thread(1);
     assert!(!one["issues"].as_array().unwrap().is_empty());
+    assert_eq!(run_thread(4), one);
+    assert_eq!(run_thread(16), one);
+}
+
+fn rect_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+fn leader_owned_rects(page: &DrawingPage, annotation: usize) -> Vec<[f64; 4]> {
+    let hit = page.dimension_hits().iter().find(|hit| hit.annotation == annotation).unwrap_or_else(|| panic!("no hit for annotation {annotation}"));
+    let mut rects = Vec::new();
+    let text = &page.sheet.texts[hit.text];
+    rects.push([text.anchor[0], text.anchor[1], text.width_mm, text.style.height_mm]);
+    for stroke in &page.strokes[hit.strokes.clone()] {
+        if stroke.element == DrawingElement::DimensionLine
+            && let Geometry::Line { from, to } = stroke.geometry
+            && from != to
+            && from[1] == to[1]
+        {
+            rects.push([from[0].min(to[0]), from[1] - stroke.width_mm * 0.5, (to[0] - from[0]).abs(), stroke.width_mm]);
+        }
+    }
+    rects
+}
+
+fn export_pdf_bytes(s: &mut Session, tag: &str) -> Vec<u8> {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("leader-avoid-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sheet.pdf");
+    run(s, "export_pdf", json!({"path": path.display().to_string()}));
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    bytes
+}
+
+#[test]
+fn leader_avoidance_separates_a_dense_group_and_keeps_normcontrol_clean() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let frame = p.sheet.frame;
+    let placement = [frame.x + 55.0, frame.y + frame.h - 50.0];
+    for (dy, text) in [(75.0, "1"), (90.0, "2")] {
+        run(
+            &mut s,
+            "add_leader",
+            json!({
+                "sheet": "drawing",
+                "leader": point_leader(view, [frame.x + 35.0, frame.y + frame.h - dy], placement, "right", text)
+            }),
+        );
+    }
+    let p = page(&s);
+    assert_eq!(p.dimension_hits().len(), 2);
+    let first = leader_owned_rects(&p, 0);
+    let second = leader_owned_rects(&p, 1);
+    assert!(!first.iter().any(|a| second.iter().any(|b| rect_overlap(*a, *b))), "{first:?} vs {second:?}");
+    for hit in p.dimension_hits() {
+        assert!(p.strokes[hit.strokes.clone()].iter().all(|stroke| stroke_inside_rect(*stroke, p.sheet.frame)));
+    }
+    let report = check(&mut s);
+    let issues: Vec<NormcontrolIssue> = serde_json::from_value(report["issues"].clone()).unwrap();
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::LeaderIntersection { .. })), "{issues:?}");
+    let pdf = export_pdf_bytes(&mut s, "dense");
+    assert!(pdf.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn leader_avoidance_moves_from_title_block_and_technical_requirements() {
+    let mut s = single_view_plate();
+    set_tt(&mut s, &["1. Неуказанные радиусы 4 мм.", "2. Острые кромки притупить.", "3. *=Размеры для справок."]);
+    let p = page(&s);
+    let view = p.views[0].key();
+    let frame = p.sheet.frame;
+    let title = p.title_block_rect.expect("title block");
+    let title_rect = [title[0], title[1], title[2], title[3]];
+    let tt_rects: Vec<[f64; 4]> = p.tech_req_rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect();
+    assert!(!tt_rects.is_empty());
+    let placement = [title[0] + title[2] - 5.0, title[1] + title[3] - 2.0];
+    let leader = point_leader(view, [frame.x + 35.0, frame.y + frame.h - 75.0], placement, "left", "А");
+    let annotation: LeaderAnnotation = serde_json::from_value(leader.clone()).unwrap();
+    let suggested = suggest_leader_placement(&p, &annotation, &DrawingAutomationSettings::default()).unwrap();
+    assert_ne!(suggested, placement);
+    run(&mut s, "add_leader", json!({"sheet": "drawing", "leader": leader}));
+    let p = page(&s);
+    assert_eq!(p.dimension_hits().len(), 1);
+    let hit = &p.dimension_hits()[0];
+    assert!(p.strokes[hit.strokes.clone()].iter().all(|stroke| stroke_inside_rect(*stroke, frame)));
+    let rects = leader_owned_rects(&p, 0);
+    for rect in &rects {
+        assert!(!rect_overlap(*rect, title_rect), "leader overlaps title block: {rect:?}");
+        for tt in &tt_rects {
+            assert!(!rect_overlap(*rect, *tt), "leader overlaps TT: {rect:?} vs {tt:?}");
+        }
+    }
+    for stroke in &p.strokes[hit.strokes.clone()] {
+        assert!(stroke_inside_rect(*stroke, frame), "stroke leaves frame");
+        assert!(
+            !stroke_intersects_rect(*stroke, mcadr_drawing::sheet::SheetRect { x: title[0], y: title[1], w: title[2], h: title[3] }),
+            "stroke intersects title block"
+        );
+    }
+}
+
+#[test]
+fn disabling_leader_avoidance_restores_direct_placement_and_changes_pdf() {
+    let setup = |avoid: bool| {
+        let mut s = single_view_plate();
+        if !avoid {
+            set_automation_flag(&mut s, "leader_avoid_obstacles", false);
+        }
+        set_tt(&mut s, &["1. Неуказанные радиусы 4 мм.", "2. Острые кромки притупить."]);
+        let p = page(&s);
+        let view = p.views[0].key();
+        let frame = p.sheet.frame;
+        let title = p.title_block_rect.expect("title block");
+        let placement = [title[0] + title[2] - 5.0, title[1] + title[3] - 2.0];
+        let leader = point_leader(view, [frame.x + 35.0, frame.y + frame.h - 75.0], placement, "left", "А");
+        run(&mut s, "add_leader", json!({"sheet": "drawing", "leader": leader}));
+        let p = page(&s);
+        let hit = &p.dimension_hits()[0];
+        let text = &p.sheet.texts[hit.text];
+        let anchor = text.anchor;
+        let pdf = export_pdf_bytes(&mut s, if avoid { "avoid" } else { "direct" });
+        (anchor, pdf)
+    };
+    let (avoided_anchor, avoided_pdf) = setup(true);
+    let (direct_anchor, direct_pdf) = setup(false);
+    assert_ne!(avoided_anchor, direct_anchor);
+    assert_ne!(avoided_pdf, direct_pdf);
+}
+
+#[test]
+fn leader_avoidance_pdf_is_deterministic_on_rayon_thread_counts() {
+    let run_thread = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut s = single_view_plate();
+            let p = page(&s);
+            let view = p.views[0].key();
+            let frame = p.sheet.frame;
+            let placement = [frame.x + 55.0, frame.y + frame.h - 50.0];
+            for (dy, text) in [(75.0, "1"), (90.0, "2")] {
+                run(
+                    &mut s,
+                    "add_leader",
+                    json!({
+                        "sheet": "drawing",
+                        "leader": point_leader(view, [frame.x + 35.0, frame.y + frame.h - dy], placement, "right", text)
+                    }),
+                );
+            }
+            export_pdf_bytes(&mut s, &format!("det-{threads}"))
+        })
+    };
+    let one = run_thread(1);
+    assert!(one.starts_with(b"%PDF-"));
     assert_eq!(run_thread(4), one);
     assert_eq!(run_thread(16), one);
 }

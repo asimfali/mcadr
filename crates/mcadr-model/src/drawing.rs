@@ -19,7 +19,7 @@ use mcadr_drawing::dimension::{
 };
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
-use mcadr_drawing::leader::LeaderCallout;
+use mcadr_drawing::leader::{LeaderCallout, LeaderObstacles};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 #[cfg(test)]
 use mcadr_drawing::sheet::layout_sheet;
@@ -38,7 +38,7 @@ use serde_json::Value;
 use crate::{library, workspace};
 
 pub mod automation;
-pub use automation::{NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol};
+pub use automation::{NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol, suggest_leader_placement};
 mod command;
 pub mod deletion;
 pub mod dimensions;
@@ -794,18 +794,7 @@ impl DrawingPage {
             let mut angular_ordinate = None;
             let mut zero_mark = false;
             if let PlacedGeometry::Leader(callout) = &placed.geometry {
-                let laid = callout.layout(geometry.style, geometry.leaders, geometry.width_mm(), geometry.text_style(), face);
-                strokes.extend(laid.strokes.iter().copied());
-                let forbidden_rects: Vec<SheetRect> =
-                    view_bounds.iter().filter(|&(&v, _)| v != placed.view).map(|(_, &r)| r).chain(layers.reserved_rects.iter().copied()).collect();
-                if strokes[start..].iter().any(|&stroke| {
-                    !stroke_inside_rect(stroke, self.sheet.frame) || forbidden_rects.iter().any(|&rect| stroke_intersects_rect(stroke, rect))
-                }) {
-                    strokes.truncate(start);
-                    overlay.blocked.push(placed.placement);
-                    continue;
-                }
-                leader_items.push((laid.texts, start..strokes.len(), annotation, is_preview));
+                leader_items.push((callout.clone(), placed.view, placed.placement, annotation, is_preview));
                 continue;
             }
             let (layout, guide_count) = match &placed.geometry {
@@ -979,26 +968,6 @@ impl DrawingPage {
         }
         let mut masks = text_clearances(&self.sheet.texts[layers.tech_req_texts.clone()], face);
         masks.reserve(placement_items.len() + leader_items.len());
-        for (texts, range, annotation, preview) in leader_items {
-            let start = overlay.strokes.len();
-            overlay.strokes.extend_from_slice(&strokes[range]);
-            let overlay_range = start..overlay.strokes.len();
-            if preview {
-                overlay.preview_strokes = overlay_range.clone();
-            }
-            let first_text = overlay.texts.len();
-            if !texts.is_empty() {
-                if preview {
-                    overlay.preview_text = Some(first_text);
-                } else if let Some(annotation) = annotation {
-                    overlay.hits.push(DimensionHit { annotation, text: first_text, strokes: overlay_range.clone() });
-                }
-                masks.extend(text_clearances(&texts, face));
-                for text in texts {
-                    overlay.texts.push(text);
-                }
-            }
-        }
         for (number, placement, preview, annotation, own_strokes, other_views) in placement_items {
             let shelf = overlay.strokes.len();
             let own_start = own_strokes.start;
@@ -1022,6 +991,85 @@ impl DrawingPage {
                 overlay.texts.push(label);
             } else {
                 overlay.blocked.push(placement);
+            }
+        }
+
+        // Leaders are placed after dimensions so their solver sees all dimension lines and text masks,
+        // and each placed leader extends obstacles for the following leaders in the same group.
+        let mut dynamic_forbidden: Vec<SheetRect> = masks.iter().map(|mask| mask.bounds_rect()).collect();
+        let mut existing_lines: Vec<[[f64; 2]; 2]> = overlay
+            .strokes
+            .iter()
+            .filter_map(|stroke| {
+                if stroke.element != DrawingElement::DimensionLine {
+                    return None;
+                }
+                let Geometry::Line { from, to } = stroke.geometry else { return None };
+                (from != to).then_some([from, to])
+            })
+            .collect();
+        let avoid_obstacles = geometry.automation.leader_avoid_obstacles;
+        for (callout, view, original_placement, annotation, preview) in leader_items {
+            let forbidden_rects: Vec<SheetRect> = view_bounds
+                .iter()
+                .filter(|&(&v, _)| v != view)
+                .map(|(_, &r)| r)
+                .chain(layers.reserved_rects.iter().copied())
+                .chain(self.tech_req_rects.iter().copied())
+                .chain(self.bend_table_rect.map(|[x, y, w, h]| SheetRect { x, y, w, h }))
+                .chain(dynamic_forbidden.iter().copied())
+                .collect();
+            let obstacles = LeaderObstacles { frame: self.sheet.frame, forbidden_rects, existing_lines: existing_lines.clone() };
+            let laid = callout.layout_avoiding_obstacles(
+                geometry.style,
+                geometry.leaders,
+                geometry.width_mm(),
+                geometry.text_style(),
+                face,
+                &obstacles,
+                avoid_obstacles,
+            );
+            let bbox = laid.bbox;
+            let inside = bbox.x >= self.sheet.frame.x
+                && bbox.y >= self.sheet.frame.y
+                && bbox.x + bbox.w <= self.sheet.frame.x + self.sheet.frame.w
+                && bbox.y + bbox.h <= self.sheet.frame.y + self.sheet.frame.h;
+            if !inside {
+                overlay.blocked.push(original_placement);
+                continue;
+            }
+            let start = overlay.strokes.len();
+            overlay.strokes.extend_from_slice(&laid.strokes);
+            let overlay_range = start..overlay.strokes.len();
+            if preview {
+                overlay.preview_strokes = overlay_range.clone();
+            }
+            let first_text = overlay.texts.len();
+            if !laid.texts.is_empty() {
+                if preview {
+                    overlay.preview_text = Some(first_text);
+                } else if let Some(annotation) = annotation {
+                    overlay.hits.push(DimensionHit { annotation, text: first_text, strokes: overlay_range.clone() });
+                }
+                masks.extend(text_clearances(&laid.texts, face));
+                for text in laid.texts {
+                    dynamic_forbidden.push(SheetRect { x: text.anchor[0], y: text.anchor[1], w: text.width_mm, h: text.style.height_mm });
+                    overlay.texts.push(text);
+                }
+            }
+            let left = laid.shelf[0][0].min(laid.shelf[1][0]);
+            let right = laid.shelf[0][0].max(laid.shelf[1][0]);
+            let y = laid.shelf[0][1];
+            let width_mm = geometry.width_mm();
+            dynamic_forbidden.push(SheetRect { x: left, y: y - width_mm * 0.5, w: right - left, h: width_mm });
+            for stroke in &laid.strokes {
+                if stroke.element != DrawingElement::DimensionLine {
+                    continue;
+                }
+                let Geometry::Line { from, to } = stroke.geometry else { continue };
+                if from != to && from[1] != to[1] {
+                    existing_lines.push([from, to]);
+                }
             }
         }
         for &(stroke, source) in &layers.masked_lines {

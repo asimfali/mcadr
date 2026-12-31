@@ -3,6 +3,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use std::cmp::Ordering;
+
+use mcadr_math::{Vec2, orient2d_det};
+
 use crate::dimension::draw_leader_ending;
 use crate::font::{FontFace, TextStyle};
 use crate::pdf::{Geometry, Stroke};
@@ -55,6 +59,22 @@ pub struct LeaderLayout {
     pub bbox: SheetRect,
     /// Shelf endpoints `[left, right]`.
     pub shelf: [[f64; 2]; 2],
+    /// Computed shelf placement point (may differ from the annotation's manual placement).
+    pub placement: [f64; 2],
+}
+
+/// Sheet constraints and already occupied geometry for automatic leader placement.
+#[derive(Clone, Debug)]
+pub struct LeaderObstacles {
+    pub frame: SheetRect,
+    pub forbidden_rects: Vec<SheetRect>,
+    pub existing_lines: Vec<[[f64; 2]; 2]>,
+}
+
+impl Default for LeaderObstacles {
+    fn default() -> Self {
+        Self { frame: SheetRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, forbidden_rects: Vec::new(), existing_lines: Vec::new() }
+    }
 }
 
 struct TextLine {
@@ -211,8 +231,223 @@ impl LeaderCallout {
         strokes.push(crate::dimension::line_stroke([shelf_left, py], [shelf_right, py], width_mm));
 
         let bbox = layout_bbox(&strokes, &texts, self.placement);
-        LeaderLayout { strokes, texts, bbox, shelf: [[shelf_left, py], [shelf_right, py]] }
+        LeaderLayout { strokes, texts, bbox, shelf: [[shelf_left, py], [shelf_right, py]], placement: self.placement }
     }
+
+    /// Deterministically picks a shelf placement avoiding obstacles when the manual one collides.
+    ///
+    /// The annotation's own placement/side fields are not modified; only the returned layout moves.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_avoiding_obstacles(
+        &self,
+        style: DimensionStyle,
+        leaders: LeaderStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        obstacles: &LeaderObstacles,
+        avoid_obstacles: bool,
+    ) -> LeaderLayout {
+        let initial = self.layout(style, leaders, width_mm, text_style, face);
+        if !avoid_obstacles {
+            return initial;
+        }
+        let initial_score = score_leader_layout(&initial, obstacles, self.placement, width_mm);
+        if !initial_score.outside && initial_score.forbidden == 0 && initial_score.line_crossings == 0 {
+            return initial;
+        }
+        let effective_side = match self.shelf_side {
+            LeaderShelfSide::Left => LeaderShelfSide::Left,
+            LeaderShelfSide::Right => LeaderShelfSide::Right,
+            LeaderShelfSide::Auto => {
+                let finite: Vec<[f64; 2]> = self.tips.iter().filter(|tip| tip.point.iter().all(|v| v.is_finite())).map(|tip| tip.point).collect();
+                let mean_x = if finite.is_empty() { self.placement[0] } else { finite.iter().map(|tip| tip[0]).sum::<f64>() / finite.len() as f64 };
+                if mean_x <= self.placement[0] { LeaderShelfSide::Right } else { LeaderShelfSide::Left }
+            }
+        };
+        let opposite = match effective_side {
+            LeaderShelfSide::Left => LeaderShelfSide::Right,
+            _ => LeaderShelfSide::Left,
+        };
+
+        let mut best_score = initial_score;
+        let mut best_layout = initial;
+        let mut consider = |placement: [f64; 2], side: LeaderShelfSide| {
+            let mut candidate = self.clone();
+            candidate.placement = placement;
+            candidate.shelf_side = side;
+            let laid = candidate.layout(style, leaders, width_mm, text_style, face);
+            let score = score_leader_layout(&laid, obstacles, self.placement, width_mm);
+            if score.better_than(best_score) {
+                best_score = score;
+                best_layout = laid;
+            }
+        };
+
+        // 1) Opposite shelf side at the same placement point.
+        consider(self.placement, opposite);
+        // 2) Stepped translations in a deterministic order, both sides.
+        let step = text_style.height_mm * 1.5;
+        let sides = [effective_side, opposite];
+        for k in 1..=4 {
+            let d = step * k as f64;
+            let offsets = [[0.0, d], [0.0, -d], [-d, 0.0], [d, 0.0], [-d, d], [d, d], [-d, -d], [d, -d]];
+            for offset in offsets {
+                let placement = [self.placement[0] + offset[0], self.placement[1] + offset[1]];
+                for side in sides {
+                    consider(placement, side);
+                }
+            }
+        }
+        best_layout
+    }
+}
+
+/// Exact segment intersection using `orient2d_det`; shared endpoints are not intersections.
+pub fn segments_intersect_exact(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let a = Vec2::new(a[0], a[1]);
+    let b = Vec2::new(b[0], b[1]);
+    let c = Vec2::new(c[0], c[1]);
+    let d = Vec2::new(d[0], d[1]);
+    let o1 = orient2d_det(a, b, c);
+    let o2 = orient2d_det(a, b, d);
+    let o3 = orient2d_det(c, d, a);
+    let o4 = orient2d_det(c, d, b);
+    let sign = |value: f64| {
+        if value > 0.0 {
+            1
+        } else if value < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
+    if sign(o1) * sign(o2) < 0 && sign(o3) * sign(o4) < 0 {
+        return true;
+    }
+    let on_segment = |p: Vec2, u: Vec2, v: Vec2| p.x >= u.x.min(v.x) && p.x <= u.x.max(v.x) && p.y >= u.y.min(v.y) && p.y <= u.y.max(v.y);
+    if o1 == 0.0 && o2 == 0.0 && o3 == 0.0 && o4 == 0.0 {
+        let use_x = (b.x - a.x).abs() >= (b.y - a.y).abs();
+        let (a0, a1, b0, b1) =
+            if use_x { (a.x.min(b.x), a.x.max(b.x), c.x.min(d.x), c.x.max(d.x)) } else { (a.y.min(b.y), a.y.max(b.y), c.y.min(d.y), c.y.max(d.y)) };
+        return a0.max(b0) < a1.min(b1);
+    }
+    (o1 == 0.0 && c != a && c != b && on_segment(c, a, b))
+        || (o2 == 0.0 && d != a && d != b && on_segment(d, a, b))
+        || (o3 == 0.0 && a != c && a != d && on_segment(a, c, d))
+        || (o4 == 0.0 && b != c && b != d && on_segment(b, c, d))
+}
+
+#[derive(Clone, Copy)]
+struct LeaderCandidateScore {
+    outside: bool,
+    forbidden: usize,
+    line_crossings: usize,
+    shift: f64,
+    clearance: f64,
+}
+
+impl LeaderCandidateScore {
+    fn better_than(self, other: Self) -> bool {
+        if self.outside != other.outside {
+            return !self.outside;
+        }
+        if self.forbidden != other.forbidden {
+            return self.forbidden < other.forbidden;
+        }
+        if self.line_crossings != other.line_crossings {
+            return self.line_crossings < other.line_crossings;
+        }
+        match self.shift.total_cmp(&other.shift) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => self.clearance.total_cmp(&other.clearance) == Ordering::Greater,
+        }
+    }
+}
+
+fn rects_overlap_exact(a: SheetRect, b: SheetRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn owned_rects(layout: &LeaderLayout, width_mm: f64) -> Vec<SheetRect> {
+    let mut rects: Vec<SheetRect> =
+        layout.texts.iter().map(|text| SheetRect { x: text.anchor[0], y: text.anchor[1], w: text.width_mm, h: text.style.height_mm }).collect();
+    let left = layout.shelf[0][0].min(layout.shelf[1][0]);
+    let right = layout.shelf[0][0].max(layout.shelf[1][0]);
+    let y = layout.shelf[0][1];
+    rects.push(SheetRect { x: left, y: y - width_mm * 0.5, w: right - left, h: width_mm });
+    rects
+}
+
+fn slanted_leader_segments(layout: &LeaderLayout) -> Vec<[[f64; 2]; 2]> {
+    layout
+        .strokes
+        .iter()
+        .filter_map(|stroke| {
+            if stroke.element != DrawingElement::DimensionLine {
+                return None;
+            }
+            let Geometry::Line { from, to } = stroke.geometry else { return None };
+            (from != to && from[1] != to[1]).then_some([from, to])
+        })
+        .collect()
+}
+
+fn clearance_to_obstacles(layout: &LeaderLayout, obstacles: &LeaderObstacles, width_mm: f64) -> f64 {
+    let frame = obstacles.frame;
+    let bbox = layout.bbox;
+    let mut best = f64::INFINITY;
+    for margin in [bbox.x - frame.x, bbox.y - frame.y, frame.x + frame.w - (bbox.x + bbox.w), frame.y + frame.h - (bbox.y + bbox.h)] {
+        best = best.min(margin);
+    }
+    for rect in owned_rects(layout, width_mm) {
+        for forbidden in &obstacles.forbidden_rects {
+            let dx = if rect.x + rect.w < forbidden.x {
+                forbidden.x - (rect.x + rect.w)
+            } else if forbidden.x + forbidden.w < rect.x {
+                rect.x - (forbidden.x + forbidden.w)
+            } else {
+                0.0
+            };
+            let dy = if rect.y + rect.h < forbidden.y {
+                forbidden.y - (rect.y + rect.h)
+            } else if forbidden.y + forbidden.h < rect.y {
+                rect.y - (forbidden.y + forbidden.h)
+            } else {
+                0.0
+            };
+            best = best.min(libm::hypot(dx, dy));
+        }
+    }
+    if best.is_finite() { best } else { 0.0 }
+}
+
+fn score_leader_layout(layout: &LeaderLayout, obstacles: &LeaderObstacles, original: [f64; 2], width_mm: f64) -> LeaderCandidateScore {
+    let frame = obstacles.frame;
+    let bbox = layout.bbox;
+    let outside = bbox.x < frame.x || bbox.y < frame.y || bbox.x + bbox.w > frame.x + frame.w || bbox.y + bbox.h > frame.y + frame.h;
+    let rects = owned_rects(layout, width_mm);
+    let mut forbidden = 0usize;
+    for rect in &rects {
+        for obstacle in &obstacles.forbidden_rects {
+            if rects_overlap_exact(*rect, *obstacle) {
+                forbidden += 1;
+            }
+        }
+    }
+    let segments = slanted_leader_segments(layout);
+    let mut line_crossings = 0usize;
+    for [a, b] in &segments {
+        for [c, d] in &obstacles.existing_lines {
+            if segments_intersect_exact(*a, *b, *c, *d) {
+                line_crossings += 1;
+            }
+        }
+    }
+    let shift = libm::hypot(layout.placement[0] - original[0], layout.placement[1] - original[1]);
+    let clearance = clearance_to_obstacles(layout, obstacles, width_mm);
+    LeaderCandidateScore { outside, forbidden, line_crossings, shift, clearance }
 }
 
 fn empty_layout(placement: [f64; 2]) -> LeaderLayout {
@@ -221,6 +456,7 @@ fn empty_layout(placement: [f64; 2]) -> LeaderLayout {
         texts: Vec::new(),
         bbox: SheetRect { x: placement[0], y: placement[1], w: 0.0, h: 0.0 },
         shelf: [placement, placement],
+        placement,
     }
 }
 
@@ -438,5 +674,88 @@ mod tests {
         let angle = libm::atan2((knee[1] - 5.0).abs(), (knee[0] - 5.0).abs()).to_degrees();
         assert!(angle > 30.0, "bend angle {angle}");
         assert!((angle - 45.0).abs() < 1e-6);
+    }
+
+    fn obstacle_callout() -> LeaderCallout {
+        LeaderCallout {
+            tips: vec![LeaderTip { point: [80.0, 80.0], ending: LeaderEnding::Arrow, bend: None }],
+            placement: [100.0, 100.0],
+            shelf_side: LeaderShelfSide::Right,
+            kind: LeaderKind::Note,
+            text_above: vec!["Метка".into()],
+            text_below: Vec::new(),
+        }
+    }
+
+    fn overlaps_any(layout: &LeaderLayout, obstacles: &LeaderObstacles, width_mm: f64) -> bool {
+        owned_rects(layout, width_mm).iter().any(|rect| obstacles.forbidden_rects.iter().any(|o| rects_overlap_exact(*rect, *o)))
+    }
+
+    #[test]
+    fn avoiding_obstacles_keeps_a_free_manual_position_and_side() {
+        let (fonts, text_style) = font();
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle::default();
+        let obstacles = LeaderObstacles { frame: SheetRect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }, ..LeaderObstacles::default() };
+        let laid = obstacle_callout().layout_avoiding_obstacles(style, leaders, 0.25, &text_style, face, &obstacles, true);
+        assert_eq!(laid.placement, [100.0, 100.0]);
+        assert_eq!(laid.shelf[0][0], 100.0);
+        assert!(laid.shelf[1][0] > 100.0, "manual right shelf must stay on the right");
+    }
+
+    #[test]
+    fn avoiding_obstacles_flips_the_shelf_or_moves_inside_the_frame() {
+        let (fonts, text_style) = font();
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle::default();
+        let mut obstacles = LeaderObstacles { frame: SheetRect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }, ..LeaderObstacles::default() };
+        obstacles.forbidden_rects.push(SheetRect { x: 100.0, y: 92.0, w: 60.0, h: 18.0 });
+        let laid = obstacle_callout().layout_avoiding_obstacles(style, leaders, 0.25, &text_style, face, &obstacles, true);
+        assert_eq!(laid.placement, [100.0, 100.0], "opposite shelf side needs no shift");
+        assert!(laid.shelf[1][0] <= 100.0 && laid.shelf[0][0] < laid.shelf[1][0], "shelf must flip left: {:?}", laid.shelf);
+        assert!(!overlaps_any(&laid, &obstacles, 0.25));
+
+        // Blocking both sides forces a translated placement that still fits the frame.
+        let mut both = LeaderObstacles { frame: SheetRect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }, ..LeaderObstacles::default() };
+        both.forbidden_rects.push(SheetRect { x: 40.0, y: 92.0, w: 120.0, h: 18.0 });
+        let laid = obstacle_callout().layout_avoiding_obstacles(style, leaders, 0.25, &text_style, face, &both, true);
+        assert_ne!(laid.placement, [100.0, 100.0]);
+        assert!(!overlaps_any(&laid, &both, 0.25));
+        assert!(laid.bbox.x >= 0.0 && laid.bbox.y >= 0.0 && laid.bbox.x + laid.bbox.w <= 200.0 && laid.bbox.y + laid.bbox.h <= 200.0);
+    }
+
+    #[test]
+    fn avoiding_obstacles_chooses_a_position_without_line_intersections() {
+        let (fonts, text_style) = font();
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle::default();
+        let obstacles = LeaderObstacles {
+            frame: SheetRect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 },
+            forbidden_rects: Vec::new(),
+            existing_lines: vec![[[90.0, 70.0], [90.0, 90.0]]],
+        };
+        let laid = obstacle_callout().layout_avoiding_obstacles(style, leaders, 0.25, &text_style, face, &obstacles, true);
+        assert_ne!(laid.placement, [100.0, 100.0]);
+        let segments = slanted_leader_segments(&laid);
+        assert!(segments.iter().all(|[a, b]| !segments_intersect_exact(*a, *b, [90.0, 70.0], [90.0, 90.0])));
+        assert!(laid.bbox.x >= 0.0 && laid.bbox.y >= 0.0 && laid.bbox.x + laid.bbox.w <= 200.0 && laid.bbox.y + laid.bbox.h <= 200.0);
+    }
+
+    #[test]
+    fn avoiding_obstacles_disabled_keeps_the_original_placement() {
+        let (fonts, text_style) = font();
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle::default();
+        let mut obstacles = LeaderObstacles { frame: SheetRect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }, ..LeaderObstacles::default() };
+        obstacles.forbidden_rects.push(SheetRect { x: 99.0, y: 92.0, w: 60.0, h: 18.0 });
+        let laid = obstacle_callout().layout_avoiding_obstacles(style, leaders, 0.25, &text_style, face, &obstacles, false);
+        assert_eq!(laid.placement, [100.0, 100.0]);
+        assert_eq!(laid.shelf[0][0], 100.0);
+        assert!(laid.shelf[1][0] > 100.0);
+        assert!(overlaps_any(&laid, &obstacles, 0.25));
     }
 }

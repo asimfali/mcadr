@@ -10,17 +10,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, Ix, Surface, TopoId};
 use mcadr_drawing::dimension::{LinearDirection, RadiusStyle, SpherePrefix, stroke_intersects_rect};
+use mcadr_drawing::hatch::nominal_text_masks;
+use mcadr_drawing::leader::{LeaderObstacles, segments_intersect_exact};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::{
     BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, SheetRect,
     StandardTemplate,
 };
-use mcadr_math::{Vec2, Vec3, orient2d_det};
+use mcadr_math::{Vec2, Vec3};
 use mcadr_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, RadiusDimension};
+use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, LeaderAnnotation, RadiusDimension};
 use super::{
     BreakAxis, DimensionView, DrawingPage, PartBreak, ProjectionDirection, ProjectionSide, SCALE_DENOMINATORS, SymmetryAxes,
     detect_flat_symmetry_axes,
@@ -3606,46 +3608,8 @@ fn sheet_designation_letters(page: &DrawingPage) -> BTreeSet<char> {
     letters
 }
 
-fn point_on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
-    p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
-}
-
-fn sign(value: f64) -> i8 {
-    if value > 0.0 {
-        1
-    } else if value < 0.0 {
-        -1
-    } else {
-        0
-    }
-}
-
-fn collinear_overlap(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
-    let use_x = (b.x - a.x).abs() >= (b.y - a.y).abs();
-    let (a0, a1, b0, b1) =
-        if use_x { (a.x.min(b.x), a.x.max(b.x), c.x.min(d.x), c.x.max(d.x)) } else { (a.y.min(b.y), a.y.max(b.y), c.y.min(d.y), c.y.max(d.y)) };
-    a0.max(b0) < a1.min(b1)
-}
-
-fn segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
-    let o1 = orient2d_det(a, b, c);
-    let o2 = orient2d_det(a, b, d);
-    let o3 = orient2d_det(c, d, a);
-    let o4 = orient2d_det(c, d, b);
-    if sign(o1) * sign(o2) < 0 && sign(o3) * sign(o4) < 0 {
-        return true;
-    }
-    if o1 == 0.0 && o2 == 0.0 && o3 == 0.0 && o4 == 0.0 {
-        return collinear_overlap(a, b, c, d);
-    }
-    (o1 == 0.0 && c != a && c != b && point_on_segment(a, b, c))
-        || (o2 == 0.0 && d != a && d != b && point_on_segment(a, b, d))
-        || (o3 == 0.0 && a != c && a != d && point_on_segment(c, d, a))
-        || (o4 == 0.0 && b != c && b != d && point_on_segment(c, d, b))
-}
-
 fn segment_lists_intersect(first: &[[Vec2; 2]], second: &[[Vec2; 2]]) -> bool {
-    first.iter().any(|[a, b]| second.iter().any(|[c, d]| segments_intersect(*a, *b, *c, *d)))
+    first.iter().any(|[a, b]| second.iter().any(|[c, d]| segments_intersect_exact([a.x, a.y], [b.x, b.y], [c.x, c.y], [d.x, d.y])))
 }
 
 type LeaderLineMap = BTreeMap<usize, Vec<[Vec2; 2]>>;
@@ -3745,6 +3709,62 @@ pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &Drawing
         }
     }
     NormcontrolReport { issues }
+}
+
+/// Recommends a shelf placement point for `leader` avoiding the current obstacles on `page`.
+pub fn suggest_leader_placement(page: &DrawingPage, leader: &LeaderAnnotation, settings: &DrawingAutomationSettings) -> Option<[f64; 2]> {
+    let geometry = page.dimension_views.get(&leader.view)?;
+    let callout = geometry.resolve_leader(leader)?;
+    let face = page.label_face.as_ref()?;
+    let target_index =
+        page.annotations().iter().position(|annotation| matches!(annotation, DrawingAnnotation::Leader(existing) if existing == leader));
+    let target_hit = target_index.and_then(|index| page.dimension_hits().iter().find(|hit| hit.annotation == index));
+    let pad = geometry.width_mm();
+    let mut forbidden_rects = Vec::new();
+    for view in page.dimension_views.keys() {
+        if *view == leader.view {
+            continue;
+        }
+        if let Some([x, y, w, h]) = page.view_contour_rect(*view) {
+            forbidden_rects.push(SheetRect { x: x - pad, y: y - pad, w: w + 2.0 * pad, h: h + 2.0 * pad });
+        }
+    }
+    forbidden_rects.extend(page.dimensions.reserved_rects.iter().copied());
+    forbidden_rects.extend(page.tech_req_rects.iter().copied());
+    if let Some([x, y, w, h]) = page.bend_table_rect {
+        forbidden_rects.push(SheetRect { x, y, w, h });
+    }
+    for (index, mask) in nominal_text_masks(page.sheet.texts.iter()).into_iter().enumerate() {
+        if target_hit.is_some_and(|hit| hit.text == index) {
+            continue;
+        }
+        let [x0, y0, x1, y1] = mask;
+        forbidden_rects.push(SheetRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
+    let excluded = target_hit.map(|hit| hit.strokes.clone());
+    let existing_lines = page
+        .strokes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, stroke)| {
+            if excluded.as_ref().is_some_and(|range| range.contains(&index)) || stroke.element != DrawingElement::DimensionLine {
+                return None;
+            }
+            let Geometry::Line { from, to } = stroke.geometry else { return None };
+            (from != to).then_some([from, to])
+        })
+        .collect();
+    let obstacles = LeaderObstacles { frame: page.sheet.frame, forbidden_rects, existing_lines };
+    let laid = callout.layout_avoiding_obstacles(
+        geometry.style,
+        geometry.leaders,
+        geometry.width_mm(),
+        geometry.text_style(),
+        face,
+        &obstacles,
+        settings.leader_avoid_obstacles,
+    );
+    Some(laid.placement)
 }
 
 #[cfg(test)]

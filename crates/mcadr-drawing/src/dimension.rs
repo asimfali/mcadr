@@ -3196,6 +3196,16 @@ impl SheetClearance {
         self.corners().into_iter().all(|[x, y]| x >= frame.x && x <= frame.x + frame.w && y >= frame.y && y <= frame.y + frame.h)
     }
 
+    /// Axis-aligned bounding rectangle of this clearance in sheet coordinates.
+    pub fn bounds_rect(&self) -> SheetRect {
+        let corners = self.corners();
+        let min_x = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let max_x = corners.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let max_y = corners.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        SheetRect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }
+    }
+
     /// True when a drawing stroke crosses the reserved text clearance.
     pub fn crosses_stroke(&self, stroke: &Stroke<'_>) -> bool {
         self.crosses(stroke, &mut Vec::new())
