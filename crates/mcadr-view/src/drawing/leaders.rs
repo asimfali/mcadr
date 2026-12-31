@@ -129,11 +129,15 @@ pub(crate) struct TwoRowInlineEditor {
     popup_open_prev: bool,
 }
 
-const TWO_ROW_CARD_WIDTH: f32 = 320.0;
-const TWO_ROW_INNER_WIDTH: f32 = 306.0;
-const TWO_ROW_FIELD_HEIGHT: f32 = 40.0;
-const TWO_ROW_SEPARATOR_HEIGHT: f32 = 12.0;
-const TWO_ROW_MINI_HEIGHT: f32 = 34.0;
+const TWO_ROW_FONT_SIZE: f32 = 13.0;
+const TWO_ROW_MIN_WIDTH: f32 = 90.0;
+const TWO_ROW_MAX_WIDTH: f32 = 260.0;
+const TWO_ROW_TEXT_PADDING: f32 = 16.0;
+const TWO_ROW_FRAME_MARGIN_X: f32 = 4.0;
+const TWO_ROW_FRAME_MARGIN_Y: f32 = 2.0;
+const TWO_ROW_SEPARATOR_HEIGHT: f32 = 6.0;
+const TWO_ROW_LINE_ESTIMATE: f32 = 17.0;
+const TWO_ROW_NOMINAL_ESTIMATE: f32 = 15.0;
 
 impl TwoRowInlineEditor {
     pub(crate) fn new(top: String, bottom: String) -> Self {
@@ -215,11 +219,11 @@ impl TwoRowInlineEditor {
         self.focus_requested = true;
     }
 
-    fn anchor_side_ok(side: TwoRowAnchorSide) -> (bool, f32) {
+    fn anchor_side_offset(side: TwoRowAnchorSide, card_width: f32) -> f32 {
         match side {
-            TwoRowAnchorSide::Right => (true, 0.0),
-            TwoRowAnchorSide::Left => (false, -TWO_ROW_CARD_WIDTH),
-            TwoRowAnchorSide::Center => (true, -TWO_ROW_CARD_WIDTH * 0.5),
+            TwoRowAnchorSide::Right => 0.0,
+            TwoRowAnchorSide::Left => -card_width,
+            TwoRowAnchorSide::Center => -card_width * 0.5,
         }
     }
 
@@ -281,61 +285,99 @@ impl TwoRowInlineEditor {
             self.focus_requested = true;
         }
 
-        let nominal_height = if nominal.is_some() { 18.0 } else { 0.0 };
-        let total_height = 12.0 + nominal_height + TWO_ROW_FIELD_HEIGHT + TWO_ROW_SEPARATOR_HEIGHT + TWO_ROW_FIELD_HEIGHT + 6.0 + TWO_ROW_MINI_HEIGHT;
-        let (_, x_offset) = Self::anchor_side_ok(side);
-        let x = (anchor.x + x_offset).clamp(viewport.left() + 4.0, (viewport.right() - TWO_ROW_CARD_WIDTH - 4.0).max(viewport.left() + 4.0));
-        let y_center_offset = 6.0 + nominal_height + TWO_ROW_FIELD_HEIGHT + TWO_ROW_SEPARATOR_HEIGHT * 0.5;
-        let y = (anchor.y - y_center_offset).clamp(viewport.top() + 4.0, (viewport.bottom() - total_height - 4.0).max(viewport.top() + 4.0));
+        let layout_font = FontId::proportional(TWO_ROW_FONT_SIZE);
+        let measure = |text: &str| -> f32 {
+            text.lines()
+                .map(|line| ctx.fonts_mut(|fonts| fonts.layout_no_wrap(line.to_owned(), layout_font.clone(), Color32::PLACEHOLDER).size().x))
+                .fold(0.0_f32, f32::max)
+        };
+        let inner_width = (measure(&self.top).max(measure(&self.bottom)) + TWO_ROW_TEXT_PADDING).clamp(TWO_ROW_MIN_WIDTH, TWO_ROW_MAX_WIDTH);
+        let card_width = inner_width + 2.0 * TWO_ROW_FRAME_MARGIN_X;
+        let nominal_height = if nominal.is_some() { TWO_ROW_NOMINAL_ESTIMATE } else { 0.0 };
+        let line_center_offset = TWO_ROW_FRAME_MARGIN_Y + nominal_height + TWO_ROW_LINE_ESTIMATE + TWO_ROW_SEPARATOR_HEIGHT * 0.5;
+        let card_height = line_center_offset + TWO_ROW_SEPARATOR_HEIGHT * 0.5 + TWO_ROW_LINE_ESTIMATE + TWO_ROW_FRAME_MARGIN_Y;
+        let x = (anchor.x + Self::anchor_side_offset(side, card_width))
+            .clamp(viewport.left() + 4.0, (viewport.right() - card_width - 4.0).max(viewport.left() + 4.0));
+        let y = (anchor.y - line_center_offset).clamp(viewport.top() + 4.0, (viewport.bottom() - card_height - 4.0).max(viewport.top() + 4.0));
+        let text_color = ui.visuals().text_color();
+        let card_fill = ui.visuals().panel_fill;
         let mut clicked_symbol: Option<&'static str> = None;
-        let area =
-            egui::Area::new(egui::Id::new("two-row-inline-editor")).order(egui::Order::Foreground).fixed_pos(Pos2::new(x, y)).show(&ctx, |ui| {
+        let mut card_rect = Rect::NOTHING;
+        egui::Area::new(egui::Id::new("two-row-inline-editor")).order(egui::Order::Foreground).fade_in(false).fixed_pos(Pos2::new(x, y)).show(
+            &ctx,
+            |ui| {
                 let frame = egui::Frame::NONE
-                    .fill(Color32::from_rgb(252, 252, 249))
-                    .stroke(Stroke::new(1.8, ACCENT_COLOR))
-                    .inner_margin(egui::Margin::symmetric(6, 4));
-                frame.show(ui, |ui| {
-                    ui.set_min_width(TWO_ROW_INNER_WIDTH);
-                    ui.set_max_width(TWO_ROW_INNER_WIDTH);
+                    .fill(card_fill)
+                    .stroke(Stroke::new(1.0, ACCENT_COLOR))
+                    .inner_margin(egui::Margin::symmetric(TWO_ROW_FRAME_MARGIN_X as i8, TWO_ROW_FRAME_MARGIN_Y as i8));
+                let response = frame.show(ui, |ui| {
+                    ui.set_min_width(inner_width);
+                    ui.set_max_width(inner_width);
+                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                     if let Some(nominal) = nominal {
-                        ui.label(egui::RichText::new(nominal).strong().color(Color32::from_rgb(20, 24, 30)));
+                        ui.label(egui::RichText::new(nominal).strong().size(11.5).color(text_color));
                     }
-                    let top_resp = ui.add_sized(
-                        Vec2::new(TWO_ROW_INNER_WIDTH, TWO_ROW_FIELD_HEIGHT),
+                    let top_resp = ui.add(
                         egui::TextEdit::multiline(&mut self.top)
                             .id(Self::top_id())
-                            .font(FontId::proportional(14.0))
-                            .text_color(Color32::from_rgb(20, 24, 30))
+                            .font(layout_font.clone())
+                            .text_color(text_color)
+                            .margin(egui::Margin::ZERO)
                             .frame(egui::Frame::NONE)
+                            .desired_rows(1)
+                            .desired_width(inner_width)
                             .hint_text(field_hints.0),
                     );
                     if self.focus_requested && self.focus == TwoRowFocus::Top {
                         top_resp.request_focus();
                         self.focus_requested = false;
                     }
-                    let (separator_rect, _) = ui.allocate_exact_size(Vec2::new(TWO_ROW_INNER_WIDTH, TWO_ROW_SEPARATOR_HEIGHT), egui::Sense::hover());
+                    let (separator_rect, _) = ui.allocate_exact_size(Vec2::new(inner_width, TWO_ROW_SEPARATOR_HEIGHT), egui::Sense::hover());
                     let line_y = separator_rect.center().y;
                     ui.painter().line_segment(
                         [Pos2::new(separator_rect.left(), line_y), Pos2::new(separator_rect.right(), line_y)],
-                        Stroke::new(2.0, ACCENT_COLOR),
+                        Stroke::new(1.0, ACCENT_COLOR),
                     );
-                    let bottom_resp = ui.add_sized(
-                        Vec2::new(TWO_ROW_INNER_WIDTH, TWO_ROW_FIELD_HEIGHT),
+                    let bottom_resp = ui.add(
                         egui::TextEdit::multiline(&mut self.bottom)
                             .id(Self::bottom_id())
-                            .font(FontId::proportional(14.0))
-                            .text_color(Color32::from_rgb(20, 24, 30))
+                            .font(layout_font.clone())
+                            .text_color(text_color)
+                            .margin(egui::Margin::ZERO)
                             .frame(egui::Frame::NONE)
+                            .desired_rows(1)
+                            .desired_width(inner_width)
                             .hint_text(field_hints.1),
                     );
                     if self.focus_requested && self.focus == TwoRowFocus::Bottom {
                         bottom_resp.request_focus();
                         self.focus_requested = false;
                     }
-                    ui.add_space(4.0);
+                });
+                card_rect = response.response.rect;
+            },
+        );
+        let max_mini_width = (viewport.width() - 8.0).clamp(120.0, 520.0);
+        let mini_below = card_rect.bottom() + 30.0 <= viewport.bottom() - 4.0;
+        let mini_x = card_rect.left().clamp(viewport.left() + 4.0, (viewport.right() - max_mini_width - 4.0).max(viewport.left() + 4.0));
+        let mini_pos = if mini_below { Pos2::new(mini_x, card_rect.bottom() + 2.0) } else { Pos2::new(mini_x, card_rect.top() - 2.0) };
+        let mini_pivot = if mini_below { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_BOTTOM };
+        let mini_fill = ui.visuals().panel_fill;
+        let mini_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        let mut mini_rect = Rect::NOTHING;
+        egui::Area::new(egui::Id::new("two-row-inline-mini"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .pivot(mini_pivot)
+            .fixed_pos(mini_pos)
+            .show(&ctx, |ui| {
+                let frame = egui::Frame::NONE.fill(mini_fill).stroke(mini_stroke).inner_margin(egui::Margin::symmetric(4, 2));
+                let response = frame.show(ui, |ui| {
+                    ui.set_max_width(max_mini_width - 8.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                     ui.horizontal_wrapped(|ui| {
                         for &(symbol, name) in QUICK_SYMBOLS {
-                            if ui.add(egui::Button::new(symbol)).on_hover_text(name).clicked() {
+                            if ui.add(egui::Button::new(symbol).small()).on_hover_text(name).clicked() {
                                 clicked_symbol = Some(symbol);
                             }
                         }
@@ -343,7 +385,7 @@ impl TwoRowInlineEditor {
                             TwoRowMini::Leader { kind, shelf_side, ending } => {
                                 ui.label(lang.t("drawing-leader-tool-kind", "Kind"));
                                 egui::ComboBox::from_id_salt("two-row-leader-kind")
-                                    .width(86.0)
+                                    .width(76.0)
                                     .selected_text(match *kind {
                                         LeaderKind::Note => lang.t("drawing-leader-kind-note", "Note"),
                                         LeaderKind::Position => lang.t("drawing-leader-kind-position", "Position"),
@@ -354,7 +396,7 @@ impl TwoRowInlineEditor {
                                     });
                                 ui.label(lang.t("drawing-leader-tool-side", "Shelf side"));
                                 egui::ComboBox::from_id_salt("two-row-leader-side")
-                                    .width(74.0)
+                                    .width(64.0)
                                     .selected_text(match *shelf_side {
                                         LeaderShelfSide::Auto => lang.t("drawing-leader-side-auto", "Auto"),
                                         LeaderShelfSide::Left => lang.t("drawing-leader-side-left", "Left"),
@@ -372,7 +414,7 @@ impl TwoRowInlineEditor {
                                     Some(LeaderEnding::Dot) => lang.t("drawing-settings-mark-dot", "Dot"),
                                     Some(LeaderEnding::None) => lang.t("drawing-settings-leader-ending-none", "None"),
                                 };
-                                egui::ComboBox::from_id_salt("two-row-leader-ending").width(112.0).selected_text(ending_label).show_ui(ui, |ui| {
+                                egui::ComboBox::from_id_salt("two-row-leader-ending").width(96.0).selected_text(ending_label).show_ui(ui, |ui| {
                                     ui.selectable_value(*ending, None, lang.t("drawing-leader-ending-auto", "Auto by support"));
                                     ui.selectable_value(*ending, Some(LeaderEnding::Arrow), lang.t("drawing-settings-leader-ending-arrow", "Arrow"));
                                     ui.selectable_value(*ending, Some(LeaderEnding::Dot), lang.t("drawing-settings-mark-dot", "Dot"));
@@ -388,8 +430,8 @@ impl TwoRowInlineEditor {
                         }
                     });
                 });
+                mini_rect = response.response.rect;
             });
-        let area_rect = area.response.rect;
         if let Some(symbol) = clicked_symbol {
             self.insert_symbol(&ctx, symbol);
         }
@@ -399,7 +441,7 @@ impl TwoRowInlineEditor {
         let clicked_outside = pointer_clicked
             && !self.popup_open_prev
             && !any_popup_now
-            && click_pos.is_some_and(|pos| !area_rect.contains(pos) && viewport.contains(pos));
+            && click_pos.is_some_and(|pos| !card_rect.contains(pos) && !mini_rect.contains(pos) && viewport.contains(pos));
         self.popup_open_prev = any_popup_now;
         self.just_opened = false;
         if clicked_outside { TwoRowOutcome::Commit } else { TwoRowOutcome::Continue }
@@ -527,6 +569,28 @@ impl LeaderTool {
             text_above: split_lines(&self.inline.top),
             text_below: split_lines(&self.inline.bottom),
             placement,
+            shelf_side: self.shelf_side,
+        })
+    }
+
+    /// Live rubber-band preview for the first pointer while the shelf position has not been
+    /// fixed yet: the leader line stretches from every chosen tip to the cursor with a short shelf.
+    pub(crate) fn preview_annotation(&self, hover_paper: [f64; 2]) -> Option<LeaderAnnotation> {
+        if self.placement.is_some() || self.tips.is_empty() {
+            return None;
+        }
+        let view = self.view?;
+        let mut tips = self.tips.clone();
+        for tip in &mut tips {
+            tip.ending = self.ending;
+        }
+        Some(LeaderAnnotation {
+            view,
+            tips,
+            kind: self.kind,
+            text_above: Vec::new(),
+            text_below: Vec::new(),
+            placement: hover_paper,
             shelf_side: self.shelf_side,
         })
     }
@@ -884,10 +948,8 @@ impl RequirementsEditor {
 
     fn show_area_editor(&mut self, ui: &mut egui::Ui, area_rect: Rect, canvas: &Canvas, lang: &I18n) {
         egui::Area::new(egui::Id::new("tt-inline-area-editor")).order(egui::Order::Foreground).fixed_pos(area_rect.min).show(ui.ctx(), |ui| {
-            let frame = egui::Frame::NONE
-                .fill(Color32::from_rgb(255, 255, 252))
-                .stroke(Stroke::new(1.8, ACCENT_COLOR))
-                .inner_margin(egui::Margin::symmetric(6, 4));
+            let frame =
+                egui::Frame::NONE.fill(ui.visuals().panel_fill).stroke(Stroke::new(1.0, ACCENT_COLOR)).inner_margin(egui::Margin::symmetric(6, 4));
             frame.show(ui, |ui| {
                 let font_px = (3.5 * canvas.scale as f32 * 1.15).clamp(11.0, 24.0);
                 let inner_size = (area_rect.size() - Vec2::new(16.0, 12.0)).max(Vec2::new(120.0, 48.0));
@@ -899,7 +961,7 @@ impl RequirementsEditor {
                     let edit = egui::TextEdit::multiline(&mut self.text)
                         .id(Self::edit_widget_id())
                         .font(FontId::proportional(font_px))
-                        .text_color(Color32::from_rgb(20, 24, 30))
+                        .text_color(ui.visuals().text_color())
                         .frame(egui::Frame::NONE)
                         .desired_width(inner_size.x)
                         .desired_rows(rows);
