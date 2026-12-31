@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY,
-    SectionView, VIEWS_KEY, ViewReference, expected_section_side, load_standard, next_free_section_letter, resolve_standard, resolve_view_links,
-    valid_section_letter,
+    BEND_CALLOUTS_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, DimensionView, DrawingView, FLAT_KEY, FRAGMENTS_KEY,
+    ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY, ViewReference, bend_callout_overrides_value, expected_section_side,
+    load_standard, next_free_section_letter, parse_bend_callout_overrides, resolve_standard, resolve_view_links, valid_section_letter,
 };
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
@@ -332,6 +332,35 @@ fn set_sheet_bend_table_origin(sheet: &mut Sheet, origin: Option<[f64; 2]>) -> R
                 return Err("bend table origin must be finite coordinates".into());
             }
             metadata.insert(BEND_TABLE_ORIGIN_KEY.into(), serde_json::json!([x, y]));
+        }
+    }
+    Ok(())
+}
+
+fn checked_bend_callout_key(key: &str) -> Result<String, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("bend callout key must not be empty".into());
+    }
+    Ok(key.to_owned())
+}
+
+fn update_sheet_bend_callouts(sheet: &mut Sheet, edit: impl FnOnce(&mut BTreeMap<String, BendCalloutOverride>)) -> Result<(), String> {
+    let existing = sheet.get("metadata").and_then(|metadata| metadata.get(BEND_CALLOUTS_KEY));
+    let mut map = parse_bend_callout_overrides(existing);
+    edit(&mut map);
+    let value = bend_callout_overrides_value(&map);
+    let has_key = sheet.get("metadata").is_some_and(|metadata| metadata.get(BEND_CALLOUTS_KEY).is_some());
+    if value.is_none() && !has_key {
+        return Ok(());
+    }
+    let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+    match value {
+        Some(value) => {
+            metadata.insert(BEND_CALLOUTS_KEY.into(), value);
+        }
+        None => {
+            metadata.remove(BEND_CALLOUTS_KEY);
         }
     }
     Ok(())
@@ -2795,6 +2824,66 @@ impl DrawingSession {
         })
     }
 
+    /// Set or reset (`None`) the manual shelf placement of one bend callout as one history step.
+    pub fn set_sheet_bend_callout_placement(&mut self, sheet_index: usize, key: &str, placement: Option<[f64; 2]>) -> Result<(), String> {
+        let key = checked_bend_callout_key(key)?;
+        if let Some(placement) = placement
+            && !placement.iter().all(|value| value.is_finite())
+        {
+            return Err("bend callout placement must be finite".into());
+        }
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_sheet_bend_callouts(target, |map| {
+                if placement.is_none() && !map.contains_key(&key) {
+                    return;
+                }
+                map.entry(key).or_default().placement = placement;
+            })
+        })
+    }
+
+    /// Hide or show one bend callout as one history step.
+    pub fn set_sheet_bend_callout_hidden(&mut self, sheet_index: usize, key: &str, hidden: bool) -> Result<(), String> {
+        let key = checked_bend_callout_key(key)?;
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_sheet_bend_callouts(target, |map| {
+                if !hidden && !map.contains_key(&key) {
+                    return;
+                }
+                map.entry(key).or_default().hidden = hidden;
+            })
+        })
+    }
+
+    /// Set or clear (`None`/blank) the manual note under one bend callout as one history step.
+    pub fn set_sheet_bend_callout_note(&mut self, sheet_index: usize, key: &str, note: Option<String>) -> Result<(), String> {
+        let key = checked_bend_callout_key(key)?;
+        let note = note.map(|note| note.trim().to_owned()).filter(|note| !note.is_empty());
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_sheet_bend_callouts(target, |map| {
+                if note.is_none() && !map.contains_key(&key) {
+                    return;
+                }
+                map.entry(key).or_default().note = note;
+            })
+        })
+    }
+
+    /// Clear the hidden flag on every bend callout override of the sheet as one history step.
+    pub fn show_all_bend_callouts(&mut self, sheet_index: usize) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            update_sheet_bend_callouts(target, |map| {
+                for entry in map.values_mut() {
+                    entry.hidden = false;
+                }
+            })
+        })
+    }
+
     /// Apply drawing-level and sheet-level title-block edits as one history step.
     pub fn apply_title_block_edit(&mut self, edit: &super::properties::TitleBlockEdit) -> Result<(), String> {
         self.edit(|doc| doc.apply_title_block_edit(edit))
@@ -3532,6 +3621,8 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    use super::super::BEND_LS_CALLOUT_KEY;
 
     #[test]
     fn partial_preview_relinks_and_only_reprojects_changed_inputs() {
@@ -5473,6 +5564,93 @@ mod tests {
         .unwrap();
         let pdf_bytes = fs::read(&pdf_path).unwrap();
         assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sheet_bend_callout_overrides_persist_with_undo_and_render() {
+        let dir = temp_dir("bend-callout-overrides");
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_v_tabs.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_v_tabs.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let doc = crate::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+        let drawing_path = drawings.join("sheet_v_tabs.drawing.json");
+        let choice = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        session
+            .set_sheet_flat(0, Some(FlatView { source: choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }))
+            .unwrap();
+        let mut preview = DrawingPreview::default();
+        let base = preview.render(session.doc()).unwrap();
+        let page = &base.pages[0];
+        assert_eq!(page.bend_total_count, 3);
+        let key = page.bend_callouts.iter().find(|callout| callout.order == 1).unwrap().key.clone();
+        let ls_key = page.bend_callouts.iter().find(|callout| callout.key == BEND_LS_CALLOUT_KEY).unwrap().key.clone();
+
+        session.set_sheet_bend_callout_placement(0, &key, Some([123.0, 45.0])).unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][BEND_CALLOUTS_KEY][key.as_str()]["placement"], json!([123.0, 45.0]));
+        session.set_sheet_bend_callout_note(0, &key, Some("  прим.  ".into())).unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][BEND_CALLOUTS_KEY][key.as_str()]["note"], json!("прим."));
+        session.set_sheet_bend_callout_hidden(0, &ls_key, true).unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][BEND_CALLOUTS_KEY][ls_key.as_str()]["hidden"], json!(true));
+
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let callout = page.bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(callout.is_manual && !callout.hidden);
+        assert_eq!(callout.placement, [123.0, 45.0]);
+        assert_eq!(callout.note.as_deref(), Some("прим."));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "прим."));
+        let ls = page.bend_callouts.iter().find(|callout| callout.key == ls_key).unwrap();
+        assert!(ls.hidden);
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "ЛС (3)"));
+
+        // Undo removes the hidden flag, redo restores it.
+        session.undo().unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][BEND_CALLOUTS_KEY].get(ls_key.as_str()).is_none());
+        session.redo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][BEND_CALLOUTS_KEY][ls_key.as_str()]["hidden"], json!(true));
+
+        // `show_all_bend_callouts` clears hidden flags and drops default records.
+        session.show_all_bend_callouts(0).unwrap();
+        let shown = preview.render(session.doc()).unwrap();
+        let ls = shown.pages[0].bend_callouts.iter().find(|callout| callout.key == ls_key).unwrap();
+        assert!(!ls.hidden);
+        assert!(shown.pages[0].sheet.texts.iter().any(|text| text.text == "ЛС (3)"));
+        assert!(session.doc().sheets()[0]["metadata"][BEND_CALLOUTS_KEY].get(ls_key.as_str()).is_none());
+
+        // Clearing manual placement/note removes the last override record and the metadata key.
+        session.set_sheet_bend_callout_placement(0, &key, None).unwrap();
+        assert!(session.doc().sheets()[0]["metadata"][BEND_CALLOUTS_KEY].get(key.as_str()).is_some());
+        session.set_sheet_bend_callout_note(0, &key, None).unwrap();
+        assert!(session.doc().sheets()[0]["metadata"].get(BEND_CALLOUTS_KEY).is_none());
+        let normal = preview.render(session.doc()).unwrap();
+        let callout = normal.pages[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(!callout.is_manual && !callout.hidden);
+
+        // Blank notes are treated as absent and do not create a metadata record.
+        session.set_sheet_bend_callout_note(0, &key, Some("   ".into())).unwrap();
+        assert!(session.doc().sheets()[0]["metadata"].get(BEND_CALLOUTS_KEY).is_none());
+
+        // Validation rejects empty keys, non-finite coordinates and unknown sheets.
+        assert!(session.set_sheet_bend_callout_placement(0, "  ", Some([1.0, 2.0])).is_err());
+        assert!(session.set_sheet_bend_callout_placement(0, &key, Some([f64::NAN, 2.0])).is_err());
+        assert!(session.set_sheet_bend_callout_note(1, &key, Some("x".into())).is_err());
+        assert!(session.show_all_bend_callouts(3).is_err());
+
+        // Saved overrides survive reopening.
+        session.set_sheet_bend_callout_placement(0, &key, Some([100.0, 80.0])).unwrap();
+        session.save().unwrap();
+        let reopened = DrawingDocument::open(&drawing_path).unwrap();
+        assert_eq!(reopened.sheets()[0]["metadata"][BEND_CALLOUTS_KEY][key.as_str()]["placement"], json!([100.0, 80.0]));
+        let page = preview.render(&reopened).unwrap().pages.remove(0);
+        assert!(!page.bend_table_rows.is_empty(), "bend table rows persist on the flat sheet");
 
         fs::remove_dir_all(dir).unwrap();
     }

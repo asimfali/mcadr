@@ -3,7 +3,7 @@
 use mcadr_drawing::leader::{LeaderKind, LeaderShelfSide};
 use mcadr_drawing::sheet::LeaderEnding;
 use mcadr_model::drawing::DrawingPage;
-use mcadr_model::drawing::automation::{NormcontrolIssue, analyze_leaders_and_tt_normcontrol_with_lines};
+use mcadr_model::drawing::automation::{BendCollisionTarget, NormcontrolIssue, analyze_leaders_and_tt_normcontrol_with_lines};
 use mcadr_model::drawing::dimensions::{Anchor, DimensionView, DrawingAnnotation, LeaderAnnotation, LeaderTarget, LeaderTipSpec};
 
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
@@ -778,6 +778,52 @@ fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
             "Leaders { $first } and { $second } intersect.",
             &[("first", &(first_annotation + 1).to_string()), ("second", &(second_annotation + 1).to_string())],
         ),
+        NormcontrolIssue::BendCalloutMissingRow { key, order } => lang.f(
+            "drawing-tr-issue-bend-callout-row",
+            "Bend callout { $order } ({ $key }) has no row in the bend table.",
+            &[("order", &order.to_string()), ("key", key)],
+        ),
+        NormcontrolIssue::BendTableRowMissingCallout { key, order_label } => lang.f(
+            "drawing-tr-issue-bend-row-callout",
+            "Bend table row { $order } ({ $key }) has no callout on the sheet.",
+            &[("order", order_label), ("key", key)],
+        ),
+        NormcontrolIssue::BendNumberMismatch { key, callout_order, row_order_label } => lang.f(
+            "drawing-tr-issue-bend-number",
+            "Bend callout { $order } ({ $key }) does not match bend table row { $row }.",
+            &[("order", &callout_order.to_string()), ("key", key), ("row", row_order_label)],
+        ),
+        NormcontrolIssue::BendLsCountMismatch { shown, expected } => lang.f(
+            "drawing-tr-issue-bend-ls-count",
+            "Bend summary callout shows { $shown }, expected { $expected }.",
+            &[("shown", &shown.to_string()), ("expected", &expected.to_string())],
+        ),
+        NormcontrolIssue::BendLsCalloutMissing => {
+            lang.t("drawing-tr-issue-bend-ls-missing", "The sheet has bends, but the ЛС (N) callout is missing.").to_owned()
+        }
+        NormcontrolIssue::BendTableAngleMismatch { key, order_label, shown, expected } => lang.f(
+            "drawing-tr-issue-bend-angle",
+            "Bend table angle for row { $order } ({ $key }) is { $shown }, expected { $expected }.",
+            &[("order", order_label), ("key", key), ("shown", shown), ("expected", expected)],
+        ),
+        NormcontrolIssue::BendAngleEndViewMismatch { key, order_label, table_angle, end_view_angle } => lang.f(
+            "drawing-tr-issue-bend-end-view-angle",
+            "Bend table angle for row { $order } ({ $key }) is { $table }, but the end view shows { $view }.",
+            &[("order", order_label), ("key", key), ("table", table_angle), ("view", end_view_angle)],
+        ),
+        NormcontrolIssue::BendCalloutCollision { key, target } => {
+            let target_text = match target {
+                BendCollisionTarget::Dimension(index) => {
+                    lang.f("drawing-tr-issue-bend-target-dimension", "dimension { $index }", &[("index", &(index + 1).to_string())])
+                }
+                BendCollisionTarget::Contour => lang.t("drawing-tr-issue-bend-target-contour", "contour").to_owned(),
+                BendCollisionTarget::BendTable => lang.t("drawing-tr-issue-bend-target-table", "bend table").to_owned(),
+            };
+            lang.f("drawing-tr-issue-bend-collision", "Bend callout { $key } collides with { $target }.", &[("key", key), ("target", &target_text)])
+        }
+        NormcontrolIssue::BendCalloutOverlap { first, second } => {
+            lang.f("drawing-tr-issue-bend-overlap", "Bend callouts { $first } and { $second } overlap.", &[("first", first), ("second", second)])
+        }
     }
 }
 

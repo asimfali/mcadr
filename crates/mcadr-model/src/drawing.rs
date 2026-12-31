@@ -19,14 +19,14 @@ use mcadr_drawing::dimension::{
 };
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
-use mcadr_drawing::leader::{LeaderCallout, LeaderObstacles};
+use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderObstacles, LeaderShelfSide, LeaderTip};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 #[cfg(test)]
 use mcadr_drawing::sheet::layout_sheet;
 use mcadr_drawing::sheet::{
-    Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec, StandardTemplate,
-    TitleCellOverride, ViewCenters, layout_sheet_with_overrides, layout_technical_requirements_detailed, merge_properties, reserved_rects,
-    title_block_rect, view_area,
+    Align, BendCalloutDirectionMode, DimensionStyle, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle,
+    SheetLayout, SheetRect, SheetSpec, StandardTemplate, TitleCellOverride, ViewCenters, layout_sheet_with_overrides,
+    layout_technical_requirements_detailed, merge_properties, reserved_rects, title_block_rect, view_area,
 };
 pub use mcadr_drawing::sheet::{PartBreakSettings, PartBreakStyle};
 use mcadr_graph::{Evaluation, Graph};
@@ -38,7 +38,7 @@ use serde_json::Value;
 use crate::{library, workspace};
 
 pub mod automation;
-pub use automation::{NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol, suggest_leader_placement};
+pub use automation::{BendCollisionTarget, NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol, suggest_leader_placement};
 mod command;
 pub mod deletion;
 pub mod dimensions;
@@ -80,8 +80,13 @@ use dimensions::{
     Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY,
     chain_ends, clip_segment_to_circle, stagger_sides,
 };
-pub use linked::{BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, TABLE_KEY};
-pub use linked::{LinkedTable, TableRow, TableSource, bend_rows_from_resolved, bend_table_to_drawing_template};
+pub use linked::{
+    BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, TABLE_KEY, bend_callout_overrides_value,
+    parse_bend_callout_overrides,
+};
+pub use linked::{
+    LinkedTable, TableRow, TableSource, bend_rows_from_resolved, bend_rows_from_resolved_with_angle_mode, bend_table_to_drawing_template,
+};
 pub use mcadr_drawing::pdf::PdfOverrides;
 use mcadr_drawing::sheet::{
     TableTemplate, append_table, append_table_above_title_block, append_table_at, layout_table_pages, substitute_placeholders, title_block_width_mm,
@@ -208,6 +213,45 @@ pub fn detail_callout_leader(center: [f64; 2], radius_mm: f64, offset: [f64; 2])
     (start, knee, clamped)
 }
 
+/// One flat-pattern bend callout (or the `ЛС (N)` summary) placed on the sheet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedBendCallout {
+    pub key: String,
+    pub view_key: DimensionView,
+    /// Bend order; `0` for the `ЛС (N)` summary callout.
+    pub order: u32,
+    /// Bend direction; `None` for the `ЛС (N)` summary rule.
+    pub direction: Option<mcadr_bends::BendDirection>,
+    /// Main callout text.
+    pub text: String,
+    /// Manual note rendered as a second line below the shelf.
+    pub note: Option<String>,
+    /// Bend line point the leader points at, in sheet millimetres.
+    pub tip: [f64; 2],
+    /// Shelf placement point in sheet millimetres.
+    pub placement: [f64; 2],
+    /// Bounding box `[x, y, w, h]` of the callout shelf/text in sheet millimetres.
+    pub rect: [f64; 4],
+    /// Placement comes from a manual override.
+    pub is_manual: bool,
+    /// Hidden by the manual override flag (not rendered).
+    pub hidden: bool,
+    pub faces: Vec<TopoId>,
+}
+
+/// Resolved bend table row metadata linking the table, callouts and end view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BendTableRowMeta {
+    pub key: String,
+    pub order_label: String,
+    pub direction: mcadr_bends::BendDirection,
+    pub turn_angle_deg: f64,
+    pub inner_angle_deg: f64,
+    /// Angle text displayed in the bend table for the active angle mode.
+    pub angle_text: String,
+    pub faces: Vec<TopoId>,
+}
+
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
     pub targets: BTreeMap<DimensionView, ViewTarget>,
@@ -243,6 +287,12 @@ pub struct DrawingPage {
     pub bend_table_shown: bool,
     pub bend_table_override: Option<bool>,
     pub bend_table_rect: Option<[f64; 4]>,
+    /// Placed flat-pattern bend callouts and the `ЛС (N)` summary in layout order.
+    pub bend_callouts: Vec<PlacedBendCallout>,
+    /// Resolved bend table rows currently shown on the sheet.
+    pub bend_table_rows: Vec<BendTableRowMeta>,
+    /// Number of physical bends on the flat pattern view.
+    pub bend_total_count: u32,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
     pub hatch: HatchStyle,
     /// Section designation style of the sheet standard, reused by draft previews on screen.
@@ -1216,6 +1266,47 @@ impl DrawingPage {
         Some(overlay)
     }
 
+    /// Renders a candidate flat-pattern bend callout at `placement` with optional `note`
+    /// using the same rules as the regular layout (drag preview).
+    pub fn preview_bend_callout(
+        &self,
+        callout: &PlacedBendCallout,
+        placement: [f64; 2],
+        note: Option<&str>,
+        fonts: &FontStore,
+    ) -> Option<DimensionOverlay> {
+        if !placement.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let geometry = self.dimension_views.get(&callout.view_key)?;
+        let face = fonts.resolve_style(geometry.text_style()).ok()?;
+        let leaders = mcadr_drawing::sheet::LeaderStyle { ending: geometry.leaders.bend_ending, ..geometry.leaders };
+        let note = note.map(str::trim).filter(|text| !text.is_empty());
+        let mut overlay = DimensionOverlay::default();
+        let mut labels = Vec::new();
+        emit_bend_callout(
+            callout.tip,
+            placement,
+            &callout.text,
+            note,
+            geometry.style,
+            geometry.leaders.bend_ending,
+            leaders,
+            geometry.width_mm(),
+            geometry.text_style(),
+            face,
+            &mut overlay.strokes,
+            &mut labels,
+        );
+        let text_count = labels.len();
+        overlay.texts = labels;
+        overlay.preview_strokes = 0..overlay.strokes.len();
+        overlay.preview_shelf = 0..0;
+        overlay.preview_text = (text_count > 0).then_some(0);
+        overlay.placement = Some(placement);
+        Some(overlay)
+    }
+
     pub fn annotations(&self) -> &[DrawingAnnotation] {
         &self.dimensions.annotations
     }
@@ -1477,6 +1568,7 @@ fn layout_sources(
                 doc_props: Some(doc_props),
                 bending_config: Some(&models.bending_config),
                 external_flat,
+                bend_angle_mode: template.leaders.bend_table_angle_mode,
             };
             let rows = linked.source.rows_with_context(graph, evaluation, &values, &ctx)?;
             let table = linked.fill(&rows)?;
@@ -1644,6 +1736,9 @@ fn layout_sources(
             bend_table_shown: false,
             bend_table_override: None,
             bend_table_rect: None,
+            bend_callouts: Vec::new(),
+            bend_table_rows: Vec::new(),
+            bend_total_count: 0,
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -1959,7 +2054,8 @@ fn layout_sources(
                 let tpl = bend_table_to_drawing_template(&models.bending_config.active_table_template_resolved(), target_w);
                 let linked_tpl = LinkedTable { template: tpl, source: TableSource::Bends, overrides: BTreeMap::new() };
                 let collapsed_bends = mcadr_bends::collapse_step_bend_rows(resolved, &flat_step_sequences);
-                if let Ok(filled) = linked_tpl.fill(&bend_rows_from_resolved(&collapsed_bends)) {
+                let rows = bend_rows_from_resolved_with_angle_mode(&collapsed_bends, template.leaders.bend_table_angle_mode);
+                if let Ok(filled) = linked_tpl.fill(&rows) {
                     let custom_origin =
                         node.metadata.get(BEND_TABLE_ORIGIN_KEY).and_then(Value::as_array).filter(|arr| arr.len() == 2).and_then(|arr| {
                             let x = arr[0].as_f64()?;
@@ -1975,6 +2071,19 @@ fn layout_sources(
                         page.bend_table_shown = true;
                         page.bend_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
                         page.dimensions.bend_table_texts = table_text_start..page.sheet.texts.len();
+                        page.bend_table_rows = collapsed_bends
+                            .iter()
+                            .zip(&rows)
+                            .map(|(b, row)| BendTableRowMeta {
+                                key: mcadr_bends::bend_group_key(&b.faces, b.order),
+                                order_label: b.order_label.clone().unwrap_or_else(|| b.order.to_string()),
+                                direction: b.direction,
+                                turn_angle_deg: b.angle_deg,
+                                inner_angle_deg: b.inner_angle_deg,
+                                angle_text: row.fields.get("angle").cloned().unwrap_or_default(),
+                                faces: b.faces.clone(),
+                            })
+                            .collect();
                         bend_table_rect = Some(rect);
                     }
                 }
@@ -2108,9 +2217,10 @@ fn layout_sources(
             let face = fonts.resolve_style(&pending.style).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             let dim_strokes = &page.strokes[dimension_stroke_start..];
             let view_texts = &page.sheet.texts[sheet_text_start..];
+            let bend_overrides = parse_bend_callout_overrides(node.metadata.get(BEND_CALLOUTS_KEY));
             let mut mark_labels = Vec::new();
             let mut mark_strokes = Vec::new();
-            place_flat_bend_order_marks(
+            let bend_callouts = place_flat_bend_order_marks(
                 &pending,
                 template,
                 face,
@@ -2120,9 +2230,12 @@ fn layout_sources(
                 &page.dimension_labels,
                 dim_strokes,
                 bend_table_rect,
+                &bend_overrides,
                 &mut mark_strokes,
                 &mut mark_labels,
             );
+            page.bend_callouts = bend_callouts;
+            page.bend_total_count = pending.bend_count as u32;
             let added_strokes = mark_strokes.len();
             if added_strokes > 0 {
                 let legend_end = page.dimensions.legend.end;
@@ -8718,7 +8831,8 @@ fn flat_area_above_bend_table(
     let tpl = bend_table_to_drawing_template(&bending_config.active_table_template_resolved(), target_w);
     let linked_tpl = LinkedTable { template: tpl, source: TableSource::Bends, overrides: BTreeMap::new() };
     let collapsed = mcadr_bends::collapse_step_bend_rows(resolved, step_sequences);
-    let Ok(filled) = linked_tpl.fill(&bend_rows_from_resolved(&collapsed)) else {
+    let rows = bend_rows_from_resolved_with_angle_mode(&collapsed, template.leaders.bend_table_angle_mode);
+    let Ok(filled) = linked_tpl.fill(&rows) else {
         return area;
     };
     let tb = mcadr_drawing::sheet::title_block_rect(template, spec, frame);
@@ -9550,7 +9664,14 @@ fn arc_hits_rect(center: [f64; 2], radius: f64, start_rad: f64, sweep_rad: f64, 
 }
 
 struct BendMarkTarget {
+    key: String,
     order: u32,
+    direction: Option<mcadr_bends::BendDirection>,
+    /// Retained for norm-control comparisons of callout and table angles.
+    #[allow(dead_code)]
+    turn_angle_deg: f64,
+    #[allow(dead_code)]
+    inner_angle_deg: f64,
     faces: Vec<TopoId>,
     ends: [[f64; 2]; 2],
 }
@@ -9610,9 +9731,38 @@ fn build_pending_flat_bend_marks(
     let mut targets = Vec::new();
     let mut covered_faces = BTreeSet::new();
     let mut max_order = 0u32;
+    let use_resolved = resolved_bends.is_some_and(|resolved| resolved.len() == groups.len());
+    // Step-bend sequences collapse into one table row keyed at `first_order` with merged faces;
+    // the visible callout target uses the same key and faces.
+    let step_keys: BTreeMap<u32, (String, Vec<TopoId>)> = if step_sequences.is_empty() {
+        BTreeMap::new()
+    } else {
+        let mut faces_by_order: BTreeMap<u32, Vec<TopoId>> = BTreeMap::new();
+        if let Some(resolved) = resolved_bends
+            && use_resolved
+        {
+            for rb in resolved {
+                faces_by_order.entry(rb.order).or_default().extend(rb.faces.iter().copied());
+            }
+        } else {
+            for group in &groups {
+                faces_by_order.entry(group.order).or_default().extend(group.faces.iter().copied());
+            }
+        }
+        step_sequences
+            .iter()
+            .map(|seq| {
+                let mut merged: Vec<TopoId> = seq.orders.iter().filter_map(|order| faces_by_order.get(order)).flatten().copied().collect();
+                merged.sort();
+                merged.dedup();
+                let key = mcadr_bends::bend_group_key(&merged, seq.first_order);
+                (seq.first_order, (key, merged))
+            })
+            .collect()
+    };
 
     if let Some(resolved) = resolved_bends
-        && resolved.len() == groups.len()
+        && use_resolved
     {
         for rb in resolved {
             let Some(group) = groups.iter().find(|g| g.faces == rb.faces) else { continue };
@@ -9624,7 +9774,19 @@ fn build_pending_flat_bend_marks(
                 continue;
             }
             if let Some((p0, p1)) = pick_visible_bend_segment(group.representative_ends) {
-                targets.push(BendMarkTarget { order: rb.order, faces: rb.faces.clone(), ends: [p0, p1] });
+                let (key, faces) = step_keys.get(&rb.order).map_or_else(
+                    || (mcadr_bends::bend_group_key(&rb.faces, rb.order), rb.faces.clone()),
+                    |(key, faces)| (key.clone(), faces.clone()),
+                );
+                targets.push(BendMarkTarget {
+                    key,
+                    order: rb.order,
+                    direction: Some(rb.direction),
+                    turn_angle_deg: rb.angle_deg,
+                    inner_angle_deg: rb.inner_angle_deg,
+                    faces,
+                    ends: [p0, p1],
+                });
             }
         }
     } else {
@@ -9637,7 +9799,19 @@ fn build_pending_flat_bend_marks(
                 continue;
             }
             if let Some((p0, p1)) = pick_visible_bend_segment(group.representative_ends) {
-                targets.push(BendMarkTarget { order: group.order, faces: group.faces.clone(), ends: [p0, p1] });
+                let (key, faces) = step_keys.get(&group.order).map_or_else(
+                    || (mcadr_bends::bend_group_key(&group.faces, group.order), group.faces.clone()),
+                    |(key, faces)| (key.clone(), faces.clone()),
+                );
+                targets.push(BendMarkTarget {
+                    key,
+                    order: group.order,
+                    direction: Some(group.direction),
+                    turn_angle_deg: group.angle_deg,
+                    inner_angle_deg: group.inner_angle_deg(),
+                    faces,
+                    ends: [p0, p1],
+                });
             }
         }
     }
@@ -9732,8 +9906,9 @@ fn build_pending_flat_bend_marks(
         {
             max_order += 1;
             extra_curve_count += 1;
-            let faces = curve_id.into_iter().collect();
-            targets.push(BendMarkTarget { order: max_order, faces, ends: [p0, p1] });
+            let faces: Vec<TopoId> = curve_id.into_iter().collect();
+            let key = mcadr_bends::bend_group_key(&faces, max_order);
+            targets.push(BendMarkTarget { key, order: max_order, direction: None, turn_angle_deg: 0.0, inner_angle_deg: 0.0, faces, ends: [p0, p1] });
         }
     }
 
@@ -9812,10 +9987,100 @@ fn view_has_ls_callout(view_texts: &[PlacedText], sheet_text_start: usize, dimen
     })
 }
 
+struct CalloutMetrics {
+    shelf_w: f64,
+    box_h: f64,
+    below_extra: f64,
+}
+
+fn callout_shelf_metrics(
+    text: &str,
+    note: Option<&str>,
+    style: &TextStyle,
+    leaders: mcadr_drawing::sheet::LeaderStyle,
+    face: &mcadr_drawing::font::FontFace,
+) -> CalloutMetrics {
+    let height = style.height_mm;
+    let gap = leaders.text_gap(height);
+    let left_over = leaders.shelf_overrun_left(height);
+    let right_over = leaders.shelf_overrun_right(height);
+    let mut label_w = face.measure_width_mm(text, height, style.width_factor);
+    let below_extra = match note {
+        Some(note) => {
+            label_w = label_w.max(face.measure_width_mm(note, height, style.width_factor));
+            leaders.below_text_gap(height) + height
+        }
+        None => 0.0,
+    };
+    let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
+    CalloutMetrics { shelf_w, box_h: height + gap + 0.8 + below_extra + 0.5, below_extra }
+}
+
+fn bend_callout_rect(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    text: &str,
+    note: Option<&str>,
+    style: &TextStyle,
+    leaders: mcadr_drawing::sheet::LeaderStyle,
+    face: &mcadr_drawing::font::FontFace,
+) -> [f64; 4] {
+    let metrics = callout_shelf_metrics(text, note, style, leaders, face);
+    let x0 = if placement[0] >= tip[0] { placement[0] } else { placement[0] - metrics.shelf_w };
+    let y0 = placement[1] - 0.5 - metrics.below_extra;
+    [x0, y0, metrics.shelf_w, metrics.box_h]
+}
+
+fn bend_callout_text(order: u32, direction: Option<mcadr_bends::BendDirection>, mode: BendCalloutDirectionMode) -> String {
+    use mcadr_bends::BendDirection;
+    match (mode, direction) {
+        (BendCalloutDirectionMode::Arrow, Some(BendDirection::Up)) => format!("{order} ↑"),
+        (BendCalloutDirectionMode::Arrow, Some(BendDirection::Down)) => format!("{order} ↓"),
+        (BendCalloutDirectionMode::Text, Some(BendDirection::Up)) => format!("{order} (вверх)"),
+        (BendCalloutDirectionMode::Text, Some(BendDirection::Down)) => format!("{order} (вниз)"),
+        _ => format!("{order}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_bend_callout(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    text: &str,
+    note: Option<&str>,
+    dim_style: DimensionStyle,
+    bend_ending: mcadr_drawing::sheet::LeaderEnding,
+    leaders: mcadr_drawing::sheet::LeaderStyle,
+    dim_line_width: f64,
+    style: &TextStyle,
+    face: &mcadr_drawing::font::FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+    labels: &mut Vec<PlacedText>,
+) {
+    if let Some(note) = note {
+        let callout = LeaderCallout {
+            tips: vec![LeaderTip { point: tip, ending: bend_ending, bend: None }],
+            placement,
+            shelf_side: LeaderShelfSide::Auto,
+            kind: LeaderKind::Note,
+            text_above: vec![text.to_owned()],
+            text_below: vec![note.to_owned()],
+        };
+        let layout = callout.layout(dim_style, leaders, dim_line_width, style, face);
+        strokes.extend(layout.strokes);
+        labels.extend(layout.texts);
+    } else {
+        let layout =
+            mcadr_drawing::dimension::callout_with_leaders(tip, placement, text.to_owned(), dim_style, leaders, dim_line_width, style, face, strokes);
+        labels.push(layout.number.into_label());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_best_callout_placement(
     tip: [f64; 2],
     text: &str,
+    note: Option<&str>,
     view_center: [f64; 2],
     default_dirs: [[f64; 2]; 4],
     area: SheetRect,
@@ -9826,12 +10091,10 @@ fn find_best_callout_placement(
     obstacles: &[MarkObstacle],
 ) -> ([f64; 2], [f64; 4]) {
     const RADII: [f64; 5] = [5.0, 8.0, 11.5, 15.5, 20.0];
-    let text_gap = leaders.text_gap(style.height_mm);
-    let left_over = leaders.shelf_overrun_left(style.height_mm);
-    let right_over = leaders.shelf_overrun_right(style.height_mm);
-    let box_h = style.height_mm + text_gap + 0.8;
-    let label_w = face.measure_width_mm(text, style.height_mm, style.width_factor);
-    let shelf_w = (left_over + label_w + right_over).max(leaders.min_shelf_length_mm);
+    let metrics = callout_shelf_metrics(text, note, style, leaders, face);
+    let shelf_w = metrics.shelf_w;
+    let box_h = metrics.box_h;
+    let below_extra = metrics.below_extra;
 
     // GOST leader legs always leave at 45 deg (never 0 or 90 deg), preferring outward from the view center.
     let mut dirs = default_dirs;
@@ -9843,7 +10106,8 @@ fn find_best_callout_placement(
     });
 
     let mut best_placement = [tip[0] + dirs[0][0] * RADII[0], tip[1] + dirs[0][1] * RADII[0]];
-    let mut best_rect = [best_placement[0], best_placement[1], best_placement[0] + shelf_w, best_placement[1] + box_h];
+    let best_y0 = best_placement[1] - 0.5 - below_extra;
+    let mut best_rect = [best_placement[0], best_y0, best_placement[0] + shelf_w, best_y0 + box_h];
     let mut best_score = f64::INFINITY;
 
     for &r in &RADII {
@@ -9851,7 +10115,8 @@ fn find_best_callout_placement(
             let cand = [tip[0] + dir[0] * r, tip[1] + dir[1] * r];
             let x0 = if cand[0] >= tip[0] { cand[0] } else { cand[0] - shelf_w };
             let x1 = x0 + shelf_w;
-            let rect = [x0, cand[1] - 0.5, x1, cand[1] + box_h];
+            let y0 = cand[1] - 0.5 - below_extra;
+            let rect = [x0, y0, x1, y0 + box_h];
 
             let mut score = r * 0.25;
             if rect[0] < area.x + 1.0 || rect[2] > area.x + area.w - 1.0 || rect[1] < area.y + 1.0 || rect[3] > area.y + area.h - 1.0 {
@@ -9878,6 +10143,103 @@ fn find_best_callout_placement(
     (best_placement, best_rect)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_one_bend_callout(
+    key: &str,
+    order: u32,
+    direction: Option<mcadr_bends::BendDirection>,
+    faces: &[TopoId],
+    tip: [f64; 2],
+    text: String,
+    override_entry: Option<&BendCalloutOverride>,
+    view_center: [f64; 2],
+    default_dirs: [[f64; 2]; 4],
+    pending: &PendingFlatBendMarks,
+    template: &StandardTemplate,
+    leaders: mcadr_drawing::sheet::LeaderStyle,
+    dim_line_width: f64,
+    face: &mcadr_drawing::font::FontFace,
+    placed_boxes: &mut Vec<[f64; 4]>,
+    obstacles: &[MarkObstacle],
+    strokes: &mut Vec<Stroke<'static>>,
+    labels: &mut Vec<PlacedText>,
+    callouts: &mut Vec<PlacedBendCallout>,
+) {
+    let note = override_entry.and_then(|entry| entry.note.as_deref()).map(str::trim).filter(|note| !note.is_empty()).map(str::to_owned);
+    let manual_placement = override_entry.and_then(|entry| entry.placement);
+    if override_entry.is_some_and(|entry| entry.hidden) {
+        let placement = manual_placement.unwrap_or(tip);
+        let rect = bend_callout_rect(tip, placement, &text, note.as_deref(), &pending.style, leaders, face);
+        callouts.push(PlacedBendCallout {
+            key: key.to_owned(),
+            view_key: DimensionView::Flat,
+            order,
+            direction,
+            text,
+            note,
+            tip,
+            placement,
+            rect,
+            is_manual: manual_placement.is_some(),
+            hidden: true,
+            faces: faces.to_vec(),
+        });
+        return;
+    }
+    let (placement, rect, placed_box) = match manual_placement {
+        Some(placement) => {
+            let rect = bend_callout_rect(tip, placement, &text, note.as_deref(), &pending.style, leaders, face);
+            (placement, rect, [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]])
+        }
+        None => {
+            let (placement, placed_box) = find_best_callout_placement(
+                tip,
+                &text,
+                note.as_deref(),
+                view_center,
+                default_dirs,
+                pending.area,
+                leaders,
+                &pending.style,
+                face,
+                placed_boxes,
+                obstacles,
+            );
+            let rect = [placed_box[0], placed_box[1], placed_box[2] - placed_box[0], placed_box[3] - placed_box[1]];
+            (placement, rect, placed_box)
+        }
+    };
+    emit_bend_callout(
+        tip,
+        placement,
+        &text,
+        note.as_deref(),
+        template.dimensions,
+        template.leaders.bend_ending,
+        leaders,
+        dim_line_width,
+        &pending.style,
+        face,
+        strokes,
+        labels,
+    );
+    placed_boxes.push(placed_box);
+    callouts.push(PlacedBendCallout {
+        key: key.to_owned(),
+        view_key: DimensionView::Flat,
+        order,
+        direction,
+        text,
+        note,
+        tip,
+        placement,
+        rect,
+        is_manual: manual_placement.is_some(),
+        hidden: false,
+        faces: faces.to_vec(),
+    });
+}
+
 /// Deterministic, collision-aware bend order callouts on a flat pattern drawing view (Stage 6).
 /// Places one leader callout per logical bend group / curve without adding contour strokes
 /// (so callouts never become dimension anchors).
@@ -9892,11 +10254,13 @@ fn place_flat_bend_order_marks(
     dimension_labels: &BTreeMap<usize, DimensionLabelMark>,
     dim_strokes: &[Stroke<'static>],
     bend_table_rect: Option<SheetRect>,
+    overrides: &BTreeMap<String, BendCalloutOverride>,
     strokes: &mut Vec<Stroke<'static>>,
     labels: &mut Vec<PlacedText>,
-) {
+) -> Vec<PlacedBendCallout> {
+    let mut callouts = Vec::new();
     if pending.targets.is_empty() && pending.bend_count == 0 {
-        return;
+        return callouts;
     }
     let style = &pending.style;
     let [vx, vy, vw, vh] = pending.view_rect;
@@ -9945,6 +10309,7 @@ fn place_flat_bend_order_marks(
     let bend_dirs = [[INV_SQRT2, INV_SQRT2], [-INV_SQRT2, INV_SQRT2], [INV_SQRT2, -INV_SQRT2], [-INV_SQRT2, -INV_SQRT2]];
     let ls_dirs = [[-INV_SQRT2, -INV_SQRT2], [INV_SQRT2, -INV_SQRT2], [-INV_SQRT2, INV_SQRT2], [INV_SQRT2, INV_SQRT2]];
 
+    let direction_mode = template.leaders.bend_direction_on_callout;
     for target in &pending.targets {
         if bend_target_has_manual_callout(target, &dimensions.annotations) {
             continue;
@@ -9954,17 +10319,33 @@ fn place_flat_bend_order_marks(
             continue;
         }
         let tip = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
-        let text = target.order.to_string();
-        let (placement, rect) =
-            find_best_callout_placement(tip, &text, view_center, bend_dirs, pending.area, leaders, style, face, &placed_boxes, &obstacles);
-        let layout =
-            mcadr_drawing::dimension::callout_with_leaders(tip, placement, text, template.dimensions, leaders, dim_line_width, style, face, strokes);
-        labels.push(layout.number.into_label());
-        placed_boxes.push(rect);
+        let text = bend_callout_text(target.order, target.direction, direction_mode);
+        place_one_bend_callout(
+            &target.key,
+            target.order,
+            target.direction,
+            &target.faces,
+            tip,
+            text,
+            overrides.get(&target.key),
+            view_center,
+            bend_dirs,
+            pending,
+            template,
+            leaders,
+            dim_line_width,
+            face,
+            &mut placed_boxes,
+            &obstacles,
+            strokes,
+            labels,
+            &mut callouts,
+        );
     }
 
     // Mandatory `ЛС (N)` callout (Macros `addBends`), synced with bend count and skipped if already present.
-    if pending.bend_count > 0
+    if template.leaders.bend_show_ls_callout
+        && pending.bend_count > 0
         && !view_has_ls_callout(view_texts, sheet_text_start, dimensions)
         && let Some(first) = pending.targets.first()
     {
@@ -9972,23 +10353,30 @@ fn place_flat_bend_order_marks(
         if libm::hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1.0 {
             let tip = [p0[0] + (p1[0] - p0[0]) * 0.25, p0[1] + (p1[1] - p0[1]) * 0.25];
             let text = format!("ЛС ({})", pending.bend_count);
-            let (placement, rect) =
-                find_best_callout_placement(tip, &text, view_center, ls_dirs, pending.area, leaders, style, face, &placed_boxes, &obstacles);
-            let layout = mcadr_drawing::dimension::callout_with_leaders(
+            place_one_bend_callout(
+                BEND_LS_CALLOUT_KEY,
+                0,
+                None,
+                &[],
                 tip,
-                placement,
                 text,
-                template.dimensions,
+                overrides.get(BEND_LS_CALLOUT_KEY),
+                view_center,
+                ls_dirs,
+                pending,
+                template,
                 leaders,
                 dim_line_width,
-                style,
                 face,
+                &mut placed_boxes,
+                &obstacles,
                 strokes,
+                labels,
+                &mut callouts,
             );
-            labels.push(layout.number.into_label());
-            placed_boxes.push(rect);
         }
     }
+    callouts
 }
 
 // Only collapse a complete, contiguous run on one dimension line. Equal numbers
@@ -20639,6 +21027,9 @@ mod tests {
             bend_table_shown: false,
             bend_table_override: None,
             bend_table_rect: None,
+            bend_callouts: Vec::new(),
+            bend_table_rows: Vec::new(),
+            bend_total_count: 0,
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -20687,6 +21078,11 @@ mod tests {
         assert_eq!(pending.bend_count, 6);
         let target_orders: Vec<u32> = pending.targets.iter().map(|t| t.order).collect();
         assert_eq!(target_orders, vec![1, 6]);
+        // Step target keys and faces match the collapsed table rows ("1-5" and "6").
+        assert_eq!(pending.targets[0].key, rows[0].key);
+        assert_eq!(pending.targets[1].key, rows[1].key);
+        assert_eq!(pending.targets[0].faces, collapsed[0].faces);
+        assert_eq!(pending.targets[1].faces, collapsed[1].faces);
 
         // Dimensions: 2 overall + 1 pitch (ref) + 1 span (4×10) + 1 edge-to-first-bend (50, ref) + 1 edge-to-flange (20, ref).
         assert_eq!(page.dimensions.dimensions.len(), 6);
@@ -20713,5 +21109,346 @@ mod tests {
         assert!(has_span, "missing span dimension with grid_pitch");
         assert!(has_first_edge, "missing edge-to-first-bend reference dimension");
         assert!(has_flange_edge, "missing edge-to-flange reference dimension");
+    }
+
+    fn eskd_with_leaders(edit: impl FnOnce(&mut mcadr_drawing::sheet::StandardTemplate)) -> Value {
+        let base = load_standard("ESKD", None).unwrap();
+        let base_value = serde_json::to_value(&base).unwrap();
+        let mut edited = base;
+        edit(&mut edited);
+        edited_standard(&base_value, edited).unwrap()
+    }
+
+    fn v_tabs_page(fonts: &FontStore, standard: Option<Value>, callouts: Option<Value>, tweak: impl FnOnce(&mut Value)) -> DrawingPage {
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_v_tabs.json")).unwrap();
+        tweak(&mut model);
+        let mut metadata = serde_json::Map::new();
+        if let Some(standard) = standard {
+            metadata.insert(STANDARD_KEY.into(), standard);
+        }
+        if let Some(callouts) = callouts {
+            metadata.insert(BEND_CALLOUTS_KEY.into(), callouts);
+        }
+        model["features"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "drawing",
+            "op": "drawing_sheet",
+            "standard": "ESKD",
+            "format": "A4",
+            "orientation": "landscape",
+            "inputs": ["blank"],
+            "metadata": Value::Object(metadata),
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), fonts).unwrap().remove(0)
+    }
+
+    fn bend_table_texts(page: &DrawingPage) -> Vec<&str> {
+        page.sheet
+            .texts
+            .get(page.dimensions.bend_table_texts.clone())
+            .map(|texts| texts.iter().map(|text| text.text.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn bend_callout_keys_match_table_rows_and_direction_mode_changes_text() {
+        let fonts = repo_fonts();
+        let base = v_tabs_page(&fonts, None, None, |_| {});
+        assert_eq!(base.bend_total_count, 3);
+        assert_eq!(base.bend_table_rows.len(), 3);
+        let bend_callouts: Vec<_> = base.bend_callouts.iter().filter(|callout| callout.key != BEND_LS_CALLOUT_KEY).collect();
+        assert_eq!(bend_callouts.len(), 3);
+        assert_eq!(bend_callouts.len(), base.bend_table_rows.len());
+        for callout in &bend_callouts {
+            assert!(base.bend_table_rows.iter().any(|row| row.key == callout.key), "callout key {} missing from table rows", callout.key);
+            assert!(callout.rect[2] > 0.0 && callout.rect[3] > 0.0);
+            assert_eq!(callout.view_key, DimensionView::Flat);
+        }
+        assert_eq!(base.bend_callouts.iter().filter(|callout| callout.key == BEND_LS_CALLOUT_KEY).count(), 1);
+        let ls = base.bend_callouts.iter().find(|callout| callout.key == BEND_LS_CALLOUT_KEY).unwrap();
+        assert_eq!(ls.text, "ЛС (3)");
+        assert_eq!(ls.order, 0);
+        assert!(ls.direction.is_none());
+        assert!(ls.faces.is_empty());
+        assert!(base.sheet.texts.iter().any(|text| text.text == "ЛС (3)"));
+
+        // Default mode keeps legacy order-only texts.
+        assert!(bend_callouts.iter().all(|callout| callout.text == callout.order.to_string()));
+
+        let arrow_standard = eskd_with_leaders(|template| {
+            template.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Arrow;
+        });
+        let arrow_page = v_tabs_page(&fonts, Some(arrow_standard), None, |_| {});
+        for callout in arrow_page.bend_callouts.iter().filter(|callout| callout.key != BEND_LS_CALLOUT_KEY) {
+            let expected = match callout.direction {
+                Some(BendDirection::Up) => format!("{} ↑", callout.order),
+                Some(BendDirection::Down) => format!("{} ↓", callout.order),
+                None => callout.order.to_string(),
+            };
+            assert_eq!(callout.text, expected);
+            assert!(arrow_page.sheet.texts.iter().any(|text| text.text == callout.text));
+        }
+        assert_eq!(bend_table_texts(&arrow_page), bend_table_texts(&base), "direction mode must only change callout text");
+
+        let text_standard = eskd_with_leaders(|template| {
+            template.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Text;
+        });
+        let text_page = v_tabs_page(&fonts, Some(text_standard), None, |_| {});
+        for callout in text_page.bend_callouts.iter().filter(|callout| callout.key != BEND_LS_CALLOUT_KEY) {
+            let expected = match callout.direction {
+                Some(BendDirection::Up) => format!("{} (вверх)", callout.order),
+                Some(BendDirection::Down) => format!("{} (вниз)", callout.order),
+                None => callout.order.to_string(),
+            };
+            assert_eq!(callout.text, expected);
+            assert!(text_page.sheet.texts.iter().any(|text| text.text == callout.text));
+        }
+        assert_eq!(bend_table_texts(&text_page), bend_table_texts(&base));
+    }
+
+    #[test]
+    fn bend_callout_direction_text_renders_both_directions_and_ls_toggle() {
+        let fonts = repo_fonts();
+        let template = load_standard("ESKD", None).unwrap();
+        let style = view_text_style(&template);
+        let face = fonts.resolve_style(&style).unwrap();
+        let pending = PendingFlatBendMarks {
+            area: SheetRect { x: 10.0, y: 10.0, w: 280.0, h: 190.0 },
+            view_rect: [40.0, 40.0, 100.0, 60.0],
+            dim_offset: 7.0,
+            style: style.clone(),
+            targets: vec![
+                BendMarkTarget {
+                    key: "bend-up".into(),
+                    order: 1,
+                    direction: Some(BendDirection::Up),
+                    turn_angle_deg: 90.0,
+                    inner_angle_deg: 90.0,
+                    faces: Vec::new(),
+                    ends: [[60.0, 50.0], [60.0, 80.0]],
+                },
+                BendMarkTarget {
+                    key: "bend-down".into(),
+                    order: 2,
+                    direction: Some(BendDirection::Down),
+                    turn_angle_deg: 90.0,
+                    inner_angle_deg: 90.0,
+                    faces: Vec::new(),
+                    ends: [[120.0, 50.0], [120.0, 80.0]],
+                },
+            ],
+            bend_count: 2,
+            contour_obstacles: Vec::new(),
+            bend_obstacles: Vec::new(),
+        };
+        let render = |template: &StandardTemplate| {
+            let mut strokes = Vec::new();
+            let mut labels = Vec::new();
+            let callouts = place_flat_bend_order_marks(
+                &pending,
+                template,
+                face,
+                &[],
+                0,
+                &DimensionLayers::default(),
+                &BTreeMap::new(),
+                &[],
+                None,
+                &BTreeMap::new(),
+                &mut strokes,
+                &mut labels,
+            );
+            (labels.into_iter().map(|label| label.text).collect::<Vec<_>>(), callouts)
+        };
+
+        let mut arrow = template.clone();
+        arrow.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Arrow;
+        let (labels, callouts) = render(&arrow);
+        assert!(labels.contains(&"1 ↑".into()) && labels.contains(&"2 ↓".into()), "{labels:?}");
+        assert!(labels.contains(&"ЛС (2)".into()), "{labels:?}");
+        assert_eq!(callouts.len(), 3);
+        assert!(callouts.iter().all(|callout| !callout.hidden && !callout.is_manual));
+
+        let mut text = template.clone();
+        text.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Text;
+        let (labels, _) = render(&text);
+        assert!(labels.contains(&"1 (вверх)".into()) && labels.contains(&"2 (вниз)".into()), "{labels:?}");
+
+        let mut no_ls = template.clone();
+        no_ls.leaders.bend_show_ls_callout = false;
+        let (labels, callouts) = render(&no_ls);
+        assert!(!labels.iter().any(|text| text.starts_with("ЛС")), "{labels:?}");
+        assert!(callouts.iter().all(|callout| callout.key != BEND_LS_CALLOUT_KEY));
+    }
+
+    #[test]
+    fn bend_table_angle_mode_switches_between_inner_and_turn() {
+        let fonts = repo_fonts();
+        let angle_page = |standard: Option<Value>| -> DrawingPage {
+            let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/bend.json")).unwrap();
+            let features = model["features"].as_array_mut().unwrap();
+            features.truncate(3);
+            features[2]["sketch"]["points"] = serde_json::json!({"p1": [25.0, 0.0], "p2": [25.0, 40.0]});
+            features.push(serde_json::json!({
+                "name": "fold", "op": "bend", "inputs": ["plate1", "sketch2"], "line": "l1",
+                "angle": 60, "radius": 2, "thickness": 2, "k_factor": 0.44
+            }));
+            features.push(serde_json::json!({
+                "name": "flat", "op": "unfold", "inputs": ["fold"],
+                "face": "38be82401c2aee62fb8866e88be8ce1e", "k_factor": 0.44
+            }));
+            let mut metadata = serde_json::Map::new();
+            if let Some(standard) = standard {
+                metadata.insert(STANDARD_KEY.into(), standard);
+            }
+            features.push(serde_json::json!({
+                "name": "drawing",
+                "op": "drawing_sheet",
+                "standard": "ESKD",
+                "format": "A4",
+                "orientation": "landscape",
+                "inputs": ["flat"],
+                "metadata": Value::Object(metadata),
+            }));
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        // A 60° bend turn shows the 120° inner angle by default and 60° in turn-angle mode.
+        let inner = angle_page(None);
+        assert_eq!(inner.bend_table_rows.len(), 1);
+        assert!((inner.bend_table_rows[0].inner_angle_deg - 120.0).abs() < 1e-6);
+        assert!((inner.bend_table_rows[0].turn_angle_deg - 60.0).abs() < 1e-6);
+        let inner_texts = bend_table_texts(&inner);
+        assert!(inner_texts.contains(&"120"), "{inner_texts:?}");
+
+        let turn_standard = eskd_with_leaders(|template| {
+            template.leaders.bend_table_angle_mode = mcadr_bends::BendTableAngleMode::TurnAngle;
+        });
+        let turn = angle_page(Some(turn_standard));
+        assert_eq!(turn.bend_table_rows.len(), 1);
+        assert!((turn.bend_table_rows[0].turn_angle_deg - 60.0).abs() < 1e-6);
+        assert!((turn.bend_table_rows[0].inner_angle_deg - 120.0).abs() < 1e-6);
+        let turn_texts = bend_table_texts(&turn);
+        assert!(turn_texts.contains(&"60"), "{turn_texts:?}");
+        assert!(!turn_texts.contains(&"120"), "{turn_texts:?}");
+    }
+
+    #[test]
+    fn manual_bend_callout_overrides_hide_render_notes_and_preview() {
+        let fonts = repo_fonts();
+        let base = v_tabs_page(&fonts, None, None, |_| {});
+        let key1 = base.bend_callouts.iter().find(|callout| callout.order == 1).unwrap().key.clone();
+        let key2 = base.bend_callouts.iter().find(|callout| callout.order == 2).unwrap().key.clone();
+        let key3 = base.bend_callouts.iter().find(|callout| callout.order == 3).unwrap().key.clone();
+
+        // A hidden callout removes its strokes/texts and reserves no space.
+        let hidden_page = v_tabs_page(&fonts, None, Some(serde_json::json!({ (key3.clone()): {"hidden": true} })), |_| {});
+        let hidden = hidden_page.bend_callouts.iter().find(|callout| callout.key == key3).unwrap();
+        assert!(hidden.hidden);
+        assert!(!hidden.is_manual);
+        assert_eq!(hidden.placement, hidden.tip);
+        assert!(hidden.rect[2] > 0.0 && hidden.rect[3] > 0.0);
+        assert!(hidden_page.sheet.texts.len() < base.sheet.texts.len());
+        assert!(hidden_page.strokes.len() < base.strokes.len());
+
+        // Manual placement, manual note below the shelf, and hidden LS callout.
+        let table_rect = base.bend_table_rect.expect("bend table rect");
+        let manual_placement = [table_rect[0] + 12.0, table_rect[1] + table_rect[3] + 5.0];
+        let callouts = serde_json::json!({
+            (key1.clone()): {"placement": manual_placement, "note": "  прим.  "},
+            (key2.clone()): {"note": "вторая строка"},
+            (BEND_LS_CALLOUT_KEY): {"hidden": true},
+        });
+        let page = v_tabs_page(&fonts, None, Some(callouts), |_| {});
+        let manual = page.bend_callouts.iter().find(|callout| callout.key == key1).unwrap();
+        assert!(manual.is_manual && !manual.hidden);
+        assert_eq!(manual.placement, manual_placement);
+        assert_eq!(manual.note.as_deref(), Some("прим."));
+        assert_eq!(manual.text, "1");
+        assert_eq!(manual.rect[0], if manual_placement[0] >= manual.tip[0] { manual_placement[0] } else { manual_placement[0] - manual.rect[2] });
+        let note = page.sheet.texts.iter().find(|text| text.text == "прим.").expect("manual note text");
+        assert!(note.anchor[1] < manual.placement[1], "note must render below the shelf");
+        let main_text = page
+            .sheet
+            .texts
+            .iter()
+            .find(|text| text.text == "1" && text.anchor[1] > manual.placement[1] && text.anchor[0] >= manual.rect[0] - 60.0)
+            .expect("manual main callout text");
+        assert!(main_text.anchor[1] < manual.placement[1] + 12.0);
+
+        let noted = page.bend_callouts.iter().find(|callout| callout.key == key2).unwrap();
+        assert_eq!(noted.note.as_deref(), Some("вторая строка"));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "вторая строка"));
+        let ls = page.bend_callouts.iter().find(|callout| callout.key == BEND_LS_CALLOUT_KEY).unwrap();
+        assert!(ls.hidden);
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "ЛС (3)"));
+
+        // Re-layout keeps the manual placement unchanged.
+        let relaid = v_tabs_page(
+            &fonts,
+            None,
+            Some(serde_json::json!({
+                (key1.clone()): {"placement": manual_placement, "note": "прим."},
+                (key2.clone()): {"note": "вторая строка"},
+                (BEND_LS_CALLOUT_KEY): {"hidden": true},
+            })),
+            |_| {},
+        );
+        let manual_again = relaid.bend_callouts.iter().find(|callout| callout.key == key1).unwrap();
+        assert_eq!(manual_again.placement, manual_placement);
+        assert_eq!(manual_again.rect, manual.rect);
+
+        // Drag preview renders strokes and texts at the requested point and note.
+        let overlay = page.preview_bend_callout(manual, [190.0, 100.0], Some("проба"), &fonts).expect("bend callout preview");
+        assert_eq!(overlay.placement, Some([190.0, 100.0]));
+        assert!(!overlay.strokes.is_empty());
+        assert!(overlay.texts.iter().any(|text| text.text == "1"));
+        assert!(overlay.texts.iter().any(|text| text.text == "проба"));
+        assert!(overlay.texts.iter().any(|text| text.anchor[1] < 100.0), "preview note must be below the shelf");
+        assert!(page.preview_strokes(&overlay).any(|(_, _, active)| active));
+        assert!(page.preview_texts(&overlay).any(|(_, active)| active));
+    }
+
+    #[test]
+    fn bend_show_ls_callout_toggle_removes_ls_callout() {
+        let fonts = repo_fonts();
+        let standard = eskd_with_leaders(|template| {
+            template.leaders.bend_show_ls_callout = false;
+        });
+        let page = v_tabs_page(&fonts, Some(standard), None, |_| {});
+        assert_eq!(page.bend_total_count, 3);
+        assert!(page.bend_callouts.iter().all(|callout| callout.key != BEND_LS_CALLOUT_KEY));
+        assert!(!page.sheet.texts.iter().any(|text| text.text.starts_with("ЛС")));
+        assert_eq!(page.bend_callouts.len(), 3);
+    }
+
+    #[test]
+    fn bend_callout_pdf_layout_is_deterministic_across_thread_counts() {
+        let fonts = repo_fonts();
+        let base = v_tabs_page(&fonts, None, None, |_| {});
+        let key = base.bend_callouts.iter().find(|callout| callout.order == 1).unwrap().key.clone();
+        let standard = eskd_with_leaders(|template| {
+            template.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Arrow;
+            template.leaders.bend_table_angle_mode = mcadr_bends::BendTableAngleMode::TurnAngle;
+        });
+        let callouts = serde_json::json!({
+            (key): {"placement": [170.0, 90.0], "note": "ручная"},
+            (BEND_LS_CALLOUT_KEY): {"note": "всего"},
+        });
+        let render = || {
+            let page = v_tabs_page(&fonts, Some(standard.clone()), Some(callouts.clone()), |_| {});
+            let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+            let texts: Vec<(String, [f64; 2])> = page.sheet.texts.iter().map(|text| (text.text.clone(), text.anchor)).collect();
+            (pdf, texts)
+        };
+        let (pdf_1, texts_1) = render();
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let (pdf_n, texts_n) = pool.install(render);
+            assert_eq!(pdf_n, pdf_1, "bend callout PDF differs at {threads} threads");
+            assert_eq!(texts_n, texts_1, "bend callout texts differ at {threads} threads");
+        }
     }
 }

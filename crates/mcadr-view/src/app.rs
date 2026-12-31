@@ -3341,6 +3341,24 @@ impl Viewer {
         }
     }
 
+    /// Keeps a bend table template chosen in the drawing editor as Part settings, stores it in
+    /// `settings.json`, and propagates it to every model and open drawing.
+    fn apply_drawing_bending_config(&mut self, config: mcadr_bends::PartBendingConfig, ctx: egui::Context) {
+        self.part_bending = config;
+        self.persist_section(crate::settings::PART_BENDING);
+        for index in 0..self.docs.len() {
+            self.send_to(index, Request::SetBendingConfig(self.part_bending.clone()));
+            if self.docs[index].model.is_some() {
+                self.send_to(index, Request::RefreshDrawing);
+            }
+        }
+        let part_bending = self.part_bending.clone();
+        for index in 0..self.drawings.len() {
+            let sources = OpenModels::capture(&self.docs, self.active);
+            self.drawings[index].set_bending_config(part_bending.clone(), ctx.clone(), sources);
+        }
+    }
+
     /// Writes section `name` of `settings.json` as the window has it; without a settings path the
     /// change stays in the session.
     fn persist_section(&mut self, name: &str) {
@@ -18243,6 +18261,7 @@ impl Viewer {
             return;
         }
         let index = self.active_drawing;
+        let mut drawing_result = None;
         if let Some(drawing) = self.drawings.get_mut(index) {
             let before = drawing.selection();
             let docs = &self.docs;
@@ -18255,6 +18274,15 @@ impl Viewer {
                     drawing.target().and_then(|target| Isolation::for_document(target, &docs[active], ui.ctx().theme() == egui::Theme::Dark));
                 self.drawn = None;
                 ui.ctx().request_repaint();
+            }
+            drawing_result = Some((drawing.take_open_bend_settings(), drawing.take_bending_config_change()));
+        }
+        if let Some((open_bend_settings, bending_change)) = drawing_result {
+            if open_bend_settings {
+                self.open_part_settings(part_settings::PartSettingsSection::BendingTable);
+            }
+            if let Some(config) = bending_change {
+                self.apply_drawing_bending_config(config, ui.ctx().clone());
             }
             return;
         }

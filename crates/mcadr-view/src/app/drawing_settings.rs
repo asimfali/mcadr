@@ -6,11 +6,11 @@ use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, GOST_HEIGHTS_MM, Slant};
 use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use mcadr_drawing::sheet::{
-    BUILTIN_LINE_TYPES, BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, ChainTightEnd, DefaultText, DimensionArrow,
-    DimensionStyle, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, FormatSpec, HatchStyle, LayerAssignments, LayerStyle,
-    LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode,
-    SmartViewSettings, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm,
-    parse_hex_color,
+    BUILTIN_LINE_TYPES, BendAngleDimMode, BendCalloutDirectionMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, BendTableAngleMode,
+    ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, FormatSpec,
+    HatchStyle, LayerAssignments, LayerStyle, LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec,
+    SmartDimensionRules, SmartViewInsideMode, SmartViewSettings, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color,
+    layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -92,8 +92,16 @@ const AUTOMATION_BENDS_FIELDS: &[&str] = &[
     "mark_bend_angles_controlled",
 ];
 
-const AUTOMATION_LEADERS_FIELDS: &[&str] =
-    &["leader_auto_ending_by_target", "leader_avoid_obstacles", "leader_check_intersections", "tt_check_reference_sync", "tt_check_letter_links"];
+const AUTOMATION_LEADERS_FIELDS: &[&str] = &[
+    "leader_auto_ending_by_target",
+    "leader_avoid_obstacles",
+    "leader_check_intersections",
+    "tt_check_reference_sync",
+    "tt_check_letter_links",
+    "bend_check_table_sync",
+    "bend_check_angle_match_end_view",
+    "bend_check_callout_collisions",
+];
 
 const AUTOMATION_FLAT_FIELDS: &[&str] = &[
     "flat_orientation",
@@ -1942,6 +1950,54 @@ impl DrawingSettings {
             );
             grid.row(
                 ui,
+                "bend_direction_on_callout",
+                i18n.t("drawing-settings-leader-bend-direction", "Bend order callout direction"),
+                |l| &mut l.bend_direction_on_callout,
+                |ui, v| {
+                    let none = i18n.t("drawing-settings-leader-bend-direction-none", "Number only");
+                    let arrow = i18n.t("drawing-settings-leader-bend-direction-arrow", "Number with arrow (↑ / ↓)");
+                    let text = i18n.t("drawing-settings-leader-bend-direction-text", "Number with text (вверх / вниз)");
+                    let selected = match v {
+                        BendCalloutDirectionMode::None => none,
+                        BendCalloutDirectionMode::Arrow => arrow,
+                        BendCalloutDirectionMode::Text => text,
+                    };
+                    egui::ComboBox::from_id_salt("leader-bend-direction").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, BendCalloutDirectionMode::None, none);
+                        ui.selectable_value(v, BendCalloutDirectionMode::Arrow, arrow);
+                        ui.selectable_value(v, BendCalloutDirectionMode::Text, text);
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "bend_show_ls_callout",
+                i18n.t("drawing-settings-leader-bend-ls-callout", "Show ЛС (N) callout on flat pattern"),
+                |l| &mut l.bend_show_ls_callout,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "bend_table_angle_mode",
+                i18n.t("drawing-settings-leader-bend-angle", "Bend table angle"),
+                |l| &mut l.bend_table_angle_mode,
+                |ui, v| {
+                    let inner = i18n.t("drawing-settings-leader-bend-angle-inner", "Included angle between flanges (180° − turn)");
+                    let turn = i18n.t("drawing-settings-leader-bend-angle-turn", "Turn (bend) angle");
+                    let selected = match v {
+                        BendTableAngleMode::InnerAngle => inner,
+                        BendTableAngleMode::TurnAngle => turn,
+                    };
+                    egui::ComboBox::from_id_salt("leader-bend-angle-mode").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, BendTableAngleMode::InnerAngle, inner);
+                        ui.selectable_value(v, BendTableAngleMode::TurnAngle, turn);
+                    });
+                },
+            );
+            grid.row(
+                ui,
                 "dot_diameter_mm",
                 i18n.t("drawing-settings-leader-dot-diameter", "Leader dot diameter, mm"),
                 |l| &mut l.dot_diameter_mm,
@@ -2005,6 +2061,27 @@ impl DrawingSettings {
         if !grid.shown {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
+        let sample = match self.draft.leaders.bend_direction_on_callout {
+            BendCalloutDirectionMode::None => "1",
+            BendCalloutDirectionMode::Arrow => "1 ↑",
+            BendCalloutDirectionMode::Text => "1 (вверх)",
+        };
+        let angle = match self.draft.leaders.bend_table_angle_mode {
+            BendTableAngleMode::InnerAngle => 180 - 60,
+            BendTableAngleMode::TurnAngle => 60,
+        }
+        .to_string();
+        ui.weak(i18n.f(
+            "drawing-settings-bend-preview",
+            "Bend callout sample: { $sample }; 60° turn → { $angle }° in table",
+            &[("sample", sample), ("angle", &angle)],
+        ));
+        ui.weak(
+            i18n.t(
+                "drawing-settings-bend-angle-hint",
+                "Table angle: included angle between flanges or turn angle; the end view shows the same angle.",
+            ),
+        );
         ui.separator();
         if self.draft.dimensions.valid_arrow_size() && self.draft.dimensions.valid_rules() && self.draft.leaders.valid() && self.draft.text.is_valid()
         {
@@ -2705,6 +2782,33 @@ impl DrawingSettings {
                     "tt_check_letter_links",
                     i18n.t("drawing-settings-auto-tt-letters", "Check letter links from technical requirements"),
                     |a| &mut a.tt_check_letter_links,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "bend_check_table_sync",
+                    i18n.t("drawing-settings-auto-bend-table-sync", "Check bend numbers, ЛС (N) against the bend table"),
+                    |a| &mut a.bend_check_table_sync,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "bend_check_angle_match_end_view",
+                    i18n.t("drawing-settings-auto-bend-angle-end-view", "Check bend table angle against the end view"),
+                    |a| &mut a.bend_check_angle_match_end_view,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "bend_check_callout_collisions",
+                    i18n.t("drawing-settings-auto-bend-callout-collisions", "Check bend callout collisions (dimensions, contour, table)"),
+                    |a| &mut a.bend_check_callout_collisions,
                     |ui, v| {
                         ui.checkbox(v, "");
                     },
@@ -4209,5 +4313,243 @@ mod tests {
         settings.name = "СТП".into();
         assert!(!settings.editing_builtin_standard(), "renaming to a custom STP switches to standard color editing");
         std::fs::remove_file(&settings_path).unwrap();
+    }
+
+    #[test]
+    fn bend_settings_inherit_override_and_reset() {
+        use egui_kittest::kittest::Queryable;
+        use mcadr_drawing::sheet::{BendCalloutDirectionMode, BendTableAngleMode, LeaderStyle};
+
+        let root = std::env::temp_dir().join(format!("mcadr-bend-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let eskd = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
+
+        let mut parent = eskd.clone();
+        parent.name = "BendParent".into();
+        parent.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Arrow;
+        parent.leaders.bend_show_ls_callout = false;
+        parent.leaders.bend_table_angle_mode = BendTableAngleMode::TurnAngle;
+        parent.automation.bend_check_table_sync = false;
+        parent.automation.bend_check_angle_match_end_view = false;
+        parent.automation.bend_check_callout_collisions = false;
+        let parent_val = edited_standard(&json!(eskd), parent.clone()).unwrap();
+        library::save_drawing_settings(&parent_val, None, Some(&root)).unwrap();
+
+        let mut child = parent.clone();
+        child.name = "BendChild".into();
+        let child_val = edited_standard(&parent_val, child).unwrap();
+        library::save_drawing_settings(&child_val, None, Some(&root)).unwrap();
+
+        let mut settings = DrawingSettings::new_state(Some(&root));
+        let child_idx = settings.library.entries.iter().position(|e| e.name() == "BendChild").unwrap();
+        settings.select(child_idx, false);
+        assert_eq!(settings.draft.leaders.bend_direction_on_callout, BendCalloutDirectionMode::Arrow);
+        assert!(!settings.draft.leaders.bend_show_ls_callout);
+        assert_eq!(settings.draft.leaders.bend_table_angle_mode, BendTableAngleMode::TurnAngle);
+        assert!(!settings.draft.automation.bend_check_table_sync);
+        assert!(!settings.draft.automation.bend_check_angle_match_end_view);
+        assert!(!settings.draft.automation.bend_check_callout_collisions);
+
+        let inherited = Some(ValueOrigin::Inherited("BendParent".into()));
+        assert_eq!(settings.field_origin(&["leaders", "bend_direction_on_callout"], &json!("arrow")), inherited);
+        assert_eq!(settings.field_origin(&["leaders", "bend_show_ls_callout"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["leaders", "bend_table_angle_mode"], &json!("turn_angle")), inherited);
+        assert_eq!(settings.field_origin(&["automation", "bend_check_table_sync"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["automation", "bend_check_angle_match_end_view"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["automation", "bend_check_callout_collisions"], &json!(false)), inherited);
+
+        assert_eq!(json!(BendCalloutDirectionMode::Arrow), json!("arrow"));
+        assert_eq!(json!(BendTableAngleMode::InnerAngle), json!("inner_angle"));
+        assert_eq!(json!(BendTableAngleMode::TurnAngle), json!("turn_angle"));
+        let defaults = LeaderStyle::default();
+        assert_eq!(defaults.bend_direction_on_callout, BendCalloutDirectionMode::None);
+        assert!(defaults.bend_show_ls_callout);
+        assert_eq!(defaults.bend_table_angle_mode, BendTableAngleMode::InnerAngle);
+        let automation_defaults = DrawingAutomationSettings::default();
+        assert!(automation_defaults.bend_check_table_sync);
+        assert!(automation_defaults.bend_check_angle_match_end_view);
+        assert!(automation_defaults.bend_check_callout_collisions);
+        for key in ["bend_check_table_sync", "bend_check_angle_match_end_view", "bend_check_callout_collisions"] {
+            assert!(AUTOMATION_LEADERS_FIELDS.contains(&key), "AUTOMATION_LEADERS_FIELDS missing `{key}`");
+        }
+
+        settings.draft.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Text;
+        settings.draft.leaders.bend_show_ls_callout = true;
+        settings.draft.leaders.bend_table_angle_mode = BendTableAngleMode::InnerAngle;
+        settings.draft.automation.bend_check_table_sync = true;
+        settings.draft.automation.bend_check_angle_match_end_view = true;
+        settings.draft.automation.bend_check_callout_collisions = true;
+        let overridden = [
+            (["leaders", "bend_direction_on_callout"], json!("text")),
+            (["leaders", "bend_show_ls_callout"], json!(true)),
+            (["leaders", "bend_table_angle_mode"], json!("inner_angle")),
+            (["automation", "bend_check_table_sync"], json!(true)),
+            (["automation", "bend_check_angle_match_end_view"], json!(true)),
+            (["automation", "bend_check_callout_collisions"], json!(true)),
+        ];
+        for (path, value) in &overridden {
+            assert_eq!(settings.field_origin(path, value), Some(ValueOrigin::Overridden), "path {path:?}");
+        }
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 3);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 3);
+
+        let parent_template = settings.provenance.as_ref().unwrap().base_template().unwrap().clone();
+        let provenance = settings.provenance.clone().unwrap();
+        struct ResetState {
+            provenance: StandardProvenance,
+            draft: StandardTemplate,
+            parent: StandardTemplate,
+            i18n: I18n,
+        }
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 700.0]).build_ui_state(
+            |ui, st: &mut ResetState| {
+                let parent_leaders = st.parent.leaders;
+                egui::Grid::new("reset-leaders-grid").show(ui, |ui| {
+                    let mut grid = RuleGrid {
+                        i18n: &st.i18n,
+                        provenance: Some(&st.provenance),
+                        only_overridden: true,
+                        section: "leaders",
+                        draft: &mut st.draft.leaders,
+                        parent: Some(parent_leaders),
+                        shown: false,
+                    };
+                    grid.row(ui, "bend_direction_on_callout", "direction", |l| &mut l.bend_direction_on_callout, |_, _| {});
+                    grid.row(ui, "bend_show_ls_callout", "ls", |l| &mut l.bend_show_ls_callout, |_, _| {});
+                    grid.row(ui, "bend_table_angle_mode", "angle", |l| &mut l.bend_table_angle_mode, |_, _| {});
+                });
+                let parent_automation = st.parent.automation.clone();
+                egui::Grid::new("reset-automation-grid").show(ui, |ui| {
+                    let mut grid = RuleGrid {
+                        i18n: &st.i18n,
+                        provenance: Some(&st.provenance),
+                        only_overridden: true,
+                        section: "automation",
+                        draft: &mut st.draft.automation,
+                        parent: Some(parent_automation),
+                        shown: false,
+                    };
+                    grid.row(ui, "bend_check_table_sync", "sync", |a| &mut a.bend_check_table_sync, |_, _| {});
+                    grid.row(ui, "bend_check_angle_match_end_view", "angle view", |a| &mut a.bend_check_angle_match_end_view, |_, _| {});
+                    grid.row(ui, "bend_check_callout_collisions", "collisions", |a| &mut a.bend_check_callout_collisions, |_, _| {});
+                });
+            },
+            ResetState { provenance, draft: parent_template.clone(), parent: parent_template.clone(), i18n: I18n::of("en") },
+        );
+        h.run();
+        assert!(h.query_by_label("Inherit").is_none(), "no overridden fields initially");
+
+        macro_rules! reset_via_inherit {
+            ($path:expr, $set:expr, $get:expr, $expected:expr) => {{
+                h.state_mut().draft = parent_template.clone();
+                $set(&mut h.state_mut().draft);
+                h.run();
+                assert!(h.query_by_label("Inherit").is_some(), "Inherit button missing for {:?}", $path);
+                h.get_by_label("Inherit").click();
+                h.run();
+                let current = $get(&h.state().draft);
+                assert_eq!(current, $expected, "inherited value for {:?}", $path);
+                assert_eq!(
+                    h.state().provenance.origin(&$path, &json!(current)),
+                    ValueOrigin::Inherited("BendParent".into()),
+                    "origin after Inherit for {:?}",
+                    $path
+                );
+            }};
+        }
+        reset_via_inherit!(
+            ["leaders", "bend_direction_on_callout"],
+            |d: &mut StandardTemplate| d.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Text,
+            |d: &StandardTemplate| d.leaders.bend_direction_on_callout,
+            BendCalloutDirectionMode::Arrow
+        );
+        reset_via_inherit!(
+            ["leaders", "bend_show_ls_callout"],
+            |d: &mut StandardTemplate| d.leaders.bend_show_ls_callout = true,
+            |d: &StandardTemplate| d.leaders.bend_show_ls_callout,
+            false
+        );
+        reset_via_inherit!(
+            ["leaders", "bend_table_angle_mode"],
+            |d: &mut StandardTemplate| d.leaders.bend_table_angle_mode = BendTableAngleMode::InnerAngle,
+            |d: &StandardTemplate| d.leaders.bend_table_angle_mode,
+            BendTableAngleMode::TurnAngle
+        );
+        reset_via_inherit!(
+            ["automation", "bend_check_table_sync"],
+            |d: &mut StandardTemplate| d.automation.bend_check_table_sync = true,
+            |d: &StandardTemplate| d.automation.bend_check_table_sync,
+            false
+        );
+        reset_via_inherit!(
+            ["automation", "bend_check_angle_match_end_view"],
+            |d: &mut StandardTemplate| d.automation.bend_check_angle_match_end_view = true,
+            |d: &StandardTemplate| d.automation.bend_check_angle_match_end_view,
+            false
+        );
+        reset_via_inherit!(
+            ["automation", "bend_check_callout_collisions"],
+            |d: &mut StandardTemplate| d.automation.bend_check_callout_collisions = true,
+            |d: &StandardTemplate| d.automation.bend_check_callout_collisions,
+            false
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bend_settings_section_renders_labels_and_live_preview() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let i18n = I18n::of("en");
+        let mut state = Some(DrawingSettings::new_state(None));
+        state.as_mut().unwrap().section = DrawingSettingsSection::Leaders;
+        let render = |state: &mut Option<DrawingSettings>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DrawingSettings::show(state, ui, None, &i18n, &mut BTreeMap::new(), &mut false, None);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        let texts = render(&mut state);
+        for label in ["Bend order callout direction", "Show ЛС (N) callout on flat pattern", "Bend table angle"] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+        assert!(texts.iter().any(|text| text == "Bend callout sample: 1; 60° turn → 120° in table"), "default preview missing: {texts:?}");
+        assert!(texts.iter().any(|text| text.contains("Table angle: included angle between flanges or turn angle")), "angle hint missing: {texts:?}");
+
+        let settings = state.as_mut().unwrap();
+        settings.draft.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Arrow;
+        settings.draft.leaders.bend_table_angle_mode = BendTableAngleMode::TurnAngle;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text == "Bend callout sample: 1 ↑; 60° turn → 60° in table"), "arrow/turn preview missing: {texts:?}");
+
+        let settings = state.as_mut().unwrap();
+        settings.draft.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Text;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text == "Bend callout sample: 1 (вверх); 60° turn → 60° in table"), "text preview missing: {texts:?}");
+
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationLeaders;
+        let texts = render(&mut state);
+        for label in [
+            "Check bend numbers, ЛС (N) against the bend table",
+            "Check bend table angle against the end view",
+            "Check bend callout collisions (dimensions, contour, table)",
+        ] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
     }
 }

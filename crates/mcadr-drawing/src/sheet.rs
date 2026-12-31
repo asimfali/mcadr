@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub use mcadr_bends::BendTableAngleMode;
 use mcadr_table::{Piece, Span, Table, layout_merged, pieces, place};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -648,6 +649,19 @@ pub enum LeaderEnding {
     None,
 }
 
+/// How a bend callout on a flat pattern shows the bend direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendCalloutDirectionMode {
+    /// Show only the bend order number.
+    #[default]
+    None,
+    /// Append an up/down arrow: `1 ↑` / `1 ↓`.
+    Arrow,
+    /// Append direction text: `1 (вверх)` / `1 (вниз)`.
+    Text,
+}
+
 /// Appearance of linear dimensions in sheet millimetres.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -899,6 +913,15 @@ pub struct LeaderStyle {
     /// Ending shape for bend order callouts on flat pattern views (`None` by default).
     #[serde(default = "LeaderStyle::default_bend_ending")]
     pub bend_ending: LeaderEnding,
+    /// Direction indication shown after the bend order in a flat pattern callout.
+    #[serde(default)]
+    pub bend_direction_on_callout: BendCalloutDirectionMode,
+    /// Show the `ЛС (N)` bend callout on a flat pattern view.
+    #[serde(default = "LeaderStyle::default_bend_show_ls_callout")]
+    pub bend_show_ls_callout: bool,
+    /// Angle convention used in bend tables.
+    #[serde(default)]
+    pub bend_table_angle_mode: BendTableAngleMode,
     pub dot_diameter_mm: Option<f64>,
     /// Default ending for leaders attached to a contour or edge (GOST 2.316).
     #[serde(default)]
@@ -920,6 +943,10 @@ pub struct LeaderStyle {
 impl LeaderStyle {
     const fn default_bend_ending() -> LeaderEnding {
         LeaderEnding::None
+    }
+
+    const fn default_bend_show_ls_callout() -> bool {
+        true
     }
 
     const fn default_surface_ending() -> LeaderEnding {
@@ -976,6 +1003,9 @@ impl Default for LeaderStyle {
             min_shelf_length_mm: 0.0,
             ending: LeaderEnding::default(),
             bend_ending: Self::default_bend_ending(),
+            bend_direction_on_callout: BendCalloutDirectionMode::default(),
+            bend_show_ls_callout: Self::default_bend_show_ls_callout(),
+            bend_table_angle_mode: BendTableAngleMode::default(),
             dot_diameter_mm: None,
             contour_ending: LeaderEnding::default(),
             surface_ending: Self::default_surface_ending(),
@@ -1290,6 +1320,12 @@ pub struct DrawingAutomationSettings {
     pub tt_check_reference_sync: bool,
     /// Check dangling letter references from technical requirements (stage 4.2).
     pub tt_check_letter_links: bool,
+    /// Check that bend table rows stay in sync with resolved bends (stage 5).
+    pub bend_check_table_sync: bool,
+    /// Check that bend table angles match the end view (stage 5).
+    pub bend_check_angle_match_end_view: bool,
+    /// Check bend callouts for collisions with other annotations (stage 5).
+    pub bend_check_callout_collisions: bool,
 }
 
 impl Default for DrawingAutomationSettings {
@@ -1326,6 +1362,9 @@ impl Default for DrawingAutomationSettings {
             leader_check_intersections: true,
             tt_check_reference_sync: true,
             tt_check_letter_links: true,
+            bend_check_table_sync: true,
+            bend_check_angle_match_end_view: true,
+            bend_check_callout_collisions: true,
         }
     }
 }
@@ -3401,6 +3440,45 @@ mod tests {
         let mut bad_suffix = custom;
         bad_suffix.automation.reference_suffix = "123456789".into();
         assert!(bad_suffix.validate().is_err());
+    }
+
+    #[test]
+    fn bend_style_and_automation_fields_keep_legacy_defaults() {
+        let legacy_leaders: LeaderStyle = serde_json::from_str(r#"{"ending":"dot"}"#).unwrap();
+        assert_eq!(legacy_leaders.bend_direction_on_callout, BendCalloutDirectionMode::None);
+        assert!(legacy_leaders.bend_show_ls_callout);
+        assert_eq!(legacy_leaders.bend_table_angle_mode, BendTableAngleMode::InnerAngle);
+        assert!(legacy_leaders.valid());
+        assert_eq!(legacy_leaders, LeaderStyle { ending: LeaderEnding::Dot, ..LeaderStyle::default() });
+
+        let custom = LeaderStyle {
+            bend_ending: LeaderEnding::Arrow,
+            bend_direction_on_callout: BendCalloutDirectionMode::Text,
+            bend_show_ls_callout: false,
+            bend_table_angle_mode: BendTableAngleMode::TurnAngle,
+            ..LeaderStyle::default()
+        };
+        assert!(custom.valid());
+        let roundtrip: LeaderStyle = serde_json::from_value(serde_json::to_value(custom).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom);
+        let arrow: LeaderStyle = serde_json::from_str(r#"{"bend_direction_on_callout":"arrow"}"#).unwrap();
+        assert_eq!(arrow.bend_direction_on_callout, BendCalloutDirectionMode::Arrow);
+
+        let legacy_automation: DrawingAutomationSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_automation, DrawingAutomationSettings::default());
+        assert!(legacy_automation.bend_check_table_sync);
+        assert!(legacy_automation.bend_check_angle_match_end_view);
+        assert!(legacy_automation.bend_check_callout_collisions);
+        assert!(legacy_automation.valid());
+
+        let custom_automation = DrawingAutomationSettings {
+            bend_check_table_sync: false,
+            bend_check_angle_match_end_view: false,
+            bend_check_callout_collisions: false,
+            ..DrawingAutomationSettings::default()
+        };
+        let roundtrip: DrawingAutomationSettings = serde_json::from_value(serde_json::to_value(&custom_automation).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom_automation);
     }
 
     #[test]

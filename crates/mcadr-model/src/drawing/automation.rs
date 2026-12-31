@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, LeaderAnnotation, RadiusDimension};
 use super::{
-    BreakAxis, DimensionView, DrawingPage, PartBreak, ProjectionDirection, ProjectionSide, SCALE_DENOMINATORS, SymmetryAxes,
+    BreakAxis, DimensionView, DrawingPage, PartBreak, PlacedBendCallout, ProjectionDirection, ProjectionSide, SCALE_DENOMINATORS, SymmetryAxes,
     detect_flat_symmetry_axes,
 };
 
@@ -3419,6 +3419,15 @@ fn signed_ray_sector(u: Vec2, v: Vec2) -> (f64, f64) {
     (ang_u, delta)
 }
 
+/// What a bend callout collides with on the sheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendCollisionTarget {
+    Dimension(usize),
+    Contour,
+    BendTable,
+}
+
 /// One deterministic norm-control finding for leaders, notes and technical requirements.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -3435,6 +3444,25 @@ pub enum NormcontrolIssue {
     DanglingLetterLink { letter: String, line_index: usize },
     /// Two leaders or a leader and a dimension line intersect on the sheet.
     LeaderIntersection { first_annotation: usize, second_annotation: usize },
+    /// A bend callout has no matching row in the bend table.
+    BendCalloutMissingRow { key: String, order: u32 },
+    /// A bend table row has no matching callout on the flat view.
+    BendTableRowMissingCallout { key: String, order_label: String },
+    /// A bend callout number disagrees with its bend table row.
+    BendNumberMismatch { key: String, callout_order: u32, row_order_label: String },
+    /// The `ЛС (N)` callout count does not match the number of bends.
+    BendLsCountMismatch { shown: u32, expected: u32 },
+    /// The `ЛС (N)` summary callout is missing on a flat view with bends.
+    BendLsCalloutMissing,
+    /// A bend table row shows an angle other than the configured one.
+    BendTableAngleMismatch { key: String, order_label: String, shown: String, expected: String },
+    /// A bend table angle disagrees with the end view angle.
+    BendAngleEndViewMismatch { key: String, order_label: String, table_angle: String, end_view_angle: String },
+    /// A bend callout collides with another sheet object. `Dimension(index)` identifies the
+    /// placed dimension annotation index on the sheet.
+    BendCalloutCollision { key: String, target: BendCollisionTarget },
+    /// Two bend callouts overlap each other.
+    BendCalloutOverlap { first: String, second: String },
 }
 
 /// Deterministic norm-control report for one drawing sheet.
@@ -3674,6 +3702,193 @@ fn annotation_leader_and_dimension_lines(page: &DrawingPage) -> (LeaderLineMap, 
     (leaders, dimensions)
 }
 
+fn sheet_leader_style(page: &DrawingPage) -> mcadr_drawing::sheet::LeaderStyle {
+    page.dimension_views
+        .get(&DimensionView::Flat)
+        .or_else(|| page.dimension_views.values().next())
+        .map(|geometry| geometry.leaders)
+        .unwrap_or_default()
+}
+
+fn first_unsigned_integer(text: &str) -> Option<u32> {
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    digits.parse().ok()
+}
+
+fn parse_ls_count(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    let open = trimmed.find('(')?;
+    let rest = &trimmed[open + 1..];
+    let close = rest.find(')')?;
+    rest[..close].trim().parse::<u32>().ok()
+}
+
+fn parse_angle_degrees(text: &str) -> Option<f64> {
+    let cleaned: String =
+        text.chars().filter(|ch| !ch.is_whitespace() && !matches!(ch, '*' | '°' | 'º')).map(|ch| if ch == ',' { '.' } else { ch }).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let value = cleaned.parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn angle_values_equal(first: f64, second: f64) -> bool {
+    mcadr_ops::within_rounding(first - second, first.abs().max(second.abs()).max(1.0))
+}
+
+fn push_bend_sync_issues(page: &DrawingPage, leaders: mcadr_drawing::sheet::LeaderStyle, issues: &mut Vec<NormcontrolIssue>) {
+    if !page.bend_table_shown {
+        return;
+    }
+    let visible_bends: Vec<&PlacedBendCallout> =
+        page.bend_callouts.iter().filter(|callout| !callout.hidden && callout.key != crate::drawing::BEND_LS_CALLOUT_KEY).collect();
+    for callout in &visible_bends {
+        if !page.bend_table_rows.iter().any(|row| row.key == callout.key) {
+            issues.push(NormcontrolIssue::BendCalloutMissingRow { key: callout.key.clone(), order: callout.order });
+        }
+    }
+    for row in &page.bend_table_rows {
+        if !visible_bends.iter().any(|callout| callout.key == row.key) {
+            issues.push(NormcontrolIssue::BendTableRowMissingCallout { key: row.key.clone(), order_label: row.order_label.clone() });
+        }
+    }
+    for callout in &visible_bends {
+        let Some(row) = page.bend_table_rows.iter().find(|row| row.key == callout.key) else { continue };
+        let Some(row_order) = first_unsigned_integer(&row.order_label) else { continue };
+        if callout.order != row_order {
+            issues.push(NormcontrolIssue::BendNumberMismatch {
+                key: callout.key.clone(),
+                callout_order: callout.order,
+                row_order_label: row.order_label.clone(),
+            });
+        }
+    }
+    if leaders.bend_show_ls_callout && page.bend_total_count > 0 {
+        let visible_ls = page.bend_callouts.iter().find(|callout| !callout.hidden && callout.key == crate::drawing::BEND_LS_CALLOUT_KEY);
+        let Some(ls) = visible_ls else {
+            issues.push(NormcontrolIssue::BendLsCalloutMissing);
+            return;
+        };
+        // An unparsable count is reported as zero so corrupted summary text is still flagged.
+        let shown = parse_ls_count(&ls.text).unwrap_or(0);
+        if shown != page.bend_total_count {
+            issues.push(NormcontrolIssue::BendLsCountMismatch { shown, expected: page.bend_total_count });
+        }
+    }
+}
+
+fn push_bend_angle_issues(page: &DrawingPage, leaders: mcadr_drawing::sheet::LeaderStyle, issues: &mut Vec<NormcontrolIssue>) {
+    let mode = leaders.bend_table_angle_mode;
+    let end_view_angles: Vec<(String, f64)> = page
+        .annotations()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, annotation)| {
+            let DrawingAnnotation::Angular(angular) = annotation else { return None };
+            if angular.view == DimensionView::Flat {
+                return None;
+            }
+            let label = page.dimension_labels.get(&index)?;
+            let value = parse_angle_degrees(&label.text)?;
+            Some((label.text.clone(), value))
+        })
+        .collect();
+    for row in &page.bend_table_rows {
+        let expected_value = match mode {
+            mcadr_bends::BendTableAngleMode::InnerAngle => row.inner_angle_deg,
+            mcadr_bends::BendTableAngleMode::TurnAngle => row.turn_angle_deg,
+        };
+        let expected_text = mcadr_bends::format_gost_number(expected_value);
+        let shown_matches = parse_angle_degrees(&row.angle_text).is_some_and(|shown| angle_values_equal(shown, expected_value));
+        if !shown_matches {
+            issues.push(NormcontrolIssue::BendTableAngleMismatch {
+                key: row.key.clone(),
+                order_label: row.order_label.clone(),
+                shown: row.angle_text.clone(),
+                expected: expected_text,
+            });
+        }
+        if !end_view_angles.is_empty() {
+            let end_view_matches = end_view_angles
+                .iter()
+                .any(|(_, value)| angle_values_equal(*value, expected_value) || angle_values_equal(*value, 180.0 - expected_value));
+            if !end_view_matches {
+                issues.push(NormcontrolIssue::BendAngleEndViewMismatch {
+                    key: row.key.clone(),
+                    order_label: row.order_label.clone(),
+                    table_angle: row.angle_text.clone(),
+                    end_view_angle: end_view_angles[0].0.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn callout_collides_dimension(page: &DrawingPage, rect: SheetRect) -> BTreeSet<usize> {
+    let annotations = page.annotations();
+    let mut collided = BTreeSet::new();
+    for hit in page.dimension_hits() {
+        if matches!(annotations.get(hit.annotation), Some(DrawingAnnotation::Leader(_))) {
+            continue;
+        }
+        let Some(strokes) = page.strokes.get(hit.strokes.clone()) else { continue };
+        if strokes.iter().any(|stroke| stroke.element == DrawingElement::DimensionLine && stroke_intersects_rect(*stroke, rect)) {
+            collided.insert(hit.annotation);
+        }
+    }
+    for (&index, mark) in &page.dimension_labels {
+        if matches!(annotations.get(index), Some(DrawingAnnotation::Leader(_))) {
+            continue;
+        }
+        let label_rect =
+            SheetRect { x: mark.center[0] - mark.width_mm * 0.5, y: mark.center[1] - mark.height_mm * 0.5, w: mark.width_mm, h: mark.height_mm };
+        if rects_overlap(rect, label_rect) {
+            collided.insert(index);
+        }
+    }
+    collided
+}
+
+fn push_bend_collision_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    let visible: Vec<&PlacedBendCallout> = page.bend_callouts.iter().filter(|callout| !callout.hidden).collect();
+    for callout in &visible {
+        let rect = SheetRect { x: callout.rect[0], y: callout.rect[1], w: callout.rect[2], h: callout.rect[3] };
+        if let Some([x, y, w, h]) = page.bend_table_rect
+            && rects_overlap(rect, SheetRect { x, y, w, h })
+        {
+            issues.push(NormcontrolIssue::BendCalloutCollision { key: callout.key.clone(), target: BendCollisionTarget::BendTable });
+        }
+        let hits_contour =
+            page.strokes.iter().any(|stroke| stroke.element == DrawingElement::Contour && stroke_intersects_rect(*stroke, rect))
+                || page.dimensions.contour_views.iter().find(|(view, _)| *view == callout.view_key).is_some_and(|(_, range)| {
+                    page.dimensions.contours[range.clone()].iter().any(|(stroke, _)| stroke_intersects_rect(*stroke, rect))
+                });
+        if hits_contour {
+            issues.push(NormcontrolIssue::BendCalloutCollision { key: callout.key.clone(), target: BendCollisionTarget::Contour });
+        }
+        for index in callout_collides_dimension(page, rect) {
+            issues.push(NormcontrolIssue::BendCalloutCollision { key: callout.key.clone(), target: BendCollisionTarget::Dimension(index) });
+        }
+    }
+    for (first_index, first) in visible.iter().enumerate() {
+        let first_rect = SheetRect { x: first.rect[0], y: first.rect[1], w: first.rect[2], h: first.rect[3] };
+        for second in visible.iter().skip(first_index + 1) {
+            let second_rect = SheetRect { x: second.rect[0], y: second.rect[1], w: second.rect[2], h: second.rect[3] };
+            if rects_overlap(first_rect, second_rect) {
+                issues.push(NormcontrolIssue::BendCalloutOverlap { first: first.key.clone(), second: second.key.clone() });
+            }
+        }
+    }
+}
+
 /// Checks technical requirement references, letter links and leader intersections on a sheet.
 pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
     analyze_leaders_and_tt_normcontrol_with_lines(page, settings, &page.technical_requirements)
@@ -3734,6 +3949,18 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
                 issues.push(NormcontrolIssue::LeaderIntersection { first_annotation, second_annotation });
             }
         }
+    }
+    if settings.bend_check_table_sync || settings.bend_check_angle_match_end_view {
+        let leaders = sheet_leader_style(page);
+        if settings.bend_check_table_sync {
+            push_bend_sync_issues(page, leaders, &mut issues);
+        }
+        if settings.bend_check_angle_match_end_view {
+            push_bend_angle_issues(page, leaders, &mut issues);
+        }
+    }
+    if settings.bend_check_callout_collisions {
+        push_bend_collision_issues(page, &mut issues);
     }
     NormcontrolReport { issues }
 }
@@ -4331,5 +4558,341 @@ mod tests {
         pages[0].dimensions.reserved_rects.push(SheetRect { x: area.x, y: area.y, w: area.w, h: area.h - 5.0 });
         let plan2 = plan_flat_auto_layout(&flat, &pages[0], &tpl).expect("must overflow to sheet 2");
         assert!(plan2.overflow_to_new_sheet, "crowded sheet 1 must trigger sheet-2 overflow");
+    }
+
+    fn v_tabs_page(fonts: &FontStore, standard: Option<serde_json::Value>, callouts: Option<serde_json::Value>) -> DrawingPage {
+        let mut model: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/sheet_v_tabs.json")).unwrap();
+        let mut metadata = serde_json::Map::new();
+        if let Some(standard) = standard {
+            metadata.insert(crate::drawing::STANDARD_KEY.into(), standard);
+        }
+        if let Some(callouts) = callouts {
+            metadata.insert(crate::drawing::BEND_CALLOUTS_KEY.into(), callouts);
+        }
+        model["features"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "drawing",
+            "op": "drawing_sheet",
+            "standard": "ESKD",
+            "format": "A4",
+            "orientation": "landscape",
+            "inputs": ["blank"],
+            "metadata": serde_json::Value::Object(metadata),
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        crate::drawing::layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), fonts).unwrap().remove(0)
+    }
+
+    fn edited_eskd(edit: impl FnOnce(&mut StandardTemplate)) -> serde_json::Value {
+        let base = crate::drawing::load_standard("ESKD", None).unwrap();
+        let base_value = serde_json::to_value(&base).unwrap();
+        let mut edited = base;
+        edit(&mut edited);
+        crate::drawing::edited_standard(&base_value, edited).unwrap()
+    }
+
+    fn bend_angle_page(fonts: &FontStore, standard: Option<serde_json::Value>) -> DrawingPage {
+        let mut model: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/bend.json")).unwrap();
+        let features = model["features"].as_array_mut().unwrap();
+        features.truncate(3);
+        features[2]["sketch"]["points"] = serde_json::json!({"p1": [25.0, 0.0], "p2": [25.0, 40.0]});
+        features.push(serde_json::json!({
+            "name": "fold", "op": "bend", "inputs": ["plate1", "sketch2"], "line": "l1",
+            "angle": 60, "radius": 2, "thickness": 2, "k_factor": 0.44
+        }));
+        features.push(serde_json::json!({
+            "name": "flat", "op": "unfold", "inputs": ["fold"],
+            "face": "38be82401c2aee62fb8866e88be8ce1e", "k_factor": 0.44
+        }));
+        let mut metadata = serde_json::Map::new();
+        if let Some(standard) = standard {
+            metadata.insert(crate::drawing::STANDARD_KEY.into(), standard);
+        }
+        features.push(serde_json::json!({
+            "name": "drawing",
+            "op": "drawing_sheet",
+            "standard": "ESKD",
+            "format": "A4",
+            "orientation": "landscape",
+            "inputs": ["flat"],
+            "metadata": serde_json::Value::Object(metadata),
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        crate::drawing::layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), fonts).unwrap().remove(0)
+    }
+
+    fn add_end_view_angular(page: &mut DrawingPage, text: &str) -> usize {
+        let index = page.annotations().len();
+        page.dimensions.annotations.push(DrawingAnnotation::Angular(crate::drawing::dimensions::AngularDimension {
+            view: DimensionView::Front,
+            edges: ["edge-0".into(), "edge-1".into()],
+            placement: [0.0, 0.0],
+            from_zero: false,
+            reference: false,
+            note: None,
+            note_below: None,
+        }));
+        page.dimension_labels.insert(
+            index,
+            crate::drawing::DimensionLabelMark { anchor: [0.0, 0.0], width_mm: 10.0, height_mm: 3.0, center: [0.0, 0.0], text: text.into() },
+        );
+        index
+    }
+
+    fn bend_issues(report: &NormcontrolReport) -> Vec<NormcontrolIssue> {
+        report
+            .issues
+            .iter()
+            .filter(|issue| {
+                matches!(
+                    issue,
+                    NormcontrolIssue::BendCalloutMissingRow { .. }
+                        | NormcontrolIssue::BendTableRowMissingCallout { .. }
+                        | NormcontrolIssue::BendNumberMismatch { .. }
+                        | NormcontrolIssue::BendLsCountMismatch { .. }
+                        | NormcontrolIssue::BendLsCalloutMissing
+                        | NormcontrolIssue::BendTableAngleMismatch { .. }
+                        | NormcontrolIssue::BendAngleEndViewMismatch { .. }
+                        | NormcontrolIssue::BendCalloutCollision { .. }
+                        | NormcontrolIssue::BendCalloutOverlap { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn bend_normcontrol_sync_checks_numbers_ls_and_table() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+        let base = v_tabs_page(&fonts, None, None);
+        let clean = analyze_leaders_and_tt_normcontrol(&base, &settings);
+        assert!(clean.issues.is_empty(), "{clean:?}");
+
+        let ls_key = crate::drawing::BEND_LS_CALLOUT_KEY;
+        let key3 = base.bend_callouts.iter().find(|callout| callout.key != ls_key && callout.order == 3).unwrap().key.clone();
+        let row3 = base.bend_table_rows.iter().find(|row| row.key == key3).unwrap();
+        let hidden_page = v_tabs_page(&fonts, None, Some(serde_json::json!({ (key3.clone()): {"hidden": true} })));
+        let hidden_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&hidden_page, &settings));
+        assert_eq!(
+            hidden_issues,
+            vec![NormcontrolIssue::BendTableRowMissingCallout { key: key3.clone(), order_label: row3.order_label.clone() }],
+            "{hidden_issues:?}"
+        );
+
+        let mut extra_page = v_tabs_page(&fonts, None, None);
+        let mut extra = extra_page.bend_callouts.iter().find(|callout| callout.key != ls_key).unwrap().clone();
+        extra.key = "bend-extra".into();
+        extra.order = 4;
+        extra.rect = [1000.0, 1000.0, 5.0, 5.0];
+        extra_page.bend_callouts.push(extra);
+        let extra_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&extra_page, &settings));
+        assert!(extra_issues.contains(&NormcontrolIssue::BendCalloutMissingRow { key: "bend-extra".into(), order: 4 }), "{extra_issues:?}");
+
+        let mut total_page = v_tabs_page(&fonts, None, None);
+        total_page.bend_total_count = 5;
+        let total_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&total_page, &settings));
+        assert_eq!(total_issues, vec![NormcontrolIssue::BendLsCountMismatch { shown: 3, expected: 5 }], "{total_issues:?}");
+
+        let mut no_ls_page = v_tabs_page(&fonts, None, None);
+        no_ls_page.bend_callouts.retain(|callout| callout.key != ls_key);
+        let no_ls_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&no_ls_page, &settings));
+        assert_eq!(no_ls_issues, vec![NormcontrolIssue::BendLsCalloutMissing], "{no_ls_issues:?}");
+
+        let mut order_page = v_tabs_page(&fonts, None, None);
+        let key1 = order_page.bend_callouts.iter().find(|callout| callout.key != ls_key && callout.order == 1).unwrap().key.clone();
+        let row1 = order_page.bend_table_rows.iter().find(|row| row.key == key1).unwrap();
+        let row1_label = row1.order_label.clone();
+        order_page.bend_callouts.iter_mut().find(|callout| callout.key == key1).unwrap().order = 2;
+        let order_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&order_page, &settings));
+        assert!(
+            order_issues.contains(&NormcontrolIssue::BendNumberMismatch { key: key1.clone(), callout_order: 2, row_order_label: row1_label }),
+            "{order_issues:?}"
+        );
+
+        let mut disabled_page = v_tabs_page(&fonts, None, None);
+        disabled_page.bend_total_count = 5;
+        disabled_page.bend_callouts.retain(|callout| callout.key != ls_key);
+        let no_sync = DrawingAutomationSettings { bend_check_table_sync: false, ..Default::default() };
+        let disabled_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&disabled_page, &no_sync));
+        assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
+    }
+
+    #[test]
+    fn bend_normcontrol_angle_matches_end_view_for_both_modes() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+
+        let mut inner = bend_angle_page(&fonts, None);
+        assert_eq!(inner.bend_table_rows.len(), 1);
+        assert_eq!(inner.bend_table_rows[0].angle_text, "120");
+        let inner_label = add_end_view_angular(&mut inner, "60°");
+        let inner_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&inner, &settings));
+        assert!(inner_issues.is_empty(), "{inner_issues:?}");
+
+        let turn_standard = edited_eskd(|template| {
+            template.leaders.bend_table_angle_mode = mcadr_bends::BendTableAngleMode::TurnAngle;
+        });
+        let mut turn = bend_angle_page(&fonts, Some(turn_standard));
+        assert_eq!(turn.bend_table_rows[0].angle_text, "60");
+        add_end_view_angular(&mut turn, "60°");
+        let turn_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&turn, &settings));
+        assert!(turn_issues.is_empty(), "{turn_issues:?}");
+
+        let key = inner.bend_table_rows[0].key.clone();
+        let order_label = inner.bend_table_rows[0].order_label.clone();
+        inner.bend_table_rows[0].angle_text = "45".into();
+        let table_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&inner, &settings));
+        assert!(
+            table_issues.contains(&NormcontrolIssue::BendTableAngleMismatch {
+                key: key.clone(),
+                order_label: order_label.clone(),
+                shown: "45".into(),
+                expected: "120".into(),
+            }),
+            "{table_issues:?}"
+        );
+        assert!(!table_issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendAngleEndViewMismatch { .. })));
+
+        inner.bend_table_rows[0].angle_text = "120".into();
+        inner.dimension_labels.get_mut(&inner_label).unwrap().text = "45°".into();
+        let end_view_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&inner, &settings));
+        assert!(
+            end_view_issues.contains(&NormcontrolIssue::BendAngleEndViewMismatch {
+                key: key.clone(),
+                order_label: order_label.clone(),
+                table_angle: "120".into(),
+                end_view_angle: "45°".into(),
+            }),
+            "{end_view_issues:?}"
+        );
+        assert!(!end_view_issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendTableAngleMismatch { .. })));
+
+        let no_angle = DrawingAutomationSettings { bend_check_angle_match_end_view: false, ..Default::default() };
+        let disabled_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&inner, &no_angle));
+        assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
+    }
+
+    #[test]
+    fn bend_normcontrol_collisions_detect_table_contour_dimension_and_overlap() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+        let base = v_tabs_page(&fonts, None, None);
+        let ls_key = crate::drawing::BEND_LS_CALLOUT_KEY;
+        let key1 = base.bend_callouts.iter().find(|callout| callout.key != ls_key && callout.order == 1).unwrap().key.clone();
+        let table = base.bend_table_rect.expect("bend table rect");
+
+        let table_placement = [table[0] + table[2] * 0.5, table[1] + table[3] * 0.5];
+        let manual_page = v_tabs_page(&fonts, None, Some(serde_json::json!({ (key1.clone()): {"placement": table_placement} })));
+        assert!(manual_page.bend_callouts.iter().find(|callout| callout.key == key1).unwrap().is_manual);
+        let table_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&manual_page, &settings));
+        assert!(
+            table_issues.contains(&NormcontrolIssue::BendCalloutCollision { key: key1.clone(), target: BendCollisionTarget::BendTable }),
+            "{table_issues:?}"
+        );
+
+        let contour_point = {
+            let (_, range) = base.dimensions.contour_views.iter().find(|(view, _)| *view == DimensionView::Flat).expect("flat contour");
+            base.dimensions.contours[range.clone()]
+                .iter()
+                .find_map(|(stroke, _)| match stroke.geometry {
+                    Geometry::Line { from, to } if from != to => Some([f64::midpoint(from[0], to[0]), f64::midpoint(from[1], to[1])]),
+                    _ => None,
+                })
+                .expect("contour line")
+        };
+        let mut contour_page = v_tabs_page(&fonts, None, None);
+        contour_page.bend_callouts.iter_mut().find(|callout| callout.key == key1).unwrap().rect =
+            [contour_point[0] - 0.1, contour_point[1] - 0.1, 0.2, 0.2];
+        let contour_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&contour_page, &settings));
+        assert!(
+            contour_issues.contains(&NormcontrolIssue::BendCalloutCollision { key: key1.clone(), target: BendCollisionTarget::Contour }),
+            "{contour_issues:?}"
+        );
+
+        let dimension_index = 7usize;
+        let label_center = [30.0, 30.0];
+        let mut label_page = v_tabs_page(&fonts, None, None);
+        label_page.dimension_labels.insert(
+            dimension_index,
+            crate::drawing::DimensionLabelMark { anchor: label_center, width_mm: 10.0, height_mm: 3.0, center: label_center, text: "50".into() },
+        );
+        label_page.bend_callouts.iter_mut().find(|callout| callout.key == key1).unwrap().rect =
+            [label_center[0] - 0.5, label_center[1] - 0.5, 1.0, 1.0];
+        let label_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&label_page, &settings));
+        assert!(
+            label_issues
+                .contains(&NormcontrolIssue::BendCalloutCollision { key: key1.clone(), target: BendCollisionTarget::Dimension(dimension_index) }),
+            "{label_issues:?}"
+        );
+
+        let line_index = 9usize;
+        let line_point = [40.0, 150.0];
+        let mut line_page = v_tabs_page(&fonts, None, None);
+        let start = line_page.strokes.len();
+        line_page.strokes.push(mcadr_drawing::pdf::Stroke {
+            element: DrawingElement::DimensionLine,
+            geometry: Geometry::Line { from: [line_point[0] - 5.0, line_point[1]], to: [line_point[0] + 5.0, line_point[1]] },
+            width_mm: 0.25,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        });
+        line_page.sources.push(None);
+        line_page.dimensions.hits.push(crate::drawing::DimensionHit { annotation: line_index, text: 0, text_end: 0, strokes: start..start + 1 });
+        line_page.bend_callouts.iter_mut().find(|callout| callout.key == key1).unwrap().rect = [line_point[0] - 0.1, line_point[1] - 0.1, 0.2, 0.2];
+        let line_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&line_page, &settings));
+        assert!(
+            line_issues.contains(&NormcontrolIssue::BendCalloutCollision { key: key1.clone(), target: BendCollisionTarget::Dimension(line_index) }),
+            "{line_issues:?}"
+        );
+
+        let mut overlap_page = v_tabs_page(&fonts, None, None);
+        let visible_indices: Vec<usize> =
+            overlap_page.bend_callouts.iter().enumerate().filter(|(_, callout)| !callout.hidden).map(|(index, _)| index).collect();
+        let first_index = visible_indices[0];
+        let second_index = visible_indices[1];
+        let first_key = overlap_page.bend_callouts[first_index].key.clone();
+        let second_key = overlap_page.bend_callouts[second_index].key.clone();
+        let first_rect = overlap_page.bend_callouts[first_index].rect;
+        overlap_page.bend_callouts[second_index].rect = first_rect;
+        let overlap_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&overlap_page, &settings));
+        assert!(overlap_issues.contains(&NormcontrolIssue::BendCalloutOverlap { first: first_key, second: second_key }), "{overlap_issues:?}");
+
+        let mut disabled_page = v_tabs_page(&fonts, None, None);
+        let visible_indices: Vec<usize> =
+            disabled_page.bend_callouts.iter().enumerate().filter(|(_, callout)| !callout.hidden).map(|(index, _)| index).collect();
+        for &index in &visible_indices[..2] {
+            disabled_page.bend_callouts[index].rect = [table[0], table[1], table[2], table[3]];
+        }
+        let no_collisions = DrawingAutomationSettings { bend_check_callout_collisions: false, ..Default::default() };
+        let disabled_issues = bend_issues(&analyze_leaders_and_tt_normcontrol(&disabled_page, &no_collisions));
+        assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
+    }
+
+    #[test]
+    fn bend_normcontrol_is_deterministic() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+        let mut page = v_tabs_page(&fonts, None, None);
+        page.bend_total_count = 7;
+        if let Some(ls) = page.bend_callouts.iter_mut().find(|callout| callout.key == crate::drawing::BEND_LS_CALLOUT_KEY) {
+            ls.text = "ЛС (?)".into();
+        }
+        page.bend_table_rows[0].angle_text = "45".into();
+        let visible_indices: Vec<usize> =
+            page.bend_callouts.iter().enumerate().filter(|(_, callout)| !callout.hidden).map(|(index, _)| index).collect();
+        if visible_indices.len() >= 2 {
+            page.bend_callouts[visible_indices[1]].rect = page.bend_callouts[visible_indices[0]].rect;
+        }
+        let first = analyze_leaders_and_tt_normcontrol(&page, &settings);
+        let second = analyze_leaders_and_tt_normcontrol(&page, &settings);
+        assert_eq!(first, second);
+        assert_eq!(serde_json::to_string(&first).unwrap(), serde_json::to_string(&second).unwrap());
+        let issues = bend_issues(&first);
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendLsCountMismatch { .. })), "{issues:?}");
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendTableAngleMismatch { .. })), "{issues:?}");
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendCalloutOverlap { .. })), "{issues:?}");
     }
 }
