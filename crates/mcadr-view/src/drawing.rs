@@ -11,8 +11,8 @@ use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
 use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use mcadr_model::drawing::{
-    BEND_LS_CALLOUT_KEY, BreakAxis, CropSide, DimensionOverlay, DrawingPage, LocalSection, PartBreak, PlacedBendCallout, STANDARD_KEY,
-    SectionMarkGeometry, TABLE_KEY, ViewBreak,
+    BEND_LS_CALLOUT_KEY, BreakAxis, CropSide, DimensionOverlay, DrawingPage, HoleTableConfig, LocalSection, PartBreak, PlacedBendCallout,
+    PlacedHoleCallout, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -34,7 +34,7 @@ pub(crate) use dimensions::view_label;
 pub(crate) use placement::{Control, DirectionPick};
 pub(crate) use view_tools::ViewToolKind;
 
-use mcadr_drawing::sheet::{DrawingElement, LayerAssignments};
+use mcadr_drawing::sheet::{DrawingElement, HoleSummaryMarker, HoleSummarySymbol, HoleTableMode, HoleTableSortOrder, LayerAssignments};
 /// Shared button for triggering automatic 3D bend dimensioning on the current drawing sheet.
 pub(crate) fn auto_dimension_bends_button(ui: &mut egui::Ui, lang: &crate::i18n::I18n, enabled: bool) -> bool {
     let label = lang.t("drawing-auto-dimension-bends", "Auto-dimension bends on views");
@@ -170,7 +170,14 @@ impl DimensionDrag {
     }
 }
 
-struct BendTableDrag {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableDragKind {
+    Bend,
+    Hole,
+}
+
+struct TableDrag {
+    kind: TableDragKind,
     page: usize,
     origin: [f64; 2],
     size: [f64; 2],
@@ -179,7 +186,7 @@ struct BendTableDrag {
     delta: [f64; 2],
 }
 
-impl BendTableDrag {
+impl TableDrag {
     fn clamped_origin(&self) -> [f64; 2] {
         let max_x = (self.frame.x + self.frame.w - self.size[0]).max(self.frame.x);
         let max_y = (self.frame.y + self.frame.h - self.size[1]).max(self.frame.y);
@@ -196,6 +203,20 @@ struct BendCalloutDrag {
 }
 
 impl BendCalloutDrag {
+    fn placement(&self) -> [f64; 2] {
+        [self.callout.placement[0] + self.delta[0], self.callout.placement[1] + self.delta[1]]
+    }
+}
+
+struct HoleCalloutDrag {
+    page: usize,
+    key: String,
+    callout: PlacedHoleCallout,
+    start_paper: [f64; 2],
+    delta: [f64; 2],
+}
+
+impl HoleCalloutDrag {
     fn placement(&self) -> [f64; 2] {
         [self.callout.placement[0] + self.delta[0], self.callout.placement[1] + self.delta[1]]
     }
@@ -292,15 +313,17 @@ fn paper_rect_screen(rect_mm: [f64; 4], point: impl Fn([f64; 2]) -> Pos2) -> Rec
     Rect::from_two_pos(point([rect_mm[0], rect_mm[1]]), point([rect_mm[0] + rect_mm[2], rect_mm[1] + rect_mm[3]]))
 }
 
+const CALLOUT_RECT_PADDING_PX: f32 = 2.5;
+
 /// Visible bend callout under `pos`: its shelf box first, then its leader leg.
 fn bend_callout_hit<'a>(page: &'a DrawingPage, pos: Pos2, point: &impl Fn([f64; 2]) -> Pos2) -> Option<&'a PlacedBendCallout> {
     const LEG_TOLERANCE_PX: f32 = 6.0;
     for callout in &page.bend_callouts {
-        if !callout.hidden && paper_rect_screen(callout.rect, point).expand(2.5).contains(pos) {
+        if !callout.hidden && paper_rect_screen(callout.rect, point).expand(CALLOUT_RECT_PADDING_PX).contains(pos) {
             return Some(callout);
         }
     }
-    let mut best: Option<(f32, &PlacedBendCallout)> = None;
+    let mut best: Option<(f32, &'a PlacedBendCallout)> = None;
     for callout in &page.bend_callouts {
         if callout.hidden {
             continue;
@@ -311,6 +334,118 @@ fn bend_callout_hit<'a>(page: &'a DrawingPage, pos: Pos2, point: &impl Fn([f64; 
         }
     }
     best.map(|(_, callout)| callout)
+}
+
+/// Visible hole designation under `pos`: its frame only, since designations have no leader.
+fn hole_callout_hit<'a>(page: &'a DrawingPage, pos: Pos2, point: &impl Fn([f64; 2]) -> Pos2) -> Option<&'a PlacedHoleCallout> {
+    page.hole_callouts.iter().find(|callout| !callout.hidden && paper_rect_screen(callout.rect, point).expand(CALLOUT_RECT_PADDING_PX).contains(pos))
+}
+
+/// Localized label of a hole summary sign.
+fn hole_symbol_label(lang: &crate::i18n::I18n, symbol: HoleSummarySymbol) -> &str {
+    match symbol {
+        HoleSummarySymbol::Quadrant => lang.t("drawing-hole-symbol-quadrant", "quadrant (top-right)"),
+        HoleSummarySymbol::Half => lang.t("drawing-hole-symbol-half", "right half"),
+        HoleSummarySymbol::ThreeQuarters => lang.t("drawing-hole-symbol-three-quarters", "three quarters (except top-left)"),
+        HoleSummarySymbol::Diagonals => lang.t("drawing-hole-symbol-diagonals", "diagonals (top-left & bottom-right)"),
+    }
+}
+
+/// Header and tree row text of one placed hole designation.
+fn hole_callout_label(lang: &crate::i18n::I18n, callout: &PlacedHoleCallout) -> String {
+    if callout.symbol.is_some() {
+        return hole_callout_title(lang, callout);
+    }
+    let text = if callout.text.trim().is_empty() { callout.number.to_string() } else { callout.text.clone() };
+    lang.f("drawing-hole-callout-row", "{ $text } — hole designation", &[("text", text.as_str())])
+}
+
+/// Short title of one hole designation inside the note editor heading.
+fn hole_callout_title(lang: &crate::i18n::I18n, callout: &PlacedHoleCallout) -> String {
+    if let Some(symbol) = callout.symbol {
+        let symbol = hole_symbol_label(lang, symbol);
+        return lang.f("drawing-hole-callout-row-symbol", "Hole designation: { $symbol }", &[("symbol", symbol)]);
+    }
+    if !callout.text.trim().is_empty() { callout.text.clone() } else { callout.number.to_string() }
+}
+
+enum NotePopupOutcome {
+    Keep,
+    Commit(Option<String>),
+    Reset,
+    Cancel,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_note_popup(
+    ui: &mut egui::Ui,
+    view: &DrawingView,
+    rect: Rect,
+    title: &str,
+    kind_label: &str,
+    hint: &str,
+    area_id: &str,
+    input_salt: &str,
+    note: &mut String,
+    anchor_mm: [f64; 2],
+    origin_x_mm: f64,
+    focus_requested: &mut bool,
+    is_manual: bool,
+    reset_label: &str,
+    apply_label: &str,
+    cancel_label: &str,
+) -> NotePopupOutcome {
+    let screen_anchor = view.canvas.screen(rect, [anchor_mm[0] + origin_x_mm, anchor_mm[1]]);
+    let popup_pos = egui::pos2(
+        (screen_anchor.x - 110.0).clamp(rect.left() + 4.0, (rect.right() - 240.0).max(rect.left() + 4.0)),
+        (screen_anchor.y + 6.0).clamp(rect.top() + 4.0, (rect.bottom() - 96.0).max(rect.top() + 4.0)),
+    );
+    let mut commit = false;
+    let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut reset = false;
+    let just_opened = *focus_requested;
+    let area_resp = egui::Area::new(egui::Id::new(area_id)).order(egui::Order::Foreground).fixed_pos(popup_pos).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            let heading = format!("{title} — {kind_label}");
+            ui.label(egui::RichText::new(heading).small().strong());
+            ui.horizontal(|ui| {
+                let text_resp = ui.add(egui::TextEdit::singleline(note).id_salt(input_salt).hint_text(hint).desired_width(160.0));
+                if *focus_requested {
+                    text_resp.request_focus();
+                    *focus_requested = false;
+                }
+                if crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked() {
+                    commit = true;
+                }
+                if crate::icons::button(ui, crate::icons::Icon::Failed, cancel_label, cancel_label, true).clicked() {
+                    cancel = true;
+                }
+                if (text_resp.has_focus() || text_resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+            });
+            if is_manual && ui.button(reset_label).clicked() {
+                reset = true;
+            }
+        });
+    });
+    if !cancel
+        && !just_opened
+        && ui.input(|i| i.pointer.any_pressed())
+        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area_resp.response.rect.contains(p))
+    {
+        cancel = true;
+    }
+    if cancel {
+        NotePopupOutcome::Cancel
+    } else if commit {
+        let trimmed = note.trim();
+        NotePopupOutcome::Commit((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+    } else if reset {
+        NotePopupOutcome::Reset
+    } else {
+        NotePopupOutcome::Keep
+    }
 }
 
 fn paint_drag_preview(painter: &egui::Painter, preview_rect: Rect) {
@@ -460,7 +595,9 @@ enum LabelHit {
     View { page_index: usize, view_key: DimensionView },
     Dimension { page_index: usize, dim_index: usize },
     BendCallout { page_index: usize, key: String },
+    HoleCallout { page_index: usize, key: String },
     BendTable { page_index: usize },
+    HoleTable { page_index: usize },
     TechnicalRequirements { page_index: usize },
 }
 
@@ -476,6 +613,17 @@ enum InlineNoteEdit {
         focus_requested: bool,
     },
     BendCallout {
+        sheet_name: String,
+        page_index: usize,
+        key: String,
+        title: String,
+        note: String,
+        anchor_mm: [f64; 2],
+        origin_x_mm: f64,
+        focus_requested: bool,
+        is_manual: bool,
+    },
+    HoleCallout {
         sheet_name: String,
         page_index: usize,
         key: String,
@@ -502,6 +650,7 @@ fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index:
     view.selected_requirements = None;
     view.selected_table = None;
     view.selected_bend_callout = None;
+    view.selected_hole_callout = None;
     view.label_context_menu = None;
     view.inline_note_edit = Some(InlineNoteEdit::View {
         sheet_name: page.name.clone(),
@@ -527,12 +676,30 @@ fn open_bend_callout_note(view: &mut DrawingView, page: &DrawingPage, page_index
     view.highlighted_view_label = None;
     view.selected_edge = None;
     view.selected_bend_callout = Some((page_index, key.to_owned()));
+    view.selected_hole_callout = None;
     view.label_context_menu = None;
     view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
         sheet_name: page.name.clone(),
         page_index,
         key: key.to_owned(),
         title: callout.text.clone(),
+        note: callout.note.clone().unwrap_or_default(),
+        anchor_mm: [callout.rect[0] + callout.rect[2] * 0.5, callout.rect[1]],
+        origin_x_mm: page.sheet.origin_x_mm,
+        focus_requested: true,
+        is_manual: callout.is_manual,
+    });
+}
+
+fn open_hole_callout_note(view: &mut DrawingView, page: &DrawingPage, page_index: usize, key: &str, lang: &crate::i18n::I18n) {
+    let Some(callout) = page.hole_callouts.iter().find(|callout| callout.key == key) else { return };
+    select_hole_callout_only(view, page_index, key.to_owned());
+    view.label_context_menu = None;
+    view.inline_note_edit = Some(InlineNoteEdit::HoleCallout {
+        sheet_name: page.name.clone(),
+        page_index,
+        key: key.to_owned(),
+        title: hole_callout_title(lang, callout),
         note: callout.note.clone().unwrap_or_default(),
         anchor_mm: [callout.rect[0] + callout.rect[2] * 0.5, callout.rect[1]],
         origin_x_mm: page.sheet.origin_x_mm,
@@ -562,6 +729,7 @@ fn open_dimension_editor(view: &mut DrawingView, page: &DrawingPage, page_index:
     view.selected_requirements = None;
     view.selected_table = None;
     view.selected_bend_callout = None;
+    view.selected_hole_callout = None;
     view.label_context_menu = None;
     view.dimension_editor = Some(editor);
 }
@@ -606,6 +774,7 @@ fn open_leader_editor(view: &mut DrawingView, page: &DrawingPage, page_index: us
     view.selected_requirements = None;
     view.selected_table = None;
     view.selected_bend_callout = None;
+    view.selected_hole_callout = None;
     view.highlighted_view_label = None;
     view.label_context_menu = None;
     view.leader_editor = Some(editor);
@@ -620,19 +789,27 @@ fn open_requirements_editor(view: &mut DrawingView, page: &DrawingPage, page_ind
     view.selected_leader = None;
     view.selected_table = None;
     view.selected_bend_callout = None;
+    view.selected_hole_callout = None;
     view.highlighted_view_label = None;
     view.label_context_menu = None;
     view.requirements_editor = Some(editor);
 }
 
+const TABLE_INDEX_BEND: usize = 0;
+const TABLE_INDEX_LINKED: usize = 1;
+const TABLE_INDEX_HOLE: usize = 2;
+
 #[derive(Clone)]
-struct BendTableEditor {
+struct TablePopup {
     page_index: usize,
     sheet_name: String,
     just_opened: bool,
+    /// The view a hole table editor belongs to; `None` for the bend table editor.
+    view: Option<DimensionView>,
 }
 
-fn open_bend_table_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize) {
+/// Selects only the given table on `page_index`, clearing every other picked element.
+fn select_table_only(view: &mut DrawingView, page_index: usize, table_index: usize) {
     view.selected_view = None;
     view.selected_break = None;
     view.selected_modifier = None;
@@ -640,14 +817,48 @@ fn open_bend_table_editor(view: &mut DrawingView, page: &DrawingPage, page_index
     view.selected_leader = None;
     view.selected_requirements = None;
     view.selected_bend_callout = None;
-    view.highlighted_view_label = None;
+    view.selected_hole_callout = None;
     view.selected_edge = None;
+    view.highlighted_view_label = None;
     view.section_offset = None;
     view.section_letter = None;
-    view.selected_table = Some((page_index, 0));
+    view.selected_table = Some((page_index, table_index));
+}
+
+/// Selects only the given hole callout on `page_index`, clearing every other picked element.
+fn select_hole_callout_only(view: &mut DrawingView, page_index: usize, key: String) {
+    view.selected_view = None;
+    view.selected_break = None;
+    view.selected_modifier = None;
+    view.selected_dimension = None;
+    view.selected_leader = None;
+    view.selected_requirements = None;
+    view.selected_bend_callout = None;
+    view.selected_table = None;
+    view.selected_edge = None;
+    view.highlighted_view_label = None;
+    view.section_offset = None;
+    view.section_letter = None;
+    view.hole_callout_drag = None;
+    view.selected_hole_callout = Some((page_index, key));
+}
+
+fn open_bend_table_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize) {
+    select_table_only(view, page_index, TABLE_INDEX_BEND);
     view.label_context_menu = None;
     view.inline_note_edit = None;
-    view.bend_table_editor = Some(BendTableEditor { page_index, sheet_name: page.name.clone(), just_opened: true });
+    view.hole_datum_pick = None;
+    view.hole_table_editor = None;
+    view.bend_table_editor = Some(TablePopup { page_index, sheet_name: page.name.clone(), just_opened: true, view: None });
+}
+
+fn open_hole_table_editor(view: &mut DrawingView, page_index: usize, sheet_name: String, table_view: DimensionView) {
+    select_table_only(view, page_index, TABLE_INDEX_HOLE);
+    view.label_context_menu = None;
+    view.inline_note_edit = None;
+    view.hole_datum_pick = None;
+    view.bend_table_editor = None;
+    view.hole_table_editor = Some(TablePopup { page_index, sheet_name, just_opened: true, view: Some(table_view) });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,6 +886,7 @@ pub(crate) struct DrawingView {
     selected_requirements: Option<usize>,
     selected_table: Option<(usize, usize)>,
     selected_bend_callout: Option<(usize, String)>,
+    selected_hole_callout: Option<(usize, String)>,
     selection_mode: DrawingSelectionMode,
     leader_tool: Option<leaders::LeaderTool>,
     leader_editor: Option<leaders::LeaderEditor>,
@@ -684,7 +896,10 @@ pub(crate) struct DrawingView {
     highlighted_view_label: Option<(usize, DimensionView)>,
     focus_target_mm: Option<[f64; 2]>,
     inline_note_edit: Option<InlineNoteEdit>,
-    bend_table_editor: Option<BendTableEditor>,
+    bend_table_editor: Option<TablePopup>,
+    hole_table_editor: Option<TablePopup>,
+    /// Page whose hole table datum is being picked with the next click on the sheet.
+    hole_datum_pick: Option<usize>,
     label_context_menu: Option<(LabelHit, Pos2)>,
     title_block_editor: Option<title_block_editor::TitleBlockEditor>,
     /// Whether the active drawing belongs to a project (enables project property write-back target).
@@ -713,9 +928,12 @@ pub(crate) struct DrawingView {
     placement: Option<placement::Tool>,
     move_drag: Option<ViewMove>,
     dimension_drag: Option<DimensionDrag>,
-    bend_table_drag: Option<BendTableDrag>,
+    table_drag: Option<TableDrag>,
     bend_callout_drag: Option<BendCalloutDrag>,
+    hole_callout_drag: Option<HoleCalloutDrag>,
     pending_bend_callout_action: Option<BendCalloutAction>,
+    pending_hole_callout_action: Option<HoleCalloutAction>,
+    pending_hole_action: Option<HoleAction>,
     flat_drag: Option<FlatDrag>,
     break_drag: Option<BreakDrag>,
     detail_shelf_drag: Option<DetailShelfDrag>,
@@ -769,6 +987,11 @@ impl DrawingView {
         self.selected_bend_callout.clone()
     }
 
+    /// The hole callout picked from the tree or canvas: its page and callout key.
+    pub(crate) fn selected_hole_callout(&self) -> Option<(usize, String)> {
+        self.selected_hole_callout.clone()
+    }
+
     pub(crate) fn selection_mode(&self) -> DrawingSelectionMode {
         self.selection_mode
     }
@@ -797,8 +1020,10 @@ impl DrawingView {
         self.smart_view = None;
         self.move_drag = None;
         self.dimension_drag = None;
-        self.bend_table_drag = None;
+        self.table_drag = None;
+        self.hole_datum_pick = None;
         self.bend_callout_drag = None;
+        self.hole_callout_drag = None;
         self.flat_drag = None;
         self.break_drag = None;
         self.detail_shelf_drag = None;
@@ -807,6 +1032,7 @@ impl DrawingView {
         self.selected_leader = None;
         self.selected_dimension = None;
         self.selected_bend_callout = None;
+        self.selected_hole_callout = None;
     }
 
     #[cfg(test)]
@@ -827,6 +1053,10 @@ impl DrawingView {
     #[cfg(test)]
     pub(crate) fn bend_table_editor_open(&self) -> bool {
         self.bend_table_editor.is_some()
+    }
+
+    pub(crate) fn hole_table_editor_open(&self) -> bool {
+        self.hole_table_editor.is_some()
     }
 
     /// The view label highlighted from the tree or canvas: its page and view key.
@@ -852,6 +1082,8 @@ impl DrawingView {
             || self.requirements_editor.is_some()
             || self.leader_editor.is_some()
             || self.dimension_editor.is_some()
+            || self.hole_table_editor_open()
+            || self.hole_datum_pick.is_some()
             || self.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active)
     }
 }
@@ -862,6 +1094,20 @@ enum BendCalloutAction {
     Hidden { page_index: usize, key: String, hidden: bool },
     Note { page_index: usize, key: String, note: Option<String> },
     ShowAll { page_index: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum HoleCalloutAction {
+    Placement { page_index: usize, key: String, placement: Option<[f64; 2]> },
+    Hidden { page_index: usize, key: String, hidden: bool },
+    Note { page_index: usize, key: String, note: Option<String> },
+    ShowAll { page_index: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum HoleAction {
+    SetTable { page_index: usize, table: Option<HoleTableConfig>, select: bool },
+    SetOrigin { page_index: usize, origin: Option<[f64; 2]> },
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -1127,6 +1373,18 @@ fn format_specialized_view_label<'a>(
     None
 }
 
+/// The view a new hole table on `page` belongs to: the picked view, else the flat pattern,
+/// else the first view on the sheet.
+fn hole_table_target_view(page: &DrawingPage, selected: Option<DimensionView>) -> Option<DimensionView> {
+    if let Some(key) = selected {
+        return Some(key);
+    }
+    if page.has_flat_view || page.dimension_views.contains_key(&DimensionView::Flat) {
+        return Some(DimensionView::Flat);
+    }
+    page.views.first().map(|view| view.key()).or_else(|| page.dimension_views.keys().next().copied())
+}
+
 fn view_center_mm(page: &DrawingPage, key: DimensionView) -> Option<[f64; 2]> {
     if key == DimensionView::Flat {
         let [x, y, w, h] = page.flat_rect()?;
@@ -1257,6 +1515,7 @@ struct SheetRow {
     dimensions: Vec<DimensionRow>,
     leaders: Vec<DimensionRow>,
     bend_callouts: Vec<BendCalloutRow>,
+    hole_callouts: Vec<HoleCalloutRow>,
     tables: Vec<DimensionRow>,
     requirements: Option<Vec<String>>,
 }
@@ -1273,7 +1532,20 @@ struct BendCalloutRow {
     is_manual: bool,
 }
 
+struct HoleCalloutRow {
+    key: String,
+    label: String,
+    hidden: bool,
+    is_manual: bool,
+}
+
 enum BendCalloutTreeAction {
+    Reset { sheet_index: usize, key: String },
+    SetHidden { sheet_index: usize, key: String, hidden: bool },
+    ShowAll { sheet_index: usize },
+}
+
+enum HoleCalloutTreeAction {
     Reset { sheet_index: usize, key: String },
     SetHidden { sheet_index: usize, key: String, hidden: bool },
     ShowAll { sheet_index: usize },
@@ -1997,6 +2269,45 @@ impl Standalone {
         }
     }
 
+    /// Set or remove (`None`) the hole table configuration of a sheet and trigger a re-render.
+    pub fn set_sheet_hole_table(&mut self, sheet_index: usize, table: Option<HoleTableConfig>, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_hole_table(sheet_index, table)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Override the hole table bottom-left origin in sheet mm (`None` restores automatic
+    /// placement) and trigger a re-render.
+    pub fn set_sheet_hole_table_origin(&mut self, sheet_index: usize, origin: Option<[f64; 2]>, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_hole_table_origin(sheet_index, origin)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    fn open_hole_table_editor_for(&mut self, page_index: usize) -> bool {
+        let info = self.pages().get(page_index).and_then(|page| {
+            let table_view = page.hole_table_config.as_ref().map(|config| config.view).or(page.hole_table_view)?;
+            Some((page.name.clone(), table_view))
+        });
+        let Some((sheet_name, table_view)) = info else { return false };
+        open_hole_table_editor(&mut self.view, page_index, sheet_name, table_view);
+        true
+    }
+
+    fn apply_hole_table_config(&mut self, page_index: usize, config: HoleTableConfig, ctx: egui::Context, sources: OpenModels) -> bool {
+        let Some(sheet_index) = self.sheet_index_for_page(page_index) else { return false };
+        match self.session_edit(|session| session.set_sheet_hole_table(sheet_index, Some(config))) {
+            Ok(()) => {
+                self.render_after_edit(ctx, sources);
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
     fn render_after_edit(&mut self, ctx: egui::Context, sources: OpenModels) {
         if self.pending.is_some() {
             self.render_needed = true;
@@ -2036,6 +2347,41 @@ impl Standalone {
     /// Clear the hidden flag on every bend callout of a sheet and re-render.
     pub fn show_all_bend_callouts(&mut self, sheet_index: usize, ctx: egui::Context, sources: OpenModels) {
         if self.session_edit(|session| session.show_all_bend_callouts(sheet_index)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Set or reset (`None`) the manual shelf placement of a hole callout and re-render.
+    pub fn set_sheet_hole_callout_placement(
+        &mut self,
+        sheet_index: usize,
+        key: &str,
+        placement: Option<[f64; 2]>,
+        ctx: egui::Context,
+        sources: OpenModels,
+    ) {
+        if self.session_edit(|session| session.set_sheet_hole_callout_placement(sheet_index, key, placement)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Hide or show one hole callout and re-render.
+    pub fn set_sheet_hole_callout_hidden(&mut self, sheet_index: usize, key: &str, hidden: bool, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_hole_callout_hidden(sheet_index, key, hidden)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Set or clear the note under one hole callout and re-render.
+    pub fn set_sheet_hole_callout_note(&mut self, sheet_index: usize, key: &str, note: Option<String>, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_hole_callout_note(sheet_index, key, note)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Clear the hidden flag on every hole callout of a sheet and re-render.
+    pub fn show_all_hole_callouts(&mut self, sheet_index: usize, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.show_all_hole_callouts(sheet_index)).is_ok() {
             self.render_after_edit(ctx, sources);
         }
     }
@@ -2458,12 +2804,16 @@ impl Standalone {
         self.view.leader_tool = None;
         self.view.move_drag = None;
         self.view.dimension_drag = None;
-        self.view.bend_table_drag = None;
+        self.view.table_drag = None;
         self.view.bend_callout_drag = None;
+        self.view.hole_callout_drag = None;
         self.view.flat_drag = None;
         self.view.break_drag = None;
         self.view.inline_note_edit = None;
         self.view.bend_table_editor = None;
+        self.view.hole_table_editor = None;
+        self.view.hole_datum_pick = None;
+        self.view.pending_hole_action = None;
         self.view.label_context_menu = None;
         self.view.leader_editor = None;
         self.view.dimension_editor = None;
@@ -2544,6 +2894,7 @@ impl Standalone {
         let selected_requirements = self.view.selected_requirements;
         let selected_table = self.view.selected_table;
         let selected_bend_callout = self.view.selected_bend_callout.clone();
+        let selected_hole_callout = self.view.selected_hole_callout.clone();
         let highlighted_view_label = self.view.highlighted_view_label;
         let mut sheet_click = None;
         let mut view_click = None;
@@ -2564,6 +2915,9 @@ impl Standalone {
         let mut bend_callout_click = None;
         let mut bend_callout_double_click = None;
         let mut bend_callout_action = None;
+        let mut hole_callout_click = None;
+        let mut hole_callout_double_click = None;
+        let mut hole_callout_action = None;
         let tree_height = (ui.available_height() * 0.35).clamp(120.0, 360.0);
         egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
             for (index, row) in rows.iter().enumerate() {
@@ -2576,6 +2930,7 @@ impl Standalone {
                     && row.dimensions.is_empty()
                     && row.leaders.is_empty()
                     && row.bend_callouts.is_empty()
+                    && row.hole_callouts.is_empty()
                     && row.tables.is_empty()
                     && row.requirements.is_none()
                 {
@@ -2716,6 +3071,52 @@ impl Standalone {
                             }
                         }
                     }
+                    if !row.hole_callouts.is_empty() {
+                        ui.label(format!("{}: {}", lang.t("drawing-hole-callouts", "Hole designations"), row.hole_callouts.len()));
+                        for callout in &row.hole_callouts {
+                            let on = row.page_index.is_some_and(|page| {
+                                selected_hole_callout.as_ref().is_some_and(|(selected_page, key)| *selected_page == page && *key == callout.key)
+                            });
+                            let label = if callout.hidden {
+                                format!("{} {}", callout.label, lang.t("drawing-hole-callout-hidden-suffix", "(hidden)"))
+                            } else {
+                                callout.label.clone()
+                            };
+                            let resp = selectable_wrapped(ui, on, &label);
+                            if row.page_index.is_some() {
+                                resp.context_menu(|ui| {
+                                    if callout.is_manual
+                                        && ui.button(lang.t("drawing-hole-callout-reset-position", "Reset to auto position")).clicked()
+                                    {
+                                        hole_callout_action = Some(HoleCalloutTreeAction::Reset { sheet_index: index, key: callout.key.clone() });
+                                        ui.close();
+                                    }
+                                    let toggle = if callout.hidden {
+                                        lang.t("drawing-hole-callout-show", "Show")
+                                    } else {
+                                        lang.t("drawing-hole-callout-hide", "Hide")
+                                    };
+                                    if ui.button(toggle).clicked() {
+                                        hole_callout_action = Some(HoleCalloutTreeAction::SetHidden {
+                                            sheet_index: index,
+                                            key: callout.key.clone(),
+                                            hidden: !callout.hidden,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
+                                        hole_callout_action = Some(HoleCalloutTreeAction::ShowAll { sheet_index: index });
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            if resp.double_clicked() {
+                                hole_callout_double_click = Some((index, row.page_index, callout.key.clone()));
+                            } else if resp.clicked() {
+                                hole_callout_click = Some((index, row.page_index, callout.key.clone()));
+                            }
+                        }
+                    }
                     if let Some(requirements) = &row.requirements {
                         let heading = format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len());
                         let on = row.page_index.is_some_and(|page| selected_requirements == Some(page));
@@ -2767,6 +3168,7 @@ impl Standalone {
             self.view.selected_requirements = None;
             self.view.selected_table = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             self.view.highlighted_view_label = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
@@ -2794,6 +3196,7 @@ impl Standalone {
             self.view.selected_dimension = None;
             self.view.selected_table = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             self.view.highlighted_view_label = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
@@ -2817,6 +3220,7 @@ impl Standalone {
             self.view.selected_dimension = None;
             self.view.selected_table = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             self.view.highlighted_view_label = page_index.map(|page| (page, key));
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
@@ -2851,6 +3255,7 @@ impl Standalone {
             self.view.selected_requirements = None;
             self.view.selected_table = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
                 let mark = page.dimension_label(dim_index)?;
@@ -2878,6 +3283,7 @@ impl Standalone {
             self.view.selected_requirements = None;
             self.view.selected_table = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             self.view.selected_edge = None;
             self.view.highlighted_view_label = None;
             self.view.selected_leader = page_index.map(|page| (page, annotation_index));
@@ -2908,6 +3314,7 @@ impl Standalone {
             self.view.selected_leader = None;
             self.view.selected_table = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             self.view.selected_edge = None;
             self.view.highlighted_view_label = None;
             self.view.selected_requirements = page_index;
@@ -2925,25 +3332,30 @@ impl Standalone {
             self.view.selected_leader = None;
             self.view.selected_requirements = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             self.view.selected_edge = None;
             self.view.highlighted_view_label = None;
             self.view.selected_table = page_index.map(|page| (page, table_index));
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
-                let [x, y, w, h] = page.bend_table_rect?;
+                let rect = if table_index == TABLE_INDEX_HOLE { page.hole_table_rect? } else { page.bend_table_rect? };
+                let [x, y, w, h] = rect;
                 Some([x + w * 0.5 + page.sheet.origin_x_mm, y + h * 0.5])
             });
-            if open_editor
-                && table_index == 0
-                && let Some(pi) = page_index
-                && let Some(page) = self
-                    .replacement
-                    .as_ref()
-                    .map(|r| &r.drawing)
-                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
-                    .and_then(|d| d.preview.pages.get(pi))
-            {
-                open_bend_table_editor(&mut self.view, page, pi);
+            if open_editor && let Some(pi) = page_index {
+                if table_index == TABLE_INDEX_BEND {
+                    if let Some(page) = self
+                        .replacement
+                        .as_ref()
+                        .map(|r| &r.drawing)
+                        .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                        .and_then(|d| d.preview.pages.get(pi))
+                    {
+                        open_bend_table_editor(&mut self.view, page, pi);
+                    }
+                } else if table_index == TABLE_INDEX_HOLE {
+                    self.open_hole_table_editor_for(pi);
+                }
             }
             self.rename = None;
         }
@@ -2963,6 +3375,7 @@ impl Standalone {
             self.view.section_offset = None;
             self.view.section_letter = None;
             self.view.selected_bend_callout = page_index.map(|page| (page, key.clone()));
+            self.view.selected_hole_callout = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
                 let callout = page.bend_callouts.iter().find(|callout| callout.key == key)?;
@@ -2990,6 +3403,57 @@ impl Standalone {
                     self.session_edit(|session| session.set_sheet_bend_callout_hidden(sheet_index, &key, hidden))
                 }
                 BendCalloutTreeAction::ShowAll { sheet_index } => self.session_edit(|session| session.show_all_bend_callouts(sheet_index)),
+            };
+            if let Err(error) = result {
+                self.error = Some(error);
+            }
+            self.rename = None;
+        }
+        let hole_callout_activate = hole_callout_click.or(hole_callout_double_click.clone());
+        if let Some((sheet, page_index, key)) = hole_callout_activate {
+            let open_editor = hole_callout_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_break = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.section_offset = None;
+            self.view.section_letter = None;
+            self.view.selected_hole_callout = page_index.map(|page| (page, key.clone()));
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let callout = page.hole_callouts.iter().find(|callout| callout.key == key)?;
+                Some([callout.rect[0] + callout.rect[2] * 0.5 + page.sheet.origin_x_mm, callout.rect[1] + callout.rect[3] * 0.5])
+            });
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_hole_callout_note(&mut self.view, page, pi, &key, lang);
+            }
+            self.rename = None;
+        }
+        if let Some(action) = hole_callout_action {
+            let result = match action {
+                HoleCalloutTreeAction::Reset { sheet_index, key } => {
+                    self.session_edit(|session| session.set_sheet_hole_callout_placement(sheet_index, &key, None))
+                }
+                HoleCalloutTreeAction::SetHidden { sheet_index, key, hidden } => {
+                    self.session_edit(|session| session.set_sheet_hole_callout_hidden(sheet_index, &key, hidden))
+                }
+                HoleCalloutTreeAction::ShowAll { sheet_index } => self.session_edit(|session| session.show_all_hole_callouts(sheet_index)),
             };
             if let Err(error) = result {
                 self.error = Some(error);
@@ -3167,8 +3631,9 @@ impl Standalone {
             self.view.pending_smart_view_enter = false;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
-            self.view.bend_table_drag = None;
+            self.view.table_drag = None;
             self.view.bend_callout_drag = None;
+            self.view.hole_callout_drag = None;
             self.view.flat_drag = None;
             self.view.fragment_place = None;
         }
@@ -3192,8 +3657,9 @@ impl Standalone {
             self.view.pending_smart_view_enter = false;
             self.view.move_drag = None;
             self.view.dimension_drag = None;
-            self.view.bend_table_drag = None;
+            self.view.table_drag = None;
             self.view.bend_callout_drag = None;
+            self.view.hole_callout_drag = None;
             self.view.flat_drag = None;
             self.cancel_flat_placement();
         }
@@ -3296,12 +3762,40 @@ impl Standalone {
             .iter()
             .position(|p| selected_name.as_deref() == Some(p.name.as_str()))
             .or_else(|| (selected < self.pages().len()).then_some(selected));
-        let (page_name, has_flat_view, bend_table_shown, has_hidden_bend_callouts) = match page_index.and_then(|index| self.pages().get(index)) {
-            Some(page) => (page.name.clone(), page.has_flat_view, page.bend_table_shown, page.bend_callouts.iter().any(|callout| callout.hidden)),
-            None => (selected_name.unwrap_or_else(|| "sheet".into()), false, false, false),
+        let selected_view_on_page = self.view.selected_view.filter(|(page, _)| Some(*page) == page_index).map(|(_, key)| key);
+        let (
+            page_name,
+            has_flat_view,
+            bend_table_shown,
+            has_hidden_bend_callouts,
+            has_hidden_hole_callouts,
+            hole_target_view,
+            hole_table_shown,
+            hole_table_on_target,
+            has_hole_views,
+        ) = match page_index.and_then(|index| self.pages().get(index)) {
+            Some(page) => {
+                let target = hole_table_target_view(page, selected_view_on_page);
+                let on_target = target.is_some() && page.hole_table_config.as_ref().is_some_and(|config| Some(config.view) == target);
+                (
+                    page.name.clone(),
+                    page.has_flat_view,
+                    page.bend_table_shown,
+                    page.bend_callouts.iter().any(|callout| callout.hidden),
+                    page.hole_callouts.iter().any(|callout| callout.hidden),
+                    target,
+                    page.hole_table_shown,
+                    on_target,
+                    !page.views.is_empty() || !page.dimension_views.is_empty(),
+                )
+            }
+            None => (selected_name.unwrap_or_else(|| "sheet".into()), false, false, false, false, None, false, false, false),
         };
+        let hole_table_button_enabled = has_hole_views && hole_target_view.is_some();
         let mut toggle_bend_table = None;
+        let mut hole_table_clicked = false;
         let mut show_hidden_bend_callouts = false;
+        let mut show_hidden_hole_callouts = false;
         let mut start_leader = false;
         let mut open_requirements = false;
 
@@ -3317,6 +3811,16 @@ impl Standalone {
                 };
                 if response.clicked() {
                     toggle_bend_table = Some(!bend_table_shown);
+                }
+                let hole_label = lang.t("drawing-hole-table", "Hole table");
+                let response = ui.add_enabled(hole_table_button_enabled, egui::Button::selectable(hole_table_shown, hole_label));
+                let response = if !hole_table_button_enabled {
+                    response.on_disabled_hover_text(lang.t("drawing-hole-table-no-view", "The sheet has no views for the hole table"))
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    hole_table_clicked = true;
                 }
             });
         });
@@ -3344,14 +3848,27 @@ impl Standalone {
                     open_requirements = true;
                 }
             });
-            let show_all_hint = lang.t("drawing-bend-callout-show-all-hint", "No hidden bend callouts on this sheet");
-            if ui
-                .add_enabled(has_hidden_bend_callouts, egui::Button::new(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")))
-                .on_disabled_hover_text(show_all_hint)
-                .clicked()
-            {
-                show_hidden_bend_callouts = true;
-            }
+            ui.horizontal_wrapped(|ui| {
+                let show_all_hint = lang.t("drawing-bend-callout-show-all-hint", "No hidden bend callouts on this sheet");
+                if ui
+                    .add_enabled(has_hidden_bend_callouts, egui::Button::new(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")))
+                    .on_disabled_hover_text(show_all_hint)
+                    .clicked()
+                {
+                    show_hidden_bend_callouts = true;
+                }
+                let show_all_hole_hint = lang.t("drawing-hole-callout-show-all-hint", "No hidden hole designations on this sheet");
+                if ui
+                    .add_enabled(
+                        has_hidden_hole_callouts,
+                        egui::Button::new(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")),
+                    )
+                    .on_disabled_hover_text(show_all_hole_hint)
+                    .clicked()
+                {
+                    show_hidden_hole_callouts = true;
+                }
+            });
             if let Some(tool) = self.view.leader_tool.as_ref().filter(|tool| tool.sheet_matches(&page_name)) {
                 let status = if tool.editor_active() {
                     format!(
@@ -3386,8 +3903,25 @@ impl Standalone {
         if let Some(show) = toggle_bend_table {
             self.set_sheet_bend_table(selected, Some(show), ui.ctx().clone(), sources());
         }
+        if hole_table_clicked && let (Some(page_index), Some(target)) = (page_index, hole_target_view) {
+            if hole_table_on_target {
+                self.open_hole_table_editor_for(page_index);
+            } else if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                let config = HoleTableConfig { view: target, ..Default::default() };
+                self.set_sheet_hole_table(sheet_index, Some(config), ui.ctx().clone(), sources());
+                if self.error.is_none() {
+                    select_table_only(&mut self.view, page_index, TABLE_INDEX_HOLE);
+                    self.view.hole_table_editor = None;
+                    self.view.hole_datum_pick = None;
+                    self.selected_sheet = sheet_index;
+                }
+            }
+        }
         if show_hidden_bend_callouts && page_index.is_some() {
             self.show_all_bend_callouts(selected, ui.ctx().clone(), sources());
+        }
+        if show_hidden_hole_callouts && page_index.is_some() {
+            self.show_all_hole_callouts(selected, ui.ctx().clone(), sources());
         }
         if arm_pointer && let Some(tool) = self.view.leader_tool.as_mut() {
             tool.add_pointer = true;
@@ -3402,6 +3936,7 @@ impl Standalone {
                 self.view.selected_leader = None;
                 self.view.selected_dimension = None;
                 self.view.selected_bend_callout = None;
+                self.view.selected_hole_callout = None;
             }
         }
         if open_requirements
@@ -3652,6 +4187,7 @@ impl Standalone {
                 self.view.selected_requirements = None;
                 self.view.selected_table = None;
                 self.view.selected_bend_callout = None;
+                self.view.selected_hole_callout = None;
             }
         }
         result
@@ -3707,6 +4243,7 @@ impl Standalone {
         self.selected_sheet = sheet;
         self.view.selected_view = Some((page, key));
         self.view.selected_bend_callout = None;
+        self.view.selected_hole_callout = None;
         Ok(())
     }
 
@@ -3756,9 +4293,11 @@ impl Standalone {
             self.view.selected_dimension = None;
             self.view.selected_view = None;
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
         } else {
             self.view.selected_view = Some((page, key));
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
         }
         Ok(())
     }
@@ -4025,6 +4564,8 @@ impl Standalone {
     }
 
     pub(crate) fn select_view(&mut self, index: usize, key: DimensionView) {
+        self.view.hole_table_editor = None;
+        self.view.hole_datum_pick = None;
         if self.view.selected_view != Some((index, key)) {
             self.view.section_offset = None;
             self.view.section_letter = None;
@@ -4036,6 +4577,7 @@ impl Standalone {
         self.view.selected_dimension = None;
         self.view.selected_table = None;
         self.view.selected_bend_callout = None;
+        self.view.selected_hole_callout = None;
         let name = self.pages().get(index).map(|page| page.name.clone());
         let sheet = name.and_then(|name| {
             self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name.as_str())))
@@ -4062,7 +4604,10 @@ impl Standalone {
         self.view.selected_requirements = None;
         self.view.selected_table = None;
         self.view.selected_bend_callout = None;
+        self.view.selected_hole_callout = None;
         self.view.bend_callout_drag = None;
+        self.view.hole_callout_drag = None;
+        self.view.table_drag = None;
         self.view.highlighted_view_label = None;
         self.view.focus_target_mm = None;
         self.view.selected_edge = None;
@@ -4102,13 +4647,27 @@ impl Standalone {
                         })
                         .collect()
                 });
+                let hole_callouts = page.map_or_else(Vec::new, |page| {
+                    page.hole_callouts
+                        .iter()
+                        .map(|callout| HoleCalloutRow {
+                            key: callout.key.clone(),
+                            label: hole_callout_label(lang, callout),
+                            hidden: callout.hidden,
+                            is_manual: callout.is_manual,
+                        })
+                        .collect()
+                });
                 let mut tables = Vec::new();
                 if let Some(page) = page {
                     if page.bend_table_shown {
-                        tables.push(DimensionRow { index: 0, label: lang.t("drawing-bend-table", "Bend table").to_owned() });
+                        tables.push(DimensionRow { index: TABLE_INDEX_BEND, label: lang.t("drawing-bend-table", "Bend table").to_owned() });
                     }
                     if page.linked_table.is_some() {
-                        tables.push(DimensionRow { index: 1, label: lang.t("drawing-table-linked", "Linked table").to_owned() });
+                        tables.push(DimensionRow { index: TABLE_INDEX_LINKED, label: lang.t("drawing-table-linked", "Linked table").to_owned() });
+                    }
+                    if page.hole_table_shown {
+                        tables.push(DimensionRow { index: TABLE_INDEX_HOLE, label: lang.t("drawing-hole-table", "Hole table").to_owned() });
                     }
                 }
                 SheetRow {
@@ -4121,6 +4680,7 @@ impl Standalone {
                     dimensions,
                     leaders,
                     bend_callouts,
+                    hole_callouts,
                     tables,
                     requirements: requirement_lines(metadata),
                 }
@@ -4136,6 +4696,7 @@ impl Standalone {
             .or_else(|| self.view.selected_dimension.map(|(page, _)| page))
             .or_else(|| self.view.selected_leader.map(|(page, _)| page))
             .or_else(|| self.view.selected_bend_callout().map(|(page, _)| page))
+            .or_else(|| self.view.selected_hole_callout().map(|(page, _)| page))
             .or(self.view.selected_requirements)
             .or_else(|| self.view.selected_table.map(|(page, _)| page));
         let Some(page_index) = page_index else { return };
@@ -4215,6 +4776,10 @@ impl Standalone {
             || self.view.dimension_editor.is_some()
             || self.view.requirements_editor.is_some()
             || self.view.bend_table_editor.is_some()
+            || self.view.hole_table_editor.is_some()
+            || self.view.hole_datum_pick.is_some()
+            || self.view.inline_note_edit.is_some()
+            || self.view.label_context_menu.is_some()
             || self.rename.is_some()
             || ui.ctx().text_edit_focused()
         {
@@ -4225,6 +4790,7 @@ impl Standalone {
                 return;
             }
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone()) else {
                 self.view.selected_leader = None;
                 self.view.selected_dimension = None;
@@ -4273,13 +4839,30 @@ impl Standalone {
                             Ok(())
                         })
                     }),
+                    TABLE_INDEX_HOLE => self.session_edit(|session| session.set_sheet_hole_table(sheet_index, None)),
                     _ => Ok(()),
                 };
                 if let Err(error) = result {
                     self.error = Some(error);
                 }
             }
+            if table_index == TABLE_INDEX_HOLE {
+                self.view.hole_table_editor = None;
+                self.view.hole_datum_pick = None;
+            }
             self.view.selected_table = None;
+            return;
+        }
+        if let Some((page_index, key)) = self.view.selected_hole_callout() {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            if let Some(sheet_index) = self.sheet_index_for_page(page_index)
+                && let Err(error) = self.session_edit(|session| session.set_sheet_hole_callout_hidden(sheet_index, &key, true))
+            {
+                self.error = Some(error);
+            }
+            self.view.selected_hole_callout = None;
             return;
         }
         if let Some((page_index, key)) = self.view.selected_bend_callout() {
@@ -4292,6 +4875,7 @@ impl Standalone {
                 self.error = Some(error);
             }
             self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
             return;
         }
         if let Some((page_index, view_key, axis, start, end)) = self.view.selected_break {
@@ -4469,6 +5053,182 @@ impl Standalone {
             ui.ctx().request_repaint();
         } else {
             self.view.bend_table_editor = Some(editor);
+        }
+    }
+
+    fn show_hole_table_editor(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, sources: &mut impl FnMut() -> OpenModels) {
+        let Some(mut editor) = self.view.hole_table_editor.take() else { return };
+        let Some(rect) = self.view.last_viewport else {
+            self.view.hole_table_editor = Some(editor);
+            return;
+        };
+        let snapshot = match self.pages().get(editor.page_index) {
+            Some(page) if page.name == editor.sheet_name => {
+                let marker_from_rows = page.hole_table_rows.iter().find_map(|row| {
+                    if row.marker_symbol.is_some() {
+                        Some(HoleSummaryMarker::Symbol)
+                    } else if row.marker.is_some() {
+                        Some(HoleSummaryMarker::Letter)
+                    } else {
+                        None
+                    }
+                });
+                Some((
+                    page.hole_table_config.clone(),
+                    page.hole_table_rect,
+                    page.sheet.origin_x_mm,
+                    page.hole_table_mode,
+                    page.hole_table_datum_lost,
+                    marker_from_rows,
+                ))
+            }
+            _ => None,
+        };
+        let Some((config, table_rect, origin_x, table_mode, datum_lost, marker_from_rows)) = snapshot else { return };
+        let config = config.unwrap_or_else(|| HoleTableConfig { view: editor.view.unwrap_or(DimensionView::Flat), ..Default::default() });
+        if Some(config.view) != editor.view {
+            return;
+        }
+        let current_mode = config.mode.unwrap_or(table_mode.unwrap_or(HoleTableMode::Coordinate));
+        let current_marker = config.marker.or(marker_from_rows).unwrap_or(HoleSummaryMarker::Letter);
+        let current_sort = config.sort_order.unwrap_or(HoleTableSortOrder::ByXY);
+        let datum_pick_active = self.view.hole_datum_pick == Some(editor.page_index);
+        let error_text = self.error.clone();
+        let anchor = table_rect.map(|[x, y, w, h]| self.view.canvas.screen(rect, [x + w + origin_x, y + h]));
+        let just_opened = editor.just_opened;
+        editor.just_opened = false;
+        let desired = anchor.map_or_else(|| rect.center() - egui::vec2(140.0, 110.0), |point| point + egui::vec2(8.0, 8.0));
+        let pos = egui::pos2(
+            desired.x.clamp(rect.left() + 4.0, (rect.right() - 280.0).max(rect.left() + 4.0)),
+            desired.y.clamp(rect.top() + 4.0, (rect.bottom() - 220.0).max(rect.top() + 4.0)),
+        );
+        let mut set_mode = None;
+        let mut set_marker = None;
+        let mut set_sort = None;
+        let mut pick_datum = false;
+        let mut reset_datum = false;
+        let mut reset_origin = false;
+        let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let area = egui::Area::new(egui::Id::new("drawing-hole-table-editor")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(250.0);
+                ui.label(egui::RichText::new(lang.t("drawing-hole-table-editor-title", "Hole table")).strong());
+                ui.add_space(4.0);
+                ui.label(lang.t("drawing-hole-table-editor-mode", "Mode"));
+                let mode_label = |mode: HoleTableMode| match mode {
+                    HoleTableMode::Coordinate => lang.t("drawing-hole-table-mode-coordinate", "Coordinate"),
+                    HoleTableMode::Summary => lang.t("drawing-hole-table-mode-summary", "Summary"),
+                };
+                egui::ComboBox::from_id_salt("drawing-hole-table-editor-mode").selected_text(mode_label(current_mode)).width(220.0).show_ui(
+                    ui,
+                    |ui| {
+                        for mode in [HoleTableMode::Coordinate, HoleTableMode::Summary] {
+                            if ui.selectable_label(mode == current_mode, mode_label(mode)).clicked() && mode != current_mode {
+                                set_mode = Some(mode);
+                            }
+                        }
+                    },
+                );
+                ui.label(lang.t("drawing-hole-table-editor-marker", "Group marker"));
+                let marker_label = |marker: HoleSummaryMarker| match marker {
+                    HoleSummaryMarker::Letter => lang.t("drawing-hole-table-marker-letter", "ESKD letters"),
+                    HoleSummaryMarker::Symbol => lang.t("drawing-hole-table-marker-symbol", "Symbols"),
+                };
+                egui::ComboBox::from_id_salt("drawing-hole-table-editor-marker").selected_text(marker_label(current_marker)).width(220.0).show_ui(
+                    ui,
+                    |ui| {
+                        for marker in [HoleSummaryMarker::Letter, HoleSummaryMarker::Symbol] {
+                            if ui.selectable_label(marker == current_marker, marker_label(marker)).clicked() && marker != current_marker {
+                                set_marker = Some(marker);
+                            }
+                        }
+                    },
+                );
+                ui.label(lang.t("drawing-hole-table-editor-sort", "Sorting"));
+                let sort_label = |sort: HoleTableSortOrder| match sort {
+                    HoleTableSortOrder::ByXY => lang.t("drawing-hole-table-sort-xy", "By X, then Y"),
+                    HoleTableSortOrder::ByDiameterThenXY => lang.t("drawing-hole-table-sort-diameter", "By diameter, then X, Y"),
+                };
+                egui::ComboBox::from_id_salt("drawing-hole-table-editor-sort").selected_text(sort_label(current_sort)).width(220.0).show_ui(
+                    ui,
+                    |ui| {
+                        for sort in [HoleTableSortOrder::ByXY, HoleTableSortOrder::ByDiameterThenXY] {
+                            if ui.selectable_label(sort == current_sort, sort_label(sort)).clicked() && sort != current_sort {
+                                set_sort = Some(sort);
+                            }
+                        }
+                    },
+                );
+                if datum_lost {
+                    ui.colored_label(ui.visuals().error_fg_color, lang.t("drawing-hole-table-datum-lost", "Datum is lost — pick a new one"));
+                }
+                if datum_pick_active {
+                    ui.label(lang.t("drawing-hole-table-datum-pick-hint", "Pick a datum on the view (Esc to cancel)"));
+                }
+                if let Some(error) = &error_text {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(lang.t("drawing-hole-table-pick-datum", "Pick datum on view")).clicked() {
+                        pick_datum = true;
+                    }
+                    let can_reset_datum = config.datum.is_some() || datum_lost;
+                    if ui.add_enabled(can_reset_datum, egui::Button::new(lang.t("drawing-hole-table-reset-datum", "Reset datum"))).clicked() {
+                        reset_datum = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(lang.t("drawing-hole-table-reset-position", "Reset hole table position")).clicked() {
+                        reset_origin = true;
+                    }
+                    if ui.button(lang.t("drawing-hole-table-editor-close", "Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        let changed = set_mode.is_some() || set_marker.is_some() || set_sort.is_some() || pick_datum || reset_datum || reset_origin;
+        if !close
+            && !just_opened
+            && !changed
+            && !datum_pick_active
+            && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
+            && ui.input(|input| input.pointer.interact_pos()).is_some_and(|point| !area.response.rect.contains(point))
+        {
+            close = true;
+        }
+        if let Some(mode) = set_mode {
+            let mut next = config.clone();
+            next.mode = Some(mode);
+            self.apply_hole_table_config(editor.page_index, next, ui.ctx().clone(), sources());
+        }
+        if let Some(marker) = set_marker {
+            let mut next = config.clone();
+            next.marker = Some(marker);
+            self.apply_hole_table_config(editor.page_index, next, ui.ctx().clone(), sources());
+        }
+        if let Some(sort) = set_sort {
+            let mut next = config.clone();
+            next.sort_order = Some(sort);
+            self.apply_hole_table_config(editor.page_index, next, ui.ctx().clone(), sources());
+        }
+        if pick_datum {
+            self.view.hole_datum_pick = Some(editor.page_index);
+            ui.ctx().request_repaint();
+        }
+        if reset_datum {
+            let mut next = config;
+            next.datum = None;
+            self.apply_hole_table_config(editor.page_index, next, ui.ctx().clone(), sources());
+        }
+        if reset_origin && let Some(sheet_index) = self.sheet_index_for_page(editor.page_index) {
+            self.set_sheet_hole_table_origin(sheet_index, None, ui.ctx().clone(), sources());
+        }
+        if close {
+            ui.ctx().request_repaint();
+        } else {
+            self.view.hole_table_editor = Some(editor);
         }
     }
 
@@ -4652,6 +5412,7 @@ impl Standalone {
                         if hidden && self.view.selected_bend_callout.as_ref().is_some_and(|(page, selected)| *page == page_index && selected == &key)
                         {
                             self.view.selected_bend_callout = None;
+                            self.view.selected_hole_callout = None;
                         }
                         self.set_sheet_bend_callout_hidden(sheet_index, &key, hidden, ui.ctx().clone(), sources());
                     }
@@ -4668,7 +5429,71 @@ impl Standalone {
                 }
             }
         }
+        if let Some(action) = self.view.pending_hole_callout_action.take() {
+            match action {
+                HoleCalloutAction::Placement { page_index, key, placement } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        self.set_sheet_hole_callout_placement(sheet_index, &key, placement, ui.ctx().clone(), sources());
+                    }
+                }
+                HoleCalloutAction::Hidden { page_index, key, hidden } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        if hidden && self.view.selected_hole_callout.as_ref().is_some_and(|(page, selected)| *page == page_index && selected == &key)
+                        {
+                            self.view.selected_hole_callout = None;
+                        }
+                        self.set_sheet_hole_callout_hidden(sheet_index, &key, hidden, ui.ctx().clone(), sources());
+                    }
+                }
+                HoleCalloutAction::Note { page_index, key, note } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        self.set_sheet_hole_callout_note(sheet_index, &key, note, ui.ctx().clone(), sources());
+                    }
+                }
+                HoleCalloutAction::ShowAll { page_index } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        self.show_all_hole_callouts(sheet_index, ui.ctx().clone(), sources());
+                    }
+                }
+            }
+        }
         self.show_bend_table_editor(ui, lang, &mut sources);
+        self.show_hole_table_editor(ui, lang, &mut sources);
+        if let Some(action) = self.view.pending_hole_action.take() {
+            match action {
+                HoleAction::SetTable { page_index, table, select } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        let remove = table.is_none();
+                        if self.session_edit(|session| session.set_sheet_hole_table(sheet_index, table)).is_ok() {
+                            self.view.hole_datum_pick = None;
+                            if remove {
+                                if self.view.selected_table.is_some_and(|(page, index)| page == page_index && index == TABLE_INDEX_HOLE) {
+                                    self.view.selected_table = None;
+                                }
+                                if self.view.selected_hole_callout.as_ref().is_some_and(|(page, _)| *page == page_index) {
+                                    self.view.selected_hole_callout = None;
+                                }
+                                if self.view.hole_table_editor.as_ref().is_some_and(|editor| editor.page_index == page_index) {
+                                    self.view.hole_table_editor = None;
+                                }
+                            } else if select {
+                                select_table_only(&mut self.view, page_index, TABLE_INDEX_HOLE);
+                                self.view.bend_table_editor = None;
+                                self.view.hole_table_editor = None;
+                                self.view.hole_datum_pick = None;
+                                self.selected_sheet = sheet_index;
+                            }
+                            self.render_after_edit(ui.ctx().clone(), sources());
+                        }
+                    }
+                }
+                HoleAction::SetOrigin { page_index, origin } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        self.set_sheet_hole_table_origin(sheet_index, origin, ui.ctx().clone(), sources());
+                    }
+                }
+            }
+        }
         self.sync_selected_sheet();
         if self.render_needed && self.session.is_some() {
             self.start_render(ui.ctx().clone(), sources());
@@ -4731,10 +5556,18 @@ impl Preview {
             if let Some(callout) = bend_callout_hit(page, pos, &point) {
                 return Some(LabelHit::BendCallout { page_index: index, key: callout.key.clone() });
             }
+            if let Some(callout) = hole_callout_hit(page, pos, &point) {
+                return Some(LabelHit::HoleCallout { page_index: index, key: callout.key.clone() });
+            }
             if let Some(bt) = page.bend_table_rect
                 && paper_rect_screen(bt, point).contains(pos)
             {
                 return Some(LabelHit::BendTable { page_index: index });
+            }
+            if let Some(ht) = page.hole_table_rect
+                && paper_rect_screen(ht, point).contains(pos)
+            {
+                return Some(LabelHit::HoleTable { page_index: index });
             }
             let in_requirements_column =
                 page.tech_req_rects.iter().any(|rect| paper_rect_screen([rect.x, rect.y, rect.w, rect.h], point).expand(2.0).contains(pos));
@@ -4801,12 +5634,16 @@ impl Preview {
             view.dimension_drag = None;
             ui.ctx().request_repaint();
         }
-        if view.bend_table_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            view.bend_table_drag = None;
+        if view.table_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.table_drag = None;
             ui.ctx().request_repaint();
         }
         if view.bend_callout_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.bend_callout_drag = None;
+            ui.ctx().request_repaint();
+        }
+        if view.hole_callout_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.hole_callout_drag = None;
             ui.ctx().request_repaint();
         }
         if view.flat_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -4815,6 +5652,15 @@ impl Preview {
         }
         if view.break_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.break_drag = None;
+            ui.ctx().request_repaint();
+        }
+        let datum_pick_was_active = view.hole_datum_pick.is_some();
+        if datum_pick_was_active && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.hole_datum_pick = None;
+            ui.ctx().request_repaint();
+        }
+        if datum_pick_was_active && response.secondary_clicked() {
+            view.hole_datum_pick = None;
             ui.ctx().request_repaint();
         }
         let view_tool_active = view.view_tool.is_some();
@@ -4841,17 +5687,19 @@ impl Preview {
             || leader_tool_active
             || view.placement.is_some()
             || view.fragment_place.is_some()
-            || view.sketch_place.is_some();
+            || view.sketch_place.is_some()
+            || view.hole_datum_pick.is_some();
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
         let double_click_pos = (!command_active && response.double_clicked()).then(|| response.interact_pointer_pos().or(latest_pointer)).flatten();
         // Technical requirements are a text block, not a widget: accept egui's double-click
         // anywhere over the sheet (even when another widget consumed the canvas response) and
         // hit-test the actual placed text lines as well as their column rectangles.
         let pointer_double_clicked = ui.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary));
-        let double_click_tt_pos = (!editing_overlay && !leader_tool_active && (response.double_clicked() || pointer_double_clicked))
-            .then(|| response.interact_pointer_pos().or_else(|| ui.input(|input| input.pointer.interact_pos())).or(latest_pointer))
-            .flatten()
-            .filter(|pos| rect.contains(*pos));
+        let double_click_tt_pos =
+            (!editing_overlay && !leader_tool_active && !datum_pick_was_active && (response.double_clicked() || pointer_double_clicked))
+                .then(|| response.interact_pointer_pos().or_else(|| ui.input(|input| input.pointer.interact_pos())).or(latest_pointer))
+                .flatten()
+                .filter(|pos| rect.contains(*pos));
         let double_click_tt = double_click_tt_pos.and_then(|pos| self.hit_technical_requirements_at(view, rect, pos));
         let double_click_tb = if double_click_tt.is_none() {
             double_click_pos.and_then(|pos| self.hit_title_block_at(view, rect, pos).map(|idx| (idx, pos)))
@@ -4898,6 +5746,8 @@ impl Preview {
         let dark_paper = dark_mode && !view.white_sheet_in_dark_theme;
         painter.rect_filled(rect, 0.0, if dark_mode { DARK_PASTEBOARD_FILL } else { LIGHT_PASTEBOARD_FILL });
         let pointer = (!editing_overlay
+            && !datum_pick_was_active
+            && view.hole_datum_pick.is_none()
             && response.clicked()
             && (view.dimension.is_some() || view.creation.is_some() || view_tool_active || smart_view_active || !response.double_clicked()))
         .then(|| response.interact_pointer_pos())
@@ -4907,7 +5757,40 @@ impl Preview {
         let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
         let placing_fragment = view.fragment_place.is_some();
         let placing_sketch = view.sketch_place.is_some();
-        if !editing_overlay && response.clicked() && !placing && !placing_fragment && !placing_sketch && !view_tool_active && !smart_view_active {
+        let mut datum_click_consumed = false;
+        if datum_pick_was_active
+            && view.hole_datum_pick.is_some()
+            && response.clicked()
+            && let Some(at) = response.interact_pointer_pos().or(latest_pointer)
+            && let Some(page_index) = view.hole_datum_pick
+            && let Some(page) = self.pages.get(page_index)
+        {
+            datum_click_consumed = true;
+            let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+            let config = page.hole_table_config.clone();
+            let anchor = page
+                .hole_table_view
+                .or_else(|| config.as_ref().map(|config| config.view))
+                .and_then(|view_key| page.dimension_views.get(&view_key))
+                .and_then(|geometry| geometry.nearest_anchor(local, 12.0));
+            if let Some(anchor) = anchor {
+                let mut next =
+                    config.unwrap_or_else(|| HoleTableConfig { view: page.hole_table_view.unwrap_or(DimensionView::Flat), ..Default::default() });
+                next.datum = Some(anchor);
+                view.pending_hole_action = Some(HoleAction::SetTable { page_index, table: Some(next), select: false });
+                ui.ctx().request_repaint();
+            }
+        }
+        if !editing_overlay
+            && !datum_pick_was_active
+            && !datum_click_consumed
+            && response.clicked()
+            && !placing
+            && !placing_fragment
+            && !placing_sketch
+            && !view_tool_active
+            && !smart_view_active
+        {
             view.selected_view = None;
             view.selected_break = None;
             view.selected_modifier = None;
@@ -4916,10 +5799,15 @@ impl Preview {
             view.selected_requirements = None;
             view.selected_table = None;
             view.selected_bend_callout = None;
+            view.selected_hole_callout = None;
             view.highlighted_view_label = None;
             view.selected_edge = None;
             view.section_offset = None;
             view.section_letter = None;
+            view.hole_callout_drag = None;
+            view.bend_table_editor = None;
+            view.hole_table_editor = None;
+            view.hole_datum_pick = None;
             ui.ctx().request_repaint();
         }
         let mut pick = None;
@@ -4960,6 +5848,12 @@ impl Preview {
                         ui.ctx().request_repaint();
                     }
                 }
+                LabelHit::HoleCallout { page_index, key } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        open_hole_callout_note(view, page, page_index, &key, lang);
+                        ui.ctx().request_repaint();
+                    }
+                }
                 LabelHit::BendTable { page_index } => {
                     if view.standalone_host {
                         if view.selection_mode.allows_tables()
@@ -4970,6 +5864,16 @@ impl Preview {
                         }
                     } else {
                         pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
+                    }
+                }
+                LabelHit::HoleTable { page_index } => {
+                    if view.standalone_host
+                        && view.selection_mode.allows_tables()
+                        && let Some(page) = self.pages.get(page_index)
+                        && let Some(table_view) = page.hole_table_config.as_ref().map(|config| config.view)
+                    {
+                        open_hole_table_editor(view, page_index, page.name.clone(), table_view);
+                        ui.ctx().request_repaint();
                     }
                 }
                 LabelHit::TechnicalRequirements { page_index } => {
@@ -4997,17 +5901,22 @@ impl Preview {
             }
             view.selected_view = Some((page_index, view_key));
             view.selected_bend_callout = None;
+            view.selected_hole_callout = None;
             view.selected_break = Some((page_index, view_key, axis, start, end));
             pick = Some(DrawingAction::EditPartBreak { page_index, view: view_key, axis, start, end });
             ui.ctx().request_repaint();
         }
         if !command_active
+            && !datum_pick_was_active
             && response.secondary_clicked()
             && let Some(pos) = response.interact_pointer_pos().or(latest_pointer)
         {
             view.label_context_menu = self.hit_label_at(view, rect, pos).map(|hit| (hit, pos));
         }
         let hover = response.hover_pos();
+        if view.hole_datum_pick.is_some() && hover.is_some_and(|pos| rect.contains(pos)) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
         let text_focused = ui.ctx().text_edit_focused();
         let view_tool_double_clicked = view_tool_active && response.double_clicked();
         let pending_tab = std::mem::take(&mut view.pending_view_tool_tab);
@@ -5043,12 +5952,14 @@ impl Preview {
             && !view_tool_active
             && !smart_view_active
             && !placing_fragment
-            && !placing_sketch;
+            && !placing_sketch
+            && view.hole_datum_pick.is_none();
         if !drag_enabled {
             view.detail_shelf_drag = None;
             view.view_callout_drag = None;
-            view.bend_table_drag = None;
+            view.table_drag = None;
             view.bend_callout_drag = None;
+            view.hole_callout_drag = None;
             view.flat_drag = None;
             view.break_drag = None;
         }
@@ -5136,6 +6047,7 @@ impl Preview {
                             view.selected_requirements = None;
                             view.selected_table = None;
                             view.selected_bend_callout = None;
+                            view.selected_hole_callout = None;
                             if is_leader {
                                 view.selected_dimension = None;
                                 view.selected_leader = Some((index, hit.annotation));
@@ -5151,8 +6063,9 @@ impl Preview {
                             view.detail_shelf_drag = None;
                             view.view_callout_drag = None;
                             view.break_drag = None;
-                            view.bend_table_drag = None;
+                            view.table_drag = None;
                             view.bend_callout_drag = None;
+                            view.hole_callout_drag = None;
                             ui.ctx().request_repaint();
                             break;
                         }
@@ -5176,6 +6089,8 @@ impl Preview {
                         view.move_drag = None;
                         view.flat_drag = None;
                         view.break_drag = None;
+                        view.bend_callout_drag = None;
+                        view.hole_callout_drag = None;
                         break;
                     }
                 }
@@ -5195,19 +6110,22 @@ impl Preview {
                         view.selected_edge = None;
                         view.highlighted_view_label = None;
                         view.selected_bend_callout = Some((index, callout.key.clone()));
+                        view.selected_hole_callout = None;
                         view.section_offset = None;
                         view.section_letter = None;
                         view.move_drag = None;
                         view.flat_drag = None;
                         view.dimension_drag = None;
                         view.break_drag = None;
-                        view.bend_table_drag = None;
+                        view.table_drag = None;
                         view.detail_shelf_drag = None;
                         view.view_callout_drag = None;
                         view.bend_callout_drag = None;
+                        view.hole_callout_drag = None;
                         ui.ctx().request_repaint();
                         break;
                     }
+                    view.selected_hole_callout = None;
                     view.bend_callout_drag = Some(BendCalloutDrag {
                         page: index,
                         key: callout.key.clone(),
@@ -5219,9 +6137,57 @@ impl Preview {
                     view.flat_drag = None;
                     view.dimension_drag = None;
                     view.break_drag = None;
-                    view.bend_table_drag = None;
+                    view.table_drag = None;
                     view.detail_shelf_drag = None;
                     view.view_callout_drag = None;
+                    break;
+                }
+                if let Some(callout) = hole_callout_hit(page, origin, &point)
+                    && view.selection_mode.allows_leaders()
+                {
+                    let selected = view.selected_hole_callout.as_ref().is_some_and(|(page, key)| *page == index && *key == callout.key);
+                    if !selected {
+                        // Like other annotations, the first drag on an unselected callout only selects it.
+                        view.selected_view = None;
+                        view.selected_break = None;
+                        view.selected_modifier = None;
+                        view.selected_dimension = None;
+                        view.selected_leader = None;
+                        view.selected_requirements = None;
+                        view.selected_table = None;
+                        view.selected_bend_callout = None;
+                        view.selected_edge = None;
+                        view.highlighted_view_label = None;
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        view.selected_hole_callout = Some((index, callout.key.clone()));
+                        view.move_drag = None;
+                        view.flat_drag = None;
+                        view.dimension_drag = None;
+                        view.break_drag = None;
+                        view.table_drag = None;
+                        view.detail_shelf_drag = None;
+                        view.view_callout_drag = None;
+                        view.bend_callout_drag = None;
+                        view.hole_callout_drag = None;
+                        ui.ctx().request_repaint();
+                        break;
+                    }
+                    view.hole_callout_drag = Some(HoleCalloutDrag {
+                        page: index,
+                        key: callout.key.clone(),
+                        callout: callout.clone(),
+                        start_paper: local,
+                        delta: [0.0, 0.0],
+                    });
+                    view.move_drag = None;
+                    view.flat_drag = None;
+                    view.dimension_drag = None;
+                    view.break_drag = None;
+                    view.table_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    view.bend_callout_drag = None;
                     break;
                 }
                 if view.selection_mode.allows_tables()
@@ -5235,12 +6201,17 @@ impl Preview {
                     view.selected_leader = None;
                     view.selected_requirements = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_edge = None;
                     view.highlighted_view_label = None;
                     view.section_offset = None;
                     view.section_letter = None;
-                    view.selected_table = Some((index, 0));
-                    view.bend_table_drag = Some(BendTableDrag {
+                    view.selected_table = Some((index, TABLE_INDEX_BEND));
+                    view.bend_table_editor = None;
+                    view.hole_table_editor = None;
+                    view.hole_datum_pick = None;
+                    view.table_drag = Some(TableDrag {
+                        kind: TableDragKind::Bend,
                         page: index,
                         origin: [bt[0], bt[1]],
                         size: [bt[2], bt[3]],
@@ -5254,6 +6225,45 @@ impl Preview {
                     view.detail_shelf_drag = None;
                     view.view_callout_drag = None;
                     view.bend_callout_drag = None;
+                    view.hole_callout_drag = None;
+                    break;
+                }
+                if view.selection_mode.allows_tables()
+                    && let Some(ht) = page.hole_table_rect
+                    && paper_rect_screen(ht, point).contains(origin)
+                {
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    view.selected_table = Some((index, TABLE_INDEX_HOLE));
+                    view.bend_table_editor = None;
+                    view.hole_table_editor = None;
+                    view.hole_datum_pick = None;
+                    view.table_drag = Some(TableDrag {
+                        kind: TableDragKind::Hole,
+                        page: index,
+                        origin: [ht[0], ht[1]],
+                        size: [ht[2], ht[3]],
+                        frame: page.sheet.frame,
+                        start: local,
+                        delta: [0.0, 0.0],
+                    });
+                    view.move_drag = None;
+                    view.flat_drag = None;
+                    view.dimension_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    view.bend_callout_drag = None;
+                    view.hole_callout_drag = None;
                     break;
                 }
                 if let Some((view_key, axis, start_model, end_model, br_rect)) = hit_break_on_page(page, origin, point) {
@@ -5268,14 +6278,17 @@ impl Preview {
                     }
                     view.selected_view = Some((index, view_key));
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_break = Some((index, view_key, axis, start_model, end_model));
                     view.selected_edge = None;
                     view.move_drag = None;
                     view.flat_drag = None;
                     view.dimension_drag = None;
-                    view.bend_table_drag = None;
+                    view.table_drag = None;
                     view.detail_shelf_drag = None;
                     view.view_callout_drag = None;
+                    view.bend_callout_drag = None;
+                    view.hole_callout_drag = None;
                     let mode = if shift { BreakDragMode::Both } else { break_drag_edge(axis, br_rect, local) };
                     view.break_drag = Some(BreakDrag {
                         page: index,
@@ -5310,10 +6323,13 @@ impl Preview {
                     view.selected_requirements = None;
                     view.selected_table = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_break = None;
                     view.selected_edge = None;
                     view.flat_drag = None;
                     view.break_drag = None;
+                    view.bend_callout_drag = None;
+                    view.hole_callout_drag = None;
                     view.move_drag = Some(ViewMove {
                         page: index,
                         selected: key,
@@ -5340,14 +6356,17 @@ impl Preview {
                     view.selected_requirements = None;
                     view.selected_table = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_break = None;
                     view.selected_edge = None;
                     view.move_drag = None;
                     view.dimension_drag = None;
-                    view.bend_table_drag = None;
+                    view.table_drag = None;
                     view.detail_shelf_drag = None;
                     view.view_callout_drag = None;
                     view.break_drag = None;
+                    view.bend_callout_drag = None;
+                    view.hole_callout_drag = None;
                     view.flat_drag = Some(FlatDrag {
                         page: index,
                         origin: flat_origin,
@@ -5422,25 +6441,29 @@ impl Preview {
                 ));
             }
         }
-        if view.bend_table_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
-            let page_index = view.bend_table_drag.as_ref().map(|drag| drag.page);
+        if view.table_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.table_drag.as_ref().map(|drag| drag.page);
             if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
                 let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
-                if let (Some(local), Some(drag)) = (local, &mut view.bend_table_drag) {
+                if let (Some(local), Some(drag)) = (local, &mut view.table_drag) {
                     drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
                 }
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         if response.drag_stopped_by(egui::PointerButton::Primary)
-            && let Some(mut drag) = view.bend_table_drag.take()
+            && let Some(mut drag) = view.table_drag.take()
         {
             if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
             }
             if libm::hypot(drag.delta[0], drag.delta[1]) > 0.1 {
-                pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: drag.page, origin: Some(drag.clamped_origin()) });
+                let origin = Some(drag.clamped_origin());
+                match drag.kind {
+                    TableDragKind::Bend => pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: drag.page, origin }),
+                    TableDragKind::Hole => view.pending_hole_action = Some(HoleAction::SetOrigin { page_index: drag.page, origin }),
+                }
             }
         }
         if view.bend_callout_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -5464,6 +6487,29 @@ impl Preview {
                 let placement = drag.placement();
                 view.pending_bend_callout_action =
                     Some(BendCalloutAction::Placement { page_index: drag.page, key: drag.key, placement: Some(placement) });
+            }
+        }
+        if view.hole_callout_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.hole_callout_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.hole_callout_drag) {
+                    drag.delta = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+                }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.hole_callout_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+            }
+            if libm::hypot(drag.delta[0], drag.delta[1]) > 0.1 {
+                let placement = drag.placement();
+                view.pending_hole_callout_action =
+                    Some(HoleCalloutAction::Placement { page_index: drag.page, key: drag.key, placement: Some(placement) });
             }
         }
         if view.flat_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -5640,12 +6686,15 @@ impl Preview {
                     view.selected_modifier = None;
                     view.selected_dimension = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_table = None;
                     view.highlighted_view_label = None;
                     view.selected_edge = None;
                 }
                 view.selected_view = Some((index, view_key));
                 view.selected_table = None;
+                view.selected_bend_callout = None;
+                view.selected_hole_callout = None;
                 view.selected_break = Some((index, view_key, axis, start, end));
             }
             let mut hit_annotation = false;
@@ -5670,6 +6719,7 @@ impl Preview {
                         view.selected_requirements = None;
                         view.selected_table = None;
                         view.selected_bend_callout = None;
+                        view.selected_hole_callout = None;
                         match page.annotations().get(hit.annotation) {
                             Some(DrawingAnnotation::Leader(_)) => {
                                 view.selected_dimension = None;
@@ -5700,14 +6750,40 @@ impl Preview {
                     view.selected_requirements = None;
                     view.selected_table = None;
                     view.selected_bend_callout = Some((index, callout.key.clone()));
+                    view.selected_hole_callout = None;
                     view.section_offset = None;
                     view.section_letter = None;
                     ui.ctx().request_repaint();
                 }
                 if !hit_annotation
+                    && selection_mode.allows_leaders()
+                    && let Some(callout) = hole_callout_hit(page, at, &point)
+                {
+                    hit_annotation = true;
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = None;
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    view.hole_callout_drag = None;
+                    view.selected_hole_callout = Some((index, callout.key.clone()));
+                    ui.ctx().request_repaint();
+                }
+                if !hit_annotation
                     && selection_mode.allows_tables()
-                    && let Some(bt) = page.bend_table_rect
-                    && paper_rect_screen(bt, point).contains(at)
+                    && let Some((table_index, _)) = [(TABLE_INDEX_BEND, page.bend_table_rect), (TABLE_INDEX_HOLE, page.hole_table_rect)]
+                        .into_iter()
+                        .find_map(|(table_index, rect)| {
+                            let rect = rect?;
+                            paper_rect_screen(rect, point).contains(at).then_some((table_index, rect))
+                        })
                 {
                     hit_annotation = true;
                     view.selected_view = None;
@@ -5717,11 +6793,15 @@ impl Preview {
                     view.selected_leader = None;
                     view.selected_requirements = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_edge = None;
                     view.highlighted_view_label = None;
                     view.section_offset = None;
                     view.section_letter = None;
-                    view.selected_table = Some((index, 0));
+                    view.selected_table = Some((index, table_index));
+                    view.bend_table_editor = None;
+                    view.hole_table_editor = None;
+                    view.hole_datum_pick = None;
                     ui.ctx().request_repaint();
                 }
                 if !hit_annotation
@@ -5736,6 +6816,7 @@ impl Preview {
                     view.selected_leader = None;
                     view.selected_table = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_edge = None;
                     view.highlighted_view_label = None;
                     view.selected_requirements = Some(index);
@@ -5767,6 +6848,7 @@ impl Preview {
                     view.selected_requirements = None;
                     view.selected_table = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                 }
                 if let Some((selected_page, key)) = &view.selected_view
                     && *selected_page == index
@@ -5794,6 +6876,7 @@ impl Preview {
                     view.selected_requirements = None;
                     view.selected_table = None;
                     view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
                     view.selected_edge = None;
                     view.highlighted_view_label = None;
                     view.selected_view = Some((index, DimensionView::Flat));
@@ -5887,21 +6970,30 @@ impl Preview {
             {
                 paint_overlay_preview(page, &overlay, screen_colors, dark_paper, &painter, &self.fonts, &mut view.text_galleys, point, scale);
             }
-            if let Some(bt) = page.bend_table_rect {
-                let bt_rect = paper_rect_screen(bt, point);
-                if let Some(drag) = view.bend_table_drag.as_ref().filter(|d| d.page == index) {
+            if let Some(drag) = view.hole_callout_drag.as_ref().filter(|drag| drag.page == index)
+                && let Some(overlay) = page.preview_hole_callout(&drag.callout, drag.placement(), drag.callout.note.as_deref(), &self.fonts)
+            {
+                paint_overlay_preview(page, &overlay, screen_colors, dark_paper, &painter, &self.fonts, &mut view.text_galleys, point, scale);
+            }
+            for (kind, table_rect) in [(TableDragKind::Bend, page.bend_table_rect), (TableDragKind::Hole, page.hole_table_rect)] {
+                let Some(table) = table_rect else { continue };
+                let screen_rect = paper_rect_screen(table, point);
+                if let Some(drag) = view.table_drag.as_ref().filter(|d| d.page == index && d.kind == kind) {
                     let preview_origin = drag.clamped_origin();
                     let preview_rect = paper_rect_screen([preview_origin[0], preview_origin[1], drag.size[0], drag.size[1]], point);
                     paint_drag_preview(&painter, preview_rect);
                 } else if drag_enabled
                     && view.move_drag.is_none()
                     && view.flat_drag.is_none()
+                    && view.break_drag.is_none()
                     && view.dimension_drag.is_none()
                     && view.detail_shelf_drag.is_none()
                     && view.view_callout_drag.is_none()
-                    && hover.is_some_and(|pos| bt_rect.contains(pos))
+                    && view.bend_callout_drag.is_none()
+                    && view.hole_callout_drag.is_none()
+                    && hover.is_some_and(|pos| screen_rect.contains(pos))
                 {
-                    painter.rect_stroke(bt_rect, 0.0, Stroke::new(1.0, SELECTED.gamma_multiply(0.6)), egui::StrokeKind::Outside);
+                    painter.rect_stroke(screen_rect, 0.0, Stroke::new(1.0, SELECTED.gamma_multiply(0.6)), egui::StrokeKind::Outside);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
@@ -5913,8 +7005,9 @@ impl Preview {
             let no_active_drag = view.move_drag.is_none()
                 && view.flat_drag.is_none()
                 && view.break_drag.is_none()
-                && view.bend_table_drag.is_none()
+                && view.table_drag.is_none()
                 && view.bend_callout_drag.is_none()
+                && view.hole_callout_drag.is_none()
                 && view.dimension_drag.is_none()
                 && view.detail_shelf_drag.is_none()
                 && view.view_callout_drag.is_none();
@@ -6165,15 +7258,25 @@ impl Preview {
             }
             if let Some((selected_page, table_index)) = view.selected_table
                 && selected_page == index
-                && table_index == 0
-                && let Some(bt) = page.bend_table_rect
+                && let Some(rect) = match table_index {
+                    TABLE_INDEX_BEND => page.bend_table_rect,
+                    TABLE_INDEX_HOLE => page.hole_table_rect,
+                    _ => None,
+                }
             {
-                let r = paper_rect_screen(bt, point).expand(2.0);
+                let r = paper_rect_screen(rect, point).expand(2.0);
                 painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
             }
             if let Some((selected_page, key)) = &view.selected_bend_callout
                 && *selected_page == index
                 && let Some(callout) = page.bend_callouts.iter().find(|callout| callout.key == *key && !callout.hidden)
+            {
+                let r = paper_rect_screen(callout.rect, point).expand(2.5);
+                painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
+            if let Some((selected_page, key)) = &view.selected_hole_callout
+                && *selected_page == index
+                && let Some(callout) = page.hole_callouts.iter().find(|callout| callout.key == *key && !callout.hidden)
             {
                 let r = paper_rect_screen(callout.rect, point).expand(2.5);
                 painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
@@ -6190,6 +7293,8 @@ impl Preview {
         // no host would ever apply.
         if !view.standalone_host {
             view.pending_bend_callout_action = None;
+            view.pending_hole_callout_action = None;
+            view.pending_hole_action = None;
         }
         pick
     }
@@ -6197,6 +7302,8 @@ impl Preview {
     fn show_label_popups(&self, ui: &mut egui::Ui, view: &mut DrawingView, rect: Rect, lang: &crate::i18n::I18n) -> Option<DrawingAction<'_>> {
         let mut pick = None;
         let mut pending_callout = None;
+        let mut pending_hole_callout = None;
+        let mut pending_hole = None;
         if let Some((hit, menu_pos)) = view.label_context_menu.clone() {
             let mut close_menu = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let pos = egui::pos2(
@@ -6213,6 +7320,14 @@ impl Preview {
                                     if let Some(page) = self.pages.get(*page_index) {
                                         open_inline_view_note(view, page, *page_index, *view_key);
                                     }
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-hole-table", "Hole table")).clicked() {
+                                    pending_hole = Some(HoleAction::SetTable {
+                                        page_index: *page_index,
+                                        table: Some(HoleTableConfig { view: *view_key, ..Default::default() }),
+                                        select: true,
+                                    });
                                     close_menu = true;
                                 }
                                 let has_offset = self
@@ -6276,6 +7391,33 @@ impl Preview {
                                     close_menu = true;
                                 }
                             }
+                            LabelHit::HoleCallout { page_index, key } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        open_hole_callout_note(view, page, *page_index, key, lang);
+                                    }
+                                    close_menu = true;
+                                }
+                                let is_manual = self
+                                    .pages
+                                    .get(*page_index)
+                                    .and_then(|page| page.hole_callouts.iter().find(|callout| callout.key == *key))
+                                    .is_some_and(|callout| callout.is_manual);
+                                if is_manual && ui.button(lang.t("drawing-hole-callout-reset-position", "Reset to auto position")).clicked() {
+                                    pending_hole_callout =
+                                        Some(HoleCalloutAction::Placement { page_index: *page_index, key: key.clone(), placement: None });
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-hole-callout-hide", "Hide")).clicked() {
+                                    pending_hole_callout =
+                                        Some(HoleCalloutAction::Hidden { page_index: *page_index, key: key.clone(), hidden: true });
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
+                                    pending_hole_callout = Some(HoleCalloutAction::ShowAll { page_index: *page_index });
+                                    close_menu = true;
+                                }
+                            }
                             LabelHit::BendTable { page_index } => {
                                 if ui.button(lang.t("drawing-bend-table-reset-position", "Reset bend table position")).clicked() {
                                     pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: *page_index, origin: None });
@@ -6283,6 +7425,32 @@ impl Preview {
                                 }
                                 if ui.button(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")).clicked() {
                                     pending_callout = Some(BendCalloutAction::ShowAll { page_index: *page_index });
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
+                                    pending_hole_callout = Some(HoleCalloutAction::ShowAll { page_index: *page_index });
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::HoleTable { page_index } => {
+                                if ui.button(lang.t("drawing-hole-table-reset-position", "Reset hole table position")).clicked() {
+                                    pending_hole = Some(HoleAction::SetOrigin { page_index: *page_index, origin: None });
+                                    close_menu = true;
+                                }
+                                if view.standalone_host && ui.button(lang.t("drawing-hole-table-edit", "Edit…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index)
+                                        && let Some(table_view) = page.hole_table_config.as_ref().map(|config| config.view)
+                                    {
+                                        open_hole_table_editor(view, *page_index, page.name.clone(), table_view);
+                                    }
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-hole-callout-show-all", "Show hidden hole designations")).clicked() {
+                                    pending_hole_callout = Some(HoleCalloutAction::ShowAll { page_index: *page_index });
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-hole-table-delete", "Delete hole table")).clicked() {
+                                    pending_hole = Some(HoleAction::SetTable { page_index: *page_index, table: None, select: false });
                                     close_menu = true;
                                 }
                             }
@@ -6384,95 +7552,141 @@ impl Preview {
                     mut focus_requested,
                     mut is_manual,
                 } => {
-                    let screen_anchor = view.canvas.screen(rect, [anchor_mm[0] + origin_x_mm, anchor_mm[1]]);
-                    let popup_pos = egui::pos2(
-                        (screen_anchor.x - 110.0).clamp(rect.left() + 4.0, (rect.right() - 240.0).max(rect.left() + 4.0)),
-                        (screen_anchor.y + 6.0).clamp(rect.top() + 4.0, (rect.bottom() - 96.0).max(rect.top() + 4.0)),
+                    let kind_label = lang.t("drawing-bend-callout-note", "Bend callout note");
+                    let hint = lang.t("drawing-bend-callout-note-hint", "Note");
+                    let reset_label = lang.t("drawing-bend-callout-reset-position", "Reset to auto position");
+                    let apply_label = lang.t("drawing-view-apply", "Apply");
+                    let cancel_label = lang.t("cancel", "Cancel");
+                    let outcome = show_note_popup(
+                        ui,
+                        view,
+                        rect,
+                        &title,
+                        kind_label,
+                        hint,
+                        "drawing-bend-callout-note-editor",
+                        "drawing-bend-callout-note-input",
+                        &mut note,
+                        anchor_mm,
+                        origin_x_mm,
+                        &mut focus_requested,
+                        is_manual,
+                        reset_label,
+                        apply_label,
+                        cancel_label,
                     );
-                    let mut commit = false;
-                    let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    let mut reset = false;
-                    let just_opened = focus_requested;
-                    let area_resp = egui::Area::new(egui::Id::new("drawing-bend-callout-note-editor"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(popup_pos)
-                        .show(ui.ctx(), |ui| {
-                            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                let heading = format!("{title} — {}", lang.t("drawing-bend-callout-note", "Bend callout note"));
-                                ui.label(egui::RichText::new(heading).small().strong());
-                                ui.horizontal(|ui| {
-                                    let hint = lang.t("drawing-bend-callout-note-hint", "Note");
-                                    let text_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut note)
-                                            .id_salt("drawing-bend-callout-note-input")
-                                            .hint_text(hint)
-                                            .desired_width(160.0),
-                                    );
-                                    if focus_requested {
-                                        text_resp.request_focus();
-                                        focus_requested = false;
-                                    }
-                                    let apply_label = lang.t("drawing-view-apply", "Apply");
-                                    let cancel_label = lang.t("cancel", "Cancel");
-                                    if crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked() {
-                                        commit = true;
-                                    }
-                                    if crate::icons::button(ui, crate::icons::Icon::Failed, cancel_label, cancel_label, true).clicked() {
-                                        cancel = true;
-                                    }
-                                    if (text_resp.has_focus() || text_resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                        commit = true;
-                                    }
-                                });
-                                if is_manual && ui.button(lang.t("drawing-bend-callout-reset-position", "Reset to auto position")).clicked() {
-                                    reset = true;
+                    match outcome {
+                        NotePopupOutcome::Cancel => {}
+                        NotePopupOutcome::Commit(next_note) => {
+                            if let Some(page) = self.pages.get(page_index).filter(|page| page.name == sheet_name) {
+                                let current = page.bend_callouts.iter().find(|callout| callout.key == key).and_then(|callout| callout.note.clone());
+                                if next_note != current {
+                                    pending_callout = Some(BendCalloutAction::Note { page_index, key, note: next_note });
                                 }
-                            });
-                        });
-                    if !cancel
-                        && !just_opened
-                        && ui.input(|i| i.pointer.any_pressed())
-                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area_resp.response.rect.contains(p))
-                    {
-                        cancel = true;
-                    }
-                    if cancel {
-                        // Dropped without changes.
-                    } else if commit {
-                        let trimmed = note.trim();
-                        let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        if let Some(page) = self.pages.get(page_index).filter(|page| page.name == sheet_name) {
-                            let current = page.bend_callouts.iter().find(|callout| callout.key == key).and_then(|callout| callout.note.clone());
-                            if next_note != current {
-                                pending_callout = Some(BendCalloutAction::Note { page_index, key, note: next_note });
                             }
                         }
-                    } else if reset {
-                        is_manual = false;
-                        pending_callout = Some(BendCalloutAction::Placement { page_index, key: key.clone(), placement: None });
-                        view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
-                            sheet_name,
-                            page_index,
-                            key,
-                            title,
-                            note,
-                            anchor_mm,
-                            origin_x_mm,
-                            focus_requested,
-                            is_manual,
-                        });
-                    } else {
-                        view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
-                            sheet_name,
-                            page_index,
-                            key,
-                            title,
-                            note,
-                            anchor_mm,
-                            origin_x_mm,
-                            focus_requested,
-                            is_manual,
-                        });
+                        NotePopupOutcome::Reset => {
+                            is_manual = false;
+                            pending_callout = Some(BendCalloutAction::Placement { page_index, key: key.clone(), placement: None });
+                            view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
+                                sheet_name,
+                                page_index,
+                                key,
+                                title,
+                                note,
+                                anchor_mm,
+                                origin_x_mm,
+                                focus_requested,
+                                is_manual,
+                            });
+                        }
+                        NotePopupOutcome::Keep => {
+                            view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
+                                sheet_name,
+                                page_index,
+                                key,
+                                title,
+                                note,
+                                anchor_mm,
+                                origin_x_mm,
+                                focus_requested,
+                                is_manual,
+                            });
+                        }
+                    }
+                }
+                InlineNoteEdit::HoleCallout {
+                    sheet_name,
+                    page_index,
+                    key,
+                    title,
+                    mut note,
+                    anchor_mm,
+                    origin_x_mm,
+                    mut focus_requested,
+                    mut is_manual,
+                } => {
+                    let kind_label = lang.t("drawing-hole-callout-note", "Hole designation note");
+                    let hint = lang.t("drawing-hole-callout-note-hint", "Note");
+                    let reset_label = lang.t("drawing-hole-callout-reset-position", "Reset to auto position");
+                    let apply_label = lang.t("drawing-view-apply", "Apply");
+                    let cancel_label = lang.t("cancel", "Cancel");
+                    let outcome = show_note_popup(
+                        ui,
+                        view,
+                        rect,
+                        &title,
+                        kind_label,
+                        hint,
+                        "drawing-hole-callout-note-editor",
+                        "drawing-hole-callout-note-input",
+                        &mut note,
+                        anchor_mm,
+                        origin_x_mm,
+                        &mut focus_requested,
+                        is_manual,
+                        reset_label,
+                        apply_label,
+                        cancel_label,
+                    );
+                    match outcome {
+                        NotePopupOutcome::Cancel => {}
+                        NotePopupOutcome::Commit(next_note) => {
+                            if let Some(page) = self.pages.get(page_index).filter(|page| page.name == sheet_name) {
+                                let current = page.hole_callouts.iter().find(|callout| callout.key == key).and_then(|callout| callout.note.clone());
+                                if next_note != current {
+                                    pending_hole_callout = Some(HoleCalloutAction::Note { page_index, key, note: next_note });
+                                }
+                            }
+                        }
+                        NotePopupOutcome::Reset => {
+                            is_manual = false;
+                            pending_hole_callout = Some(HoleCalloutAction::Placement { page_index, key: key.clone(), placement: None });
+                            view.inline_note_edit = Some(InlineNoteEdit::HoleCallout {
+                                sheet_name,
+                                page_index,
+                                key,
+                                title,
+                                note,
+                                anchor_mm,
+                                origin_x_mm,
+                                focus_requested,
+                                is_manual,
+                            });
+                        }
+                        NotePopupOutcome::Keep => {
+                            view.inline_note_edit = Some(InlineNoteEdit::HoleCallout {
+                                sheet_name,
+                                page_index,
+                                key,
+                                title,
+                                note,
+                                anchor_mm,
+                                origin_x_mm,
+                                focus_requested,
+                                is_manual,
+                            });
+                        }
                     }
                 }
             }
@@ -6562,6 +7776,12 @@ impl Preview {
         }
         if let Some(action) = pending_callout {
             view.pending_bend_callout_action = Some(action);
+        }
+        if let Some(action) = pending_hole_callout {
+            view.pending_hole_callout_action = Some(action);
+        }
+        if let Some(action) = pending_hole {
+            view.pending_hole_action = Some(action);
         }
         pick
     }
@@ -9498,6 +10718,14 @@ mod tests {
         }
     }
 
+    fn collect_selected_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_selected_texts(shape, out)),
+            egui::Shape::Text(text) if text.fallback_color == SELECTED => out.push(text.galley.text().to_owned()),
+            _ => {}
+        }
+    }
+
     fn collect_accent_rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_accent_rects(shape, out)),
@@ -10484,7 +11712,7 @@ mod tests {
     }
 
     #[test]
-    fn bend_table_drag_origin_undo_redo_and_escape() {
+    fn table_drag_origin_undo_redo_and_escape() {
         let (dir, path) = make_sheet_bends_drawing("table-drag");
         let ctx = egui::Context::default();
         let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
@@ -10509,9 +11737,9 @@ mod tests {
             ],
         );
         run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(to)]);
-        assert!(drawing.view.bend_table_drag.is_some(), "selected table starts dragging");
+        assert!(drawing.view.table_drag.is_some(), "selected table starts dragging");
         assert!(
-            drawing.view.bend_table_drag.as_ref().is_some_and(|drag| drag.delta[0].abs() > 1.0 && drag.delta[1].abs() > 1.0),
+            drawing.view.table_drag.as_ref().is_some_and(|drag| drag.delta[0].abs() > 1.0 && drag.delta[1].abs() > 1.0),
             "drag delta follows the pointer in paper millimetres"
         );
         run_drawing_events(
@@ -10553,14 +11781,14 @@ mod tests {
             ],
         );
         run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(from + Vec2::new(30.0, 20.0))]);
-        assert!(drawing.view.bend_table_drag.is_some());
+        assert!(drawing.view.table_drag.is_some());
         run_drawing_events(
             &mut drawing,
             &ctx,
             screen,
             vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
         );
-        assert!(drawing.view.bend_table_drag.is_none(), "Escape cancels the table drag");
+        assert!(drawing.view.table_drag.is_none(), "Escape cancels the table drag");
         run_drawing_events(
             &mut drawing,
             &ctx,
@@ -10787,6 +12015,1330 @@ mod tests {
         assert!(h.state().doc().unwrap().sheets()[0]["metadata"].get("drawing.bend_table_origin").is_none());
         let reset = h.state().pages()[0].bend_table_rect.expect("reset table rect");
         assert!((reset[0] - before[0]).abs() < 1e-6 && (reset[1] - before[1]).abs() < 1e-6, "context reset restores the automatic position");
+        let _ = dir;
+    }
+
+    fn make_sheet_holes_drawing(name: &str) -> (PathBuf, PathBuf) {
+        use mcadr_model::drawing::{FlatView, ViewSource};
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-holes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_pattern_cuts.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_pattern_cuts.json");
+        std::fs::copy(fixture, &model_path).unwrap();
+        let doc = mcadr_model::parse_doc(&std::fs::read_to_string(&model_path).unwrap()).unwrap();
+        let drawing_path = drawings.join("pattern.drawing.json");
+        let choice = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        session
+            .set_sheet_flat(0, Some(FlatView { source: choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }))
+            .unwrap();
+        session.save().unwrap();
+        (dir, drawing_path)
+    }
+
+    fn make_sheet_top_holes_drawing(name: &str) -> (PathBuf, PathBuf) {
+        use mcadr_model::drawing::{DrawingView as ModelDrawingView, ViewSource};
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-top-holes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("projected_hole.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/projected_hole.json");
+        let mut model: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+        if let Some(feature) = model["features"].as_array_mut().unwrap().iter_mut().find(|feature| feature["name"] == "hole_sketch") {
+            feature["sketch"]["points"] = serde_json::json!({
+                "h": [-16.0, 10.0],
+                "h2": [-8.0, 12.0],
+                "h3": [-4.0, 6.0]
+            });
+            feature["sketch"]["circles"] = serde_json::json!({
+                "hole": {"center": "h", "diameter": 5.0},
+                "hole2": {"center": "h2", "diameter": 8.0},
+                "hole3": {"center": "h3", "diameter": 3.0}
+            });
+        }
+        std::fs::write(&model_path, serde_json::to_string_pretty(&model).unwrap()).unwrap();
+        let doc = mcadr_model::parse_doc(&std::fs::read_to_string(&model_path).unwrap()).unwrap();
+        let drawing_path = drawings.join("projected_hole.drawing.json");
+        let choices = ViewSource::choices(&drawing_path, &model_path, &doc, None).unwrap();
+        let source =
+            choices.outputs.iter().find(|(label, ..)| label == "drilled").or_else(|| choices.outputs.first()).expect("body output").1.clone();
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        session
+            .add_view(
+                0,
+                ModelDrawingView {
+                    legacy_key: None,
+                    side: None,
+                    support: None,
+                    plane: None,
+                    parent: None,
+                    section: None,
+                    complex_section: None,
+                    auxiliary: None,
+                    local: None,
+                    detail: None,
+                    crop: None,
+                    local_sections: Vec::new(),
+                    breaks: Vec::new(),
+                    detached: false,
+                    id: None,
+                    direction: ProjectionDirection::Top,
+                    origin: [120.0, 90.0],
+                    scale: 1.0,
+                    label_note: None,
+                    label_offset: None,
+                    arrow_offset: None,
+                },
+                Some(&source),
+            )
+            .unwrap();
+        session.save().unwrap();
+        (dir, drawing_path)
+    }
+
+    fn top_hole_table_setup(drawing: &mut Standalone, ctx: &egui::Context) {
+        drawing.set_sheet_hole_table(0, Some(HoleTableConfig { view: DimensionView::Top, ..Default::default() }), ctx.clone(), OpenModels::default());
+        wait_for_preview(drawing);
+    }
+
+    fn hole_table_screen_center(drawing: &Standalone, screen: Rect) -> Pos2 {
+        let page = &drawing.pages()[0];
+        let [x, y, w, h] = page.hole_table_rect.expect("hole table rect");
+        let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+        point([x + w * 0.5, y + h * 0.5])
+    }
+
+    fn harness_click(h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2) {
+        h.hover_at(pos);
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        h.run();
+    }
+
+    fn hole_callout_screen_center(drawing: &Standalone, screen: Rect, key: &str) -> Pos2 {
+        let page = &drawing.pages()[0];
+        let callout = page.hole_callouts.iter().find(|callout| callout.key == key).expect("hole callout");
+        let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+        point([callout.rect[0] + callout.rect[2] * 0.5, callout.rect[1] + callout.rect[3] * 0.5])
+    }
+
+    fn first_visible_hole_callout_key(drawing: &Standalone) -> String {
+        drawing.pages()[0].hole_callouts.iter().find(|callout| !callout.hidden).expect("visible hole callout").key.clone()
+    }
+
+    fn hole_callout_row_label(lang: &crate::i18n::I18n, drawing: &Standalone, key: &str) -> String {
+        let callout = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).expect("hole callout");
+        if let Some(symbol) = callout.symbol {
+            let symbol_label = match symbol {
+                HoleSummarySymbol::Quadrant => lang.t("drawing-hole-symbol-quadrant", "quadrant (top-right)"),
+                HoleSummarySymbol::Half => lang.t("drawing-hole-symbol-half", "right half"),
+                HoleSummarySymbol::ThreeQuarters => lang.t("drawing-hole-symbol-three-quarters", "three quarters (except top-left)"),
+                HoleSummarySymbol::Diagonals => lang.t("drawing-hole-symbol-diagonals", "diagonals (top-left & bottom-right)"),
+            };
+            return lang.f("drawing-hole-callout-row-symbol", "Hole designation: { $symbol }", &[("symbol", symbol_label)]);
+        }
+        let text = if callout.text.trim().is_empty() { callout.number.to_string() } else { callout.text.clone() };
+        lang.f("drawing-hole-callout-row", "{ $text } — hole designation", &[("text", text.as_str())])
+    }
+
+    #[test]
+    fn hole_table_created_from_panel_and_view_menu() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let lang = crate::i18n::I18n::of("ru");
+        let (dir, path) = make_sheet_holes_drawing("panel");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.doc().unwrap().sheets()[0]["metadata"].get("drawing.hole_table").is_none());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.decoration_section(ui, &lang, OpenModels::default), drawing);
+        h.run();
+        let button = h.get_by_label(lang.t("drawing-hole-table", "Hole table"));
+        assert!(!button.accesskit_node().is_disabled(), "hole table button is enabled on a sheet with a flat view");
+        button.click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_table"]["view"], serde_json::json!("flat"));
+        assert!(h.state().pages()[0].hole_table_shown);
+        assert_eq!(h.state().view.selected_table, Some((0, 2)), "creating the hole table selects it");
+        drawing = h.into_state();
+        let mut tree = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        tree.run();
+        assert!(tree.query_by_label(lang.t("drawing-hole-table", "Hole table")).is_some(), "tree lists the hole table row");
+        drawing = tree.into_state();
+        drawing.set_sheet_hole_table(0, None, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let _ = dir;
+
+        // Right-click on a view label creates the hole table for that view.
+        let (dir, path) = make_sheet_top_holes_drawing("menu");
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        // Ordinary orthographic views carry no label mark; drive the view context menu hit directly.
+        h.state_mut().view.label_context_menu = Some((LabelHit::View { page_index: 0, view_key: DimensionView::Top }, Pos2::new(120.0, 120.0)));
+        h.run();
+        h.get_by_label(lang.t("drawing-hole-table", "Hole table")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_table"]["view"], serde_json::json!("top"));
+        assert!(h.state().pages()[0].hole_table_shown);
+        assert_eq!(h.state().view.selected_table, Some((0, 2)));
+        let _ = dir;
+    }
+
+    #[test]
+    fn hole_table_selection_modes_tree_and_highlight() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = make_sheet_top_holes_drawing("selection");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        assert!(drawing.pages()[0].hole_table_shown);
+        let center = hole_table_screen_center(&drawing, screen);
+
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, 2)), "All mode selects the hole table");
+        assert_eq!(drawing.view.selected_view(), None);
+        let expected = {
+            let page = &drawing.pages()[0];
+            let ht = page.hole_table_rect.unwrap();
+            let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+            paper_rect_screen(ht, point).expand(2.0)
+        };
+        let mut output = step_drawing(&mut drawing, &ctx, screen, vec![]);
+        output.textures_delta.clear();
+        let mut selected_rects = Vec::new();
+        for clipped in &output.shapes {
+            selected_rect_shapes(&clipped.shape, &mut selected_rects);
+        }
+        assert!(
+            selected_rects.iter().any(|rect| (rect.center() - expected.center()).length() < 2.0 && (rect.width() - expected.width()).abs() < 2.0),
+            "selected hole table highlight frames its rect: {selected_rects:?} expected {expected:?}"
+        );
+
+        for mode in [DrawingSelectionMode::Views, DrawingSelectionMode::Dimensions, DrawingSelectionMode::Leaders] {
+            drawing.clear_selection();
+            drawing.set_drawing_selection_mode(mode);
+            idle_frames(&mut drawing, &ctx, screen);
+            run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+            assert_eq!(drawing.view.selected_table, None, "{mode:?} must not pick the hole table");
+        }
+        drawing.clear_selection();
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Tables);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, 2)), "Tables mode picks the hole table");
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::All);
+
+        // Tree row reflects the sheet selection and clicking the sheet synchronizes the tree.
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = bend_tree_canvas_harness(drawing, crate::i18n::I18n::of("ru"));
+        h.run();
+        let row_label = lang.t("drawing-hole-table", "Hole table");
+        assert_eq!(
+            h.get_by_label(row_label).accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "sheet selection highlights the hole table row in the tree"
+        );
+        h.state_mut().clear_selection();
+        h.run();
+        assert_eq!(h.get_by_label(row_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+        h.state_mut().set_drawing_selection_mode(DrawingSelectionMode::All);
+        h.run();
+        let rect = h.state().view.last_viewport.expect("canvas viewport");
+        let center = hole_table_screen_center(h.state(), rect);
+        harness_click(&mut h, center);
+        assert_eq!(h.state().view.selected_table, Some((0, 2)), "clicking the sheet selects the hole table");
+        assert_eq!(
+            h.get_by_label(row_label).accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "clicking the sheet highlights the tree row"
+        );
+        // Clicking another entity clears the table selection. Pick a view point not covered by a
+        // hole callout: callouts have higher click priority in All mode.
+        let view_point = {
+            let page = &h.state().pages()[0];
+            let view = &page.views[0];
+            let [w, height] = page.view_size(view).expect("view size");
+            let point = [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]]
+                .into_iter()
+                .map(|[fx, fy]| [view.origin[0] + w * fx, view.origin[1] + height * fy])
+                .find(|point| {
+                    !page.hole_callouts.iter().any(|callout| {
+                        let [x, y, cw, ch] = callout.rect;
+                        !callout.hidden && point[0] >= x - 1.0 && point[0] <= x + cw + 1.0 && point[1] >= y - 1.0 && point[1] <= y + ch + 1.0
+                    })
+                })
+                .expect("view point outside hole callouts");
+            h.state().view.canvas.screen(rect, [point[0] + page.sheet.origin_x_mm, point[1]])
+        };
+        harness_click(&mut h, view_point);
+        assert_eq!(h.state().view.selected_table, None, "selecting a view clears the hole table");
+        assert_eq!(h.state().view.selected_view(), Some((0, DimensionView::Top)));
+
+        // Tree row click selects the table again.
+        h.get_by_label(row_label).click();
+        h.run();
+        assert_eq!(h.state().view.selected_table, Some((0, 2)), "tree row click selects the hole table");
+        assert_eq!(h.state().selected_sheet(), 0);
+        let _ = dir;
+    }
+
+    #[test]
+    fn hole_table_drag_origin_undo_redo_and_escape() {
+        let (dir, path) = make_sheet_top_holes_drawing("table-drag");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let before = drawing.pages()[0].hole_table_rect.expect("hole table rect");
+        let from = hole_table_screen_center(&drawing, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(from));
+        assert_eq!(drawing.view.selected_table, Some((0, 2)));
+
+        idle_frames(&mut drawing, &ctx, screen);
+        let to = from + Vec2::new(-60.0, -40.0);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(to)]);
+        assert!(drawing.view.table_drag.as_ref().is_some_and(|drag| drag.kind == TableDragKind::Hole), "selected hole table starts dragging");
+        assert!(
+            drawing.view.table_drag.as_ref().is_some_and(|drag| drag.delta[0].abs() > 1.0 && drag.delta[1].abs() > 1.0),
+            "drag delta follows the pointer in paper millimetres"
+        );
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let after = drawing.pages()[0].hole_table_rect.expect("moved hole table rect");
+        assert!((after[0] - before[0]).abs() > 1.0 || (after[1] - before[1]).abs() > 1.0, "table moved: {before:?} -> {after:?}");
+        let origin = &drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.hole_table_origin"];
+        assert_eq!(origin.as_array().map(|arr| arr.len()), Some(2), "origin stored in document: {origin}");
+        assert!((origin[0].as_f64().unwrap() - after[0]).abs() < 1e-6 && (origin[1].as_f64().unwrap() - after[1]).abs() < 1e-6);
+
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let undone = drawing.pages()[0].hole_table_rect.expect("undone hole table rect");
+        assert!((undone[0] - before[0]).abs() < 1e-6 && (undone[1] - before[1]).abs() < 1e-6, "undo restores the table position");
+        assert!(drawing.doc().unwrap().sheets()[0]["metadata"].get("drawing.hole_table_origin").is_none());
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let redone = drawing.pages()[0].hole_table_rect.expect("redone hole table rect");
+        assert!((redone[0] - after[0]).abs() < 1e-6 && (redone[1] - after[1]).abs() < 1e-6, "redo restores the manual position");
+
+        // Escape cancels an active drag without moving the table.
+        idle_frames(&mut drawing, &ctx, screen);
+        let from = hole_table_screen_center(&drawing, screen);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(from + Vec2::new(30.0, 20.0))]);
+        assert!(drawing.view.table_drag.is_some());
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        assert!(drawing.view.table_drag.is_none(), "Escape cancels the table drag");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: from + Vec2::new(30.0, 20.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let cancelled = drawing.pages()[0].hole_table_rect.expect("cancelled hole table rect");
+        assert!((cancelled[0] - after[0]).abs() < 1e-6 && (cancelled[1] - after[1]).abs() < 1e-6, "cancelled drag keeps the table");
+        let _ = dir;
+    }
+
+    #[test]
+    fn hole_table_delete_removes_and_undo_restores() {
+        let (dir, path) = make_sheet_top_holes_drawing("table-delete");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        drawing.set_sheet_hole_table_origin(0, Some([180.0, 60.0]), ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let center = hole_table_screen_center(h.state(), screen);
+        harness_double_click(&mut h, center);
+        assert!(h.state().view.hole_table_editor_open(), "double click opens the hole table editor");
+        h.input_mut().events.push(key_event(egui::Key::Delete, egui::Modifiers::NONE));
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].hole_table_shown, "Delete does not remove a table while its editor is open");
+        h.input_mut().events.push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        h.run();
+        assert!(!h.state().view.hole_table_editor_open());
+
+        h.state_mut().clear_selection();
+        h.run();
+        let center = hole_table_screen_center(h.state(), screen);
+        harness_click(&mut h, center);
+        assert_eq!(h.state().view.selected_table, Some((0, 2)));
+        h.input_mut().events.push(key_event(egui::Key::Delete, egui::Modifiers::NONE));
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(!h.state().pages()[0].hole_table_shown, "Delete removes the hole table");
+        assert!(h.state().pages()[0].hole_table_rect.is_none());
+        assert_eq!(h.state().view.selected_table, None, "Delete clears the table selection");
+        let metadata = &h.state().doc().unwrap().sheets()[0]["metadata"];
+        assert!(metadata.get("drawing.hole_table").is_none());
+        assert!(metadata.get("drawing.hole_table_origin").is_none());
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].hole_table_shown, "Undo restores the hole table");
+        assert!(h.state().pages()[0].hole_table_rect.is_some(), "Undo restores the hole table rect");
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Номер отв."));
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"].get("drawing.hole_table").is_some());
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_table_origin"].is_array());
+
+        h.state_mut().redo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(!h.state().pages()[0].hole_table_shown, "Redo removes the hole table again");
+        let _ = dir;
+    }
+
+    #[test]
+    fn hole_table_editor_mode_marker_sort_datum_and_reset() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_top_holes_drawing("table-editor");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        assert!(h.state().pending.is_none());
+        let center = hole_table_screen_center(h.state(), screen);
+        harness_double_click(&mut h, center);
+        assert!(h.state().view.hole_table_editor_open(), "double click on the sheet opens the hole table editor");
+        assert_eq!(h.state().view.selected_table, Some((0, 2)));
+        assert!(h.query_by_label(lang.t("drawing-hole-table-editor-title", "Hole table")).is_some());
+
+        // Mode: Coordinate -> Summary changes the table texts.
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Номер отв."));
+        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Обозначение отверстий"));
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("mode combo").click();
+        h.run();
+        h.get_by_label(lang.t("drawing-hole-table-mode-summary", "Summary")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].hole_table_mode, Some(HoleTableMode::Summary));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Обозначение отверстий"));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Кол."));
+        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Номер отв."));
+        assert!(h.state().view.hole_table_editor_open(), "mode change keeps the editor open");
+
+        // Marker: letters -> symbols adds vector sign strokes.
+        let lines_before = h.state().pages()[0].sheet.lines.len();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).expect("marker combo").click();
+        h.run();
+        h.get_by_label(lang.t("drawing-hole-table-marker-symbol", "Symbols")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].hole_table_config.as_ref().unwrap().marker, Some(HoleSummaryMarker::Symbol));
+        assert!(h.state().pages()[0].sheet.lines.len() > lines_before, "symbol markers add vector strokes to the table");
+        assert!(h.state().pages()[0].hole_callouts.iter().all(|callout| callout.symbol.is_some()));
+        assert!(h.state().view.hole_table_editor_open());
+
+        // Sort order changes row order; Undo restores the previous order as one step.
+        let rows_before: Vec<String> = h.state().pages()[0].hole_table_rows.iter().map(|row| row.key.clone()).collect();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).expect("sort combo").click();
+        h.run();
+        h.get_by_label(lang.t("drawing-hole-table-sort-diameter", "By diameter, then X, Y")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].hole_table_config.as_ref().unwrap().sort_order, Some(HoleTableSortOrder::ByDiameterThenXY));
+        let rows_sorted: Vec<String> = h.state().pages()[0].hole_table_rows.iter().map(|row| row.key.clone()).collect();
+        assert_ne!(rows_sorted, rows_before, "sorting by diameter changes the row order");
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(!h.state().view.hole_table_editor_open(), "Undo clears the editor selection");
+        assert_eq!(h.state().pages()[0].hole_table_config.as_ref().unwrap().sort_order, None);
+        let rows_undone: Vec<String> = h.state().pages()[0].hole_table_rows.iter().map(|row| row.key.clone()).collect();
+        assert_eq!(rows_undone, rows_before, "Undo restores the row order");
+        let center = hole_table_screen_center(h.state(), screen);
+        h.run_steps(4);
+        harness_double_click(&mut h, center);
+        assert!(h.state().view.hole_table_editor_open(), "editor reopens after Undo");
+
+        // Switch back to coordinate mode so the datum shift is visible in the X/Y columns.
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("mode combo").click();
+        h.run();
+        h.get_by_label(lang.t("drawing-hole-table-mode-coordinate", "Coordinate")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].hole_table_mode, Some(HoleTableMode::Coordinate));
+        assert!(h.state().view.hole_table_editor_open());
+
+        // Datum pick: choose an anchor on the view and the X/Y coordinates change.
+        let rows_before_datum: Vec<(Option<f64>, Option<f64>)> =
+            h.state().pages()[0].hole_table_rows.iter().map(|row| (row.x_mm, row.y_mm)).collect();
+        let (chosen_anchor, anchor_pos) = {
+            let page = &h.state().pages()[0];
+            let key = page.hole_table_view.expect("hole table view");
+            let geometry = &page.dimension_views[&key];
+            let default_paper = geometry.paper_point(geometry.datum_point(None).expect("default datum"));
+            let (_, model_point) = geometry
+                .anchor_candidates()
+                .into_iter()
+                .max_by(|a, b| {
+                    let pa = geometry.paper_point(a.1);
+                    let pb = geometry.paper_point(b.1);
+                    let da = libm::hypot(pa[0] - default_paper[0], pa[1] - default_paper[1]);
+                    let db = libm::hypot(pb[0] - default_paper[0], pb[1] - default_paper[1]);
+                    da.total_cmp(&db)
+                })
+                .expect("view anchor");
+            let paper = geometry.paper_point(model_point);
+            let anchor = geometry.nearest_anchor(paper, 12.0).expect("nearest anchor at picked point");
+            let pos = h.state().view.canvas.screen(screen, [paper[0] + page.sheet.origin_x_mm, paper[1]]);
+            (anchor, pos)
+        };
+        h.get_by_label(lang.t("drawing-hole-table-pick-datum", "Pick datum on view")).click();
+        h.run();
+        assert_eq!(h.state().view.hole_datum_pick, Some(0));
+        assert!(h.state().view.hole_table_editor_open());
+        assert!(h.query_by_label(lang.t("drawing-hole-table-datum-pick-hint", "Pick a datum on the view (Esc to cancel)")).is_some());
+        // A click far from any anchor keeps the pick mode and the popup open.
+        let empty = Pos2::new(screen.left() + 16.0, screen.bottom() - 16.0);
+        harness_click(&mut h, empty);
+        assert_eq!(h.state().view.hole_datum_pick, Some(0), "a missed datum click keeps the pick mode active");
+        assert!(h.state().view.hole_table_editor_open(), "a missed datum click keeps the editor open");
+        // A right click cancels the datum pick without closing the editor.
+        h.hover_at(empty);
+        h.input_mut().events.push(egui::Event::PointerMoved(empty));
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: empty,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        h.run();
+        assert_eq!(h.state().view.hole_datum_pick, None, "right click cancels the datum pick");
+        assert!(h.state().view.hole_table_editor_open(), "right click keeps the editor open");
+        h.get_by_label(lang.t("drawing-hole-table-pick-datum", "Pick datum on view")).click();
+        h.run();
+        harness_click(&mut h, anchor_pos);
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].hole_table_config.as_ref().unwrap().datum, Some(chosen_anchor));
+        assert_eq!(h.state().view.hole_datum_pick, None, "picking an anchor exits the datum mode");
+        assert!(h.state().view.hole_table_editor_open(), "datum pick keeps the editor open");
+        let rows_after_datum: Vec<(Option<f64>, Option<f64>)> = h.state().pages()[0].hole_table_rows.iter().map(|row| (row.x_mm, row.y_mm)).collect();
+        assert_ne!(rows_after_datum, rows_before_datum, "changing the datum changes the hole coordinates");
+
+        h.get_by_label(lang.t("drawing-hole-table-reset-datum", "Reset datum")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].hole_table_config.as_ref().unwrap().datum, None);
+        assert!(h.state().view.hole_table_editor_open());
+
+        // A lost datum shows a warning and can be reset.
+        let ctx = h.ctx.clone();
+        let mut broken = h.state().pages()[0].hole_table_config.clone().expect("hole table config");
+        broken.datum = Some(mcadr_model::drawing::dimensions::Anchor {
+            id: format!("{:?}", mcadr_brep::TopoId::derive("missing").finish()),
+            kind: mcadr_model::drawing::dimensions::AnchorKind::Center,
+        });
+        h.state_mut().set_sheet_hole_table(0, Some(broken), ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].hole_table_datum_lost, "unknown anchors mark the datum as lost");
+        assert!(h.query_by_label(lang.t("drawing-hole-table-datum-lost", "Datum is lost — pick a new one")).is_some());
+        h.get_by_label(lang.t("drawing-hole-table-reset-datum", "Reset datum")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].hole_table_config.as_ref().unwrap().datum, None);
+        assert!(!h.state().pages()[0].hole_table_datum_lost);
+        assert!(h.state().view.hole_table_editor_open());
+
+        // Reset position clears a manual origin.
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_hole_table_origin(0, Some([40.0, 80.0]), ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_table_origin"].is_array());
+        h.get_by_label(lang.t("drawing-hole-table-reset-position", "Reset hole table position")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"].get("drawing.hole_table_origin").is_none());
+        assert!(h.state().pages()[0].hole_table_rect.expect("reset table rect")[0] > 40.0);
+        assert!(h.state().view.hole_table_editor_open());
+
+        // A click outside closes the editor.
+        let outside = Pos2::new(screen.left() + 30.0, screen.top() + 30.0);
+        h.hover_at(outside);
+        h.input_mut().events.push(egui::Event::PointerMoved(outside));
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        h.run();
+        assert!(!h.state().view.hole_table_editor_open(), "clicking outside closes the hole table editor");
+
+        // The sheet context menu resets a manual hole table position.
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_hole_table_origin(0, Some([50.0, 70.0]), ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_table_origin"].is_array());
+        let table_pos = hole_table_screen_center(h.state(), screen);
+        h.hover_at(table_pos);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: table_pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        h.run();
+        assert!(matches!(h.state().view.label_context_menu, Some((LabelHit::HoleTable { page_index: 0 }, _))));
+        h.get_by_label(lang.t("drawing-hole-table-reset-position", "Reset hole table position")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"].get("drawing.hole_table_origin").is_none());
+        assert!(h.state().pages()[0].hole_table_rect.expect("context reset rect")[0] > 50.0);
+
+        // Esc closes the editor too.
+        let center = hole_table_screen_center(h.state(), screen);
+        h.run_steps(4);
+        harness_double_click(&mut h, center);
+        assert!(h.state().view.hole_table_editor_open());
+        h.input_mut().events.push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        h.run();
+        assert!(!h.state().view.hole_table_editor_open(), "Esc closes the hole table editor");
+
+        // Double click on the tree row opens the editor.
+        let drawing = h.into_state();
+        let mut tree = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        tree.run();
+        let row = tree.get_by_label(lang.t("drawing-hole-table", "Hole table")).rect();
+        harness_double_click(&mut tree, row.center());
+        assert!(tree.state().view.hole_table_editor_open(), "double click on the tree row opens the hole table editor");
+        assert_eq!(tree.state().view.selected_table, Some((0, 2)));
+        let _ = dir;
+    }
+
+    #[test]
+    fn hole_callout_selection_modes_tree_and_highlight() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = make_sheet_top_holes_drawing("callout-selection");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        assert_eq!(drawing.pages()[0].hole_callouts.len(), 3, "3 coordinate hole callouts");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let key = first_visible_hole_callout_key(&drawing);
+        let pos = hole_callout_screen_center(&drawing, screen, &key);
+
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())), "All mode selects a hole callout");
+        assert_eq!(drawing.view.selected_view(), None);
+        // Designations have no leader: the hole centre itself must not hit the designation frame.
+        let tip_pos = {
+            let page = &drawing.pages()[0];
+            let callout = page.hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+            let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+            point(callout.tip)
+        };
+        drawing.clear_selection();
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(tip_pos));
+        assert_eq!(
+            drawing.view.selected_hole_callout(),
+            None,
+            "clicking the hole centre between the hole and its designation must not select the designation"
+        );
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())));
+        let expected = {
+            let page = &drawing.pages()[0];
+            let callout = page.hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+            let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+            paper_rect_screen(callout.rect, point).expand(2.5)
+        };
+        let mut output = step_drawing(&mut drawing, &ctx, screen, vec![]);
+        output.textures_delta.clear();
+        let mut selected_rects = Vec::new();
+        for clipped in &output.shapes {
+            selected_rect_shapes(&clipped.shape, &mut selected_rects);
+        }
+        assert!(
+            selected_rects.iter().any(|rect| (rect.center() - expected.center()).length() < 2.0 && (rect.width() - expected.width()).abs() < 2.0),
+            "selected hole callout highlight must frame its rect: {selected_rects:?} expected {expected:?}"
+        );
+
+        for mode in [DrawingSelectionMode::Views, DrawingSelectionMode::Dimensions, DrawingSelectionMode::Tables] {
+            drawing.clear_selection();
+            drawing.set_drawing_selection_mode(mode);
+            idle_frames(&mut drawing, &ctx, screen);
+            run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+            assert_eq!(drawing.view.selected_hole_callout(), None, "{mode:?} must not pick a hole callout");
+        }
+        drawing.clear_selection();
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Leaders);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())), "Leaders mode picks a hole callout");
+
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::All);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())));
+        let table_center = hole_table_screen_center(&drawing, screen);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(table_center));
+        assert_eq!(drawing.view.selected_hole_callout(), None, "picking the hole table clears the hole callout");
+        assert_eq!(drawing.view.selected_table, Some((0, 2)));
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())));
+
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        h.run();
+        let heading = format!("{}: 3", lang.t("drawing-hole-callouts", "Hole designations"));
+        assert!(h.query_by_label(&heading).is_some(), "tree heading `{heading}` missing");
+        let row = hole_callout_row_label(&lang, h.state(), &key);
+        assert_eq!(
+            h.get_by_label(&row).accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "canvas selection highlights the hole callout row"
+        );
+        h.state_mut().clear_selection();
+        h.run();
+        assert_eq!(h.get_by_label(&row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+        h.get_by_label(&row).click();
+        h.run();
+        assert_eq!(h.state().view.selected_hole_callout(), Some((0, key.clone())), "tree row selects the hole callout");
+        assert_eq!(h.state().selected_sheet(), 0);
+        let row_rect = h.get_by_label(&row).rect();
+        harness_double_click(&mut h, row_rect.center());
+        assert!(
+            matches!(
+                &h.state().view.inline_note_edit,
+                Some(InlineNoteEdit::HoleCallout { key: edited_key, .. }) if edited_key == &key
+            ),
+            "double click on a tree row opens the hole callout note editor"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn hole_callout_drag_saves_manual_placement_undo_redo_and_escape() {
+        let (dir, path) = make_sheet_top_holes_drawing("callout-drag");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let key = first_visible_hole_callout_key(&drawing);
+        let before = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().placement;
+        let callout_text = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().text.clone();
+        let from = hole_callout_screen_center(&drawing, screen, &key);
+        let to = from + Vec2::new(36.0, 24.0);
+        drawing.clear_selection();
+        idle_frames(&mut drawing, &ctx, screen);
+
+        drag_primary(&mut drawing, &ctx, screen, from, to);
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())), "first drag selects the hole callout");
+        let unchanged = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(unchanged.placement, before, "first drag must not move the hole callout");
+        assert!(!unchanged.is_manual);
+
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(to)]);
+        assert!(drawing.view.hole_callout_drag.is_some(), "selected hole callout starts dragging");
+        assert!(
+            drawing.view.hole_callout_drag.as_ref().is_some_and(|drag| drag.delta[0].abs() > 1.0 && drag.delta[1].abs() > 1.0),
+            "drag delta follows the pointer in paper millimetres"
+        );
+        let mut output = step_drawing(&mut drawing, &ctx, screen, vec![]);
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_selected_texts(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|text| text == &callout_text), "live drag preview draws hole designation text: {texts:?}");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let moved = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        let after = moved.placement;
+        assert!(moved.is_manual, "dragging stores a manual hole callout placement");
+        assert!((after[0] - before[0]).abs() > 1.0 && (after[1] - before[1]).abs() > 1.0, "callout placement moved: {before:?} -> {after:?}");
+        let meta = &drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.hole_callouts"][key.as_str()]["placement"];
+        assert_eq!(meta.as_array().map(|arr| arr.len()), Some(2), "manual placement persisted in document: {meta}");
+        assert!((meta[0].as_f64().unwrap() - after[0]).abs() < 1e-6 && (meta[1].as_f64().unwrap() - after[1]).abs() < 1e-6);
+
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let undone = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(!undone.is_manual);
+        assert_eq!(undone.placement, before, "undo restores automatic hole callout placement");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let redone = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(redone.is_manual);
+        assert_eq!(redone.placement, after, "redo restores manual hole callout placement");
+
+        idle_frames(&mut drawing, &ctx, screen);
+        let manual_pos = hole_callout_screen_center(&drawing, screen, &key);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(manual_pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(manual_pos),
+                egui::Event::PointerButton { pos: manual_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(manual_pos + Vec2::new(40.0, 0.0))]);
+        assert!(drawing.view.hole_callout_drag.is_some());
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        assert!(drawing.view.hole_callout_drag.is_none(), "Escape cancels the hole callout drag");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: manual_pos + Vec2::new(40.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let cancelled = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(cancelled.placement, after, "cancelled drag keeps the previous hole callout placement");
+
+        // Summary + symbol callouts drag and keep a manual placement too.
+        let (dir2, path2) = make_sheet_top_holes_drawing("callout-drag-symbol");
+        let mut symbol = Standalone::open(path2, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut symbol);
+        symbol.set_sheet_hole_table(
+            0,
+            Some(HoleTableConfig {
+                view: DimensionView::Top,
+                mode: Some(HoleTableMode::Summary),
+                marker: Some(HoleSummaryMarker::Symbol),
+                ..Default::default()
+            }),
+            ctx.clone(),
+            OpenModels::default(),
+        );
+        wait_for_preview(&mut symbol);
+        assert!(
+            !symbol.pages()[0].hole_callouts.is_empty() && symbol.pages()[0].hole_callouts.iter().all(|callout| callout.symbol.is_some()),
+            "summary symbol callouts are placed"
+        );
+        run_drawing_events(&mut symbol, &ctx, screen, vec![]);
+        let key = first_visible_hole_callout_key(&symbol);
+        let before = symbol.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().placement;
+        let from = hole_callout_screen_center(&symbol, screen, &key);
+        let to = from + Vec2::new(30.0, -20.0);
+        run_drawing_events(&mut symbol, &ctx, screen, click_events(from));
+        assert_eq!(symbol.view.selected_hole_callout(), Some((0, key.clone())));
+        idle_frames(&mut symbol, &ctx, screen);
+        run_drawing_events(
+            &mut symbol,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut symbol, &ctx, screen, vec![egui::Event::PointerMoved(to)]);
+        assert!(symbol.view.hole_callout_drag.is_some(), "selected symbol callout drags");
+        let mut output = step_drawing(&mut symbol, &ctx, screen, vec![]);
+        output.textures_delta.clear();
+        let mut lines = Vec::new();
+        for clipped in &output.shapes {
+            collect_selected_line_segments(&clipped.shape, &mut lines);
+        }
+        assert!(!lines.is_empty(), "symbol hole callout drag preview draws vector strokes");
+        run_drawing_events(
+            &mut symbol,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut symbol);
+        let moved = symbol.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(moved.is_manual && moved.symbol.is_some());
+        assert!(moved.placement != before);
+        assert!(symbol.doc().unwrap().sheets()[0]["metadata"]["drawing.hole_callouts"][key.as_str()]["placement"].is_array());
+        symbol.undo().unwrap();
+        symbol.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut symbol);
+        let undone = symbol.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(!undone.is_manual);
+        assert_eq!(undone.placement, before, "undo restores automatic symbol placement");
+        let _ = (dir, dir2);
+    }
+
+    #[test]
+    fn hole_callout_delete_hides_undo_redo_and_show_all() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = make_sheet_top_holes_drawing("callout-delete");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let key = first_visible_hole_callout_key(&drawing);
+        let pos = hole_callout_screen_center(&drawing, screen, &key);
+        let lang = crate::i18n::I18n::of("ru");
+        let show_all_label = lang.t("drawing-hole-callout-show-all", "Show hidden hole designations");
+        {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([420.0, 900.0])
+                .build_ui_state(|ui, drawing: &mut Standalone| drawing.decoration_section(ui, &lang, OpenModels::default), drawing);
+            h.run();
+            let button = h.query_by_label(show_all_label).expect("show hidden hole callouts button");
+            assert!(button.accesskit_node().is_disabled(), "hole show-all is disabled when nothing is hidden");
+            drawing = h.into_state();
+        }
+        let callout_text = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().text.clone();
+        let before_texts = drawing.pages()[0].sheet.texts.iter().filter(|text| text.text == callout_text).count();
+        let before_strokes = drawing.pages()[0].strokes.len();
+
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_hole_callout(), Some((0, key.clone())));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let hidden = drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(hidden.hidden, "Delete hides the selected hole callout");
+        assert_eq!(drawing.view.selected_hole_callout(), None, "Delete clears the hole callout selection");
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.hole_callouts"][key.as_str()]["hidden"], serde_json::json!(true));
+        let after_page = &drawing.pages()[0];
+        assert!(
+            after_page.sheet.texts.iter().filter(|text| text.text == callout_text).count() < before_texts,
+            "hidden hole callout text is no longer drawn"
+        );
+        assert_eq!(after_page.strokes.len(), before_strokes, "hole centre marks stay drawn when the designation is hidden");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "Undo restores the hole callout");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "Redo hides it again");
+
+        {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([420.0, 900.0])
+                .build_ui_state(|ui, drawing: &mut Standalone| drawing.decoration_section(ui, &lang, OpenModels::default), drawing);
+            h.run();
+            let button = h.query_by_label(show_all_label).expect("show hidden hole callouts button");
+            assert!(!button.accesskit_node().is_disabled(), "hole show-all is enabled while a callout is hidden");
+            button.click();
+            h.run();
+            harness_wait_ready(&mut h);
+            h.run();
+            assert!(!h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().hidden);
+            h.state_mut().undo().unwrap();
+            h.run();
+            let ctx = h.ctx.clone();
+            h.state_mut().start_render(ctx, OpenModels::default());
+            harness_wait_ready(&mut h);
+            h.run();
+            assert!(h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().hidden);
+            drawing = h.into_state();
+        }
+        let _ = (dir, drawing);
+    }
+
+    #[test]
+    fn hole_callout_note_editor_commit_reset_and_cancel() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_top_holes_drawing("callout-note");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        assert!(h.state().pending.is_none());
+        let key = first_visible_hole_callout_key(h.state());
+        let pos = hole_callout_screen_center(h.state(), screen, &key);
+        harness_double_click(&mut h, pos);
+        assert!(
+            matches!(&h.state().view.inline_note_edit, Some(InlineNoteEdit::HoleCallout { key: edited, .. }) if edited == &key),
+            "double click on a hole callout opens the note popup"
+        );
+        h.input_mut().events.push(egui::Event::Text("Прим.".into()));
+        h.run();
+        h.input_mut().events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().view.inline_note_edit.is_none(), "Enter closes the hole callout note popup");
+        let noted = h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(noted.note.as_deref(), Some("Прим."));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Прим."), "note renders as a second callout line");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_callouts"][key.as_str()]["note"], serde_json::json!("Прим."));
+
+        let pos = hole_callout_screen_center(h.state(), screen, &key);
+        h.run_steps(4);
+        harness_double_click(&mut h, pos);
+        assert!(matches!(h.state().view.inline_note_edit, Some(InlineNoteEdit::HoleCallout { .. })));
+        h.input_mut().events.push(egui::Event::Text("Лишнее".into()));
+        h.run();
+        h.input_mut().events.push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        h.run();
+        assert!(h.state().view.inline_note_edit.is_none(), "Esc closes the hole callout note popup");
+        let noted = h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(noted.note.as_deref(), Some("Прим."), "Esc keeps the previous note");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_hole_callout_placement(0, &key, Some([120.0, 80.0]), ctx.clone(), OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        let manual_pos = hole_callout_screen_center(h.state(), screen, &key);
+        assert!(h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().is_manual);
+        h.run_steps(4);
+        harness_double_click(&mut h, manual_pos);
+        let reset_label = lang.t("drawing-hole-callout-reset-position", "Reset to auto position");
+        assert!(h.query_by_label(reset_label).is_some(), "manual hole callout popup offers reset");
+        h.get_by_label(reset_label).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        let reset = h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(!reset.is_manual, "reset button clears manual hole callout placement");
+        assert_ne!(reset.placement, [120.0, 80.0]);
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_callouts"][key.as_str()].get("placement").is_none());
+        h.input_mut().events.push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        h.run();
+        assert!(h.state().view.inline_note_edit.is_none(), "Esc closes the popup after reset");
+
+        let auto_pos = hole_callout_screen_center(h.state(), screen, &key);
+        h.run_steps(4);
+        harness_double_click(&mut h, auto_pos);
+        assert!(matches!(h.state().view.inline_note_edit, Some(InlineNoteEdit::HoleCallout { .. })));
+        if let Some(InlineNoteEdit::HoleCallout { note, .. }) = &mut h.state_mut().view.inline_note_edit {
+            note.clear();
+        }
+        h.input_mut().events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        let cleared = h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(cleared.note, None, "empty note clears the stored hole callout note");
+        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Прим."), "removed note disappears from the sheet");
+
+        // Summary symbol callouts show the note as a second line under the sign.
+        let (dir2, path2) = make_sheet_top_holes_drawing("callout-note-symbol");
+        let mut symbol = Standalone::open(path2, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut symbol);
+        symbol.set_sheet_hole_table(
+            0,
+            Some(HoleTableConfig {
+                view: DimensionView::Top,
+                mode: Some(HoleTableMode::Summary),
+                marker: Some(HoleSummaryMarker::Symbol),
+                ..Default::default()
+            }),
+            ctx.clone(),
+            OpenModels::default(),
+        );
+        wait_for_preview(&mut symbol);
+        let mut sh = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            symbol,
+        );
+        sh.run();
+        let key = first_visible_hole_callout_key(sh.state());
+        let pos = hole_callout_screen_center(sh.state(), screen, &key);
+        harness_double_click(&mut sh, pos);
+        assert!(
+            matches!(&sh.state().view.inline_note_edit, Some(InlineNoteEdit::HoleCallout { key: edited, .. }) if edited == &key),
+            "double click on a symbol callout opens the note popup"
+        );
+        sh.input_mut().events.push(egui::Event::Text("Знак".into()));
+        sh.run();
+        sh.input_mut().events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        sh.run();
+        harness_wait_ready(&mut sh);
+        sh.run();
+        let noted = sh.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(noted.symbol.is_some());
+        assert_eq!(noted.note.as_deref(), Some("Знак"));
+        assert!(sh.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Знак"), "symbol note renders under the sign");
+        let _ = (dir, dir2);
+    }
+
+    #[test]
+    fn hole_callout_context_menu_reset_hide_show_all_and_tree_menu() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_top_holes_drawing("callout-context");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        top_hole_table_setup(&mut drawing, &ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let key = first_visible_hole_callout_key(h.state());
+        let pos = hole_callout_screen_center(h.state(), screen, &key);
+        let right_click = |h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2| {
+            h.hover_at(pos);
+            h.step();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+                h.step();
+            }
+            h.run();
+        };
+        right_click(&mut h, pos);
+        assert!(
+            matches!(h.state().view.label_context_menu, Some((LabelHit::HoleCallout { .. }, _))),
+            "right click on a hole callout opens its context menu"
+        );
+        h.get_by_label(lang.t("drawing-hole-callout-hide", "Hide")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "context menu hides the hole callout");
+
+        // The hole table menu offers showing hidden hole callouts.
+        let show_all_label = lang.t("drawing-hole-callout-show-all", "Show hidden hole designations");
+        h.state_mut().view.label_context_menu = Some((LabelHit::HoleTable { page_index: 0 }, Pos2::new(120.0, 120.0)));
+        h.run();
+        h.get_by_label(show_all_label).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(
+            !h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().hidden,
+            "hole table menu restores hidden callouts"
+        );
+
+        // Reset manual placement from the sheet callout menu.
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_hole_callout_placement(0, &key, Some([120.0, 80.0]), ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        let pos = hole_callout_screen_center(h.state(), screen, &key);
+        right_click(&mut h, pos);
+        assert!(matches!(h.state().view.label_context_menu, Some((LabelHit::HoleCallout { .. }, _))));
+        h.get_by_label(lang.t("drawing-hole-callout-reset-position", "Reset to auto position")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(!h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == key).unwrap().is_manual);
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.hole_callouts"][key.as_str()].get("placement").is_none());
+
+        // Show hidden callouts of another callout from the visible callout menu.
+        let keys: Vec<String> =
+            h.state().pages()[0].hole_callouts.iter().filter(|callout| !callout.hidden).map(|callout| callout.key.clone()).take(2).collect();
+        assert_eq!(keys.len(), 2, "two visible hole callouts");
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_hole_callout_hidden(0, &keys[1], true, ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        let pos = hole_callout_screen_center(h.state(), screen, &keys[0]);
+        right_click(&mut h, pos);
+        h.get_by_label(show_all_label).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(!h.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == keys[1]).unwrap().hidden);
+
+        // Tree rows expose the same callout actions.
+        let drawing = h.into_state();
+        let mut t = bend_tree_canvas_harness(drawing, crate::i18n::I18n::of("ru"));
+        t.run();
+        let tree_click = |t: &mut egui_kittest::Harness<'_, Standalone>, row_label: &str, item_label: &str| {
+            let pos = t.get_by_label(row_label).rect().center();
+            t.hover_at(pos);
+            t.input_mut().events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                t.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            t.run();
+            t.get_by_label(item_label).click();
+            t.run();
+        };
+        let row = hole_callout_row_label(&lang, t.state(), &keys[0]);
+        tree_click(&mut t, &row, lang.t("drawing-hole-callout-hide", "Hide"));
+        harness_wait_ready(&mut t);
+        t.run();
+        assert!(t.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == keys[0]).unwrap().hidden, "tree Hide hides the hole callout");
+        let hidden_row = format!("{} {}", row, lang.t("drawing-hole-callout-hidden-suffix", "(hidden)"));
+        tree_click(&mut t, &hidden_row, lang.t("drawing-hole-callout-show", "Show"));
+        harness_wait_ready(&mut t);
+        t.run();
+        assert!(
+            !t.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == keys[0]).unwrap().hidden,
+            "tree Show restores the hole callout"
+        );
+        let ctx = t.ctx.clone();
+        t.state_mut().set_sheet_hole_callout_placement(0, &keys[0], Some([120.0, 80.0]), ctx, OpenModels::default());
+        harness_wait_ready(&mut t);
+        t.run();
+        tree_click(&mut t, &row, lang.t("drawing-hole-callout-reset-position", "Reset to auto position"));
+        harness_wait_ready(&mut t);
+        t.run();
+        assert!(
+            !t.state().pages()[0].hole_callouts.iter().find(|callout| callout.key == keys[0]).unwrap().is_manual,
+            "tree Reset clears manual placement"
+        );
         let _ = dir;
     }
 }

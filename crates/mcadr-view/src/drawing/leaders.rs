@@ -3,7 +3,7 @@
 use mcadr_drawing::leader::{LeaderKind, LeaderShelfSide};
 use mcadr_drawing::sheet::LeaderEnding;
 use mcadr_model::drawing::DrawingPage;
-use mcadr_model::drawing::automation::{BendCollisionTarget, NormcontrolIssue, analyze_leaders_and_tt_normcontrol_with_lines};
+use mcadr_model::drawing::automation::{BendCollisionTarget, HoleCollisionTarget, NormcontrolIssue, analyze_leaders_and_tt_normcontrol_with_lines};
 use mcadr_model::drawing::dimensions::{Anchor, DimensionView, DrawingAnnotation, LeaderAnnotation, LeaderTarget, LeaderTipSpec};
 
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
@@ -823,6 +823,49 @@ fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
         }
         NormcontrolIssue::BendCalloutOverlap { first, second } => {
             lang.f("drawing-tr-issue-bend-overlap", "Bend callouts { $first } and { $second } overlap.", &[("first", first), ("second", second)])
+        }
+        NormcontrolIssue::HoleCalloutMissingRow { key, label } => lang.f(
+            "drawing-tr-issue-hole-callout-row",
+            "Hole designation { $label } ({ $key }) has no row in the hole table.",
+            &[("label", label), ("key", key)],
+        ),
+        NormcontrolIssue::HoleTableRowMissingCallout { key, label } => lang.f(
+            "drawing-tr-issue-hole-row-callout",
+            "Hole table row { $label } ({ $key }) has no designation on the sheet.",
+            &[("label", label), ("key", key)],
+        ),
+        NormcontrolIssue::HoleNumberMismatch { key, callout_number, row_number } => lang.f(
+            "drawing-tr-issue-hole-number",
+            "Hole designation { $number } ({ $key }) does not match hole table row { $row }.",
+            &[("number", &callout_number.to_string()), ("key", key), ("row", &row_number.to_string())],
+        ),
+        NormcontrolIssue::HoleSummaryCountMismatch { group_key, marker, shown, actual } => lang.f(
+            "drawing-tr-issue-hole-summary-count",
+            "Hole group { $marker } ({ $key }) shows { $shown } hole(s), expected { $actual }.",
+            &[("marker", marker), ("key", group_key), ("shown", &shown.to_string()), ("actual", &actual.to_string())],
+        ),
+        NormcontrolIssue::HoleTableDatumLost => lang.t("drawing-tr-issue-hole-datum-lost", "The hole table datum base is lost.").to_owned(),
+        NormcontrolIssue::HoleDuplicateDimension { annotation, hole_key } => lang.f(
+            "drawing-tr-issue-hole-duplicate-dim",
+            "Dimension { $index } duplicates the hole table entry for { $key }.",
+            &[("index", &(annotation + 1).to_string()), ("key", hole_key)],
+        ),
+        NormcontrolIssue::HoleCalloutCollision { key, target } => {
+            let target_text = match target {
+                HoleCollisionTarget::Dimension(index) => {
+                    lang.f("drawing-tr-issue-hole-target-dimension", "dimension { $index }", &[("index", &(index + 1).to_string())])
+                }
+                HoleCollisionTarget::Contour => lang.t("drawing-tr-issue-hole-target-contour", "contour").to_owned(),
+                HoleCollisionTarget::HoleTable => lang.t("drawing-tr-issue-hole-target-table", "hole table").to_owned(),
+            };
+            lang.f(
+                "drawing-tr-issue-hole-collision",
+                "Hole designation { $key } collides with { $target }.",
+                &[("key", key), ("target", &target_text)],
+            )
+        }
+        NormcontrolIssue::HoleCalloutOverlap { first, second } => {
+            lang.f("drawing-tr-issue-hole-overlap", "Hole designations { $first } and { $second } overlap.", &[("first", first), ("second", second)])
         }
     }
 }

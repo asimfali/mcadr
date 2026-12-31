@@ -1206,6 +1206,8 @@ pub(super) struct ProjectionTargets {
     circles: Vec<(Vec2, f64)>,
     hole_patterns: HolePatterns,
     projected_circles: BTreeMap<TopoId, ProjectedCircle>,
+    /// Circle IDs that bound a hole (rather than an outer contour or a boss).
+    hole_circles: BTreeSet<TopoId>,
     cylinders: BTreeMap<TopoId, ProjectedCylinder>,
     spheres: BTreeSet<TopoId>,
     corners: BTreeMap<TopoId, [Vec2; 2]>,
@@ -1269,6 +1271,7 @@ impl ProjectionTargets {
         let corners = self.corners.iter().filter(|(_, pts)| inside_v(pts[0]) || inside_v(pts[1])).map(|(&id, &pts)| (id, pts)).collect();
         let small_fillet_corners = self.small_fillet_corners.iter().filter(|(_, p)| inside_v(**p)).map(|(&id, &p)| (id, p)).collect();
         let circles = self.circles.iter().copied().filter(|(c, _)| inside_v(*c)).collect();
+        let hole_circles = self.hole_circles.iter().copied().filter(|id| projected_circles.contains_key(id)).collect();
         let spheres = self.spheres.iter().copied().filter(|id| projected_circles.contains_key(id) || arcs.contains_key(id)).collect();
         let section_hole_links =
             self.section_hole_links.iter().filter(|(id, _)| cylinders.contains_key(id)).map(|(&id, l)| (id, l.clone())).collect();
@@ -1279,6 +1282,7 @@ impl ProjectionTargets {
             circles,
             hole_patterns: HolePatterns::default(),
             projected_circles,
+            hole_circles,
             cylinders,
             spheres,
             corners,
@@ -1352,6 +1356,7 @@ impl ProjectionTargets {
         let corners = self.corners.iter().filter(|(_, pts)| keep_pt(pts[0]) || keep_pt(pts[1])).map(|(&id, &pts)| (id, pts)).collect();
         let small_fillet_corners = self.small_fillet_corners.iter().filter(|(_, p)| keep_pt(**p)).map(|(&id, &p)| (id, p)).collect();
         let circles = self.circles.iter().copied().filter(|(c, _)| keep_pt(*c)).collect();
+        let hole_circles = self.hole_circles.iter().copied().filter(|id| projected_circles.contains_key(id)).collect();
         let spheres = self.spheres.iter().copied().filter(|id| projected_circles.contains_key(id) || arcs.contains_key(id)).collect();
         let section_hole_links =
             self.section_hole_links.iter().filter(|(id, _)| cylinders.contains_key(id)).map(|(&id, l)| (id, l.clone())).collect();
@@ -1362,6 +1367,7 @@ impl ProjectionTargets {
             circles,
             hole_patterns: if keep_inside { HolePatterns::default() } else { self.hole_patterns.clone() },
             projected_circles,
+            hole_circles,
             cylinders,
             spheres,
             corners,
@@ -1383,6 +1389,10 @@ impl ProjectionTargets {
         for (id, circle) in inner.projected_circles {
             out.projected_circles.entry(id).and_modify(|c| c.visible.extend_from_slice(&circle.visible)).or_insert(circle);
         }
+        let projected = &out.projected_circles;
+        out.hole_circles.retain(|id| projected.contains_key(id));
+        let inner_holes: Vec<TopoId> = inner.hole_circles.iter().copied().filter(|id| projected.contains_key(id)).collect();
+        out.hole_circles.extend(inner_holes);
         for (id, cyl) in inner.cylinders {
             out.cylinders
                 .entry(id)
@@ -1474,6 +1484,7 @@ impl ProjectionTargets {
             }
         }
         let circles: Vec<(Vec2, f64)> = self.circles.iter().copied().filter(|&(c, _)| !is_hidden_pt(c.into())).collect();
+        let hole_circles = self.hole_circles.iter().copied().filter(|id| projected_circles.contains_key(id)).collect();
         let mut arcs = BTreeMap::new();
         for (&id, arc) in &self.arcs {
             if arc.visible.is_empty() {
@@ -1512,6 +1523,7 @@ impl ProjectionTargets {
             circles,
             hole_patterns: self.hole_patterns.clone(),
             projected_circles,
+            hole_circles,
             cylinders,
             spheres,
             corners,
@@ -1536,6 +1548,7 @@ impl ProjectionTargets {
         bytes += self.arcs.values().map(|arc| arc_bytes(arc) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
         bytes += self.circles.len() * std::mem::size_of::<(Vec2, f64)>();
         bytes += self.projected_circles.values().map(|circle| circle_bytes(circle) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes += self.hole_circles.len() * (std::mem::size_of::<TopoId>() + 16);
         bytes += self.cylinders.values().map(|cylinder| cylinder_bytes(cylinder) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
         bytes += self.spheres.len() * (std::mem::size_of::<TopoId>() + 16);
         bytes += self.corners.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<[Vec2; 2]>() + 32);
@@ -1637,7 +1650,8 @@ impl DimensionGeometry {
             // An ambiguous topology reference cannot be picked or silently rebound.
             targets.entry((id, kind)).and_modify(|points| *points = None).or_insert(Some(points));
         };
-        for (&id, piece) in flat.ids.iter().zip(&flat.pieces) {
+        let mut hole_circles = BTreeSet::new();
+        for (index, (&id, piece)) in flat.ids.iter().zip(&flat.pieces).enumerate() {
             match *piece {
                 FlatPiece::Line(start, end) => {
                     insert(id, AnchorKind::Start, [start.into(); 2]);
@@ -1656,6 +1670,9 @@ impl DimensionGeometry {
                     insert(id, AnchorKind::Center, [center.into(); 2]);
                     circles.push((center, radius));
                     projected_circles.insert(id, ProjectedCircle { center, radius, visible: Vec::new() });
+                    if !flat.outer.contains(&index) {
+                        hole_circles.insert(id);
+                    }
                 }
                 _ => {}
             }
@@ -1797,6 +1814,7 @@ impl DimensionGeometry {
                 ),
                 circles,
                 projected_circles,
+                hole_circles,
                 cylinders: BTreeMap::new(),
                 spheres: BTreeSet::new(),
                 corners,
@@ -1864,6 +1882,7 @@ impl DimensionGeometry {
             add_line(id, edge.endpoints);
         }
         let arc_list: Vec<(Vec2, f64)> = projection.arcs.values().map(|arc| (arc.center, arc.radius)).collect();
+        let hole_circles: BTreeSet<TopoId> = projection.hole_faces.keys().copied().collect();
         let hole_patterns = HolePatterns::detect(
             projection.hole_faces.iter().map(|(&id, &face)| {
                 let circle = &projection.projected_circles[&id];
@@ -1894,6 +1913,7 @@ impl DimensionGeometry {
             circles: projection.circles.clone(),
             hole_patterns,
             projected_circles: std::mem::take(&mut projection.projected_circles),
+            hole_circles,
             cylinders: std::mem::take(&mut projection.cylinders),
             spheres: std::mem::take(&mut projection.spheres),
             corners,
@@ -2870,8 +2890,69 @@ impl DimensionGeometry {
         self.data.faces.iter().next().map(|id| format!("{id:?}"))
     }
 
+    /// Hole circles on this view: `(id, model centre, radius)` sorted by id.
+    pub fn hole_circles(&self) -> Vec<(TopoId, [f64; 2], f64)> {
+        self.data
+            .hole_circles
+            .iter()
+            .filter_map(|&id| {
+                let circle = self.data.projected_circles.get(&id)?;
+                Some((id, [circle.center.x, circle.center.y], circle.radius))
+            })
+            .collect()
+    }
+
+    /// Datum point in view model millimetres: the explicit anchor when it resolves, or the
+    /// lower-left corner of the view outline when `datum` is `None`.
+    pub fn datum_point(&self, datum: Option<&Anchor>) -> Option<[f64; 2]> {
+        match datum {
+            Some(anchor) => self.anchor_point(anchor),
+            None => Some(self.transform.minimum),
+        }
+    }
+
+    /// Maps a model point to sheet (paper) millimetres.
+    pub fn paper_point(&self, model: [f64; 2]) -> [f64; 2] {
+        self.transform.paper(model)
+    }
+
+    /// Maps a sheet (paper) point back to view model millimetres.
+    pub fn model_point(&self, paper: [f64; 2]) -> [f64; 2] {
+        self.transform.local(paper)
+    }
+
+    /// All valid linear anchor points of this view in deterministic id/kind order.
+    pub fn anchor_candidates(&self) -> Vec<(Anchor, [f64; 2])> {
+        self.data
+            .targets
+            .iter()
+            .filter(|(_, points)| points[0].iter().all(|v| v.is_finite()))
+            .map(|(&(id, kind), &points)| (Anchor { id: format!("{id:?}"), kind }, points[0]))
+            .collect()
+    }
+
+    /// Nearest anchor candidate to `paper` on paper within `max_distance_mm`; ties keep the
+    /// earlier candidate order.
+    pub fn nearest_anchor(&self, paper: [f64; 2], max_distance_mm: f64) -> Option<Anchor> {
+        if !paper.iter().all(|v| v.is_finite()) || !max_distance_mm.is_finite() || max_distance_mm <= 0.0 {
+            return None;
+        }
+        let mut best: Option<(f64, Anchor)> = None;
+        for (anchor, point) in self.anchor_candidates() {
+            let mapped = self.transform.paper(point);
+            let distance = libm::hypot(mapped[0] - paper[0], mapped[1] - paper[1]);
+            if !distance.is_finite() {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(current, _)| distance < *current) {
+                best = Some((distance, anchor));
+            }
+        }
+        best.filter(|(distance, _)| *distance <= max_distance_mm).map(|(_, anchor)| anchor)
+    }
+
     /// Model-space point of a linear anchor, for closed-chain detection.
-    pub(super) fn anchor_point(&self, anchor: &Anchor) -> Option<[f64; 2]> {
+    pub(crate) fn anchor_point(&self, anchor: &Anchor) -> Option<[f64; 2]> {
         let points = self.data.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
         Some(points[0])
     }
@@ -4344,5 +4425,53 @@ mod hole_pattern_tests {
         };
         let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
         assert!(resolved.nominal_mm > 0.0);
+    }
+    #[test]
+    fn flat_hole_circles_and_datum_helpers() {
+        use crate::drawing::{ViewTransform, load_standard};
+        use mcadr_ops::{Op, Value as Feature};
+        let graph = crate::parse(include_str!("../../../../tests/models/sheet_pattern_cuts.json")).unwrap();
+        let eval = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let flat = graph
+            .nodes()
+            .iter()
+            .zip(&eval.results)
+            .find_map(|(node, result)| match (&node.op, result.as_ref().ok().map(AsRef::as_ref)) {
+                (Op::Unfold { .. }, Some(Feature::Flat(flat))) => Some(flat.clone()),
+                _ => None,
+            })
+            .expect("sheet_pattern_cuts has an unfold");
+        let template = load_standard("ESKD", None).unwrap();
+        let transform = ViewTransform::affine([50.0, 40.0], [0.0, 0.0], 1.0);
+        let geometry = DimensionGeometry::flat(&flat, transform.clone(), &template, TextStyle::gost(2.5));
+        let circles = geometry.hole_circles();
+        assert_eq!(circles.len(), 6);
+        assert!(circles.windows(2).all(|pair| pair[0].0 < pair[1].0), "hole circles must be sorted by id");
+        assert!(circles.iter().all(|(_, center, radius)| *radius > 0.0 && center.iter().all(|value| value.is_finite())));
+        assert_eq!(geometry.datum_point(None), Some(transform.minimum));
+        let (first_id, first_center, _) = circles[0];
+        let center_anchor = Anchor { id: format!("{first_id:?}"), kind: AnchorKind::Center };
+        assert_eq!(geometry.datum_point(Some(&center_anchor)), Some(first_center));
+        let candidates = geometry.anchor_candidates();
+        assert!(!candidates.is_empty());
+        let paper = [61.0, 47.0];
+        let model = geometry.model_point(paper);
+        assert_eq!(geometry.paper_point(model), paper);
+        let mut expected = (&candidates[0].0, f64::INFINITY);
+        for (anchor, point) in &candidates {
+            let mapped = geometry.paper_point(*point);
+            let distance = libm::hypot(mapped[0] - paper[0], mapped[1] - paper[1]);
+            if distance < expected.1 {
+                expected = (anchor, distance);
+            }
+        }
+        assert_eq!(geometry.nearest_anchor(paper, 1e6).as_ref(), Some(expected.0));
+        let (anchor, point) = &candidates[0];
+        let paper = geometry.paper_point(*point);
+        assert_eq!(geometry.nearest_anchor(paper, 0.001).as_ref(), Some(anchor));
+        assert!(geometry.nearest_anchor(paper, 0.0).is_none());
+        assert!(geometry.nearest_anchor(paper, f64::NAN).is_none());
+        let missing = Anchor { id: format!("{:?}", TopoId::derive("missing.hole.datum").finish()), kind: AnchorKind::Center };
+        assert_eq!(geometry.datum_point(Some(&missing)), None);
     }
 }

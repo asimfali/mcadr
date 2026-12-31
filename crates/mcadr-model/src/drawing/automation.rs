@@ -14,8 +14,8 @@ use mcadr_drawing::hatch::nominal_text_masks;
 use mcadr_drawing::leader::{LeaderObstacles, segments_intersect_exact};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::{
-    BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, SheetRect,
-    StandardTemplate,
+    BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, DrawingElement, FlatViewOrientation,
+    HoleSummarySymbol, HoleTableMode, SheetRect, StandardTemplate,
 };
 use mcadr_math::{Vec2, Vec3};
 use mcadr_ops::{Flat, FlatPiece};
@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, LeaderAnnotation, RadiusDimension};
 use super::{
-    BreakAxis, DimensionView, DrawingPage, PartBreak, PlacedBendCallout, ProjectionDirection, ProjectionSide, SCALE_DENOMINATORS, SymmetryAxes,
-    detect_flat_symmetry_axes,
+    BreakAxis, DimensionView, DrawingPage, HoleTableRowInfo, PartBreak, PlacedBendCallout, PlacedHoleCallout, ProjectionDirection, ProjectionSide,
+    SCALE_DENOMINATORS, SymmetryAxes, detect_flat_symmetry_axes,
 };
 
 /// Stable, origin-based identifier of a technological dimensioning requirement.
@@ -3428,6 +3428,15 @@ pub enum BendCollisionTarget {
     BendTable,
 }
 
+/// What a hole callout collides with on the sheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleCollisionTarget {
+    Dimension(usize),
+    Contour,
+    HoleTable,
+}
+
 /// One deterministic norm-control finding for leaders, notes and technical requirements.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -3463,6 +3472,22 @@ pub enum NormcontrolIssue {
     BendCalloutCollision { key: String, target: BendCollisionTarget },
     /// Two bend callouts overlap each other.
     BendCalloutOverlap { first: String, second: String },
+    /// A hole callout has no matching row in the hole table.
+    HoleCalloutMissingRow { key: String, label: String },
+    /// A hole table row (or hole in a summary group) has no matching callout on the sheet.
+    HoleTableRowMissingCallout { key: String, label: String },
+    /// A hole callout number disagrees with its hole table row.
+    HoleNumberMismatch { key: String, callout_number: u32, row_number: u32 },
+    /// A summary hole group count disagrees with its holes.
+    HoleSummaryCountMismatch { group_key: String, marker: String, shown: u32, actual: u32 },
+    /// The configured hole table datum base could not be resolved.
+    HoleTableDatumLost,
+    /// A dimension duplicates the hole table entry for a hole.
+    HoleDuplicateDimension { annotation: usize, hole_key: String },
+    /// A hole callout collides with another sheet object.
+    HoleCalloutCollision { key: String, target: HoleCollisionTarget },
+    /// Two hole callouts overlap each other.
+    HoleCalloutOverlap { first: String, second: String },
 }
 
 /// Deterministic norm-control report for one drawing sheet.
@@ -3889,6 +3914,173 @@ fn push_bend_collision_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIs
     }
 }
 
+fn hole_symbol_name(symbol: HoleSummarySymbol) -> &'static str {
+    match symbol {
+        HoleSummarySymbol::Quadrant => "quadrant",
+        HoleSummarySymbol::Half => "half",
+        HoleSummarySymbol::ThreeQuarters => "three_quarters",
+        HoleSummarySymbol::Diagonals => "diagonals",
+    }
+}
+
+fn hole_callout_label(callout: &PlacedHoleCallout) -> String {
+    if !callout.text.is_empty() {
+        callout.text.clone()
+    } else if let Some(marker) = &callout.group_marker {
+        marker.clone()
+    } else if let Some(symbol) = callout.symbol {
+        hole_symbol_name(symbol).to_owned()
+    } else {
+        callout.number.to_string()
+    }
+}
+
+fn hole_row_marker(row: &HoleTableRowInfo) -> Option<String> {
+    row.marker.clone().or_else(|| row.marker_symbol.map(|symbol| hole_symbol_name(symbol).to_owned()))
+}
+
+fn hole_topo_id_from_key(key: &str) -> Option<TopoId> {
+    key.strip_prefix("hole-").and_then(TopoId::parse)
+}
+
+fn push_hole_sync_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    if page.hole_table_config.is_some() && page.hole_table_datum_lost {
+        issues.push(NormcontrolIssue::HoleTableDatumLost);
+    }
+    if !page.hole_table_shown {
+        return;
+    }
+    let visible: Vec<&PlacedHoleCallout> = page.hole_callouts.iter().filter(|callout| !callout.hidden).collect();
+    let visible_by_key: BTreeMap<&str, &PlacedHoleCallout> = visible.iter().map(|callout| (callout.key.as_str(), *callout)).collect();
+    match page.hole_table_mode {
+        Some(HoleTableMode::Coordinate) => {
+            let table_keys: BTreeSet<&str> = page.hole_table_rows.iter().flat_map(|row| row.hole_keys.iter().map(String::as_str)).collect();
+            for callout in &visible {
+                if !table_keys.contains(callout.key.as_str()) {
+                    issues.push(NormcontrolIssue::HoleCalloutMissingRow { key: callout.key.clone(), label: hole_callout_label(callout) });
+                }
+            }
+            for row in &page.hole_table_rows {
+                let has_visible = row.hole_keys.iter().any(|key| visible_by_key.contains_key(key.as_str()));
+                if !has_visible {
+                    let key = row.hole_keys.first().cloned().unwrap_or_else(|| row.key.clone());
+                    let label = row.number.map(|number| number.to_string()).unwrap_or_else(|| row.key.clone());
+                    issues.push(NormcontrolIssue::HoleTableRowMissingCallout { key, label });
+                }
+                let Some(row_number) = row.number else { continue };
+                for key in &row.hole_keys {
+                    let Some(callout) = visible_by_key.get(key.as_str()) else { continue };
+                    if callout.number != row_number {
+                        issues.push(NormcontrolIssue::HoleNumberMismatch { key: key.clone(), callout_number: callout.number, row_number });
+                    }
+                }
+            }
+        }
+        Some(HoleTableMode::Summary) => {
+            let table_keys: BTreeSet<&str> = page.hole_table_rows.iter().flat_map(|row| row.hole_keys.iter().map(String::as_str)).collect();
+            for callout in &visible {
+                if !table_keys.contains(callout.key.as_str()) {
+                    issues.push(NormcontrolIssue::HoleCalloutMissingRow { key: callout.key.clone(), label: hole_callout_label(callout) });
+                }
+            }
+            let mut missing_seen: BTreeSet<&str> = BTreeSet::new();
+            for row in &page.hole_table_rows {
+                let marker = hole_row_marker(row);
+                let label = marker.clone().unwrap_or_else(|| row.key.clone());
+                for key in &row.hole_keys {
+                    if !visible_by_key.contains_key(key.as_str()) && missing_seen.insert(key.as_str()) {
+                        issues.push(NormcontrolIssue::HoleTableRowMissingCallout { key: key.clone(), label: label.clone() });
+                    }
+                }
+                let actual = u32::try_from(row.hole_keys.len()).unwrap_or(u32::MAX);
+                if row.count != actual {
+                    issues.push(NormcontrolIssue::HoleSummaryCountMismatch {
+                        group_key: row.key.clone(),
+                        marker: marker.unwrap_or_default(),
+                        shown: row.count,
+                        actual,
+                    });
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn push_hole_duplicate_dim_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    if !page.hole_table_shown {
+        return;
+    }
+    let Some(table_view) = page.hole_table_view else { return };
+    let mut holes: BTreeSet<TopoId> = BTreeSet::new();
+    for row in &page.hole_table_rows {
+        for key in &row.hole_keys {
+            if let Some(id) = hole_topo_id_from_key(key) {
+                holes.insert(id);
+            }
+        }
+    }
+    for callout in &page.hole_callouts {
+        if let Some(id) = hole_topo_id_from_key(&callout.key) {
+            holes.insert(id);
+        }
+    }
+    if holes.is_empty() {
+        return;
+    }
+    for (index, annotation) in page.annotations().iter().enumerate() {
+        if annotation.view() != table_view {
+            continue;
+        }
+        let hit = match annotation {
+            DrawingAnnotation::Diameter(dimension) => TopoId::parse(&dimension.diameter_target).filter(|id| holes.contains(id)),
+            DrawingAnnotation::Linear(dimension) if !dimension.reference => dimension.anchors.iter().find_map(|anchor| {
+                if anchor.kind != AnchorKind::Center {
+                    return None;
+                }
+                TopoId::parse(&anchor.id).filter(|id| holes.contains(id))
+            }),
+            _ => None,
+        };
+        if let Some(id) = hit {
+            issues.push(NormcontrolIssue::HoleDuplicateDimension { annotation: index, hole_key: super::hole_callout_key(&id) });
+        }
+    }
+}
+
+fn push_hole_collision_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    let visible: Vec<&PlacedHoleCallout> = page.hole_callouts.iter().filter(|callout| !callout.hidden).collect();
+    for callout in &visible {
+        let rect = SheetRect { x: callout.rect[0], y: callout.rect[1], w: callout.rect[2], h: callout.rect[3] };
+        if let Some([x, y, w, h]) = page.hole_table_rect
+            && rects_overlap(rect, SheetRect { x, y, w, h })
+        {
+            issues.push(NormcontrolIssue::HoleCalloutCollision { key: callout.key.clone(), target: HoleCollisionTarget::HoleTable });
+        }
+        let view = page.hole_table_view.unwrap_or(callout.view_key);
+        let hits_contour =
+            page.strokes.iter().any(|stroke| stroke.element == DrawingElement::Contour && stroke_intersects_rect(*stroke, rect))
+                || page.dimensions.contour_views.iter().find(|(key, _)| *key == view).is_some_and(|(_, range)| {
+                    page.dimensions.contours[range.clone()].iter().any(|(stroke, _)| stroke_intersects_rect(*stroke, rect))
+                });
+        if hits_contour {
+            issues.push(NormcontrolIssue::HoleCalloutCollision { key: callout.key.clone(), target: HoleCollisionTarget::Contour });
+        }
+        for index in callout_collides_dimension(page, rect) {
+            issues.push(NormcontrolIssue::HoleCalloutCollision { key: callout.key.clone(), target: HoleCollisionTarget::Dimension(index) });
+        }
+    }
+    for (first_index, first) in visible.iter().enumerate() {
+        let first_rect = SheetRect { x: first.rect[0], y: first.rect[1], w: first.rect[2], h: first.rect[3] };
+        for second in visible.iter().skip(first_index + 1) {
+            let second_rect = SheetRect { x: second.rect[0], y: second.rect[1], w: second.rect[2], h: second.rect[3] };
+            if rects_overlap(first_rect, second_rect) {
+                issues.push(NormcontrolIssue::HoleCalloutOverlap { first: first.key.clone(), second: second.key.clone() });
+            }
+        }
+    }
+}
+
 /// Checks technical requirement references, letter links and leader intersections on a sheet.
 pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
     analyze_leaders_and_tt_normcontrol_with_lines(page, settings, &page.technical_requirements)
@@ -3961,6 +4153,15 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
     }
     if settings.bend_check_callout_collisions {
         push_bend_collision_issues(page, &mut issues);
+    }
+    if settings.hole_check_table_sync {
+        push_hole_sync_issues(page, &mut issues);
+    }
+    if settings.hole_check_duplicate_dims {
+        push_hole_duplicate_dim_issues(page, &mut issues);
+    }
+    if settings.hole_check_callout_collisions {
+        push_hole_collision_issues(page, &mut issues);
     }
     NormcontrolReport { issues }
 }
@@ -4894,5 +5095,370 @@ mod tests {
         assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendLsCountMismatch { .. })), "{issues:?}");
         assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendTableAngleMismatch { .. })), "{issues:?}");
         assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::BendCalloutOverlap { .. })), "{issues:?}");
+    }
+
+    fn hole_table_page(fonts: &FontStore, metadata: serde_json::Value) -> DrawingPage {
+        let mut model: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/sheet_pattern_cuts.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "drawing",
+            "op": "drawing_sheet",
+            "standard": "ESKD",
+            "format": "A4",
+            "orientation": "landscape",
+            "inputs": ["blank"],
+            "metadata": metadata,
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), fonts).unwrap().remove(0)
+    }
+
+    fn hole_issues(report: &NormcontrolReport) -> Vec<NormcontrolIssue> {
+        report
+            .issues
+            .iter()
+            .filter(|issue| {
+                matches!(
+                    issue,
+                    NormcontrolIssue::HoleCalloutMissingRow { .. }
+                        | NormcontrolIssue::HoleTableRowMissingCallout { .. }
+                        | NormcontrolIssue::HoleNumberMismatch { .. }
+                        | NormcontrolIssue::HoleSummaryCountMismatch { .. }
+                        | NormcontrolIssue::HoleTableDatumLost
+                        | NormcontrolIssue::HoleDuplicateDimension { .. }
+                        | NormcontrolIssue::HoleCalloutCollision { .. }
+                        | NormcontrolIssue::HoleCalloutOverlap { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn hole_collision_issues(report: &NormcontrolReport) -> Vec<NormcontrolIssue> {
+        report
+            .issues
+            .iter()
+            .filter(|issue| matches!(issue, NormcontrolIssue::HoleCalloutCollision { .. } | NormcontrolIssue::HoleCalloutOverlap { .. }))
+            .cloned()
+            .collect()
+    }
+
+    fn hole_non_collision_issues(report: &NormcontrolReport) -> Vec<NormcontrolIssue> {
+        hole_issues(report)
+            .into_iter()
+            .filter(|issue| !matches!(issue, NormcontrolIssue::HoleCalloutCollision { .. } | NormcontrolIssue::HoleCalloutOverlap { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn hole_normcontrol_sync_coordinate_and_summary() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+        let table_key = crate::drawing::HOLE_TABLE_KEY;
+        let callouts_key = crate::drawing::HOLE_CALLOUTS_KEY;
+
+        let base = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        assert!(base.hole_table_shown);
+        assert_eq!(base.hole_table_mode, Some(HoleTableMode::Coordinate));
+        let clean = analyze_leaders_and_tt_normcontrol(&base, &settings);
+        assert!(hole_non_collision_issues(&clean).is_empty(), "{clean:?}");
+
+        let key = base.hole_table_rows[0].key.clone();
+        let number = base.hole_table_rows[0].number.unwrap();
+        let hidden = hole_table_page(
+            &fonts,
+            serde_json::json!({
+                (table_key): {"view": "flat"},
+                (callouts_key): { (key.clone()): {"hidden": true} }
+            }),
+        );
+        let hidden_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&hidden, &settings));
+        assert_eq!(
+            hidden_issues,
+            vec![NormcontrolIssue::HoleTableRowMissingCallout { key: key.clone(), label: number.to_string() }],
+            "{hidden_issues:?}"
+        );
+
+        let mut extra_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let mut extra = extra_page.hole_callouts[0].clone();
+        extra.key = "hole-extra".into();
+        extra.text = "X".into();
+        extra.rect = [1000.0, 1000.0, 5.0, 5.0];
+        extra_page.hole_callouts.push(extra);
+        let extra_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&extra_page, &settings));
+        assert!(extra_issues.contains(&NormcontrolIssue::HoleCalloutMissingRow { key: "hole-extra".into(), label: "X".into() }), "{extra_issues:?}");
+
+        let mut number_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        number_page.hole_table_rows[0].number = Some(number + 1);
+        let number_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&number_page, &settings));
+        assert_eq!(
+            number_issues,
+            vec![NormcontrolIssue::HoleNumberMismatch { key: key.clone(), callout_number: number, row_number: number + 1 }],
+            "{number_issues:?}"
+        );
+
+        let summary = hole_table_page(
+            &fonts,
+            serde_json::json!({
+                (table_key): {"view": "flat", "mode": "summary", "marker": "letter"}
+            }),
+        );
+        assert_eq!(summary.hole_table_mode, Some(HoleTableMode::Summary));
+        assert_eq!(summary.hole_table_rows.len(), 1);
+        let summary_row = &summary.hole_table_rows[0];
+        let marker = summary_row.marker.clone().unwrap();
+        let actual = u32::try_from(summary_row.hole_keys.len()).unwrap();
+        assert_eq!(summary_row.count, actual);
+        let clean_summary = analyze_leaders_and_tt_normcontrol(&summary, &settings);
+        assert!(hole_non_collision_issues(&clean_summary).is_empty(), "{clean_summary:?}");
+
+        let mut count_page = hole_table_page(
+            &fonts,
+            serde_json::json!({
+                (table_key): {"view": "flat", "mode": "summary", "marker": "letter"}
+            }),
+        );
+        count_page.hole_table_rows[0].count = actual - 1;
+        let count_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&count_page, &settings));
+        assert_eq!(
+            count_issues,
+            vec![NormcontrolIssue::HoleSummaryCountMismatch {
+                group_key: summary_row.key.clone(),
+                marker: marker.clone(),
+                shown: actual - 1,
+                actual,
+            }],
+            "{count_issues:?}"
+        );
+
+        let group_key = summary_row.hole_keys[0].clone();
+        let missing_summary = hole_table_page(
+            &fonts,
+            serde_json::json!({
+                (table_key): {"view": "flat", "mode": "summary", "marker": "letter"},
+                (callouts_key): { (group_key.clone()): {"hidden": true} }
+            }),
+        );
+        let missing_summary_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&missing_summary, &settings));
+        assert_eq!(
+            missing_summary_issues,
+            vec![NormcontrolIssue::HoleTableRowMissingCallout { key: group_key.clone(), label: marker.clone() }],
+            "{missing_summary_issues:?}"
+        );
+
+        let missing_anchor = format!("{:?}", TopoId::derive("missing.hole.datum").finish());
+        let lost = hole_table_page(
+            &fonts,
+            serde_json::json!({
+                (table_key): {"view": "flat", "datum": {"id": missing_anchor, "kind": "center"}}
+            }),
+        );
+        assert!(lost.hole_table_shown && lost.hole_table_datum_lost);
+        let lost_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&lost, &settings));
+        assert_eq!(lost_issues, vec![NormcontrolIssue::HoleTableDatumLost], "{lost_issues:?}");
+
+        let no_sync = DrawingAutomationSettings { hole_check_table_sync: false, ..Default::default() };
+        let disabled_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&hidden, &no_sync));
+        assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
+    }
+
+    #[test]
+    fn hole_normcontrol_duplicate_dimensions() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+        let table_key = crate::drawing::HOLE_TABLE_KEY;
+        let base = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let row_key = base.hole_table_rows[0].key.clone();
+        let hole_id = hole_topo_id_from_key(&row_key).expect("hole key");
+        let hole_topo = format!("{hole_id:?}");
+        let other_key = base.hole_table_rows[1].key.clone();
+        let other_id = hole_topo_id_from_key(&other_key).expect("second hole key");
+        let other_topo = format!("{other_id:?}");
+
+        let mut page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let index = page.annotations().len();
+        let diameter: DrawingAnnotation = serde_json::from_value(serde_json::json!({
+            "view": "flat", "diameter_target": hole_topo, "fraction": 0.5, "placement": [0.0, 0.0]
+        }))
+        .unwrap();
+        page.dimensions.annotations.push(diameter);
+        let issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&page, &settings));
+        assert_eq!(issues, vec![NormcontrolIssue::HoleDuplicateDimension { annotation: index, hole_key: row_key.clone() }], "{issues:?}");
+
+        let linear = |reference: bool, view: DimensionView, second: &str| {
+            DrawingAnnotation::Linear(DrawingDimension {
+                view,
+                anchors: [Anchor { id: hole_topo.clone(), kind: AnchorKind::Center }, Anchor { id: second.to_owned(), kind: AnchorKind::Center }],
+                direction: mcadr_drawing::dimension::LinearDirection::Horizontal,
+                placement: [0.0, 0.0],
+                square: false,
+                from_zero: false,
+                reference,
+                no_removal: false,
+                label_offset: None,
+                note: None,
+                note_below: None,
+            })
+        };
+        let mut linear_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let linear_index = linear_page.annotations().len();
+        linear_page.dimensions.annotations.push(linear(false, DimensionView::Flat, &other_topo));
+        let linear_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&linear_page, &settings));
+        assert_eq!(
+            linear_issues,
+            vec![NormcontrolIssue::HoleDuplicateDimension { annotation: linear_index, hole_key: row_key.clone() }],
+            "{linear_issues:?}"
+        );
+
+        let mut reference_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        reference_page.dimensions.annotations.push(linear(true, DimensionView::Flat, &other_topo));
+        assert!(hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&reference_page, &settings)).is_empty());
+
+        let mut other_view_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        other_view_page.dimensions.annotations.push(linear(false, DimensionView::Front, &other_topo));
+        assert!(hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&other_view_page, &settings)).is_empty());
+
+        let no_duplicates = DrawingAutomationSettings { hole_check_duplicate_dims: false, ..Default::default() };
+        let disabled_issues = hole_non_collision_issues(&analyze_leaders_and_tt_normcontrol(&page, &no_duplicates));
+        assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
+    }
+
+    #[test]
+    fn hole_normcontrol_collisions() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+        let table_key = crate::drawing::HOLE_TABLE_KEY;
+        let callouts_key = crate::drawing::HOLE_CALLOUTS_KEY;
+        let base = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let key1 = base.hole_callouts[0].key.clone();
+        let table = base.hole_table_rect.expect("hole table rect");
+        let table_placement = [table[0] + table[2] * 0.5, table[1] + table[3] * 0.5];
+        let manual_page = hole_table_page(
+            &fonts,
+            serde_json::json!({
+                (table_key): {"view": "flat"},
+                (callouts_key): { (key1.clone()): {"placement": table_placement} }
+            }),
+        );
+        assert!(manual_page.hole_callouts.iter().find(|callout| callout.key == key1).unwrap().is_manual);
+        let table_issues = hole_collision_issues(&analyze_leaders_and_tt_normcontrol(&manual_page, &settings));
+        assert!(
+            table_issues.contains(&NormcontrolIssue::HoleCalloutCollision { key: key1.clone(), target: HoleCollisionTarget::HoleTable }),
+            "{table_issues:?}"
+        );
+
+        let contour_point = {
+            let (_, range) = base.dimensions.contour_views.iter().find(|(view, _)| *view == DimensionView::Flat).expect("flat contour");
+            base.dimensions.contours[range.clone()]
+                .iter()
+                .find_map(|(stroke, _)| match stroke.geometry {
+                    Geometry::Line { from, to } if from != to => Some([f64::midpoint(from[0], to[0]), f64::midpoint(from[1], to[1])]),
+                    _ => None,
+                })
+                .expect("contour line")
+        };
+        let mut contour_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        contour_page.hole_callouts.iter_mut().find(|callout| callout.key == key1).unwrap().rect =
+            [contour_point[0] - 0.1, contour_point[1] - 0.1, 0.2, 0.2];
+        let contour_issues = hole_collision_issues(&analyze_leaders_and_tt_normcontrol(&contour_page, &settings));
+        assert!(
+            contour_issues.contains(&NormcontrolIssue::HoleCalloutCollision { key: key1.clone(), target: HoleCollisionTarget::Contour }),
+            "{contour_issues:?}"
+        );
+
+        let dimension_index = 7usize;
+        let label_center = [30.0, 30.0];
+        let mut label_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        label_page.dimension_labels.insert(
+            dimension_index,
+            crate::drawing::DimensionLabelMark { anchor: label_center, width_mm: 10.0, height_mm: 3.0, center: label_center, text: "50".into() },
+        );
+        label_page.hole_callouts.iter_mut().find(|callout| callout.key == key1).unwrap().rect =
+            [label_center[0] - 0.5, label_center[1] - 0.5, 1.0, 1.0];
+        let label_issues = hole_collision_issues(&analyze_leaders_and_tt_normcontrol(&label_page, &settings));
+        assert!(
+            label_issues
+                .contains(&NormcontrolIssue::HoleCalloutCollision { key: key1.clone(), target: HoleCollisionTarget::Dimension(dimension_index) }),
+            "{label_issues:?}"
+        );
+
+        let line_index = 9usize;
+        let line_point = [40.0, 150.0];
+        let mut line_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let start = line_page.strokes.len();
+        line_page.strokes.push(mcadr_drawing::pdf::Stroke {
+            element: DrawingElement::DimensionLine,
+            geometry: Geometry::Line { from: [line_point[0] - 5.0, line_point[1]], to: [line_point[0] + 5.0, line_point[1]] },
+            width_mm: 0.25,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        });
+        line_page.sources.push(None);
+        line_page.dimensions.hits.push(crate::drawing::DimensionHit { annotation: line_index, text: 0, text_end: 0, strokes: start..start + 1 });
+        line_page.hole_callouts.iter_mut().find(|callout| callout.key == key1).unwrap().rect = [line_point[0] - 0.1, line_point[1] - 0.1, 0.2, 0.2];
+        let line_issues = hole_collision_issues(&analyze_leaders_and_tt_normcontrol(&line_page, &settings));
+        assert!(
+            line_issues.contains(&NormcontrolIssue::HoleCalloutCollision { key: key1.clone(), target: HoleCollisionTarget::Dimension(line_index) }),
+            "{line_issues:?}"
+        );
+
+        let mut overlap_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let first_index = overlap_page.hole_callouts.iter().position(|callout| !callout.hidden).unwrap();
+        let second_index = overlap_page.hole_callouts.iter().enumerate().skip(first_index + 1).find(|(_, callout)| !callout.hidden).unwrap().0;
+        let first_key = overlap_page.hole_callouts[first_index].key.clone();
+        let second_key = overlap_page.hole_callouts[second_index].key.clone();
+        let first_rect = overlap_page.hole_callouts[first_index].rect;
+        overlap_page.hole_callouts[second_index].rect = first_rect;
+        let overlap_issues = hole_collision_issues(&analyze_leaders_and_tt_normcontrol(&overlap_page, &settings));
+        assert!(overlap_issues.contains(&NormcontrolIssue::HoleCalloutOverlap { first: first_key, second: second_key }), "{overlap_issues:?}");
+
+        let mut hidden_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        hidden_page.hole_callouts[0].hidden = true;
+        hidden_page.hole_callouts[0].rect = [table[0], table[1], table[2], table[3]];
+        let hidden_issues = hole_collision_issues(&analyze_leaders_and_tt_normcontrol(&hidden_page, &settings));
+        assert!(
+            !hidden_issues
+                .iter()
+                .any(|issue| matches!(issue, NormcontrolIssue::HoleCalloutCollision { key, .. } if key == &hidden_page.hole_callouts[0].key)),
+            "{hidden_issues:?}"
+        );
+
+        let mut disabled_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        disabled_page.hole_callouts[0].rect = [table[0], table[1], table[2], table[3]];
+        disabled_page.hole_callouts[1].rect = [table[0], table[1], table[2], table[3]];
+        let no_collisions = DrawingAutomationSettings { hole_check_callout_collisions: false, ..Default::default() };
+        let disabled_issues = hole_collision_issues(&analyze_leaders_and_tt_normcontrol(&disabled_page, &no_collisions));
+        assert!(disabled_issues.is_empty(), "{disabled_issues:?}");
+    }
+
+    #[test]
+    fn hole_normcontrol_is_deterministic() {
+        let fonts = repo_fonts();
+        let settings = DrawingAutomationSettings::default();
+        let table_key = crate::drawing::HOLE_TABLE_KEY;
+        let mut page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));
+        let row_key = page.hole_table_rows[0].key.clone();
+        let hole_id = hole_topo_id_from_key(&row_key).unwrap();
+        page.hole_table_rows[0].number = Some(99);
+        page.hole_callouts[1].hidden = true;
+        let table = page.hole_table_rect.unwrap();
+        page.hole_callouts[2].rect = [table[0], table[1], table[2], table[3]];
+        page.hole_callouts[3].rect = [table[0], table[1], table[2], table[3]];
+        let diameter: DrawingAnnotation = serde_json::from_value(serde_json::json!({
+            "view": "flat", "diameter_target": format!("{hole_id:?}"), "fraction": 0.5, "placement": [0.0, 0.0]
+        }))
+        .unwrap();
+        page.dimensions.annotations.push(diameter);
+        let first = analyze_leaders_and_tt_normcontrol(&page, &settings);
+        let second = analyze_leaders_and_tt_normcontrol(&page, &settings);
+        assert_eq!(first, second);
+        assert_eq!(serde_json::to_string(&first).unwrap(), serde_json::to_string(&second).unwrap());
+        let issues = hole_issues(&first);
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::HoleTableRowMissingCallout { .. })), "{issues:?}");
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::HoleNumberMismatch { .. })), "{issues:?}");
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::HoleDuplicateDimension { .. })), "{issues:?}");
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::HoleCalloutCollision { .. })), "{issues:?}");
+        assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::HoleCalloutOverlap { .. })), "{issues:?}");
     }
 }

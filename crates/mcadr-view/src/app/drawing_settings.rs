@@ -8,9 +8,9 @@ use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParag
 use mcadr_drawing::sheet::{
     BUILTIN_LINE_TYPES, BendAngleDimMode, BendCalloutDirectionMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, BendTableAngleMode,
     ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, FormatSpec,
-    HatchStyle, LayerAssignments, LayerStyle, LeaderEnding, Margins, Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec,
-    SmartDimensionRules, SmartViewInsideMode, SmartViewSettings, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color,
-    layout_table_pages, line_type_dash_mm, parse_hex_color,
+    HatchStyle, HoleSummaryMarker, HoleTableMode, HoleTableSortOrder, LayerAssignments, LayerStyle, LeaderEnding, Margins, Orientation,
+    PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode, SmartViewSettings, StandardTemplate,
+    Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -31,6 +31,7 @@ enum DrawingSettingsSection {
     Dimensions,
     SmartDimensions,
     Leaders,
+    HoleTable,
     Hatch,
     SectionMark,
     PartBreak,
@@ -52,6 +53,7 @@ const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Dimensions,
     DrawingSettingsSection::SmartDimensions,
     DrawingSettingsSection::Leaders,
+    DrawingSettingsSection::HoleTable,
 ];
 
 const VIEW_SECTIONS: &[DrawingSettingsSection] =
@@ -101,6 +103,9 @@ const AUTOMATION_LEADERS_FIELDS: &[&str] = &[
     "bend_check_table_sync",
     "bend_check_angle_match_end_view",
     "bend_check_callout_collisions",
+    "hole_check_table_sync",
+    "hole_check_duplicate_dims",
+    "hole_check_callout_collisions",
 ];
 
 const AUTOMATION_FLAT_FIELDS: &[&str] = &[
@@ -125,6 +130,7 @@ impl DrawingSettingsSection {
             Self::Dimensions => i18n.t("drawing-settings-sec-dimensions", "Dimensions").to_owned(),
             Self::SmartDimensions => i18n.t("drawing-settings-sec-smart-dimensions", "Smart dimension").to_owned(),
             Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
+            Self::HoleTable => i18n.t("drawing-settings-sec-hole-table", "Hole table").to_owned(),
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
             Self::PartBreak => i18n.t("drawing-settings-sec-part-break", "Part breaks").to_owned(),
@@ -524,6 +530,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n, dark_paper),
+                DrawingSettingsSection::HoleTable => state.show_hole_table_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
                 DrawingSettingsSection::PartBreak => state.show_part_break_section(ui, i18n),
@@ -733,6 +740,7 @@ impl DrawingSettings {
             DrawingSettingsSection::Dimensions => changed_fields("dimensions", json!(d.dimensions)),
             DrawingSettingsSection::SmartDimensions => changed_fields("smart_dimensions", json!(d.smart_dimensions)),
             DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
+            DrawingSettingsSection::HoleTable => changed_fields("hole_table", json!(d.hole_table)),
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
             DrawingSettingsSection::PartBreak => changed_fields("part_break", json!(d.part_break)),
@@ -2089,6 +2097,112 @@ impl DrawingSettings {
         }
     }
 
+    fn show_hole_table_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "hole_table",
+            draft: &mut self.draft.hole_table,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.hole_table),
+            shown: false,
+        };
+        show_param_grid("drawing-hole-table-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "hole_table_mode",
+                i18n.t("drawing-settings-hole-table-mode", "Hole table mode"),
+                |h| &mut h.hole_table_mode,
+                |ui, v| {
+                    let coordinate = i18n.t("drawing-settings-hole-mode-coordinate", "Coordinate table (fig. 76)");
+                    let summary = i18n.t("drawing-settings-hole-mode-summary", "Summary table (fig. 77)");
+                    let selected = match v {
+                        HoleTableMode::Coordinate => coordinate,
+                        HoleTableMode::Summary => summary,
+                    };
+                    egui::ComboBox::from_id_salt("hole-table-mode").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, HoleTableMode::Coordinate, coordinate);
+                        ui.selectable_value(v, HoleTableMode::Summary, summary);
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "hole_summary_marker",
+                i18n.t("drawing-settings-hole-marker", "Summary group marker"),
+                |h| &mut h.hole_summary_marker,
+                |ui, v| {
+                    let letter = i18n.t("drawing-settings-hole-marker-letter", "ESKD letters (А, Б, В…)");
+                    let symbol = i18n.t("drawing-settings-hole-marker-symbol", "Graphical symbols (fig. 77)");
+                    let selected = match v {
+                        HoleSummaryMarker::Letter => letter,
+                        HoleSummaryMarker::Symbol => symbol,
+                    };
+                    egui::ComboBox::from_id_salt("hole-summary-marker").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, HoleSummaryMarker::Letter, letter);
+                        ui.selectable_value(v, HoleSummaryMarker::Symbol, symbol);
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "hole_show_datum_axes",
+                i18n.t("drawing-settings-hole-datum-axes", "Show datum axes X, Y"),
+                |h| &mut h.hole_show_datum_axes,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "hole_sort_order",
+                i18n.t("drawing-settings-hole-sort-order", "Row sorting"),
+                |h| &mut h.hole_sort_order,
+                |ui, v| {
+                    let xy = i18n.t("drawing-settings-hole-sort-xy", "By X, then Y from datum");
+                    let diameter = i18n.t("drawing-settings-hole-sort-diameter", "By diameter, then X, Y");
+                    let selected = match v {
+                        HoleTableSortOrder::ByXY => xy,
+                        HoleTableSortOrder::ByDiameterThenXY => diameter,
+                    };
+                    egui::ComboBox::from_id_salt("hole-sort-order").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, HoleTableSortOrder::ByXY, xy);
+                        ui.selectable_value(v, HoleTableSortOrder::ByDiameterThenXY, diameter);
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "hole_fit_stamp_width",
+                i18n.t("drawing-settings-hole-fit-stamp", "Fit table width to title block stamp (185 mm)"),
+                |h| &mut h.hole_fit_stamp_width,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        let style = self.draft.hole_table;
+        let diameter = i18n.t("drawing-settings-hole-sample-diameter", "diameter 12");
+        let sample = match style.hole_table_mode {
+            HoleTableMode::Coordinate => format!("1 | {diameter} | x 20 | y 16"),
+            HoleTableMode::Summary => match style.hole_summary_marker {
+                HoleSummaryMarker::Letter => format!("А | 2 | {diameter}"),
+                HoleSummaryMarker::Symbol => {
+                    let signs = i18n.t(
+                        "drawing-settings-hole-sample-signs",
+                        "quadrant (top-right), half, three quarters (except top-left), diagonals (top-left & bottom-right)",
+                    );
+                    format!("{signs} | 4 | {diameter}")
+                }
+            },
+        };
+        ui.weak(i18n.f("drawing-settings-hole-preview", "Hole table row sample: { $sample }", &[("sample", &sample)]));
+        ui.weak(i18n.t("drawing-settings-hole-hint", "Datum and axes X, Y are common for all holes; rows follow the selected sorting."));
+    }
+
     fn show_hatch_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
         let mut grid = RuleGrid {
             i18n,
@@ -2809,6 +2923,33 @@ impl DrawingSettings {
                     "bend_check_callout_collisions",
                     i18n.t("drawing-settings-auto-bend-callout-collisions", "Check bend callout collisions (dimensions, contour, table)"),
                     |a| &mut a.bend_check_callout_collisions,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "hole_check_table_sync",
+                    i18n.t("drawing-settings-auto-hole-table-sync", "Check hole designations and hole table sync"),
+                    |a| &mut a.hole_check_table_sync,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "hole_check_duplicate_dims",
+                    i18n.t("drawing-settings-auto-hole-duplicate-dims", "Check duplicate hole dimensions"),
+                    |a| &mut a.hole_check_duplicate_dims,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "hole_check_callout_collisions",
+                    i18n.t("drawing-settings-auto-hole-callout-collisions", "Check hole designation collisions"),
+                    |a| &mut a.hole_check_callout_collisions,
                     |ui, v| {
                         ui.checkbox(v, "");
                     },
@@ -3769,6 +3910,7 @@ fn placeholder_template() -> StandardTemplate {
         dimensions: DimensionStyle::default(),
         smart_dimensions: SmartDimensionRules::default(),
         leaders: Default::default(),
+        hole_table: Default::default(),
         hatch: HatchStyle::default(),
         section_mark: SectionMarkStyle::default(),
         part_break: PartBreakSettings::default(),
@@ -4549,6 +4691,282 @@ mod tests {
             "Check bend table angle against the end view",
             "Check bend callout collisions (dimensions, contour, table)",
         ] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn hole_settings_inherit_override_and_reset() {
+        use egui_kittest::kittest::Queryable;
+        use mcadr_drawing::sheet::{HoleSummaryMarker, HoleTableMode, HoleTableSortOrder, HoleTableStyle};
+
+        let root = std::env::temp_dir().join(format!("mcadr-hole-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let eskd = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
+
+        let mut parent = eskd.clone();
+        parent.name = "HoleParent".into();
+        parent.hole_table.hole_table_mode = HoleTableMode::Summary;
+        parent.hole_table.hole_summary_marker = HoleSummaryMarker::Symbol;
+        parent.hole_table.hole_show_datum_axes = false;
+        parent.hole_table.hole_sort_order = HoleTableSortOrder::ByDiameterThenXY;
+        parent.hole_table.hole_fit_stamp_width = true;
+        parent.automation.hole_check_table_sync = false;
+        parent.automation.hole_check_duplicate_dims = false;
+        parent.automation.hole_check_callout_collisions = false;
+        let parent_val = edited_standard(&json!(eskd), parent.clone()).unwrap();
+        library::save_drawing_settings(&parent_val, None, Some(&root)).unwrap();
+
+        let mut child = parent.clone();
+        child.name = "HoleChild".into();
+        let child_val = edited_standard(&parent_val, child).unwrap();
+        library::save_drawing_settings(&child_val, None, Some(&root)).unwrap();
+
+        let mut settings = DrawingSettings::new_state(Some(&root));
+        let child_idx = settings.library.entries.iter().position(|e| e.name() == "HoleChild").unwrap();
+        settings.select(child_idx, false);
+        assert_eq!(settings.draft.hole_table.hole_table_mode, HoleTableMode::Summary);
+        assert_eq!(settings.draft.hole_table.hole_summary_marker, HoleSummaryMarker::Symbol);
+        assert!(!settings.draft.hole_table.hole_show_datum_axes);
+        assert_eq!(settings.draft.hole_table.hole_sort_order, HoleTableSortOrder::ByDiameterThenXY);
+        assert!(settings.draft.hole_table.hole_fit_stamp_width);
+        assert!(!settings.draft.automation.hole_check_table_sync);
+        assert!(!settings.draft.automation.hole_check_duplicate_dims);
+        assert!(!settings.draft.automation.hole_check_callout_collisions);
+
+        let inherited = Some(ValueOrigin::Inherited("HoleParent".into()));
+        assert_eq!(settings.field_origin(&["hole_table", "hole_table_mode"], &json!("summary")), inherited);
+        assert_eq!(settings.field_origin(&["hole_table", "hole_summary_marker"], &json!("symbol")), inherited);
+        assert_eq!(settings.field_origin(&["hole_table", "hole_show_datum_axes"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["hole_table", "hole_sort_order"], &json!("by_diameter_then_x_y")), inherited);
+        assert_eq!(settings.field_origin(&["hole_table", "hole_fit_stamp_width"], &json!(true)), inherited);
+        assert_eq!(settings.field_origin(&["automation", "hole_check_table_sync"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["automation", "hole_check_duplicate_dims"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["automation", "hole_check_callout_collisions"], &json!(false)), inherited);
+
+        assert_eq!(json!(HoleTableMode::Coordinate), json!("coordinate"));
+        assert_eq!(json!(HoleTableMode::Summary), json!("summary"));
+        assert_eq!(json!(HoleSummaryMarker::Letter), json!("letter"));
+        assert_eq!(json!(HoleSummaryMarker::Symbol), json!("symbol"));
+        assert_eq!(json!(HoleTableSortOrder::ByXY), json!("by_x_y"));
+        assert_eq!(json!(HoleTableSortOrder::ByDiameterThenXY), json!("by_diameter_then_x_y"));
+        assert_eq!(json!(LeaderEnding::Arrow), json!("arrow"));
+        assert_eq!(json!(LeaderEnding::Dot), json!("dot"));
+        assert_eq!(json!(LeaderEnding::None), json!("none"));
+
+        let defaults = HoleTableStyle::default();
+        assert_eq!(defaults.hole_table_mode, HoleTableMode::Coordinate);
+        assert_eq!(defaults.hole_summary_marker, HoleSummaryMarker::Letter);
+        assert!(defaults.hole_show_datum_axes);
+        assert_eq!(defaults.hole_sort_order, HoleTableSortOrder::ByXY);
+        assert!(!defaults.hole_fit_stamp_width);
+        let automation_defaults = DrawingAutomationSettings::default();
+        assert!(automation_defaults.hole_check_table_sync);
+        assert!(automation_defaults.hole_check_duplicate_dims);
+        assert!(automation_defaults.hole_check_callout_collisions);
+        for key in ["hole_check_table_sync", "hole_check_duplicate_dims", "hole_check_callout_collisions"] {
+            assert!(AUTOMATION_LEADERS_FIELDS.contains(&key), "AUTOMATION_LEADERS_FIELDS missing `{key}`");
+        }
+        assert!(APPEARANCE_BEFORE_VIEWS.contains(&DrawingSettingsSection::HoleTable));
+
+        settings.draft.hole_table.hole_table_mode = HoleTableMode::Coordinate;
+        settings.draft.hole_table.hole_summary_marker = HoleSummaryMarker::Letter;
+        settings.draft.hole_table.hole_show_datum_axes = true;
+        settings.draft.hole_table.hole_sort_order = HoleTableSortOrder::ByXY;
+        settings.draft.hole_table.hole_fit_stamp_width = false;
+        settings.draft.automation.hole_check_table_sync = true;
+        settings.draft.automation.hole_check_duplicate_dims = true;
+        settings.draft.automation.hole_check_callout_collisions = true;
+        let overridden = [
+            (["hole_table", "hole_table_mode"], json!("coordinate")),
+            (["hole_table", "hole_summary_marker"], json!("letter")),
+            (["hole_table", "hole_show_datum_axes"], json!(true)),
+            (["hole_table", "hole_sort_order"], json!("by_x_y")),
+            (["hole_table", "hole_fit_stamp_width"], json!(false)),
+            (["automation", "hole_check_table_sync"], json!(true)),
+            (["automation", "hole_check_duplicate_dims"], json!(true)),
+            (["automation", "hole_check_callout_collisions"], json!(true)),
+        ];
+        for (path, value) in &overridden {
+            assert_eq!(settings.field_origin(path, value), Some(ValueOrigin::Overridden), "path {path:?}");
+        }
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::HoleTable), 5);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 3);
+
+        let parent_template = settings.provenance.as_ref().unwrap().base_template().unwrap().clone();
+        let provenance = settings.provenance.clone().unwrap();
+        struct ResetState {
+            provenance: StandardProvenance,
+            draft: StandardTemplate,
+            parent: StandardTemplate,
+            i18n: I18n,
+        }
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 700.0]).build_ui_state(
+            |ui, st: &mut ResetState| {
+                let parent_hole_table = st.parent.hole_table;
+                egui::Grid::new("reset-hole-table-grid").show(ui, |ui| {
+                    let mut grid = RuleGrid {
+                        i18n: &st.i18n,
+                        provenance: Some(&st.provenance),
+                        only_overridden: true,
+                        section: "hole_table",
+                        draft: &mut st.draft.hole_table,
+                        parent: Some(parent_hole_table),
+                        shown: false,
+                    };
+                    grid.row(ui, "hole_table_mode", "mode", |h| &mut h.hole_table_mode, |_, _| {});
+                    grid.row(ui, "hole_summary_marker", "marker", |h| &mut h.hole_summary_marker, |_, _| {});
+                    grid.row(ui, "hole_show_datum_axes", "axes", |h| &mut h.hole_show_datum_axes, |_, _| {});
+                    grid.row(ui, "hole_sort_order", "sort", |h| &mut h.hole_sort_order, |_, _| {});
+                    grid.row(ui, "hole_fit_stamp_width", "stamp", |h| &mut h.hole_fit_stamp_width, |_, _| {});
+                });
+                let parent_automation = st.parent.automation.clone();
+                egui::Grid::new("reset-hole-automation-grid").show(ui, |ui| {
+                    let mut grid = RuleGrid {
+                        i18n: &st.i18n,
+                        provenance: Some(&st.provenance),
+                        only_overridden: true,
+                        section: "automation",
+                        draft: &mut st.draft.automation,
+                        parent: Some(parent_automation),
+                        shown: false,
+                    };
+                    grid.row(ui, "hole_check_table_sync", "sync", |a| &mut a.hole_check_table_sync, |_, _| {});
+                    grid.row(ui, "hole_check_duplicate_dims", "dups", |a| &mut a.hole_check_duplicate_dims, |_, _| {});
+                    grid.row(ui, "hole_check_callout_collisions", "collisions", |a| &mut a.hole_check_callout_collisions, |_, _| {});
+                });
+            },
+            ResetState { provenance, draft: parent_template.clone(), parent: parent_template.clone(), i18n: I18n::of("en") },
+        );
+        h.run();
+        assert!(h.query_by_label("Inherit").is_none(), "no overridden fields initially");
+
+        macro_rules! reset_via_inherit {
+            ($path:expr, $set:expr, $get:expr, $expected:expr) => {{
+                h.state_mut().draft = parent_template.clone();
+                $set(&mut h.state_mut().draft);
+                h.run();
+                assert!(h.query_by_label("Inherit").is_some(), "Inherit button missing for {:?}", $path);
+                h.get_by_label("Inherit").click();
+                h.run();
+                let current = $get(&h.state().draft);
+                assert_eq!(current, $expected, "inherited value for {:?}", $path);
+                assert_eq!(
+                    h.state().provenance.origin(&$path, &json!(current)),
+                    ValueOrigin::Inherited("HoleParent".into()),
+                    "origin after Inherit for {:?}",
+                    $path
+                );
+            }};
+        }
+        reset_via_inherit!(
+            ["hole_table", "hole_table_mode"],
+            |d: &mut StandardTemplate| d.hole_table.hole_table_mode = HoleTableMode::Coordinate,
+            |d: &StandardTemplate| d.hole_table.hole_table_mode,
+            HoleTableMode::Summary
+        );
+        reset_via_inherit!(
+            ["hole_table", "hole_summary_marker"],
+            |d: &mut StandardTemplate| d.hole_table.hole_summary_marker = HoleSummaryMarker::Letter,
+            |d: &StandardTemplate| d.hole_table.hole_summary_marker,
+            HoleSummaryMarker::Symbol
+        );
+        reset_via_inherit!(
+            ["hole_table", "hole_show_datum_axes"],
+            |d: &mut StandardTemplate| d.hole_table.hole_show_datum_axes = true,
+            |d: &StandardTemplate| d.hole_table.hole_show_datum_axes,
+            false
+        );
+        reset_via_inherit!(
+            ["hole_table", "hole_sort_order"],
+            |d: &mut StandardTemplate| d.hole_table.hole_sort_order = HoleTableSortOrder::ByXY,
+            |d: &StandardTemplate| d.hole_table.hole_sort_order,
+            HoleTableSortOrder::ByDiameterThenXY
+        );
+        reset_via_inherit!(
+            ["hole_table", "hole_fit_stamp_width"],
+            |d: &mut StandardTemplate| d.hole_table.hole_fit_stamp_width = false,
+            |d: &StandardTemplate| d.hole_table.hole_fit_stamp_width,
+            true
+        );
+        reset_via_inherit!(
+            ["automation", "hole_check_table_sync"],
+            |d: &mut StandardTemplate| d.automation.hole_check_table_sync = true,
+            |d: &StandardTemplate| d.automation.hole_check_table_sync,
+            false
+        );
+        reset_via_inherit!(
+            ["automation", "hole_check_duplicate_dims"],
+            |d: &mut StandardTemplate| d.automation.hole_check_duplicate_dims = true,
+            |d: &StandardTemplate| d.automation.hole_check_duplicate_dims,
+            false
+        );
+        reset_via_inherit!(
+            ["automation", "hole_check_callout_collisions"],
+            |d: &mut StandardTemplate| d.automation.hole_check_callout_collisions = true,
+            |d: &StandardTemplate| d.automation.hole_check_callout_collisions,
+            false
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hole_settings_section_renders_labels_and_live_preview() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        use mcadr_drawing::sheet::{HoleSummaryMarker, HoleTableMode};
+
+        let ctx = egui::Context::default();
+        let i18n = I18n::of("en");
+        let mut state = Some(DrawingSettings::new_state(None));
+        state.as_mut().unwrap().section = DrawingSettingsSection::HoleTable;
+        let render = |state: &mut Option<DrawingSettings>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DrawingSettings::show(state, ui, None, &i18n, &mut BTreeMap::new(), &mut false, None);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        let texts = render(&mut state);
+        for label in
+            ["Hole table mode", "Summary group marker", "Show datum axes X, Y", "Row sorting", "Fit table width to title block stamp (185 mm)"]
+        {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+        assert!(texts.iter().any(|text| text == "Hole table row sample: 1 | diameter 12 | x 20 | y 16"), "default preview missing: {texts:?}");
+        assert!(texts.iter().any(|text| text.contains("Datum and axes X, Y are common")), "hint missing: {texts:?}");
+
+        let settings = state.as_mut().unwrap();
+        settings.draft.hole_table.hole_table_mode = HoleTableMode::Summary;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text == "Hole table row sample: А | 2 | diameter 12"), "summary letter preview missing: {texts:?}");
+
+        let settings = state.as_mut().unwrap();
+        settings.draft.hole_table.hole_summary_marker = HoleSummaryMarker::Symbol;
+        let texts = render(&mut state);
+        assert!(
+            texts.iter().any(|text| {
+                text == "Hole table row sample: quadrant (top-right), half, three quarters (except top-left), diagonals (top-left & bottom-right) | 4 | diameter 12"
+            }),
+            "summary symbol preview missing: {texts:?}"
+        );
+
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationLeaders;
+        let texts = render(&mut state);
+        for label in ["Check hole designations and hole table sync", "Check duplicate hole dimensions", "Check hole designation collisions"] {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
         }
     }
