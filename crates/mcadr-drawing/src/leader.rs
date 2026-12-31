@@ -71,7 +71,7 @@ impl LeaderCallout {
         }
         let base_style = TextStyle { angle_deg: 0.0, ..text_style.clone() };
         let line_height = |line: &str, height: f64| face.measure_width_mm(line, height, base_style.width_factor);
-        let scaled_first = self.kind == LeaderKind::Position && !self.text_above.is_empty() && self.text_below.is_empty();
+        let scaled_first = self.kind == LeaderKind::Position && !self.text_above.is_empty();
         let position_scale =
             if leaders.position_text_scale.is_finite() && leaders.position_text_scale >= 1.0 { leaders.position_text_scale } else { 1.0 };
         let make_line = |text: &str, height: f64| TextLine {
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn position_number_uses_larger_text_unless_there_is_text_below() {
+    fn position_number_stays_large_with_text_below() {
         let (fonts, text_style) = font();
         let face = fonts.resolve_style(&text_style).unwrap();
         let style = DimensionStyle::default();
@@ -379,14 +379,21 @@ mod tests {
         let position =
             LeaderCallout { kind: LeaderKind::Position, text_above: vec!["1".into(), "вторая".into()], ..callout(LeaderEnding::None) };
         let laid = position.layout(style, leaders, 0.25, &text_style, face);
-        assert!((laid.texts[0].style.height_mm - text_style.height_mm * 1.5).abs() < 1e-9);
-        assert!((laid.texts[1].style.height_mm - text_style.height_mm).abs() < 1e-9);
+        let first = laid.texts.iter().find(|text| text.text == "1").unwrap();
+        let second = laid.texts.iter().find(|text| text.text == "вторая").unwrap();
+        assert!((first.style.height_mm - text_style.height_mm * 1.5).abs() < 1e-9);
+        assert!((second.style.height_mm - text_style.height_mm).abs() < 1e-9);
         let note = LeaderCallout { kind: LeaderKind::Note, ..position.clone() };
         let noted = note.layout(style, leaders, 0.25, &text_style, face);
-        assert!((noted.texts[0].style.height_mm - text_style.height_mm).abs() < 1e-9);
+        assert!(noted.texts.iter().all(|text| (text.style.height_mm - text_style.height_mm).abs() < 1e-9));
         let with_below = LeaderCallout { text_below: vec!["Прим.".into()], ..position };
         let mixed = with_below.layout(style, leaders, 0.25, &text_style, face);
-        assert!((mixed.texts[0].style.height_mm - text_style.height_mm).abs() < 1e-9);
+        let first = mixed.texts.iter().find(|text| text.text == "1").unwrap();
+        let second = mixed.texts.iter().find(|text| text.text == "вторая").unwrap();
+        let below = mixed.texts.iter().find(|text| text.text == "Прим.").unwrap();
+        assert!((first.style.height_mm - text_style.height_mm * 1.5).abs() < 1e-9);
+        assert!((second.style.height_mm - text_style.height_mm).abs() < 1e-9);
+        assert!((below.style.height_mm - text_style.height_mm).abs() < 1e-9);
     }
 
     #[test]

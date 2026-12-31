@@ -25,8 +25,8 @@ use mcadr_drawing::pdf::{Geometry, Stroke};
 use mcadr_drawing::sheet::layout_sheet;
 use mcadr_drawing::sheet::{
     Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec, StandardTemplate,
-    TitleCellOverride, ViewCenters, layout_sheet_with_overrides, layout_technical_requirements, merge_properties, reserved_rects, title_block_rect,
-    view_area,
+    TitleCellOverride, ViewCenters, layout_sheet_with_overrides, layout_technical_requirements_detailed, merge_properties, reserved_rects,
+    title_block_rect, view_area,
 };
 pub use mcadr_drawing::sheet::{PartBreakSettings, PartBreakStyle};
 use mcadr_graph::{Evaluation, Graph};
@@ -38,6 +38,7 @@ use serde_json::Value;
 use crate::{library, workspace};
 
 pub mod automation;
+pub use automation::{NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol};
 mod command;
 pub mod deletion;
 pub mod dimensions;
@@ -264,6 +265,8 @@ pub struct DrawingPage {
     /// Sheet positions of manual dimensions whose geometry no longer resolves.
     pub unresolved_dimensions: Vec<[f64; 2]>,
     pub technical_requirements: Vec<String>,
+    /// Occupied rectangles of the technical requirement columns on the sheet.
+    pub tech_req_rects: Vec<SheetRect>,
     /// Active title-block bounding box `[x, y, w, h]` in sheet millimetres (relative to sheet origin).
     pub title_block_rect: Option<[f64; 4]>,
     /// Template of the active title block on this sheet (before per-cell overrides).
@@ -1573,6 +1576,7 @@ fn layout_sources(
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements,
+            tech_req_rects: Vec::new(),
             title_block_rect: tb_rect,
             title_block_template: tb_template_for_page,
             title_block_overrides: title_block_overrides.clone(),
@@ -1935,9 +1939,10 @@ fn layout_sources(
                 req_base_y = req_base_y.max(r.y + r.h + 2.0);
             }
         }
-        let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
+        let req_layout = layout_technical_requirements_detailed(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
         let req_start = page.sheet.texts.len();
-        page.sheet.append_texts(req_texts);
+        page.sheet.append_texts(req_layout.texts);
+        page.tech_req_rects = req_layout.column_rects;
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
         page.dimensions.texts_at = page.sheet.texts.len();
         let DimensionOverlay { strokes, texts, contour, contour_sources, view_ranges, masked_lines, hits, blocked, .. } =
@@ -20484,6 +20489,7 @@ mod tests {
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements: Vec::new(),
+            tech_req_rects: Vec::new(),
             title_block_rect: None,
             title_block_template: None,
             title_block_overrides: BTreeMap::new(),

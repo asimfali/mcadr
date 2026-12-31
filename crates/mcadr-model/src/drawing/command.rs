@@ -1152,4 +1152,15 @@ mod tests {
         assert_eq!(annotations[0]["text_above"], json!(["Выноска"]));
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn drawing_session_normcontrol_reports_a_clean_sheet() {
+        let dir = project_dir("normcontrol-session");
+        let path = dir.join("drawings/clean.drawing.json");
+        fs::write(&path, drawing_text()).unwrap();
+        let session = DrawingSession::open(&path).unwrap();
+        let mut preview = crate::drawing::DrawingPreview::default();
+        let report = session.check_normcontrol(0, &mut preview, &|_| None).unwrap();
+        assert!(report.is_empty(), "{report:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

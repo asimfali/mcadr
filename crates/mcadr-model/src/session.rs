@@ -1093,6 +1093,15 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "check_drawing_normcontrol",
+        description: "Run deterministic norm-control checks on a drawing sheet: `*`/`**` reference/controlled note consistency with technical requirements, dangling letter references from technical requirements, and intersecting leader lines or dimension lines.",
+        params: || {
+            json!({"type": "object", "required": ["sheet"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}}})
+        },
+        run: |s, p| s.check_drawing_normcontrol(text(p, "sheet")?),
+    },
+    Command {
         name: "edit_metadata",
         description: "Properties of `elements` (points, lines, arcs and circles of sketch feature `name`) in one change, undone as one: `set` gives every \
                       target the property (a JSON value; null is a value, not a removal), `remove` takes the properties away. Every target \
@@ -3585,6 +3594,24 @@ impl Session {
         dimensions[index] = serde_json::to_value(dimension).map_err(|e| e.to_string())?;
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())
+    }
+
+    fn check_drawing_normcontrol(&mut self, sheet: &str) -> Result<Value, String> {
+        let ix = self.find(sheet)?;
+        let (standard, snapshot) = {
+            let node = &self.graph.nodes()[ix as usize];
+            let Op::DrawingSheet { standard, .. } = &node.op else {
+                return Err(format!("`{sheet}` is not a drawing sheet"));
+            };
+            (standard.clone(), node.metadata.get(crate::drawing::STANDARD_KEY).cloned())
+        };
+        let template = match snapshot {
+            Some(snapshot) => crate::drawing::resolve_standard(&snapshot)?,
+            None => crate::drawing::load_standard(&standard, self.project().as_deref())?,
+        };
+        let page = self.drawing_page(sheet)?;
+        let report = crate::drawing::automation::analyze_leaders_and_tt_normcontrol(&page, &template.automation);
+        serde_json::to_value(report).map_err(|e| e.to_string())
     }
 
     fn set_technical_requirements(&mut self, sheet: &str, lines: Vec<String>) -> Result<Value, String> {

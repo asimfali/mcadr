@@ -13,6 +13,7 @@ mod metadata;
 mod mirror;
 mod model;
 mod nest;
+mod normcontrol;
 mod part_rule;
 mod plate;
 mod projection;

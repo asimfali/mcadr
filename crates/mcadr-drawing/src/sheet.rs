@@ -3128,6 +3128,112 @@ pub fn reserved_rects(template: &StandardTemplate, spec: &SheetSpec, frame: Shee
     rects
 }
 
+/// Laid-out technical requirements: lines of text and the occupied column rectangles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TechnicalRequirementsLayout {
+    pub texts: Vec<PlacedText>,
+    pub column_rects: Vec<SheetRect>,
+}
+
+/// Wraps `text` by whitespace to `max_width` measured with the font face.
+fn wrap_technical_requirement(text: &str, max_width: f64, text_style: &TextStyle, face: &FontFace) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let height = text_style.height_mm;
+    let width_factor = text_style.width_factor;
+    if face.measure_width_mm(text, height, width_factor) <= max_width {
+        return vec![text.to_owned()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+            continue;
+        }
+        let candidate = format!("{current} {word}");
+        if face.measure_width_mm(&candidate, height, width_factor) <= max_width {
+            current = candidate;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Lays out technical requirement items above the bottom-right title block (GOST 2.316),
+/// wrapping long lines and overflowing into columns to the left when the frame height ends.
+pub fn layout_technical_requirements_detailed(
+    lines: &[String],
+    frame: SheetRect,
+    title_width_mm: f64,
+    view_bottom_y: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+) -> TechnicalRequirementsLayout {
+    let items: Vec<&str> = lines.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if items.is_empty() {
+        return TechnicalRequirementsLayout { texts: Vec::new(), column_rects: Vec::new() };
+    }
+    let single = items.len() == 1;
+    let right_x = frame.x + frame.w - title_width_mm.min(frame.w) + 5.0;
+    let min_x = frame.x + 5.0;
+    let column_width = (title_width_mm.min(frame.w) - 10.0).clamp(1.0, 185.0);
+    let height = text_style.height_mm;
+    let step = 1.5 * height;
+    let y0 = view_bottom_y + 10.0;
+    let max_top = frame.y + frame.h - 5.0;
+    let max_baseline = max_top - height;
+    let capacity = if max_baseline < y0 { 1 } else { ((max_baseline - y0) / step).floor() as usize + 1 };
+
+    let mut wrapped = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        let formatted =
+            if single || item.starts_with(|c: char| c.is_ascii_digit() || c == '*') { item.to_owned() } else { format!("{} {item}", index + 1) };
+        wrapped.extend(wrap_technical_requirement(&formatted, column_width, text_style, face));
+    }
+    if wrapped.is_empty() {
+        return TechnicalRequirementsLayout { texts: Vec::new(), column_rects: Vec::new() };
+    }
+
+    let mut texts = Vec::with_capacity(wrapped.len());
+    let mut column_rects = Vec::new();
+    let mut column_x = right_x;
+    let mut start = 0usize;
+    while start < wrapped.len() {
+        let end = (start + capacity).min(wrapped.len());
+        let chunk = &wrapped[start..end];
+        let count = chunk.len();
+        let mut max_width = 0.0_f64;
+        for (row, line) in chunk.iter().enumerate() {
+            let width_mm = face.measure_width_mm(line, height, text_style.width_factor);
+            max_width = max_width.max(width_mm);
+            let y = y0 + (count - 1 - row) as f64 * step;
+            texts.push(PlacedText {
+                element: DrawingElement::Text,
+                text: line.clone(),
+                anchor: [column_x, y],
+                width_mm,
+                style: text_style.clone(),
+                align: Align::Left,
+                compressed: false,
+            });
+        }
+        column_rects.push(SheetRect { x: column_x, y: y0, w: max_width, h: (count - 1) as f64 * step + height });
+        start = end;
+        if start < wrapped.len() {
+            let next_x = column_x - column_width - 10.0;
+            column_x = if next_x >= min_x { next_x } else { min_x };
+        }
+    }
+    TechnicalRequirementsLayout { texts, column_rects }
+}
+
 /// Lays out technical requirement items above the bottom-right title block (GOST 2.316).
 pub fn layout_technical_requirements(
     lines: &[String],
@@ -3137,34 +3243,7 @@ pub fn layout_technical_requirements(
     text_style: &TextStyle,
     face: &FontFace,
 ) -> Vec<PlacedText> {
-    let items: Vec<&str> = lines.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let single = items.len() == 1;
-    let x = frame.x + frame.w - title_width_mm.min(frame.w) + 5.0;
-    let y0 = view_bottom_y + 10.0;
-    let step = 1.5 * text_style.height_mm;
-    let count = items.len();
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let formatted =
-                if single || item.starts_with(|c: char| c.is_ascii_digit() || c == '*') { item.to_string() } else { format!("{} {item}", index + 1) };
-            let width_mm = face.measure_width_mm(&formatted, text_style.height_mm, text_style.width_factor);
-            let y = y0 + (count - 1 - index) as f64 * step;
-            PlacedText {
-                element: DrawingElement::Text,
-                text: formatted,
-                anchor: [x, y],
-                width_mm,
-                style: text_style.clone(),
-                align: Align::Left,
-                compressed: false,
-            }
-        })
-        .collect()
+    layout_technical_requirements_detailed(lines, frame, title_width_mm, view_bottom_y, text_style, face).texts
 }
 
 fn compute_sheet_hash(
@@ -3758,6 +3837,44 @@ mod tests {
         assert_eq!(multi[1].text, "* Размеры для справок.");
         assert!(multi[0].anchor[1] > multi[1].anchor[1]);
         assert_eq!(multi[1].anchor[1], 70.0);
+    }
+
+    #[test]
+    fn technical_requirements_wrap_number_and_overflow_into_columns() {
+        let fonts = FontStore::load_dirs(&[repo_root().join("fonts")]).unwrap();
+        let style = TextStyle::gost(3.5);
+        let face = fonts.resolve_style(&style).unwrap();
+        let frame = SheetRect { x: 20.0, y: 5.0, w: 400.0, h: 100.0 };
+        let long = "Неуказанные предельные отклонения размеров отверстий H14 валов h14 остальных ±IT14/2".to_owned();
+        let layout = layout_technical_requirements_detailed(std::slice::from_ref(&long), frame, 185.0, 10.0, &style, face);
+        assert_eq!(layout.column_rects.len(), 1);
+        assert!(layout.texts.len() > 1, "long requirement must wrap: {:?}", layout.texts);
+        let max_width = (185.0_f64 - 10.0).min(185.0);
+        for text in &layout.texts {
+            assert!(text.width_mm <= max_width + 1e-9, "wrapped line too wide: {} ({})", text.text, text.width_mm);
+            assert!((text.anchor[0] - 240.0).abs() < 1e-9);
+            assert!(text.anchor[1] + text.style.height_mm <= frame.y + frame.h - 5.0 + 1e-9);
+        }
+        assert_eq!(layout.texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" "), long);
+        assert_eq!(layout.column_rects[0].x, 240.0);
+        assert!(layout.column_rects[0].y >= frame.y + 5.0);
+        assert!(layout.column_rects[0].y + layout.column_rects[0].h <= frame.y + frame.h);
+
+        let many: Vec<String> = (0..20).map(|i| format!("Пункт {i}")).collect();
+        let columns = layout_technical_requirements_detailed(&many, frame, 185.0, 10.0, &style, face);
+        assert_eq!(columns.texts.len(), 20);
+        assert_eq!(columns.texts[0].text, "1 Пункт 0");
+        assert_eq!(columns.texts[19].text, "20 Пункт 19");
+        assert!(columns.column_rects.len() >= 2, "overflow must create a second column");
+        assert!(columns.column_rects[1].x < columns.column_rects[0].x);
+        assert!(
+            columns.column_rects.iter().all(|r| {
+                r.x >= frame.x + 5.0 && r.x + r.w <= frame.x + frame.w + 1e-9 && r.y >= frame.y && r.y + r.h <= frame.y + frame.h + 1e-9
+            })
+        );
+        assert!(columns.texts.iter().all(|t| t.anchor[0] >= frame.x + 5.0 && t.anchor[1] + t.style.height_mm <= frame.y + frame.h - 5.0 + 1e-9));
+        let in_second: Vec<_> = columns.texts.iter().filter(|t| (t.anchor[0] - columns.column_rects[1].x).abs() < 1e-9).collect();
+        assert!(!in_second.is_empty());
     }
 
     #[test]

@@ -2582,6 +2582,29 @@ impl DrawingSession {
         Ok((added, flat_outcome))
     }
 
+    /// Run deterministic norm-control checks on standalone drawing sheet `index`.
+    pub fn check_normcontrol(
+        &self,
+        index: usize,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<super::automation::NormcontrolReport, String> {
+        let sheet_name = self
+            .doc
+            .file
+            .sheets
+            .get(index)
+            .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("missing sheet name")?
+            .to_owned();
+        let template = self.doc.sheet_standard(index)?;
+        let rendered = preview.render_with(&self.doc, lookup)?;
+        let page = rendered.pages.iter().find(|page| page.name == sheet_name).ok_or_else(|| format!("missing drawing page `{sheet_name}`"))?;
+        Ok(super::automation::analyze_leaders_and_tt_normcontrol(page, &template.automation))
+    }
+
     /// Add a leader/note annotation to sheet `index` as one undoable edit after verifying its
     /// supports resolve on the rendered sheet.
     pub fn add_leader(

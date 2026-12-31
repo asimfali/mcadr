@@ -12,11 +12,13 @@ use mcadr_brep::{Body, Ix, Surface, TopoId};
 use mcadr_drawing::dimension::{LinearDirection, RadiusStyle, SpherePrefix, stroke_intersects_rect};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::{
-    BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, FlatViewOrientation, SheetRect,
+    BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, SheetRect,
     StandardTemplate,
 };
-use mcadr_math::{Vec2, Vec3};
+use mcadr_math::{Vec2, Vec3, orient2d_det};
 use mcadr_ops::{Flat, FlatPiece};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::dimensions::{Anchor, AnchorKind, AngularDimension, DrawingAnnotation, DrawingDimension, RadiusDimension};
 use super::{
@@ -3396,6 +3398,353 @@ fn signed_ray_sector(u: Vec2, v: Vec2) -> (f64, f64) {
         delta -= TAU;
     }
     (ang_u, delta)
+}
+
+/// One deterministic norm-control finding for leaders, notes and technical requirements.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NormcontrolIssue {
+    /// A dimension on the sheet carries a `*` reference mark but TT lacks a `*` note.
+    MissingReferenceNote,
+    /// TT has a `*` reference note but the sheet has no reference-marked dimension.
+    DanglingReferenceNote,
+    /// A dimension on the sheet carries a controlled suffix (`**`) but TT lacks its note.
+    MissingControlledNote,
+    /// TT has a controlled-suffix note (`**`) but the sheet has no controlled dimension.
+    DanglingControlledNote,
+    /// TT refers to a letter designation not found on the sheet.
+    DanglingLetterLink { letter: String, line_index: usize },
+    /// Two leaders or a leader and a dimension line intersect on the sheet.
+    LeaderIntersection { first_annotation: usize, second_annotation: usize },
+}
+
+/// Deterministic norm-control report for one drawing sheet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NormcontrolReport {
+    pub issues: Vec<NormcontrolIssue>,
+}
+
+impl NormcontrolReport {
+    pub fn is_empty(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+fn trim_designation_token(token: &str) -> &str {
+    token.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '«' | '»' | '"' | '!'))
+}
+
+fn is_designation_letter(ch: char) -> bool {
+    matches!(ch, 'А'..='Я' | 'Ё' | 'A'..='Z')
+}
+
+fn parse_designation_token(token: &str) -> Option<char> {
+    let token = trim_designation_token(token.trim());
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() == 1 && is_designation_letter(chars[0]) {
+        return Some(chars[0]);
+    }
+    if chars.len() == 3 && chars[1] == '-' && chars[0] == chars[2] && is_designation_letter(chars[0]) {
+        return Some(chars[0]);
+    }
+    None
+}
+
+fn strip_tt_item_number(line: &str) -> &str {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index > 0 && index < bytes.len() && matches!(bytes[index], b'.' | b')') {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        &trimmed[index..]
+    } else {
+        trimmed
+    }
+}
+
+/// Extracts explicit designation letters from contexts such as `вид А`, `разрез А-А`,
+/// `поверхность Б` or `пов. В`, ignoring words and material/standard acronyms.
+fn extract_designation_letters(line: &str) -> Vec<char> {
+    let tokens: Vec<String> = line.split_whitespace().map(|token| trim_designation_token(token).to_lowercase()).collect();
+    let mut found = Vec::new();
+    for (index, keyword) in tokens.iter().enumerate() {
+        let keyword = keyword.as_str();
+        if !matches!(keyword, "вид" | "разрез" | "сечение" | "элемент" | "поверхность" | "пов" | "участок" | "зона" | "место" | "база")
+        {
+            continue;
+        }
+        let Some(raw_next) = line.split_whitespace().nth(index + 1) else { continue };
+        if let Some(letter) = parse_designation_token(raw_next)
+            && !found.contains(&letter)
+        {
+            found.push(letter);
+        }
+    }
+    found
+}
+
+fn note_matches_suffix(note: &str, suffix: &str) -> bool {
+    let note = note.trim();
+    let suffix = suffix.trim();
+    !note.is_empty() && !suffix.is_empty() && (note == suffix || note.starts_with(suffix) || note.ends_with(suffix))
+}
+
+fn sheet_mark_flags(page: &DrawingPage, settings: &DrawingAutomationSettings) -> (bool, bool) {
+    let ref_suffix = if settings.reference_suffix.trim().is_empty() { "*" } else { settings.reference_suffix.trim() };
+    let ctrl_suffix = if settings.controlled_suffix.trim().is_empty() { "**" } else { settings.controlled_suffix.trim() };
+    let mut has_reference = false;
+    let mut has_controlled = false;
+    for annotation in page.annotations() {
+        let explicit_reference = match annotation {
+            DrawingAnnotation::Linear(dimension) => dimension.reference,
+            DrawingAnnotation::Angular(dimension) => dimension.reference,
+            _ => false,
+        };
+        let note = annotation.note().unwrap_or("");
+        let controlled = note_matches_suffix(note, ctrl_suffix);
+        let reference = !controlled && note_matches_suffix(note, ref_suffix);
+        has_reference |= explicit_reference || reference;
+        has_controlled |= controlled;
+    }
+    (has_reference, has_controlled)
+}
+
+fn tt_note_flags(page: &DrawingPage, settings: &DrawingAutomationSettings) -> (bool, bool, bool) {
+    let ref_suffix = if settings.reference_suffix.trim().is_empty() { "*" } else { settings.reference_suffix.trim() };
+    let ctrl_suffix = if settings.controlled_suffix.trim().is_empty() { "**" } else { settings.controlled_suffix.trim() };
+    let mut reference_mark = false;
+    let mut controlled_mark = false;
+    let mut controlled_phrase = false;
+    for line in &page.technical_requirements {
+        let body = strip_tt_item_number(line);
+        let lower = body.to_lowercase();
+        let is_controlled_mark = !ctrl_suffix.is_empty() && body.starts_with(ctrl_suffix);
+        let is_reference_mark = !is_controlled_mark && !ref_suffix.is_empty() && body.starts_with(ref_suffix);
+        controlled_mark |= is_controlled_mark;
+        reference_mark |= is_reference_mark;
+        controlled_phrase |= lower.contains("обеспечиваем") || lower.contains("контрольн");
+    }
+    (reference_mark, controlled_mark, controlled_phrase)
+}
+
+fn insert_designation_letter(letters: &mut BTreeSet<char>, text: &str) {
+    if let Some(letter) = parse_designation_token(text) {
+        letters.insert(letter);
+    }
+}
+
+fn sheet_designation_letters(page: &DrawingPage) -> BTreeSet<char> {
+    let mut letters = BTreeSet::new();
+    for view in &page.views {
+        if let Some(section) = &view.section
+            && let Some(letter) = &section.letter
+        {
+            insert_designation_letter(&mut letters, letter);
+        }
+        if let Some(section) = &view.complex_section
+            && let Some(letter) = &section.letter
+        {
+            insert_designation_letter(&mut letters, letter);
+        }
+        if let Some(auxiliary) = &view.auxiliary
+            && let Some(letter) = &auxiliary.letter
+        {
+            insert_designation_letter(&mut letters, letter);
+        }
+        if let Some(local) = &view.local
+            && let Some(letter) = &local.letter
+        {
+            insert_designation_letter(&mut letters, letter);
+        }
+        if let Some(detail) = &view.detail {
+            if let Some(letter) = &detail.letter {
+                insert_designation_letter(&mut letters, letter);
+            }
+            if let Some(section) = &detail.as_section
+                && let Some(letter) = &section.letter
+            {
+                insert_designation_letter(&mut letters, letter);
+            }
+        }
+    }
+    for label in page.view_labels.values() {
+        if let Some(first) = label.text.split_whitespace().next() {
+            insert_designation_letter(&mut letters, first);
+        }
+    }
+    for callout in page.detail_callouts.values() {
+        insert_designation_letter(&mut letters, &callout.letter);
+    }
+    for arrow in page.view_arrows.values() {
+        insert_designation_letter(&mut letters, &arrow.letter);
+    }
+    for mark in page.section_marks.values() {
+        for text in &mark.texts {
+            for token in text.text.split_whitespace() {
+                insert_designation_letter(&mut letters, token);
+            }
+        }
+    }
+    for annotation in page.annotations() {
+        if let DrawingAnnotation::Leader(leader) = annotation {
+            for line in leader.text_above.iter().chain(&leader.text_below) {
+                for token in line.split_whitespace() {
+                    insert_designation_letter(&mut letters, token);
+                }
+                for letter in extract_designation_letters(line) {
+                    letters.insert(letter);
+                }
+            }
+        }
+    }
+    letters
+}
+
+fn point_on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
+}
+
+fn sign(value: f64) -> i8 {
+    if value > 0.0 {
+        1
+    } else if value < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn collinear_overlap(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let use_x = (b.x - a.x).abs() >= (b.y - a.y).abs();
+    let (a0, a1, b0, b1) =
+        if use_x { (a.x.min(b.x), a.x.max(b.x), c.x.min(d.x), c.x.max(d.x)) } else { (a.y.min(b.y), a.y.max(b.y), c.y.min(d.y), c.y.max(d.y)) };
+    a0.max(b0) < a1.min(b1)
+}
+
+fn segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient2d_det(a, b, c);
+    let o2 = orient2d_det(a, b, d);
+    let o3 = orient2d_det(c, d, a);
+    let o4 = orient2d_det(c, d, b);
+    if sign(o1) * sign(o2) < 0 && sign(o3) * sign(o4) < 0 {
+        return true;
+    }
+    if o1 == 0.0 && o2 == 0.0 && o3 == 0.0 && o4 == 0.0 {
+        return collinear_overlap(a, b, c, d);
+    }
+    (o1 == 0.0 && c != a && c != b && point_on_segment(a, b, c))
+        || (o2 == 0.0 && d != a && d != b && point_on_segment(a, b, d))
+        || (o3 == 0.0 && a != c && a != d && point_on_segment(c, d, a))
+        || (o4 == 0.0 && b != c && b != d && point_on_segment(c, d, b))
+}
+
+fn segment_lists_intersect(first: &[[Vec2; 2]], second: &[[Vec2; 2]]) -> bool {
+    first.iter().any(|[a, b]| second.iter().any(|[c, d]| segments_intersect(*a, *b, *c, *d)))
+}
+
+type LeaderLineMap = BTreeMap<usize, Vec<[Vec2; 2]>>;
+
+fn annotation_leader_and_dimension_lines(page: &DrawingPage) -> (LeaderLineMap, LeaderLineMap) {
+    let annotations = page.annotations();
+    let mut leaders = BTreeMap::new();
+    let mut dimensions = BTreeMap::new();
+    for hit in page.dimension_hits() {
+        let Some(annotation) = annotations.get(hit.annotation) else { continue };
+        let Some(strokes) = page.strokes.get(hit.strokes.clone()) else { continue };
+        if matches!(annotation, DrawingAnnotation::Leader(_)) {
+            let segments: Vec<[Vec2; 2]> = strokes
+                .iter()
+                .filter_map(|stroke| {
+                    if stroke.element != DrawingElement::DimensionLine {
+                        return None;
+                    }
+                    let Geometry::Line { from, to } = stroke.geometry else { return None };
+                    if from == to || from[1] == to[1] {
+                        return None;
+                    }
+                    Some([Vec2::new(from[0], from[1]), Vec2::new(to[0], to[1])])
+                })
+                .collect();
+            if !segments.is_empty() {
+                leaders.insert(hit.annotation, segments);
+            }
+        } else {
+            let segments: Vec<[Vec2; 2]> = strokes
+                .iter()
+                .filter_map(|stroke| {
+                    if stroke.element != DrawingElement::DimensionLine {
+                        return None;
+                    }
+                    let Geometry::Line { from, to } = stroke.geometry else { return None };
+                    (from != to).then_some([Vec2::new(from[0], from[1]), Vec2::new(to[0], to[1])])
+                })
+                .collect();
+            if !segments.is_empty() {
+                dimensions.insert(hit.annotation, segments);
+            }
+        }
+    }
+    (leaders, dimensions)
+}
+
+/// Checks technical requirement references, letter links and leader intersections on a sheet.
+pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
+    let mut issues = Vec::new();
+    if settings.tt_check_reference_sync {
+        let (has_reference, has_controlled) = sheet_mark_flags(page, settings);
+        let (reference_mark, controlled_mark, controlled_phrase) = tt_note_flags(page, settings);
+        if has_reference && !reference_mark {
+            issues.push(NormcontrolIssue::MissingReferenceNote);
+        }
+        if reference_mark && !has_reference {
+            issues.push(NormcontrolIssue::DanglingReferenceNote);
+        }
+        if has_controlled && !(controlled_mark || controlled_phrase) {
+            issues.push(NormcontrolIssue::MissingControlledNote);
+        }
+        if controlled_mark && !has_controlled {
+            issues.push(NormcontrolIssue::DanglingControlledNote);
+        }
+    }
+    if settings.tt_check_letter_links {
+        let sheet_letters = sheet_designation_letters(page);
+        let mut seen = BTreeSet::new();
+        for (line_index, line) in page.technical_requirements.iter().enumerate() {
+            for letter in extract_designation_letters(line) {
+                if !sheet_letters.contains(&letter) && seen.insert((letter, line_index)) {
+                    issues.push(NormcontrolIssue::DanglingLetterLink { letter: letter.to_string(), line_index });
+                }
+            }
+        }
+    }
+    if settings.leader_check_intersections {
+        let (leaders, dimensions) = annotation_leader_and_dimension_lines(page);
+        let leader_ids: Vec<usize> = leaders.keys().copied().collect();
+        for (position, &first_id) in leader_ids.iter().enumerate() {
+            for &second_id in &leader_ids[position + 1..] {
+                if segment_lists_intersect(&leaders[&first_id], &leaders[&second_id]) {
+                    issues.push(NormcontrolIssue::LeaderIntersection { first_annotation: first_id, second_annotation: second_id });
+                }
+            }
+        }
+        for (&leader_id, leader_segments) in &leaders {
+            for (&dimension_id, dimension_segments) in &dimensions {
+                if leader_id == dimension_id || !segment_lists_intersect(leader_segments, dimension_segments) {
+                    continue;
+                }
+                let (first_annotation, second_annotation) =
+                    if leader_id < dimension_id { (leader_id, dimension_id) } else { (dimension_id, leader_id) };
+                issues.push(NormcontrolIssue::LeaderIntersection { first_annotation, second_annotation });
+            }
+        }
+    }
+    NormcontrolReport { issues }
 }
 
 #[cfg(test)]
