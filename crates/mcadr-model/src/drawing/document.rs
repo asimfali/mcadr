@@ -2582,6 +2582,48 @@ impl DrawingSession {
         Ok((added, flat_outcome))
     }
 
+    /// Add a leader/note annotation to sheet `index` as one undoable edit after verifying its
+    /// supports resolve on the rendered sheet.
+    pub fn add_leader(
+        &mut self,
+        index: usize,
+        leader: super::dimensions::LeaderAnnotation,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        use super::dimensions::{DrawingAnnotation, METADATA_KEY};
+        let sheet_name = self
+            .doc
+            .file
+            .sheets
+            .get(index)
+            .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("missing sheet name")?
+            .to_owned();
+        let leader_value = serde_json::to_value(&leader).map_err(|e| e.to_string())?;
+        self.edit(|doc| {
+            {
+                let target = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+                let meta =
+                    target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+                if meta.contains_key(super::TABLE_KEY) {
+                    return Err("Cannot add leaders to a linked table sheet".into());
+                }
+                let dims =
+                    meta.entry(METADATA_KEY).or_insert_with(|| serde_json::json!([])).as_array_mut().ok_or("drawing annotations must be an array")?;
+                dims.push(leader_value.clone());
+            }
+            let rendered = preview.render_with(doc, lookup)?;
+            let page = rendered.pages.iter().find(|p| p.name == sheet_name).ok_or_else(|| format!("missing drawing page `{sheet_name}`"))?;
+            if !page.dimension_resolves(&DrawingAnnotation::Leader(leader.clone())) {
+                return Err(format!("drawing leader has invalid anchors or support on sheet `{sheet_name}`"));
+            }
+            Ok(())
+        })
+    }
+
     /// Automatically synthesizes and appends missing 3D bend/sheet dimensions on sheet `index`
     /// using the sheet's standard automation settings without modifying existing dimensions.
     /// Returns the number of newly added annotations.

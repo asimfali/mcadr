@@ -925,6 +925,19 @@ const COMMANDS: &[Command] = &[
         run: |s, p| s.place_drawing_dimension(text(p, "sheet")?, drawing_annotation(p, "dimension")?, None),
     },
     Command {
+        name: "add_leader",
+        description: "Place a leader or note callout on a drawing view: contour anchors, a surface face plus sheet-local point, or a free point; optional explicit ending, bend points, text above and below the shelf, shelf side and positional/note style. Placement is in sheet-local millimetres. Omit the view for a flat pattern.",
+        params: || {
+            json!({"type": "object", "required": ["sheet", "leader"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "leader": schemars::schema_for!(crate::drawing::dimensions::LeaderAnnotation)}})
+        },
+        run: |s, p| {
+            let leader: crate::drawing::dimensions::LeaderAnnotation =
+                serde_json::from_value(p.get("leader").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid leader: {e}"))?;
+            s.place_drawing_leader(text(p, "sheet")?, leader)
+        },
+    },
+    Command {
         name: "auto_dimension_bends",
         description: "Automatically generate and place missing 3D sheet-metal bend dimensions (flanges, angles, radii, sheet thickness, overall spans) on the views of a drawing sheet using its standard automation rules, without overwriting existing manual dimensions.",
         params: || {
@@ -3439,11 +3452,20 @@ impl Session {
         Ok(supports_to_check)
     }
 
-    fn place_drawing_dimension(
+    fn place_drawing_dimension(&mut self, sheet: &str, dimension: DrawingAnnotation, previous: Option<DrawingAnnotation>) -> Result<Value, String> {
+        self.place_drawing_annotation(sheet, dimension, previous, "dimension")
+    }
+
+    fn place_drawing_leader(&mut self, sheet: &str, leader: crate::drawing::dimensions::LeaderAnnotation) -> Result<Value, String> {
+        self.place_drawing_annotation(sheet, DrawingAnnotation::Leader(leader), None, "leader")
+    }
+
+    fn place_drawing_annotation(
         &mut self,
         sheet: &str,
         mut dimension: DrawingAnnotation,
         previous: Option<DrawingAnnotation>,
+        noun: &str,
     ) -> Result<Value, String> {
         use crate::drawing::dimensions::METADATA_KEY;
         let ix = self.find(sheet)?;
@@ -3457,7 +3479,7 @@ impl Session {
             None
         };
         if !page.dimension_resolves(&dimension) {
-            return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
+            return Err(format!("drawing {noun} has invalid anchors or support on sheet `{sheet}`"));
         }
         // A member that closes a chain is a reference size automatically (GOST 2.307-2011, 4.13).
         if page.annotation_closes_chain(&dimension) {
@@ -3465,10 +3487,10 @@ impl Session {
         }
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
         if metadata.contains_key(crate::drawing::TABLE_KEY) {
-            return Err("Cannot add dimensions to a linked table sheet".into());
+            return Err(format!("Cannot add {noun}s to a linked table sheet"));
         }
         let dimensions = metadata.entry(METADATA_KEY.to_owned()).or_insert_with(|| json!([]));
-        let dimensions = dimensions.as_array_mut().ok_or("drawing dimensions must be an array")?;
+        let dimensions = dimensions.as_array_mut().ok_or("drawing annotations must be an array")?;
         let value = serde_json::to_value(dimension).map_err(|e| e.to_string())?;
         if let Some(index) = replace {
             dimensions[index] = value;

@@ -19,6 +19,7 @@ use mcadr_drawing::dimension::{
 };
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
+use mcadr_drawing::leader::LeaderCallout;
 use mcadr_drawing::pdf::{Geometry, Stroke};
 #[cfg(test)]
 use mcadr_drawing::sheet::layout_sheet;
@@ -333,6 +334,7 @@ enum PlacedGeometry {
     Chamfer(usize, ChamferCallout),
     RectSection(RectSectionLine),
     Slope(SlopeLine, SlopeFormat),
+    Leader(LeaderCallout),
 }
 
 #[derive(Clone, Debug)]
@@ -593,6 +595,7 @@ impl DrawingPage {
             }
             DrawingAnnotation::Slope(d) => PlacedGeometry::Slope(anchors.resolve_slope(d)?, d.format),
             DrawingAnnotation::RectSection(dimension) => PlacedGeometry::RectSection(anchors.resolve_rect_section(dimension)?),
+            DrawingAnnotation::Leader(leader) => PlacedGeometry::Leader(anchors.resolve_leader(leader)?),
         };
         let grid_pitch = if let DrawingAnnotation::Linear(d) = dimension { anchors.grid_pitch(d) } else { None };
         let angular_pitch = if let DrawingAnnotation::Angular(d) = dimension { anchors.angular_pitch(d) } else { None };
@@ -725,7 +728,8 @@ impl DrawingPage {
                 | PlacedGeometry::Diameter(..)
                 | PlacedGeometry::Slope(..)
                 | PlacedGeometry::Chamfer(..)
-                | PlacedGeometry::RectSection(_) => None,
+                | PlacedGeometry::RectSection(_)
+                | PlacedGeometry::Leader(_) => None,
             })
             .collect();
         let (indices, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
@@ -779,12 +783,28 @@ impl DrawingPage {
         let mut diameters: BTreeMap<_, Vec<DiameterNeighbor>> = BTreeMap::new();
         let mut strokes = Vec::new();
         let mut numbers = Vec::with_capacity(dimensions.len());
+        let mut leader_items = Vec::new();
         for (index, &(placed, annotation, is_preview)) in dimensions.iter().enumerate() {
             let start = strokes.len();
             let mut zero = None;
             let mut aligned = None;
             let mut angular_ordinate = None;
             let mut zero_mark = false;
+            if let PlacedGeometry::Leader(callout) = &placed.geometry {
+                let laid = callout.layout(geometry.style, geometry.leaders, geometry.width_mm(), geometry.text_style(), face);
+                strokes.extend(laid.strokes.iter().copied());
+                let forbidden_rects: Vec<SheetRect> =
+                    view_bounds.iter().filter(|&(&v, _)| v != placed.view).map(|(_, &r)| r).chain(layers.reserved_rects.iter().copied()).collect();
+                if strokes[start..].iter().any(|&stroke| {
+                    !stroke_inside_rect(stroke, self.sheet.frame) || forbidden_rects.iter().any(|&rect| stroke_intersects_rect(stroke, rect))
+                }) {
+                    strokes.truncate(start);
+                    overlay.blocked.push(placed.placement);
+                    continue;
+                }
+                leader_items.push((laid.texts, start..strokes.len(), annotation, is_preview));
+                continue;
+            }
             let (layout, guide_count) = match &placed.geometry {
                 PlacedGeometry::Linear(dimension, guides) => {
                     let Some((_, ((_, line), ends))) = linear_layouts.next_if(|(line_index, _)| *line_index == index) else { continue };
@@ -876,6 +896,7 @@ impl DrawingPage {
                 }
                 PlacedGeometry::Chamfer(_, line) => (geometry.layout_chamfer(line, placed.note.as_deref(), face, &mut strokes), 0),
                 PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, placed.note.as_deref(), face, &mut strokes), 0),
+                PlacedGeometry::Leader(_) => continue,
             };
             let forbidden_rects: Vec<SheetRect> =
                 view_bounds.iter().filter(|&(&v, _)| v != placed.view).map(|(_, &r)| r).chain(layers.reserved_rects.iter().copied()).collect();
@@ -954,7 +975,27 @@ impl DrawingPage {
             placement_items.push((number, placement, preview, annotation, overlay_range, other_views));
         }
         let mut masks = text_clearances(&self.sheet.texts[layers.tech_req_texts.clone()], face);
-        masks.reserve(placement_items.len());
+        masks.reserve(placement_items.len() + leader_items.len());
+        for (texts, range, annotation, preview) in leader_items {
+            let start = overlay.strokes.len();
+            overlay.strokes.extend_from_slice(&strokes[range]);
+            let overlay_range = start..overlay.strokes.len();
+            if preview {
+                overlay.preview_strokes = overlay_range.clone();
+            }
+            let first_text = overlay.texts.len();
+            if !texts.is_empty() {
+                if preview {
+                    overlay.preview_text = Some(first_text);
+                } else if let Some(annotation) = annotation {
+                    overlay.hits.push(DimensionHit { annotation, text: first_text, strokes: overlay_range.clone() });
+                }
+                masks.extend(text_clearances(&texts, face));
+                for text in texts {
+                    overlay.texts.push(text);
+                }
+            }
+        }
         for (number, placement, preview, annotation, own_strokes, other_views) in placement_items {
             let shelf = overlay.strokes.len();
             let own_start = own_strokes.start;
@@ -4878,6 +4919,7 @@ fn compute_section_geometry(
             let t1 = (q1.x - axis_origin.x) * axis_dir.x + (q1.y - axis_origin.y) * axis_dir.y;
             SectionCylinderView {
                 id: c.id,
+                face_ids: c.face_ids.clone(),
                 rim_circle_ids: c.rim_circle_ids.clone(),
                 internal: c.internal,
                 through_axis: c.through_axis,

@@ -6,6 +6,7 @@ mod extrude;
 mod feature_groups;
 mod import_sketch_dxf;
 mod import_sketch_pdf;
+mod leaders;
 mod levels;
 mod loft_session;
 mod metadata;

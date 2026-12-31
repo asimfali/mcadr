@@ -900,6 +900,21 @@ pub struct LeaderStyle {
     #[serde(default = "LeaderStyle::default_bend_ending")]
     pub bend_ending: LeaderEnding,
     pub dot_diameter_mm: Option<f64>,
+    /// Default ending for leaders attached to a contour or edge (GOST 2.316).
+    #[serde(default)]
+    pub contour_ending: LeaderEnding,
+    /// Default ending for leaders attached to a surface or point (GOST 2.316).
+    #[serde(default = "LeaderStyle::default_surface_ending")]
+    pub surface_ending: LeaderEnding,
+    /// Gap between the shelf and text below it; falls back to [`LeaderStyle::text_gap`].
+    #[serde(default)]
+    pub below_text_gap_mm: Option<f64>,
+    /// Baseline spacing factor for multiline callout text (strictly greater than 1).
+    #[serde(default = "LeaderStyle::default_line_spacing_factor")]
+    pub line_spacing_factor: f64,
+    /// Font height multiplier for the first line of a positional callout.
+    #[serde(default = "LeaderStyle::default_position_text_scale")]
+    pub position_text_scale: f64,
 }
 
 impl LeaderStyle {
@@ -907,8 +922,24 @@ impl LeaderStyle {
         LeaderEnding::None
     }
 
+    const fn default_surface_ending() -> LeaderEnding {
+        LeaderEnding::Dot
+    }
+
+    const fn default_line_spacing_factor() -> f64 {
+        1.35
+    }
+
+    const fn default_position_text_scale() -> f64 {
+        1.4
+    }
+
     pub fn text_gap(self, height: f64) -> f64 {
         self.text_gap_mm.unwrap_or_else(|| crate::dimension::text_gap_mm(height))
+    }
+
+    pub fn below_text_gap(self, height: f64) -> f64 {
+        self.below_text_gap_mm.unwrap_or_else(|| self.text_gap(height))
     }
 
     pub fn shelf_overrun_left(self, height: f64) -> f64 {
@@ -926,9 +957,13 @@ impl LeaderStyle {
     pub fn valid(self) -> bool {
         let positive = |n: f64| n.is_finite() && n > 0.0;
         let non_negative = |n: f64| n.is_finite() && n >= 0.0;
-        [self.text_gap_mm, self.dot_diameter_mm].into_iter().flatten().all(positive)
+        [self.text_gap_mm, self.dot_diameter_mm, self.below_text_gap_mm].into_iter().flatten().all(positive)
             && [self.shelf_overrun_left_mm, self.shelf_overrun_right_mm].into_iter().flatten().all(non_negative)
             && non_negative(self.min_shelf_length_mm)
+            && self.line_spacing_factor.is_finite()
+            && self.line_spacing_factor > 1.0
+            && self.position_text_scale.is_finite()
+            && self.position_text_scale >= 1.0
     }
 }
 
@@ -942,6 +977,11 @@ impl Default for LeaderStyle {
             ending: LeaderEnding::default(),
             bend_ending: Self::default_bend_ending(),
             dot_diameter_mm: None,
+            contour_ending: LeaderEnding::default(),
+            surface_ending: Self::default_surface_ending(),
+            below_text_gap_mm: None,
+            line_spacing_factor: Self::default_line_spacing_factor(),
+            position_text_scale: Self::default_position_text_scale(),
         }
     }
 }
@@ -1239,6 +1279,17 @@ pub struct DrawingAutomationSettings {
     pub break_protect_symmetry_axis: bool,
     /// Move the flat pattern to a continuation sheet when the primary sheet lacks free space.
     pub flat_overflow_to_new_sheet: bool,
+
+    /// Pick the leader ending from the support type (contour vs surface/point) instead of `ending`.
+    pub leader_auto_ending_by_target: bool,
+    /// Let the leader placer move a shelf around obstacles (foundation for stage 4.3).
+    pub leader_avoid_obstacles: bool,
+    /// Check intersections between leader lines, shelves and dimension lines (stage 4.3).
+    pub leader_check_intersections: bool,
+    /// Check consistency of `*`/`**` marks with technical requirement items (stage 4.2).
+    pub tt_check_reference_sync: bool,
+    /// Check dangling letter references from technical requirements (stage 4.2).
+    pub tt_check_letter_links: bool,
 }
 
 impl Default for DrawingAutomationSettings {
@@ -1270,6 +1321,11 @@ impl Default for DrawingAutomationSettings {
             break_feature_clearance_mm: 5.0,
             break_protect_symmetry_axis: true,
             flat_overflow_to_new_sheet: true,
+            leader_auto_ending_by_target: true,
+            leader_avoid_obstacles: true,
+            leader_check_intersections: true,
+            tt_check_reference_sync: true,
+            tt_check_letter_links: true,
         }
     }
 }
@@ -3212,9 +3268,31 @@ mod tests {
     fn drawing_automation_defaults_roundtrip_and_validate() {
         let mut value = crate::standard_files::built_in_eskd().unwrap();
         value.as_object_mut().unwrap().remove("automation");
-        let legacy: StandardTemplate = serde_json::from_value(value).unwrap();
+        let legacy: StandardTemplate = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(legacy.automation, DrawingAutomationSettings::default());
         legacy.validate().unwrap();
+        assert!(legacy.automation.leader_auto_ending_by_target);
+        assert!(legacy.automation.leader_avoid_obstacles);
+        assert!(legacy.automation.leader_check_intersections);
+        assert!(legacy.automation.tt_check_reference_sync);
+        assert!(legacy.automation.tt_check_letter_links);
+
+        // Older standard templates without the leader automation fields keep their defaults.
+        let mut old_automation = value.clone();
+        old_automation["automation"] = serde_json::to_value(DrawingAutomationSettings::default()).unwrap();
+        if let Some(map) = old_automation["automation"].as_object_mut() {
+            for key in [
+                "leader_auto_ending_by_target",
+                "leader_avoid_obstacles",
+                "leader_check_intersections",
+                "tt_check_reference_sync",
+                "tt_check_letter_links",
+            ] {
+                map.remove(key);
+            }
+        }
+        let old: StandardTemplate = serde_json::from_value(old_automation).unwrap();
+        assert_eq!(old.automation, DrawingAutomationSettings::default());
 
         let mut custom = legacy;
         custom.automation.bend_flange_mode = BendFlangeDimMode::Inner;
@@ -3224,6 +3302,11 @@ mod tests {
         custom.automation.flat_orientation = FlatViewOrientation::Vertical;
         custom.automation.max_dim_tiers_per_side = 5;
         custom.automation.reference_suffix = " (ref)".into();
+        custom.automation.leader_auto_ending_by_target = false;
+        custom.automation.leader_avoid_obstacles = false;
+        custom.automation.leader_check_intersections = false;
+        custom.automation.tt_check_reference_sync = false;
+        custom.automation.tt_check_letter_links = false;
         let json = serde_json::to_string(&custom).unwrap();
         let back = StandardTemplate::from_json(&json).unwrap();
         assert_eq!(back.automation, custom.automation);
@@ -4004,9 +4087,27 @@ mod tests {
         let leaders: LeaderStyle = serde_json::from_str("{}").unwrap();
         assert_eq!(leaders, eskd.leaders);
         assert!(leaders.valid());
+        assert_eq!(leaders.contour_ending, LeaderEnding::Arrow);
+        assert_eq!(leaders.surface_ending, LeaderEnding::Dot);
+        assert_eq!((leaders.line_spacing_factor, leaders.position_text_scale), (1.35, 1.4));
+        assert_eq!(leaders.below_text_gap(3.5), leaders.text_gap(3.5));
         assert!(!serde_json::from_str::<LeaderStyle>(r#"{"text_gap_mm":0}"#).unwrap().valid());
         assert!(!serde_json::from_str::<LeaderStyle>(r#"{"min_shelf_length_mm":-1}"#).unwrap().valid());
         assert!(!serde_json::from_str::<LeaderStyle>(r#"{"dot_diameter_mm":0}"#).unwrap().valid());
+        assert!(!serde_json::from_str::<LeaderStyle>(r#"{"below_text_gap_mm":0}"#).unwrap().valid());
+        assert!(!serde_json::from_str::<LeaderStyle>(r#"{"line_spacing_factor":1.0}"#).unwrap().valid());
+        assert!(!serde_json::from_str::<LeaderStyle>(r#"{"position_text_scale":0.9}"#).unwrap().valid());
+        let custom: LeaderStyle = serde_json::from_str(
+            r#"{"contour_ending":"dot","surface_ending":"none","below_text_gap_mm":1.2,"line_spacing_factor":1.5,"position_text_scale":1.6}"#,
+        )
+        .unwrap();
+        assert!(custom.valid());
+        let roundtrip: LeaderStyle = serde_json::from_value(serde_json::to_value(custom).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom);
+        let old: LeaderStyle = serde_json::from_str(r#"{"ending":"dot","min_shelf_length_mm":5.0}"#).unwrap();
+        assert_eq!(old.ending, LeaderEnding::Dot);
+        assert_eq!((old.contour_ending, old.surface_ending), (LeaderEnding::Arrow, LeaderEnding::Dot));
+        assert_eq!((old.line_spacing_factor, old.position_text_scale), (1.35, 1.4));
         let mut template = eskd_template();
         template.table_pagination.max_body_rows = Some(0);
         assert!(template.validate().is_err());

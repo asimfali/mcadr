@@ -577,6 +577,42 @@ impl DimensionLine {
     }
 }
 
+pub(crate) struct DrawnLeaderEnding {
+    pub line_start: [f64; 2],
+    pub arrow: Option<ArrowClearance>,
+}
+
+/// Draw a GOST 2.316 leader ending at `tip` and return where its line continues.
+pub(crate) fn draw_leader_ending(
+    strokes: &mut Vec<Stroke<'static>>,
+    tip: [f64; 2],
+    ray: [f64; 2],
+    ending: LeaderEnding,
+    style: DimensionStyle,
+    dot_diameter: f64,
+    width_mm: f64,
+) -> DrawnLeaderEnding {
+    match ending {
+        LeaderEnding::Arrow => {
+            let base = [tip[0] + ray[0] * style.arrow_length_mm, tip[1] + ray[1] * style.arrow_length_mm];
+            let arrow = draw_arrow(strokes, tip, base, ray, style, width_mm);
+            DrawnLeaderEnding { line_start: base, arrow: Some(arrow) }
+        }
+        LeaderEnding::Dot => {
+            strokes.push(Stroke {
+                element: DrawingElement::DimensionArrow,
+                geometry: Geometry::Line { from: tip, to: tip },
+                width_mm: dot_diameter,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            });
+            DrawnLeaderEnding { line_start: tip, arrow: None }
+        }
+        LeaderEnding::None => DrawnLeaderEnding { line_start: tip, arrow: None },
+    }
+}
+
 fn draw_arrow(
     strokes: &mut Vec<Stroke<'static>>,
     tip: [f64; 2],
@@ -1143,7 +1179,7 @@ impl SharedRadiusLine {
         let left_over = leaders.shelf_overrun_left(text_style.height_mm);
         let right_over = leaders.shelf_overrun_right(text_style.height_mm);
         let side_gap = left_over.max(right_over);
-        let arrow_length = style.arrow_length_mm;
+        let dot_diameter = leaders.dot_diameter(style.arrow_width_mm);
         let text = append_note(format!("R{}", style.format_length(self.nominal_mm)), note);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
@@ -1169,27 +1205,11 @@ impl SharedRadiusLine {
             let len = libm::hypot(dx, dy);
             if len > 0.0 {
                 let ray = [dx / len, dy / len];
-                match leaders.ending {
-                    LeaderEnding::Arrow => {
-                        let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
-                        arrows.push(draw_arrow(strokes, tip, base, ray, style, width_mm));
-                        line_segment(strokes, base, knee, width_mm);
-                    }
-                    LeaderEnding::Dot => {
-                        strokes.push(Stroke {
-                            element: DrawingElement::DimensionArrow,
-                            geometry: Geometry::Line { from: tip, to: tip },
-                            width_mm: leaders.dot_diameter(style.arrow_width_mm),
-                            dash_mm: &[],
-                            dash_phase_mm: 0.0,
-                            round_caps: true,
-                        });
-                        line_segment(strokes, tip, knee, width_mm);
-                    }
-                    LeaderEnding::None => {
-                        line_segment(strokes, tip, knee, width_mm);
-                    }
+                let drawn = draw_leader_ending(strokes, tip, ray, leaders.ending, style, dot_diameter, width_mm);
+                if let Some(arrow) = drawn.arrow {
+                    arrows.push(arrow);
                 }
+                line_segment(strokes, drawn.line_start, knee, width_mm);
             }
         }
         line_segment(strokes, [left, y], [right, y], width_mm);
@@ -1480,7 +1500,6 @@ pub fn callout_with_leaders(
     face: &FontFace,
     strokes: &mut Vec<Stroke<'static>>,
 ) -> DimensionLayout {
-    let arrow_length = style.arrow_length_mm;
     let dx = placement[0] - tip[0];
     let dy = placement[1] - tip[1];
     let len = libm::hypot(dx, dy);
@@ -1488,24 +1507,11 @@ pub fn callout_with_leaders(
     let mut start = tip;
     if len > 0.0 {
         let ray = [dx / len, dy / len];
-        match leaders.ending {
-            LeaderEnding::Arrow => {
-                let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
-                arrows.push(draw_arrow(strokes, tip, base, ray, style, width_mm));
-                start = base;
-            }
-            LeaderEnding::Dot => {
-                strokes.push(Stroke {
-                    element: DrawingElement::DimensionArrow,
-                    geometry: Geometry::Line { from: tip, to: tip },
-                    width_mm: leaders.dot_diameter(style.arrow_width_mm),
-                    dash_mm: &[],
-                    dash_phase_mm: 0.0,
-                    round_caps: true,
-                });
-            }
-            LeaderEnding::None => {}
+        let drawn = draw_leader_ending(strokes, tip, ray, leaders.ending, style, leaders.dot_diameter(style.arrow_width_mm), width_mm);
+        if let Some(arrow) = drawn.arrow {
+            arrows.push(arrow);
         }
+        start = drawn.line_start;
     }
     let mut layout = leader_shelf(start, placement, text, style, leaders, width_mm, text_style, face, strokes);
     layout.arrows = arrows;
@@ -3139,7 +3145,7 @@ fn line_segment(strokes: &mut Vec<Stroke<'static>>, from: [f64; 2], to: [f64; 2]
     strokes.push(line_stroke(from, to, width_mm));
 }
 
-fn line_stroke(from: [f64; 2], to: [f64; 2], width_mm: f64) -> Stroke<'static> {
+pub(crate) fn line_stroke(from: [f64; 2], to: [f64; 2], width_mm: f64) -> Stroke<'static> {
     Stroke {
         element: DrawingElement::DimensionLine,
         geometry: Geometry::Line { from, to },
