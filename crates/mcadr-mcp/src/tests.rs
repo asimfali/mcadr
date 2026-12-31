@@ -515,7 +515,11 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
     assert_eq!(drawing_command["params"]["type"], "object", "{drawing_command}");
     assert!(drawing_command["params"].to_string().contains("rename_sheet"), "{drawing_command}");
     assert!(drawing_command["params"].to_string().contains("rename_section"), "{drawing_command}");
+    for op in ["move_bend_callout", "reset_bend_callout", "set_bend_callout_note", "set_bend_callout_hidden", "show_all_bend_callouts"] {
+        assert!(drawing_command["params"].to_string().contains(op), "schema missing `{op}`: {drawing_command}");
+    }
     assert!(drawing_command["description"].as_str().unwrap().contains("rename_section"), "{drawing_command}");
+    assert!(drawing_command["description"].as_str().unwrap().contains("move_bend_callout"), "{drawing_command}");
 
     let original = std::fs::read(&drawing).unwrap();
     let (err, rejected) = tool(&mut s, "execute", json!({"command": "drawing", "params": {"path": drawing, "level": "missing"}}));

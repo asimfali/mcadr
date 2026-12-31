@@ -11,7 +11,8 @@ use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
 use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use mcadr_model::drawing::{
-    BreakAxis, CropSide, DimensionOverlay, DrawingPage, LocalSection, PartBreak, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
+    BEND_LS_CALLOUT_KEY, BreakAxis, CropSide, DimensionOverlay, DrawingPage, LocalSection, PartBreak, PlacedBendCallout, STANDARD_KEY,
+    SectionMarkGeometry, TABLE_KEY, ViewBreak,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -186,6 +187,20 @@ impl BendTableDrag {
     }
 }
 
+struct BendCalloutDrag {
+    page: usize,
+    key: String,
+    callout: PlacedBendCallout,
+    start_paper: [f64; 2],
+    delta: [f64; 2],
+}
+
+impl BendCalloutDrag {
+    fn placement(&self) -> [f64; 2] {
+        [self.callout.placement[0] + self.delta[0], self.callout.placement[1] + self.delta[1]]
+    }
+}
+
 struct FlatDrag {
     page: usize,
     origin: [f64; 2],
@@ -277,6 +292,27 @@ fn paper_rect_screen(rect_mm: [f64; 4], point: impl Fn([f64; 2]) -> Pos2) -> Rec
     Rect::from_two_pos(point([rect_mm[0], rect_mm[1]]), point([rect_mm[0] + rect_mm[2], rect_mm[1] + rect_mm[3]]))
 }
 
+/// Visible bend callout under `pos`: its shelf box first, then its leader leg.
+fn bend_callout_hit<'a>(page: &'a DrawingPage, pos: Pos2, point: &impl Fn([f64; 2]) -> Pos2) -> Option<&'a PlacedBendCallout> {
+    const LEG_TOLERANCE_PX: f32 = 6.0;
+    for callout in &page.bend_callouts {
+        if !callout.hidden && paper_rect_screen(callout.rect, point).expand(2.5).contains(pos) {
+            return Some(callout);
+        }
+    }
+    let mut best: Option<(f32, &PlacedBendCallout)> = None;
+    for callout in &page.bend_callouts {
+        if callout.hidden {
+            continue;
+        }
+        let distance = path_distance_sq(pos, &[point(callout.tip), point(callout.placement)]);
+        if distance <= LEG_TOLERANCE_PX * LEG_TOLERANCE_PX && best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, callout));
+        }
+    }
+    best.map(|(_, callout)| callout)
+}
+
 fn paint_drag_preview(painter: &egui::Painter, preview_rect: Rect) {
     let stroke = Stroke::new(1.5, SELECTED);
     let corners = [preview_rect.left_top(), preview_rect.right_top(), preview_rect.right_bottom(), preview_rect.left_bottom()];
@@ -284,6 +320,60 @@ fn paint_drag_preview(painter: &egui::Painter, preview_rect: Rect) {
         painter.add(egui::Shape::dashed_line(&[corners[i], corners[(i + 1) % 4]], stroke, 6.0, 4.0));
     }
     painter.rect_filled(preview_rect, 0.0, SELECTED.gamma_multiply(0.08));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_overlay_preview(
+    page: &DrawingPage,
+    overlay: &DimensionOverlay,
+    screen_colors: &BTreeMap<String, [u8; 3]>,
+    dark_paper: bool,
+    painter: &egui::Painter,
+    fonts: &FontStore,
+    text_galleys: &mut crate::fonts::GalleyCache,
+    point: impl Fn([f64; 2]) -> Pos2,
+    scale: f32,
+) {
+    for (stroke, _, active) in page.preview_strokes(overlay) {
+        if !active {
+            continue;
+        }
+        let width = (stroke.width_mm as f32 * scale).max(1.0);
+        match stroke.geometry {
+            Geometry::Line { from, to } => {
+                let [from, to] = [point(from), point(to)];
+                if stroke.round_caps && from == to {
+                    painter.circle_filled(from, width * 0.5, SELECTED);
+                } else {
+                    painter.line_segment([from, to], Stroke::new(width, SELECTED));
+                    if stroke.round_caps {
+                        painter.circle_filled(from, width * 0.5, SELECTED);
+                        painter.circle_filled(to, width * 0.5, SELECTED);
+                    }
+                }
+            }
+            Geometry::Triangle { points } => {
+                let points = points.map(&point);
+                painter.add(egui::Shape::convex_polygon(points.to_vec(), SELECTED, Stroke::NONE));
+            }
+            Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                let points = arc_points(center, radius_mm, start_rad, sweep_rad, &point);
+                painter.add(egui::Shape::line(points, Stroke::new(width, SELECTED)));
+            }
+        }
+    }
+    let mut families = BTreeMap::new();
+    for (text, active) in page.preview_texts(overlay) {
+        if page.sheet.texts.iter().any(|base| std::ptr::eq(base, text)) {
+            continue;
+        }
+        let Ok(face) = fonts.resolve_style(&text.style) else { continue };
+        let color = if active { SELECTED } else { screen_color(page, screen_colors, text.element, dark_paper) };
+        let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
+        if let Some(family) = family {
+            crate::fonts::paint_placed_cached(painter, face, family.clone(), text, point(text.anchor), scale, color, text_galleys);
+        }
+    }
 }
 
 const DETAIL_SHELF_HANDLE_HIT_PX: f32 = 8.0;
@@ -365,10 +455,11 @@ fn strip_trailing_note(text: &str, note: Option<&str>) -> String {
     text.to_owned()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum LabelHit {
     View { page_index: usize, view_key: DimensionView },
     Dimension { page_index: usize, dim_index: usize },
+    BendCallout { page_index: usize, key: String },
     BendTable { page_index: usize },
     TechnicalRequirements { page_index: usize },
 }
@@ -384,6 +475,17 @@ enum InlineNoteEdit {
         origin_x_mm: f64,
         focus_requested: bool,
     },
+    BendCallout {
+        sheet_name: String,
+        page_index: usize,
+        key: String,
+        title: String,
+        note: String,
+        anchor_mm: [f64; 2],
+        origin_x_mm: f64,
+        focus_requested: bool,
+        is_manual: bool,
+    },
 }
 
 fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index: usize, view_key: DimensionView) {
@@ -396,6 +498,10 @@ fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index:
     view.selected_break = None;
     view.selected_modifier = None;
     view.selected_dimension = None;
+    view.selected_leader = None;
+    view.selected_requirements = None;
+    view.selected_table = None;
+    view.selected_bend_callout = None;
     view.label_context_menu = None;
     view.inline_note_edit = Some(InlineNoteEdit::View {
         sheet_name: page.name.clone(),
@@ -406,6 +512,32 @@ fn open_inline_view_note(view: &mut DrawingView, page: &DrawingPage, page_index:
         anchor_mm,
         origin_x_mm: page.sheet.origin_x_mm,
         focus_requested: true,
+    });
+}
+
+fn open_bend_callout_note(view: &mut DrawingView, page: &DrawingPage, page_index: usize, key: &str) {
+    let Some(callout) = page.bend_callouts.iter().find(|callout| callout.key == key) else { return };
+    view.selected_view = None;
+    view.selected_break = None;
+    view.selected_modifier = None;
+    view.selected_dimension = None;
+    view.selected_leader = None;
+    view.selected_requirements = None;
+    view.selected_table = None;
+    view.highlighted_view_label = None;
+    view.selected_edge = None;
+    view.selected_bend_callout = Some((page_index, key.to_owned()));
+    view.label_context_menu = None;
+    view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
+        sheet_name: page.name.clone(),
+        page_index,
+        key: key.to_owned(),
+        title: callout.text.clone(),
+        note: callout.note.clone().unwrap_or_default(),
+        anchor_mm: [callout.rect[0] + callout.rect[2] * 0.5, callout.rect[1]],
+        origin_x_mm: page.sheet.origin_x_mm,
+        focus_requested: true,
+        is_manual: callout.is_manual,
     });
 }
 
@@ -429,6 +561,7 @@ fn open_dimension_editor(view: &mut DrawingView, page: &DrawingPage, page_index:
     view.selected_leader = None;
     view.selected_requirements = None;
     view.selected_table = None;
+    view.selected_bend_callout = None;
     view.label_context_menu = None;
     view.dimension_editor = Some(editor);
 }
@@ -472,6 +605,7 @@ fn open_leader_editor(view: &mut DrawingView, page: &DrawingPage, page_index: us
     view.selected_dimension = None;
     view.selected_requirements = None;
     view.selected_table = None;
+    view.selected_bend_callout = None;
     view.highlighted_view_label = None;
     view.label_context_menu = None;
     view.leader_editor = Some(editor);
@@ -485,9 +619,35 @@ fn open_requirements_editor(view: &mut DrawingView, page: &DrawingPage, page_ind
     view.selected_dimension = None;
     view.selected_leader = None;
     view.selected_table = None;
+    view.selected_bend_callout = None;
     view.highlighted_view_label = None;
     view.label_context_menu = None;
     view.requirements_editor = Some(editor);
+}
+
+#[derive(Clone)]
+struct BendTableEditor {
+    page_index: usize,
+    sheet_name: String,
+    just_opened: bool,
+}
+
+fn open_bend_table_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize) {
+    view.selected_view = None;
+    view.selected_break = None;
+    view.selected_modifier = None;
+    view.selected_dimension = None;
+    view.selected_leader = None;
+    view.selected_requirements = None;
+    view.selected_bend_callout = None;
+    view.highlighted_view_label = None;
+    view.selected_edge = None;
+    view.section_offset = None;
+    view.section_letter = None;
+    view.selected_table = Some((page_index, 0));
+    view.label_context_menu = None;
+    view.inline_note_edit = None;
+    view.bend_table_editor = Some(BendTableEditor { page_index, sheet_name: page.name.clone(), just_opened: true });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -514,6 +674,7 @@ pub(crate) struct DrawingView {
     selected_leader: Option<(usize, usize)>,
     selected_requirements: Option<usize>,
     selected_table: Option<(usize, usize)>,
+    selected_bend_callout: Option<(usize, String)>,
     selection_mode: DrawingSelectionMode,
     leader_tool: Option<leaders::LeaderTool>,
     leader_editor: Option<leaders::LeaderEditor>,
@@ -523,10 +684,13 @@ pub(crate) struct DrawingView {
     highlighted_view_label: Option<(usize, DimensionView)>,
     focus_target_mm: Option<[f64; 2]>,
     inline_note_edit: Option<InlineNoteEdit>,
+    bend_table_editor: Option<BendTableEditor>,
     label_context_menu: Option<(LabelHit, Pos2)>,
     title_block_editor: Option<title_block_editor::TitleBlockEditor>,
     /// Whether the active drawing belongs to a project (enables project property write-back target).
     pub(crate) has_project: bool,
+    /// Whether the host is a standalone drawing that consumes sheet actions and draws popups.
+    standalone_host: bool,
     /// Active sheet index mirrored from `Standalone` to highlight the active sheet border when multiple sheets are open.
     active_sheet: Option<usize>,
     cap_texture: Option<egui::TextureHandle>,
@@ -550,6 +714,8 @@ pub(crate) struct DrawingView {
     move_drag: Option<ViewMove>,
     dimension_drag: Option<DimensionDrag>,
     bend_table_drag: Option<BendTableDrag>,
+    bend_callout_drag: Option<BendCalloutDrag>,
+    pending_bend_callout_action: Option<BendCalloutAction>,
     flat_drag: Option<FlatDrag>,
     break_drag: Option<BreakDrag>,
     detail_shelf_drag: Option<DetailShelfDrag>,
@@ -598,6 +764,11 @@ impl DrawingView {
         self.selected_requirements
     }
 
+    /// The bend callout picked from the tree or canvas: its page and callout key.
+    pub(crate) fn selected_bend_callout(&self) -> Option<(usize, String)> {
+        self.selected_bend_callout.clone()
+    }
+
     pub(crate) fn selection_mode(&self) -> DrawingSelectionMode {
         self.selection_mode
     }
@@ -627,6 +798,7 @@ impl DrawingView {
         self.move_drag = None;
         self.dimension_drag = None;
         self.bend_table_drag = None;
+        self.bend_callout_drag = None;
         self.flat_drag = None;
         self.break_drag = None;
         self.detail_shelf_drag = None;
@@ -634,6 +806,7 @@ impl DrawingView {
         self.leader_tool = Some(leaders::LeaderTool::new(sheet_name));
         self.selected_leader = None;
         self.selected_dimension = None;
+        self.selected_bend_callout = None;
     }
 
     #[cfg(test)]
@@ -649,6 +822,11 @@ impl DrawingView {
     #[cfg(test)]
     pub(crate) fn requirements_editor_open(&self) -> bool {
         self.requirements_editor.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bend_table_editor_open(&self) -> bool {
+        self.bend_table_editor.is_some()
     }
 
     /// The view label highlighted from the tree or canvas: its page and view key.
@@ -676,6 +854,14 @@ impl DrawingView {
             || self.dimension_editor.is_some()
             || self.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active)
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum BendCalloutAction {
+    Placement { page_index: usize, key: String, placement: Option<[f64; 2]> },
+    Hidden { page_index: usize, key: String, hidden: bool },
+    Note { page_index: usize, key: String, note: Option<String> },
+    ShowAll { page_index: usize },
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -729,6 +915,10 @@ pub(crate) struct Standalone {
     flat_display: crate::settings::FlatDisplaySettings,
     /// Bending equipment/tooling catalog and rules from Part settings (passed to the render thread).
     bending_config: mcadr_bends::PartBendingConfig,
+    /// A bend table template was changed in the sheet editor and must be persisted by the host.
+    bending_config_changed: bool,
+    /// The sheet editor asked to open Part settings on the bend table section.
+    pending_open_bend_settings: bool,
     /// Per-run overrides shown in the quick panel next to the "Auto-layout sheet" button.
     auto_layout_options: mcadr_model::drawing::AutoLayoutOptions,
     auto_layout_opts_open: bool,
@@ -1066,6 +1256,7 @@ struct SheetRow {
     views: Vec<ViewRow>,
     dimensions: Vec<DimensionRow>,
     leaders: Vec<DimensionRow>,
+    bend_callouts: Vec<BendCalloutRow>,
     tables: Vec<DimensionRow>,
     requirements: Option<Vec<String>>,
 }
@@ -1073,6 +1264,19 @@ struct SheetRow {
 struct DimensionRow {
     index: usize,
     label: String,
+}
+
+struct BendCalloutRow {
+    key: String,
+    label: String,
+    hidden: bool,
+    is_manual: bool,
+}
+
+enum BendCalloutTreeAction {
+    Reset { sheet_index: usize, key: String },
+    SetHidden { sheet_index: usize, key: String, hidden: bool },
+    ShowAll { sheet_index: usize },
 }
 
 struct ViewRow {
@@ -1699,6 +1903,8 @@ impl Standalone {
             preview: Arc::new(Mutex::new(DrawingPreview::default())),
             flat_display: crate::settings::FlatDisplaySettings::default(),
             bending_config: mcadr_bends::PartBendingConfig::default(),
+            bending_config_changed: false,
+            pending_open_bend_settings: false,
             auto_layout_options: mcadr_model::drawing::AutoLayoutOptions::default(),
             auto_layout_opts_open: false,
             isolation: None,
@@ -1753,6 +1959,20 @@ impl Standalone {
         }
     }
 
+    /// A template selected in the sheet's bend table editor, taken once by the host to persist it.
+    pub(crate) fn take_bending_config_change(&mut self) -> Option<mcadr_bends::PartBendingConfig> {
+        if !self.bending_config_changed {
+            return None;
+        }
+        self.bending_config_changed = false;
+        Some(self.bending_config.clone())
+    }
+
+    /// Whether the sheet editor requested opening Part settings on the bend table section.
+    pub(crate) fn take_open_bend_settings(&mut self) -> bool {
+        std::mem::take(&mut self.pending_open_bend_settings)
+    }
+
     /// Override whether the bend table is shown on a sheet (`None` inherits
     /// `auto_insert_bend_table`) and trigger a re-render.
     pub fn set_sheet_bend_table(&mut self, sheet_index: usize, show: Option<bool>, ctx: egui::Context, sources: OpenModels) {
@@ -1774,6 +1994,49 @@ impl Standalone {
             } else {
                 self.start_render(ctx, sources);
             }
+        }
+    }
+
+    fn render_after_edit(&mut self, ctx: egui::Context, sources: OpenModels) {
+        if self.pending.is_some() {
+            self.render_needed = true;
+        } else {
+            self.start_render(ctx, sources);
+        }
+    }
+
+    /// Set or reset (`None`) the manual shelf placement of a bend callout and re-render.
+    pub fn set_sheet_bend_callout_placement(
+        &mut self,
+        sheet_index: usize,
+        key: &str,
+        placement: Option<[f64; 2]>,
+        ctx: egui::Context,
+        sources: OpenModels,
+    ) {
+        if self.session_edit(|session| session.set_sheet_bend_callout_placement(sheet_index, key, placement)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Hide or show one bend callout and re-render.
+    pub fn set_sheet_bend_callout_hidden(&mut self, sheet_index: usize, key: &str, hidden: bool, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_bend_callout_hidden(sheet_index, key, hidden)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Set or clear the note under one bend callout and re-render.
+    pub fn set_sheet_bend_callout_note(&mut self, sheet_index: usize, key: &str, note: Option<String>, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_bend_callout_note(sheet_index, key, note)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    /// Clear the hidden flag on every bend callout of a sheet and re-render.
+    pub fn show_all_bend_callouts(&mut self, sheet_index: usize, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.show_all_bend_callouts(sheet_index)).is_ok() {
+            self.render_after_edit(ctx, sources);
         }
     }
 
@@ -2196,9 +2459,11 @@ impl Standalone {
         self.view.move_drag = None;
         self.view.dimension_drag = None;
         self.view.bend_table_drag = None;
+        self.view.bend_callout_drag = None;
         self.view.flat_drag = None;
         self.view.break_drag = None;
         self.view.inline_note_edit = None;
+        self.view.bend_table_editor = None;
         self.view.label_context_menu = None;
         self.view.leader_editor = None;
         self.view.dimension_editor = None;
@@ -2278,6 +2543,7 @@ impl Standalone {
         let selected_leader = self.view.selected_leader;
         let selected_requirements = self.view.selected_requirements;
         let selected_table = self.view.selected_table;
+        let selected_bend_callout = self.view.selected_bend_callout.clone();
         let highlighted_view_label = self.view.highlighted_view_label;
         let mut sheet_click = None;
         let mut view_click = None;
@@ -2295,6 +2561,9 @@ impl Standalone {
         let mut req_double_click = None;
         let mut table_click = None;
         let mut table_double_click = None;
+        let mut bend_callout_click = None;
+        let mut bend_callout_double_click = None;
+        let mut bend_callout_action = None;
         let tree_height = (ui.available_height() * 0.35).clamp(120.0, 360.0);
         egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
             for (index, row) in rows.iter().enumerate() {
@@ -2306,6 +2575,7 @@ impl Standalone {
                     && !row.has_flat
                     && row.dimensions.is_empty()
                     && row.leaders.is_empty()
+                    && row.bend_callouts.is_empty()
                     && row.tables.is_empty()
                     && row.requirements.is_none()
                 {
@@ -2400,6 +2670,52 @@ impl Standalone {
                             }
                         }
                     }
+                    if !row.bend_callouts.is_empty() {
+                        ui.label(format!("{}: {}", lang.t("drawing-bend-callouts", "Bend callouts"), row.bend_callouts.len()));
+                        for callout in &row.bend_callouts {
+                            let on = row.page_index.is_some_and(|page| {
+                                selected_bend_callout.as_ref().is_some_and(|(selected_page, key)| *selected_page == page && *key == callout.key)
+                            });
+                            let label = if callout.hidden {
+                                format!("{} {}", callout.label, lang.t("drawing-bend-callout-hidden-suffix", "(hidden)"))
+                            } else {
+                                callout.label.clone()
+                            };
+                            let resp = selectable_wrapped(ui, on, &label);
+                            if row.page_index.is_some() {
+                                resp.context_menu(|ui| {
+                                    if callout.is_manual
+                                        && ui.button(lang.t("drawing-bend-callout-reset-position", "Reset to auto position")).clicked()
+                                    {
+                                        bend_callout_action = Some(BendCalloutTreeAction::Reset { sheet_index: index, key: callout.key.clone() });
+                                        ui.close();
+                                    }
+                                    let toggle = if callout.hidden {
+                                        lang.t("drawing-bend-callout-show", "Show")
+                                    } else {
+                                        lang.t("drawing-bend-callout-hide", "Hide")
+                                    };
+                                    if ui.button(toggle).clicked() {
+                                        bend_callout_action = Some(BendCalloutTreeAction::SetHidden {
+                                            sheet_index: index,
+                                            key: callout.key.clone(),
+                                            hidden: !callout.hidden,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")).clicked() {
+                                        bend_callout_action = Some(BendCalloutTreeAction::ShowAll { sheet_index: index });
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            if resp.double_clicked() {
+                                bend_callout_double_click = Some((index, row.page_index, callout.key.clone()));
+                            } else if resp.clicked() {
+                                bend_callout_click = Some((index, row.page_index, callout.key.clone()));
+                            }
+                        }
+                    }
                     if let Some(requirements) = &row.requirements {
                         let heading = format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len());
                         let on = row.page_index.is_some_and(|page| selected_requirements == Some(page));
@@ -2450,6 +2766,7 @@ impl Standalone {
             self.view.selected_leader = None;
             self.view.selected_requirements = None;
             self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
             self.view.highlighted_view_label = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
@@ -2475,6 +2792,8 @@ impl Standalone {
             self.view.selected_view = page_index.map(|page| (page, key));
             self.view.selected_modifier = page_index.map(|page| (page, key, kind));
             self.view.selected_dimension = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
             self.view.highlighted_view_label = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
@@ -2496,6 +2815,8 @@ impl Standalone {
             self.view.selected_view = page_index.map(|page| (page, key));
             self.view.selected_modifier = None;
             self.view.selected_dimension = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
             self.view.highlighted_view_label = page_index.map(|page| (page, key));
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
@@ -2529,6 +2850,7 @@ impl Standalone {
             self.view.selected_leader = None;
             self.view.selected_requirements = None;
             self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
                 let mark = page.dimension_label(dim_index)?;
@@ -2555,6 +2877,7 @@ impl Standalone {
             self.view.selected_dimension = None;
             self.view.selected_requirements = None;
             self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
             self.view.selected_edge = None;
             self.view.highlighted_view_label = None;
             self.view.selected_leader = page_index.map(|page| (page, annotation_index));
@@ -2584,6 +2907,7 @@ impl Standalone {
             self.view.selected_dimension = None;
             self.view.selected_leader = None;
             self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
             self.view.selected_edge = None;
             self.view.highlighted_view_label = None;
             self.view.selected_requirements = page_index;
@@ -2593,12 +2917,14 @@ impl Standalone {
             self.rename = None;
         }
         if let Some((sheet, page_index, table_index)) = table_click.or(table_double_click) {
+            let open_editor = table_double_click.is_some();
             self.select_sheet(sheet);
             self.view.selected_view = None;
             self.view.selected_modifier = None;
             self.view.selected_dimension = None;
             self.view.selected_leader = None;
             self.view.selected_requirements = None;
+            self.view.selected_bend_callout = None;
             self.view.selected_edge = None;
             self.view.highlighted_view_label = None;
             self.view.selected_table = page_index.map(|page| (page, table_index));
@@ -2607,6 +2933,67 @@ impl Standalone {
                 let [x, y, w, h] = page.bend_table_rect?;
                 Some([x + w * 0.5 + page.sheet.origin_x_mm, y + h * 0.5])
             });
+            if open_editor
+                && table_index == 0
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_bend_table_editor(&mut self.view, page, pi);
+            }
+            self.rename = None;
+        }
+        let bend_callout_activate = bend_callout_click.or(bend_callout_double_click.clone());
+        if let Some((sheet, page_index, key)) = bend_callout_activate {
+            let open_editor = bend_callout_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_break = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.section_offset = None;
+            self.view.section_letter = None;
+            self.view.selected_bend_callout = page_index.map(|page| (page, key.clone()));
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let callout = page.bend_callouts.iter().find(|callout| callout.key == key)?;
+                Some([callout.rect[0] + callout.rect[2] * 0.5 + page.sheet.origin_x_mm, callout.rect[1] + callout.rect[3] * 0.5])
+            });
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_bend_callout_note(&mut self.view, page, pi, &key);
+            }
+            self.rename = None;
+        }
+        if let Some(action) = bend_callout_action {
+            let result = match action {
+                BendCalloutTreeAction::Reset { sheet_index, key } => {
+                    self.session_edit(|session| session.set_sheet_bend_callout_placement(sheet_index, &key, None))
+                }
+                BendCalloutTreeAction::SetHidden { sheet_index, key, hidden } => {
+                    self.session_edit(|session| session.set_sheet_bend_callout_hidden(sheet_index, &key, hidden))
+                }
+                BendCalloutTreeAction::ShowAll { sheet_index } => self.session_edit(|session| session.show_all_bend_callouts(sheet_index)),
+            };
+            if let Err(error) = result {
+                self.error = Some(error);
+            }
             self.rename = None;
         }
         self.clamp_selected_sheet();
@@ -2781,6 +3168,7 @@ impl Standalone {
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.bend_table_drag = None;
+            self.view.bend_callout_drag = None;
             self.view.flat_drag = None;
             self.view.fragment_place = None;
         }
@@ -2805,6 +3193,7 @@ impl Standalone {
             self.view.move_drag = None;
             self.view.dimension_drag = None;
             self.view.bend_table_drag = None;
+            self.view.bend_callout_drag = None;
             self.view.flat_drag = None;
             self.cancel_flat_placement();
         }
@@ -2907,11 +3296,12 @@ impl Standalone {
             .iter()
             .position(|p| selected_name.as_deref() == Some(p.name.as_str()))
             .or_else(|| (selected < self.pages().len()).then_some(selected));
-        let (page_name, has_flat_view, bend_table_shown) = match page_index.and_then(|index| self.pages().get(index)) {
-            Some(page) => (page.name.clone(), page.has_flat_view, page.bend_table_shown),
-            None => (selected_name.unwrap_or_else(|| "sheet".into()), false, false),
+        let (page_name, has_flat_view, bend_table_shown, has_hidden_bend_callouts) = match page_index.and_then(|index| self.pages().get(index)) {
+            Some(page) => (page.name.clone(), page.has_flat_view, page.bend_table_shown, page.bend_callouts.iter().any(|callout| callout.hidden)),
+            None => (selected_name.unwrap_or_else(|| "sheet".into()), false, false, false),
         };
         let mut toggle_bend_table = None;
+        let mut show_hidden_bend_callouts = false;
         let mut start_leader = false;
         let mut open_requirements = false;
 
@@ -2954,6 +3344,14 @@ impl Standalone {
                     open_requirements = true;
                 }
             });
+            let show_all_hint = lang.t("drawing-bend-callout-show-all-hint", "No hidden bend callouts on this sheet");
+            if ui
+                .add_enabled(has_hidden_bend_callouts, egui::Button::new(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")))
+                .on_disabled_hover_text(show_all_hint)
+                .clicked()
+            {
+                show_hidden_bend_callouts = true;
+            }
             if let Some(tool) = self.view.leader_tool.as_ref().filter(|tool| tool.sheet_matches(&page_name)) {
                 let status = if tool.editor_active() {
                     format!(
@@ -2988,6 +3386,9 @@ impl Standalone {
         if let Some(show) = toggle_bend_table {
             self.set_sheet_bend_table(selected, Some(show), ui.ctx().clone(), sources());
         }
+        if show_hidden_bend_callouts && page_index.is_some() {
+            self.show_all_bend_callouts(selected, ui.ctx().clone(), sources());
+        }
         if arm_pointer && let Some(tool) = self.view.leader_tool.as_mut() {
             tool.add_pointer = true;
         }
@@ -3000,6 +3401,7 @@ impl Standalone {
                 self.view.leader_tool = Some(leaders::LeaderTool::new(page_name.clone()));
                 self.view.selected_leader = None;
                 self.view.selected_dimension = None;
+                self.view.selected_bend_callout = None;
             }
         }
         if open_requirements
@@ -3229,6 +3631,11 @@ impl Standalone {
         self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name)))
     }
 
+    fn sheet_index_for_page(&self, page_index: usize) -> Option<usize> {
+        let name = self.pages().get(page_index)?.name.clone();
+        self.sheet_index(&name)
+    }
+
     pub(crate) fn add_leader(&mut self, sheet_name: &str, leader: LeaderAnnotation, sources: OpenModels) -> Result<(), String> {
         let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
         let new_index = self.pages().iter().find(|page| page.name == sheet_name).map_or(0, |page| page.annotations().len());
@@ -3244,6 +3651,7 @@ impl Standalone {
                 self.view.selected_dimension = None;
                 self.view.selected_requirements = None;
                 self.view.selected_table = None;
+                self.view.selected_bend_callout = None;
             }
         }
         result
@@ -3298,6 +3706,7 @@ impl Standalone {
         })?;
         self.selected_sheet = sheet;
         self.view.selected_view = Some((page, key));
+        self.view.selected_bend_callout = None;
         Ok(())
     }
 
@@ -3346,8 +3755,10 @@ impl Standalone {
             self.view.selected_leader = previous_index.map(|idx| (page, idx));
             self.view.selected_dimension = None;
             self.view.selected_view = None;
+            self.view.selected_bend_callout = None;
         } else {
             self.view.selected_view = Some((page, key));
+            self.view.selected_bend_callout = None;
         }
         Ok(())
     }
@@ -3623,6 +4034,8 @@ impl Standalone {
         }
         self.view.selected_view = Some((index, key));
         self.view.selected_dimension = None;
+        self.view.selected_table = None;
+        self.view.selected_bend_callout = None;
         let name = self.pages().get(index).map(|page| page.name.clone());
         let sheet = name.and_then(|name| {
             self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name.as_str())))
@@ -3648,6 +4061,8 @@ impl Standalone {
         self.view.selected_leader = None;
         self.view.selected_requirements = None;
         self.view.selected_table = None;
+        self.view.selected_bend_callout = None;
+        self.view.bend_callout_drag = None;
         self.view.highlighted_view_label = None;
         self.view.focus_target_mm = None;
         self.view.selected_edge = None;
@@ -3674,6 +4089,19 @@ impl Standalone {
                     None => page.map_or_else(Vec::new, |page| nested_views(preview_layout(page, lang))),
                 };
                 let (dimensions, leaders) = annotation_rows(metadata, page, lang);
+                let bend_callouts = page.map_or_else(Vec::new, |page| {
+                    page.bend_callouts
+                        .iter()
+                        .map(|callout| {
+                            let label = if callout.key == BEND_LS_CALLOUT_KEY {
+                                callout.text.clone()
+                            } else {
+                                lang.f("drawing-bend-callout-row", "{ $text } — bend callout", &[("text", callout.text.as_str())])
+                            };
+                            BendCalloutRow { key: callout.key.clone(), label, hidden: callout.hidden, is_manual: callout.is_manual }
+                        })
+                        .collect()
+                });
                 let mut tables = Vec::new();
                 if let Some(page) = page {
                     if page.bend_table_shown {
@@ -3692,6 +4120,7 @@ impl Standalone {
                     views,
                     dimensions,
                     leaders,
+                    bend_callouts,
                     tables,
                     requirements: requirement_lines(metadata),
                 }
@@ -3706,6 +4135,7 @@ impl Standalone {
             .map(|(page, _)| page)
             .or_else(|| self.view.selected_dimension.map(|(page, _)| page))
             .or_else(|| self.view.selected_leader.map(|(page, _)| page))
+            .or_else(|| self.view.selected_bend_callout().map(|(page, _)| page))
             .or(self.view.selected_requirements)
             .or_else(|| self.view.selected_table.map(|(page, _)| page));
         let Some(page_index) = page_index else { return };
@@ -3784,6 +4214,7 @@ impl Standalone {
             || self.view.leader_editor.is_some()
             || self.view.dimension_editor.is_some()
             || self.view.requirements_editor.is_some()
+            || self.view.bend_table_editor.is_some()
             || self.rename.is_some()
             || ui.ctx().text_edit_focused()
         {
@@ -3793,6 +4224,7 @@ impl Standalone {
             if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
                 return;
             }
+            self.view.selected_bend_callout = None;
             let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone()) else {
                 self.view.selected_leader = None;
                 self.view.selected_dimension = None;
@@ -3848,6 +4280,18 @@ impl Standalone {
                 }
             }
             self.view.selected_table = None;
+            return;
+        }
+        if let Some((page_index, key)) = self.view.selected_bend_callout() {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            if let Some(sheet_index) = self.sheet_index_for_page(page_index)
+                && let Err(error) = self.session_edit(|session| session.set_sheet_bend_callout_hidden(sheet_index, &key, true))
+            {
+                self.error = Some(error);
+            }
+            self.view.selected_bend_callout = None;
             return;
         }
         if let Some((page_index, view_key, axis, start, end)) = self.view.selected_break {
@@ -3937,6 +4381,97 @@ impl Standalone {
         }
     }
 
+    fn show_bend_table_editor(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, sources: &mut impl FnMut() -> OpenModels) {
+        let Some(mut editor) = self.view.bend_table_editor.take() else { return };
+        let Some(rect) = self.view.last_viewport else {
+            self.view.bend_table_editor = Some(editor);
+            return;
+        };
+        if !self.pages().get(editor.page_index).is_some_and(|page| page.name == editor.sheet_name) {
+            return;
+        }
+        let anchor = self.pages().get(editor.page_index).and_then(|page| {
+            let [x, y, w, h] = page.bend_table_rect?;
+            Some(self.view.canvas.screen(rect, [x + w + page.sheet.origin_x_mm, y + h]))
+        });
+        let templates: Vec<String> = self.bending_config.effective_table_templates().into_iter().map(|template| template.name).collect();
+        let active = self.bending_config.active_table_template_resolved().name;
+        let just_opened = editor.just_opened;
+        editor.just_opened = false;
+        let desired = anchor.map_or_else(|| rect.center() - egui::vec2(130.0, 90.0), |point| point + egui::vec2(8.0, 8.0));
+        let pos = egui::pos2(
+            desired.x.clamp(rect.left() + 4.0, (rect.right() - 260.0).max(rect.left() + 4.0)),
+            desired.y.clamp(rect.top() + 4.0, (rect.bottom() - 160.0).max(rect.top() + 4.0)),
+        );
+        let mut selected_template = None;
+        let mut reset_origin = false;
+        let mut open_settings = false;
+        let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let area = egui::Area::new(egui::Id::new("drawing-bend-table-editor")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(230.0);
+                ui.label(egui::RichText::new(lang.t("drawing-bend-table-editor-title", "Bend table")).strong());
+                ui.add_space(4.0);
+                ui.label(lang.t("drawing-bend-table-editor-template", "Template"));
+                egui::ComboBox::from_id_salt("drawing-bend-table-editor-template").selected_text(active.as_str()).width(210.0).show_ui(ui, |ui| {
+                    for name in &templates {
+                        if ui.selectable_label(*name == active, name).clicked() && *name != active {
+                            selected_template = Some(name.clone());
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(lang.t("drawing-bend-table-editor-template-hint", "The template defines the bend table columns"))
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(lang.t("drawing-bend-table-reset-position", "Reset bend table position")).clicked() {
+                        reset_origin = true;
+                    }
+                    if ui.button(lang.t("drawing-bend-table-editor-open-settings", "Bending settings…")).clicked() {
+                        open_settings = true;
+                    }
+                    if ui.button(lang.t("drawing-bend-table-editor-close", "Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if !close
+            && !just_opened
+            && selected_template.is_none()
+            && !reset_origin
+            && !open_settings
+            && ui.input(|input| input.pointer.any_pressed())
+            && ui.input(|input| input.pointer.interact_pos()).is_some_and(|point| !area.response.rect.contains(point))
+        {
+            close = true;
+        }
+        if let Some(name) = selected_template {
+            let mut config = self.bending_config.clone();
+            config.active_table_template = name;
+            if config != self.bending_config {
+                self.set_bending_config(config, ui.ctx().clone(), sources());
+                self.bending_config_changed = true;
+            }
+            ui.ctx().request_repaint();
+        }
+        if reset_origin && let Some(sheet_index) = self.sheet_index_for_page(editor.page_index) {
+            self.set_sheet_bend_table_origin(sheet_index, None, ui.ctx().clone(), sources());
+        }
+        if open_settings {
+            self.pending_open_bend_settings = true;
+            close = true;
+        }
+        if close {
+            ui.ctx().request_repaint();
+        } else {
+            self.view.bend_table_editor = Some(editor);
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -3944,6 +4479,7 @@ impl Standalone {
         lang: &crate::i18n::I18n,
         mut sources: impl FnMut() -> OpenModels,
     ) {
+        self.view.standalone_host = true;
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -4039,7 +4575,8 @@ impl Standalone {
                         self.error = Some(error);
                     }
                 } else if let Some(DrawingAction::SetBendTableOrigin { sheet_index, origin }) = action {
-                    self.set_sheet_bend_table_origin(sheet_index, origin, ui.ctx().clone(), sources());
+                    let sheet = self.sheet_index_for_page(sheet_index).unwrap_or(sheet_index);
+                    self.set_sheet_bend_table_origin(sheet, origin, ui.ctx().clone(), sources());
                 } else if let Some(DrawingAction::MoveFlat { sheet_index, origin }) = action {
                     self.move_sheet_flat(sheet_index, origin, ui.ctx().clone(), sources());
                 } else if let Some(DrawingAction::EditPartBreak { page_index, view, axis, start, end }) = action {
@@ -4103,6 +4640,35 @@ impl Standalone {
                 ui.spinner();
             }
         }
+        if let Some(action) = self.view.pending_bend_callout_action.take() {
+            match action {
+                BendCalloutAction::Placement { page_index, key, placement } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        self.set_sheet_bend_callout_placement(sheet_index, &key, placement, ui.ctx().clone(), sources());
+                    }
+                }
+                BendCalloutAction::Hidden { page_index, key, hidden } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        if hidden && self.view.selected_bend_callout.as_ref().is_some_and(|(page, selected)| *page == page_index && selected == &key)
+                        {
+                            self.view.selected_bend_callout = None;
+                        }
+                        self.set_sheet_bend_callout_hidden(sheet_index, &key, hidden, ui.ctx().clone(), sources());
+                    }
+                }
+                BendCalloutAction::Note { page_index, key, note } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        self.set_sheet_bend_callout_note(sheet_index, &key, note, ui.ctx().clone(), sources());
+                    }
+                }
+                BendCalloutAction::ShowAll { page_index } => {
+                    if let Some(sheet_index) = self.sheet_index_for_page(page_index) {
+                        self.show_all_bend_callouts(sheet_index, ui.ctx().clone(), sources());
+                    }
+                }
+            }
+        }
+        self.show_bend_table_editor(ui, lang, &mut sources);
         self.sync_selected_sheet();
         if self.render_needed && self.session.is_some() {
             self.start_render(ui.ctx().clone(), sources());
@@ -4161,6 +4727,9 @@ impl Preview {
                 if dimension_label_screen_rect(page, dim_index, label, &point).expand(3.0).contains(pos) {
                     return Some(LabelHit::Dimension { page_index: index, dim_index });
                 }
+            }
+            if let Some(callout) = bend_callout_hit(page, pos, &point) {
+                return Some(LabelHit::BendCallout { page_index: index, key: callout.key.clone() });
             }
             if let Some(bt) = page.bend_table_rect
                 && paper_rect_screen(bt, point).contains(pos)
@@ -4234,6 +4803,10 @@ impl Preview {
         }
         if view.bend_table_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.bend_table_drag = None;
+            ui.ctx().request_repaint();
+        }
+        if view.bend_callout_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.bend_callout_drag = None;
             ui.ctx().request_repaint();
         }
         if view.flat_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -4342,6 +4915,7 @@ impl Preview {
             view.selected_leader = None;
             view.selected_requirements = None;
             view.selected_table = None;
+            view.selected_bend_callout = None;
             view.highlighted_view_label = None;
             view.selected_edge = None;
             view.section_offset = None;
@@ -4380,8 +4954,23 @@ impl Preview {
                         ui.ctx().request_repaint();
                     }
                 }
+                LabelHit::BendCallout { page_index, key } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        open_bend_callout_note(view, page, page_index, &key);
+                        ui.ctx().request_repaint();
+                    }
+                }
                 LabelHit::BendTable { page_index } => {
-                    pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
+                    if view.standalone_host {
+                        if view.selection_mode.allows_tables()
+                            && let Some(page) = self.pages.get(page_index)
+                        {
+                            open_bend_table_editor(view, page, page_index);
+                            ui.ctx().request_repaint();
+                        }
+                    } else {
+                        pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
+                    }
                 }
                 LabelHit::TechnicalRequirements { page_index } => {
                     if let Some(page) = self.pages.get(page_index) {
@@ -4407,6 +4996,7 @@ impl Preview {
                 view.selected_edge = None;
             }
             view.selected_view = Some((page_index, view_key));
+            view.selected_bend_callout = None;
             view.selected_break = Some((page_index, view_key, axis, start, end));
             pick = Some(DrawingAction::EditPartBreak { page_index, view: view_key, axis, start, end });
             ui.ctx().request_repaint();
@@ -4458,6 +5048,7 @@ impl Preview {
             view.detail_shelf_drag = None;
             view.view_callout_drag = None;
             view.bend_table_drag = None;
+            view.bend_callout_drag = None;
             view.flat_drag = None;
             view.break_drag = None;
         }
@@ -4525,24 +5116,6 @@ impl Preview {
                     }
                 }
                 let local = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
-                if let Some(bt) = page.bend_table_rect
-                    && paper_rect_screen(bt, point).contains(origin)
-                {
-                    view.bend_table_drag = Some(BendTableDrag {
-                        page: index,
-                        origin: [bt[0], bt[1]],
-                        size: [bt[2], bt[3]],
-                        frame: page.sheet.frame,
-                        start: local,
-                        delta: [0.0, 0.0],
-                    });
-                    view.move_drag = None;
-                    view.flat_drag = None;
-                    view.dimension_drag = None;
-                    view.detail_shelf_drag = None;
-                    view.view_callout_drag = None;
-                    break;
-                }
                 if let Some(hit) = dimension_hit(page, local, &point, view.canvas.scale as f32) {
                     let is_leader = matches!(page.annotations().get(hit.annotation), Some(DrawingAnnotation::Leader(_)));
                     let allowed = if is_leader { view.selection_mode.allows_leaders() } else { view.selection_mode.allows_dimensions() };
@@ -4562,6 +5135,7 @@ impl Preview {
                             view.highlighted_view_label = None;
                             view.selected_requirements = None;
                             view.selected_table = None;
+                            view.selected_bend_callout = None;
                             if is_leader {
                                 view.selected_dimension = None;
                                 view.selected_leader = Some((index, hit.annotation));
@@ -4578,6 +5152,7 @@ impl Preview {
                             view.view_callout_drag = None;
                             view.break_drag = None;
                             view.bend_table_drag = None;
+                            view.bend_callout_drag = None;
                             ui.ctx().request_repaint();
                             break;
                         }
@@ -4604,6 +5179,83 @@ impl Preview {
                         break;
                     }
                 }
+                if let Some(callout) = bend_callout_hit(page, origin, &point)
+                    && view.selection_mode.allows_leaders()
+                {
+                    let selected = view.selected_bend_callout.as_ref().is_some_and(|(page, key)| *page == index && *key == callout.key);
+                    if !selected {
+                        // Like annotations, the first drag on an unselected callout only selects it.
+                        view.selected_view = None;
+                        view.selected_break = None;
+                        view.selected_modifier = None;
+                        view.selected_dimension = None;
+                        view.selected_leader = None;
+                        view.selected_requirements = None;
+                        view.selected_table = None;
+                        view.selected_edge = None;
+                        view.highlighted_view_label = None;
+                        view.selected_bend_callout = Some((index, callout.key.clone()));
+                        view.section_offset = None;
+                        view.section_letter = None;
+                        view.move_drag = None;
+                        view.flat_drag = None;
+                        view.dimension_drag = None;
+                        view.break_drag = None;
+                        view.bend_table_drag = None;
+                        view.detail_shelf_drag = None;
+                        view.view_callout_drag = None;
+                        view.bend_callout_drag = None;
+                        ui.ctx().request_repaint();
+                        break;
+                    }
+                    view.bend_callout_drag = Some(BendCalloutDrag {
+                        page: index,
+                        key: callout.key.clone(),
+                        callout: callout.clone(),
+                        start_paper: local,
+                        delta: [0.0, 0.0],
+                    });
+                    view.move_drag = None;
+                    view.flat_drag = None;
+                    view.dimension_drag = None;
+                    view.break_drag = None;
+                    view.bend_table_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    break;
+                }
+                if view.selection_mode.allows_tables()
+                    && let Some(bt) = page.bend_table_rect
+                    && paper_rect_screen(bt, point).contains(origin)
+                {
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_bend_callout = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    view.selected_table = Some((index, 0));
+                    view.bend_table_drag = Some(BendTableDrag {
+                        page: index,
+                        origin: [bt[0], bt[1]],
+                        size: [bt[2], bt[3]],
+                        frame: page.sheet.frame,
+                        start: local,
+                        delta: [0.0, 0.0],
+                    });
+                    view.move_drag = None;
+                    view.flat_drag = None;
+                    view.dimension_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    view.bend_callout_drag = None;
+                    break;
+                }
                 if let Some((view_key, axis, start_model, end_model, br_rect)) = hit_break_on_page(page, origin, point) {
                     let bounds = view_tools::view_bounds_for_break(page, view_key);
                     let scale = bounds.map_or(1.0, |(lo, hi)| view_tools::view_scale_for_break(page, view_key, lo, hi));
@@ -4615,6 +5267,7 @@ impl Preview {
                         view.highlighted_view_label = None;
                     }
                     view.selected_view = Some((index, view_key));
+                    view.selected_bend_callout = None;
                     view.selected_break = Some((index, view_key, axis, start_model, end_model));
                     view.selected_edge = None;
                     view.move_drag = None;
@@ -4652,6 +5305,11 @@ impl Preview {
                         view.selected_modifier = None;
                     }
                     view.selected_view = Some((index, key));
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = None;
                     view.selected_break = None;
                     view.selected_edge = None;
                     view.flat_drag = None;
@@ -4677,6 +5335,11 @@ impl Preview {
                         view.highlighted_view_label = None;
                     }
                     view.selected_view = Some((index, DimensionView::Flat));
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = None;
                     view.selected_break = None;
                     view.selected_edge = None;
                     view.move_drag = None;
@@ -4778,6 +5441,29 @@ impl Preview {
             }
             if libm::hypot(drag.delta[0], drag.delta[1]) > 0.1 {
                 pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: drag.page, origin: Some(drag.clamped_origin()) });
+            }
+        }
+        if view.bend_callout_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.bend_callout_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.bend_callout_drag) {
+                    drag.delta = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+                }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.bend_callout_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start_paper[0], local[1] - drag.start_paper[1]];
+            }
+            if libm::hypot(drag.delta[0], drag.delta[1]) > 0.1 {
+                let placement = drag.placement();
+                view.pending_bend_callout_action =
+                    Some(BendCalloutAction::Placement { page_index: drag.page, key: drag.key, placement: Some(placement) });
             }
         }
         if view.flat_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
@@ -4953,10 +5639,13 @@ impl Preview {
                     view.section_letter = None;
                     view.selected_modifier = None;
                     view.selected_dimension = None;
+                    view.selected_bend_callout = None;
+                    view.selected_table = None;
                     view.highlighted_view_label = None;
                     view.selected_edge = None;
                 }
                 view.selected_view = Some((index, view_key));
+                view.selected_table = None;
                 view.selected_break = Some((index, view_key, axis, start, end));
             }
             let mut hit_annotation = false;
@@ -4980,6 +5669,7 @@ impl Preview {
                         view.highlighted_view_label = None;
                         view.selected_requirements = None;
                         view.selected_table = None;
+                        view.selected_bend_callout = None;
                         match page.annotations().get(hit.annotation) {
                             Some(DrawingAnnotation::Leader(_)) => {
                                 view.selected_dimension = None;
@@ -4996,6 +5686,25 @@ impl Preview {
                     }
                 }
                 if !hit_annotation
+                    && selection_mode.allows_leaders()
+                    && let Some(callout) = bend_callout_hit(page, at, &point)
+                {
+                    hit_annotation = true;
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = Some((index, callout.key.clone()));
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    ui.ctx().request_repaint();
+                }
+                if !hit_annotation
                     && selection_mode.allows_tables()
                     && let Some(bt) = page.bend_table_rect
                     && paper_rect_screen(bt, point).contains(at)
@@ -5007,8 +5716,11 @@ impl Preview {
                     view.selected_dimension = None;
                     view.selected_leader = None;
                     view.selected_requirements = None;
+                    view.selected_bend_callout = None;
                     view.selected_edge = None;
                     view.highlighted_view_label = None;
+                    view.section_offset = None;
+                    view.section_letter = None;
                     view.selected_table = Some((index, 0));
                     ui.ctx().request_repaint();
                 }
@@ -5023,6 +5735,7 @@ impl Preview {
                     view.selected_dimension = None;
                     view.selected_leader = None;
                     view.selected_table = None;
+                    view.selected_bend_callout = None;
                     view.selected_edge = None;
                     view.highlighted_view_label = None;
                     view.selected_requirements = Some(index);
@@ -5049,6 +5762,11 @@ impl Preview {
                         view.selected_modifier = None;
                     }
                     view.selected_view = Some((index, key));
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = None;
                 }
                 if let Some((selected_page, key)) = &view.selected_view
                     && *selected_page == index
@@ -5070,10 +5788,14 @@ impl Preview {
                         view.section_offset = None;
                         view.section_letter = None;
                         view.selected_modifier = None;
-                        view.selected_dimension = None;
-                        view.highlighted_view_label = None;
-                        view.selected_edge = None;
                     }
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
                     view.selected_view = Some((index, DimensionView::Flat));
                 }
                 if view.selected_view == Some((index, DimensionView::Flat)) {
@@ -5160,6 +5882,11 @@ impl Preview {
             {
                 pick = Some(DrawingAction::SelectSheet(page));
             }
+            if let Some(drag) = view.bend_callout_drag.as_ref().filter(|drag| drag.page == index)
+                && let Some(overlay) = page.preview_bend_callout(&drag.callout, drag.placement(), drag.callout.note.as_deref(), &self.fonts)
+            {
+                paint_overlay_preview(page, &overlay, screen_colors, dark_paper, &painter, &self.fonts, &mut view.text_galleys, point, scale);
+            }
             if let Some(bt) = page.bend_table_rect {
                 let bt_rect = paper_rect_screen(bt, point);
                 if let Some(drag) = view.bend_table_drag.as_ref().filter(|d| d.page == index) {
@@ -5187,6 +5914,7 @@ impl Preview {
                 && view.flat_drag.is_none()
                 && view.break_drag.is_none()
                 && view.bend_table_drag.is_none()
+                && view.bend_callout_drag.is_none()
                 && view.dimension_drag.is_none()
                 && view.detail_shelf_drag.is_none()
                 && view.view_callout_drag.is_none();
@@ -5435,11 +6163,19 @@ impl Preview {
                     painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
                 }
             }
-            if let Some((selected_page, _)) = view.selected_table
+            if let Some((selected_page, table_index)) = view.selected_table
                 && selected_page == index
+                && table_index == 0
                 && let Some(bt) = page.bend_table_rect
             {
                 let r = paper_rect_screen(bt, point).expand(2.0);
+                painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
+            if let Some((selected_page, key)) = &view.selected_bend_callout
+                && *selected_page == index
+                && let Some(callout) = page.bend_callouts.iter().find(|callout| callout.key == *key && !callout.hidden)
+            {
+                let r = paper_rect_screen(callout.rect, point).expand(2.5);
                 painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
             }
             let blocked = overlay.as_ref().map_or_else(|| page.blocked_dimensions(), |overlay| overlay.blocked.as_slice());
@@ -5450,78 +6186,111 @@ impl Preview {
         if pick.is_none() {
             pick = self.show_label_popups(ui, view, rect, lang);
         }
+        // Embedded previews have no document command handling: do not keep a sheet action that
+        // no host would ever apply.
+        if !view.standalone_host {
+            view.pending_bend_callout_action = None;
+        }
         pick
     }
 
     fn show_label_popups(&self, ui: &mut egui::Ui, view: &mut DrawingView, rect: Rect, lang: &crate::i18n::I18n) -> Option<DrawingAction<'_>> {
         let mut pick = None;
-        if let Some((hit, menu_pos)) = view.label_context_menu {
+        let mut pending_callout = None;
+        if let Some((hit, menu_pos)) = view.label_context_menu.clone() {
             let mut close_menu = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let pos = egui::pos2(
                 menu_pos.x.clamp(rect.left() + 4.0, (rect.right() - 180.0).max(rect.left() + 4.0)),
                 menu_pos.y.clamp(rect.top() + 4.0, (rect.bottom() - 80.0).max(rect.top() + 4.0)),
             );
-            let has_offset = match hit {
-                LabelHit::View { page_index, view_key } => self
-                    .pages
-                    .get(page_index)
-                    .and_then(|p| p.views.iter().find(|v| v.key() == view_key))
-                    .is_some_and(|v| v.label_offset.is_some() || v.arrow_offset.is_some()),
-                LabelHit::Dimension { .. } | LabelHit::BendTable { .. } | LabelHit::TechnicalRequirements { .. } => false,
-            };
             let area_resp =
                 egui::Area::new(egui::Id::new("drawing-label-context-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(140.0);
-                        match hit {
-                            LabelHit::BendTable { page_index } => {
-                                if ui.button(lang.t("drawing-bend-table-reset-position", "Reset bend table position")).clicked() {
-                                    pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: page_index, origin: None });
-                                    close_menu = true;
-                                }
-                            }
-                            LabelHit::View { .. } | LabelHit::Dimension { .. } | LabelHit::TechnicalRequirements { .. } => {
+                        match &hit {
+                            LabelHit::View { page_index, view_key } => {
                                 if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
-                                    match hit {
-                                        LabelHit::View { page_index, view_key } => {
-                                            if let Some(page) = self.pages.get(page_index) {
-                                                open_inline_view_note(view, page, page_index, view_key);
-                                            }
-                                        }
-                                        LabelHit::Dimension { page_index, dim_index } => {
-                                            if let Some(page) = self.pages.get(page_index) {
-                                                if matches!(page.annotations().get(dim_index), Some(DrawingAnnotation::Leader(_))) {
-                                                    open_leader_editor(view, page, page_index, dim_index);
-                                                } else {
-                                                    open_dimension_editor(view, page, page_index, dim_index);
-                                                }
-                                            }
-                                        }
-                                        LabelHit::BendTable { .. } => {}
-                                        LabelHit::TechnicalRequirements { page_index } => {
-                                            if let Some(page) = self.pages.get(page_index) {
-                                                open_requirements_editor(view, page, page_index, Some(rect));
-                                            }
-                                        }
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        open_inline_view_note(view, page, *page_index, *view_key);
                                     }
                                     close_menu = true;
                                 }
+                                let has_offset = self
+                                    .pages
+                                    .get(*page_index)
+                                    .and_then(|p| p.views.iter().find(|v| v.key() == *view_key))
+                                    .is_some_and(|v| v.label_offset.is_some() || v.arrow_offset.is_some());
                                 if has_offset
                                     && ui.button(lang.t("drawing-view-param-reset-positions", "Reset positions")).clicked()
-                                    && let LabelHit::View { page_index, view_key } = hit
-                                    && let Some(page) = self.pages.get(page_index)
-                                    && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
+                                    && let Some(page) = self.pages.get(*page_index)
+                                    && let Some(model_view) = page.views.iter().find(|v| v.key() == *view_key)
                                 {
                                     pick = Some(DrawingAction::ViewTool(
                                         page,
                                         view_tools::ToolCommit::SetViewCallout {
                                             sheet: 0,
-                                            view: view_key,
+                                            view: *view_key,
                                             label_note: model_view.label_note.clone(),
                                             label_offset: None,
                                             arrow_offset: None,
                                         },
                                     ));
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::Dimension { page_index, dim_index } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        if matches!(page.annotations().get(*dim_index), Some(DrawingAnnotation::Leader(_))) {
+                                            open_leader_editor(view, page, *page_index, *dim_index);
+                                        } else {
+                                            open_dimension_editor(view, page, *page_index, *dim_index);
+                                        }
+                                    }
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::BendCallout { page_index, key } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        open_bend_callout_note(view, page, *page_index, key);
+                                    }
+                                    close_menu = true;
+                                }
+                                let is_manual = self
+                                    .pages
+                                    .get(*page_index)
+                                    .and_then(|page| page.bend_callouts.iter().find(|callout| callout.key == *key))
+                                    .is_some_and(|callout| callout.is_manual);
+                                if is_manual && ui.button(lang.t("drawing-bend-callout-reset-position", "Reset to auto position")).clicked() {
+                                    pending_callout =
+                                        Some(BendCalloutAction::Placement { page_index: *page_index, key: key.clone(), placement: None });
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-bend-callout-hide", "Hide")).clicked() {
+                                    pending_callout = Some(BendCalloutAction::Hidden { page_index: *page_index, key: key.clone(), hidden: true });
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")).clicked() {
+                                    pending_callout = Some(BendCalloutAction::ShowAll { page_index: *page_index });
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::BendTable { page_index } => {
+                                if ui.button(lang.t("drawing-bend-table-reset-position", "Reset bend table position")).clicked() {
+                                    pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: *page_index, origin: None });
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")).clicked() {
+                                    pending_callout = Some(BendCalloutAction::ShowAll { page_index: *page_index });
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::TechnicalRequirements { page_index } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        open_requirements_editor(view, page, *page_index, Some(rect));
+                                    }
                                     close_menu = true;
                                 }
                             }
@@ -5538,63 +6307,174 @@ impl Preview {
                 view.label_context_menu = None;
             }
         }
-        if let Some(mut edit) = view.inline_note_edit.take() {
-            let InlineNoteEdit::View { title, anchor_mm, origin_x_mm, focus_requested, note, .. } = &mut edit;
-            let (title, anchor_mm, origin_x_mm, focus_requested, note_ref) = (title.as_str(), *anchor_mm, *origin_x_mm, focus_requested, note);
-            let screen_anchor = view.canvas.screen(rect, [anchor_mm[0] + origin_x_mm, anchor_mm[1]]);
-            let popup_pos = egui::pos2(
-                (screen_anchor.x - 100.0).clamp(rect.left() + 4.0, (rect.right() - 220.0).max(rect.left() + 4.0)),
-                (screen_anchor.y + 6.0).clamp(rect.top() + 4.0, (rect.bottom() - 68.0).max(rect.top() + 4.0)),
-            );
-            let mut commit = false;
-            let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            egui::Area::new(egui::Id::new("drawing-inline-note-editor")).order(egui::Order::Foreground).fixed_pos(popup_pos).show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(egui::RichText::new(title).small().strong());
-                    ui.horizontal(|ui| {
-                        let hint = lang.t("drawing-view-param-label-note-hint", "2 places");
-                        let text_resp =
-                            ui.add(egui::TextEdit::singleline(note_ref).id_salt("drawing-inline-note-input").hint_text(hint).desired_width(132.0));
-                        if *focus_requested {
-                            text_resp.request_focus();
-                            *focus_requested = false;
+        if let Some(edit) = view.inline_note_edit.take() {
+            match edit {
+                InlineNoteEdit::View { sheet_name, page_index, view_key, title, mut note, anchor_mm, origin_x_mm, mut focus_requested } => {
+                    let screen_anchor = view.canvas.screen(rect, [anchor_mm[0] + origin_x_mm, anchor_mm[1]]);
+                    let popup_pos = egui::pos2(
+                        (screen_anchor.x - 100.0).clamp(rect.left() + 4.0, (rect.right() - 220.0).max(rect.left() + 4.0)),
+                        (screen_anchor.y + 6.0).clamp(rect.top() + 4.0, (rect.bottom() - 68.0).max(rect.top() + 4.0)),
+                    );
+                    let mut commit = false;
+                    let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    egui::Area::new(egui::Id::new("drawing-inline-note-editor")).order(egui::Order::Foreground).fixed_pos(popup_pos).show(
+                        ui.ctx(),
+                        |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.label(egui::RichText::new(title.as_str()).small().strong());
+                                ui.horizontal(|ui| {
+                                    let hint = lang.t("drawing-view-param-label-note-hint", "2 places");
+                                    let text_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut note)
+                                            .id_salt("drawing-inline-note-input")
+                                            .hint_text(hint)
+                                            .desired_width(132.0),
+                                    );
+                                    if focus_requested {
+                                        text_resp.request_focus();
+                                        focus_requested = false;
+                                    }
+                                    let apply_label = lang.t("drawing-view-apply", "Apply");
+                                    let cancel_label = lang.t("cancel", "Cancel");
+                                    if crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked() {
+                                        commit = true;
+                                    }
+                                    if crate::icons::button(ui, crate::icons::Icon::Failed, cancel_label, cancel_label, true).clicked() {
+                                        cancel = true;
+                                    }
+                                    if (text_resp.has_focus() || text_resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        commit = true;
+                                    }
+                                });
+                            });
+                        },
+                    );
+                    if commit && !cancel {
+                        if let Some(page) = self.pages.get(page_index).filter(|p| p.name == sheet_name)
+                            && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
+                        {
+                            let trimmed = note.trim();
+                            let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                            if next_note != model_view.label_note {
+                                pick = Some(DrawingAction::ViewTool(
+                                    page,
+                                    view_tools::ToolCommit::SetViewCallout {
+                                        sheet: 0,
+                                        view: view_key,
+                                        label_note: next_note,
+                                        label_offset: model_view.label_offset,
+                                        arrow_offset: model_view.arrow_offset,
+                                    },
+                                ));
+                            }
                         }
-                        let apply_label = lang.t("drawing-view-apply", "Apply");
-                        let cancel_label = lang.t("cancel", "Cancel");
-                        if crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked() {
-                            commit = true;
-                        }
-                        if crate::icons::button(ui, crate::icons::Icon::Failed, cancel_label, cancel_label, true).clicked() {
-                            cancel = true;
-                        }
-                        if (text_resp.has_focus() || text_resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            commit = true;
-                        }
-                    });
-                });
-            });
-            if commit && !cancel {
-                let InlineNoteEdit::View { sheet_name, page_index, view_key, note, .. } = edit;
-                if let Some(page) = self.pages.get(page_index).filter(|p| p.name == sheet_name)
-                    && let Some(model_view) = page.views.iter().find(|v| v.key() == view_key)
-                {
-                    let trimmed = note.trim();
-                    let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                    if next_note != model_view.label_note {
-                        pick = Some(DrawingAction::ViewTool(
-                            page,
-                            view_tools::ToolCommit::SetViewCallout {
-                                sheet: 0,
-                                view: view_key,
-                                label_note: next_note,
-                                label_offset: model_view.label_offset,
-                                arrow_offset: model_view.arrow_offset,
-                            },
-                        ));
+                    } else if !cancel {
+                        view.inline_note_edit =
+                            Some(InlineNoteEdit::View { sheet_name, page_index, view_key, title, note, anchor_mm, origin_x_mm, focus_requested });
                     }
                 }
-            } else if !cancel {
-                view.inline_note_edit = Some(edit);
+                InlineNoteEdit::BendCallout {
+                    sheet_name,
+                    page_index,
+                    key,
+                    title,
+                    mut note,
+                    anchor_mm,
+                    origin_x_mm,
+                    mut focus_requested,
+                    mut is_manual,
+                } => {
+                    let screen_anchor = view.canvas.screen(rect, [anchor_mm[0] + origin_x_mm, anchor_mm[1]]);
+                    let popup_pos = egui::pos2(
+                        (screen_anchor.x - 110.0).clamp(rect.left() + 4.0, (rect.right() - 240.0).max(rect.left() + 4.0)),
+                        (screen_anchor.y + 6.0).clamp(rect.top() + 4.0, (rect.bottom() - 96.0).max(rect.top() + 4.0)),
+                    );
+                    let mut commit = false;
+                    let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let mut reset = false;
+                    let just_opened = focus_requested;
+                    let area_resp = egui::Area::new(egui::Id::new("drawing-bend-callout-note-editor"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(popup_pos)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                let heading = format!("{title} — {}", lang.t("drawing-bend-callout-note", "Bend callout note"));
+                                ui.label(egui::RichText::new(heading).small().strong());
+                                ui.horizontal(|ui| {
+                                    let hint = lang.t("drawing-bend-callout-note-hint", "Note");
+                                    let text_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut note)
+                                            .id_salt("drawing-bend-callout-note-input")
+                                            .hint_text(hint)
+                                            .desired_width(160.0),
+                                    );
+                                    if focus_requested {
+                                        text_resp.request_focus();
+                                        focus_requested = false;
+                                    }
+                                    let apply_label = lang.t("drawing-view-apply", "Apply");
+                                    let cancel_label = lang.t("cancel", "Cancel");
+                                    if crate::icons::button(ui, crate::icons::Icon::Done, apply_label, apply_label, true).clicked() {
+                                        commit = true;
+                                    }
+                                    if crate::icons::button(ui, crate::icons::Icon::Failed, cancel_label, cancel_label, true).clicked() {
+                                        cancel = true;
+                                    }
+                                    if (text_resp.has_focus() || text_resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        commit = true;
+                                    }
+                                });
+                                if is_manual && ui.button(lang.t("drawing-bend-callout-reset-position", "Reset to auto position")).clicked() {
+                                    reset = true;
+                                }
+                            });
+                        });
+                    if !cancel
+                        && !just_opened
+                        && ui.input(|i| i.pointer.any_pressed())
+                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area_resp.response.rect.contains(p))
+                    {
+                        cancel = true;
+                    }
+                    if cancel {
+                        // Dropped without changes.
+                    } else if commit {
+                        let trimmed = note.trim();
+                        let next_note = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                        if let Some(page) = self.pages.get(page_index).filter(|page| page.name == sheet_name) {
+                            let current = page.bend_callouts.iter().find(|callout| callout.key == key).and_then(|callout| callout.note.clone());
+                            if next_note != current {
+                                pending_callout = Some(BendCalloutAction::Note { page_index, key, note: next_note });
+                            }
+                        }
+                    } else if reset {
+                        is_manual = false;
+                        pending_callout = Some(BendCalloutAction::Placement { page_index, key: key.clone(), placement: None });
+                        view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
+                            sheet_name,
+                            page_index,
+                            key,
+                            title,
+                            note,
+                            anchor_mm,
+                            origin_x_mm,
+                            focus_requested,
+                            is_manual,
+                        });
+                    } else {
+                        view.inline_note_edit = Some(InlineNoteEdit::BendCallout {
+                            sheet_name,
+                            page_index,
+                            key,
+                            title,
+                            note,
+                            anchor_mm,
+                            origin_x_mm,
+                            focus_requested,
+                            is_manual,
+                        });
+                    }
+                }
             }
         }
         if view.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active)
@@ -5679,6 +6559,9 @@ impl Preview {
                     }
                 }
             }
+        }
+        if let Some(action) = pending_callout {
+            view.pending_bend_callout_action = Some(action);
         }
         pick
     }
@@ -8903,6 +9786,1007 @@ mod tests {
         let redone = drawing.pages()[0].annotations()[0].clone();
         assert_eq!(redone.note(), Some("Примечание"));
         assert_eq!(redone.note_below(), Some("Второй ряд"));
+        let _ = dir;
+    }
+
+    fn make_sheet_bends_drawing(name: &str) -> (PathBuf, PathBuf) {
+        use mcadr_model::drawing::{FlatView, ViewSource};
+        let dir = std::env::temp_dir().join(format!("mcadr-ui-bends-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let drawings = dir.join("drawings");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&drawings).unwrap();
+        let model_path = models.join("sheet_v_tabs.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_v_tabs.json");
+        std::fs::copy(fixture, &model_path).unwrap();
+        let doc = mcadr_model::parse_doc(&std::fs::read_to_string(&model_path).unwrap()).unwrap();
+        let drawing_path = drawings.join("sheet_v_tabs.drawing.json");
+        let choice = ViewSource::flat_choices(&drawing_path, &model_path, &doc, None).unwrap().remove(0);
+        let mut session = DrawingSession::new_empty(&drawing_path).unwrap();
+        session.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        session
+            .set_sheet_flat(0, Some(FlatView { source: choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }))
+            .unwrap();
+        session.save().unwrap();
+        (dir, drawing_path)
+    }
+
+    fn bend_test_callout_key(drawing: &Standalone) -> String {
+        drawing.pages()[0]
+            .bend_callouts
+            .iter()
+            .find(|callout| callout.order == 1 && callout.key != BEND_LS_CALLOUT_KEY)
+            .expect("bend callout of order 1")
+            .key
+            .clone()
+    }
+
+    fn bend_callout_screen_center(drawing: &Standalone, screen: Rect, key: &str) -> Pos2 {
+        let page = &drawing.pages()[0];
+        let callout = page.bend_callouts.iter().find(|callout| callout.key == key).expect("bend callout");
+        let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+        point([callout.rect[0] + callout.rect[2] * 0.5, callout.rect[1] + callout.rect[3] * 0.5])
+    }
+
+    fn bend_table_screen_center(drawing: &Standalone, screen: Rect) -> Pos2 {
+        let page = &drawing.pages()[0];
+        let [x, y, w, h] = page.bend_table_rect.expect("bend table rect");
+        let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+        point([x + w * 0.5, y + h * 0.5])
+    }
+
+    fn idle_frames(drawing: &mut Standalone, ctx: &egui::Context, screen: Rect) {
+        for _ in 0..16 {
+            run_drawing_events(drawing, ctx, screen, vec![]);
+        }
+    }
+
+    fn drag_primary(drawing: &mut Standalone, ctx: &egui::Context, screen: Rect, from: Pos2, to: Pos2) {
+        run_drawing_events(
+            drawing,
+            ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(drawing, ctx, screen, vec![egui::Event::PointerMoved(to)]);
+        run_drawing_events(
+            drawing,
+            ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+    }
+
+    fn harness_double_click(h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2) {
+        h.hover_at(pos);
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        for _ in 0..2 {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+        }
+        h.run();
+    }
+
+    fn bend_tree_canvas_harness(drawing: Standalone, lang: crate::i18n::I18n) -> egui_kittest::Harness<'static, Standalone> {
+        egui_kittest::Harness::builder().with_size([1360.0, 960.0]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                let total = ui.available_size();
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(340.0, total.y.max(1.0)), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        drawing.show_tree(ui, &lang);
+                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((total.x - 340.0).max(1.0), total.y.max(1.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+                        },
+                    );
+                });
+            },
+            drawing,
+        )
+    }
+
+    #[test]
+    fn bend_callout_selection_modes_tree_and_highlight() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_bends_drawing("selection");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        assert_eq!(drawing.pages()[0].bend_callouts.len(), 4, "3 bends + ЛС (3)");
+        let key = bend_test_callout_key(&drawing);
+        let pos = bend_callout_screen_center(&drawing, screen, &key);
+
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_bend_callout(), Some((0, key.clone())), "All mode selects a bend callout");
+        assert_eq!(drawing.view.selected_view(), None);
+        let expected = {
+            let page = &drawing.pages()[0];
+            let callout = page.bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+            let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+            paper_rect_screen(callout.rect, point).expand(2.5)
+        };
+        let mut output = step_drawing(&mut drawing, &ctx, screen, vec![]);
+        output.textures_delta.clear();
+        let mut selected_rects = Vec::new();
+        for clipped in &output.shapes {
+            selected_rect_shapes(&clipped.shape, &mut selected_rects);
+        }
+        assert!(
+            selected_rects.iter().any(|rect| (rect.center() - expected.center()).length() < 2.0 && (rect.width() - expected.width()).abs() < 2.0),
+            "selected callout highlight must frame its rect: {selected_rects:?} expected {expected:?}"
+        );
+
+        // Other selection modes do not pick a bend callout.
+        for mode in [DrawingSelectionMode::Views, DrawingSelectionMode::Dimensions, DrawingSelectionMode::Tables] {
+            drawing.clear_selection();
+            drawing.set_drawing_selection_mode(mode);
+            idle_frames(&mut drawing, &ctx, screen);
+            run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+            assert_eq!(drawing.view.selected_bend_callout(), None, "{mode:?} must not pick a bend callout");
+        }
+        drawing.clear_selection();
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Leaders);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_bend_callout(), Some((0, key.clone())), "Leaders mode picks a bend callout");
+
+        // Selecting another entity clears the bend callout.
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::All);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_bend_callout(), Some((0, key.clone())));
+        let table_center = drawing.pages()[0]
+            .bend_table_rect
+            .map(|[x, y, w, h]| drawing.view.canvas.screen(screen, [x + w * 0.5 + drawing.pages()[0].sheet.origin_x_mm, y + h * 0.5]));
+        if let Some(table_center) = table_center {
+            idle_frames(&mut drawing, &ctx, screen);
+            run_drawing_events(&mut drawing, &ctx, screen, click_events(table_center));
+            assert_eq!(drawing.view.selected_bend_callout(), None, "picking the bend table clears the bend callout");
+        }
+
+        // Tree group and rows show bend callouts; clicking a row selects it.
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        h.run();
+        let heading = format!("{}: 4", lang.t("drawing-bend-callouts", "Bend callouts"));
+        assert!(h.query_by_label(&heading).is_some(), "tree heading `{heading}` missing");
+        let row = lang.f("drawing-bend-callout-row", "{ $text } — bend callout", &[("text", "1")]);
+        let row_node = h.query_by_label(&row).expect("bend callout row in tree");
+        row_node.click();
+        h.run();
+        assert_eq!(h.state().view.selected_bend_callout(), Some((0, key.clone())), "tree row selects the bend callout");
+        assert_eq!(h.state().selected_sheet(), 0);
+        let row_rect = h.query_by_label(&row).unwrap().rect();
+        harness_double_click(&mut h, row_rect.center());
+        assert!(
+            matches!(
+                &h.state().view.inline_note_edit,
+                Some(InlineNoteEdit::BendCallout { key: edited_key, .. }) if edited_key == &key
+            ),
+            "double click on a tree row opens the callout note editor"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_callout_drag_select_move_undo_redo_and_escape() {
+        let (dir, path) = make_sheet_bends_drawing("drag");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let key = bend_test_callout_key(&drawing);
+        let before = drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().placement;
+        let from = bend_callout_screen_center(&drawing, screen, &key);
+        let to = from + Vec2::new(36.0, 24.0);
+        drawing.clear_selection();
+        idle_frames(&mut drawing, &ctx, screen);
+
+        // The first drag on an unselected callout only selects it.
+        drag_primary(&mut drawing, &ctx, screen, from, to);
+        assert_eq!(drawing.view.selected_bend_callout(), Some((0, key.clone())), "first drag selects the bend callout");
+        let unchanged = drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(unchanged.placement, before, "first drag must not move the callout");
+        assert!(!unchanged.is_manual);
+
+        // The second drag moves it; a live preview is drawn while dragging.
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(to)]);
+        assert!(drawing.view.bend_callout_drag.is_some(), "selected callout starts dragging");
+        assert!(
+            drawing.view.bend_callout_drag.as_ref().is_some_and(|drag| drag.delta[0].abs() > 1.0 && drag.delta[1].abs() > 1.0),
+            "drag delta follows the pointer in paper millimetres"
+        );
+        let mut output = step_drawing(&mut drawing, &ctx, screen, vec![]);
+        output.textures_delta.clear();
+        let mut lines = Vec::new();
+        for clipped in &output.shapes {
+            collect_selected_line_segments(&clipped.shape, &mut lines);
+        }
+        assert!(!lines.is_empty(), "live drag preview draws callout strokes");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let moved = drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        let after = moved.placement;
+        assert!(moved.is_manual, "dragging stores a manual placement");
+        assert!((after[0] - before[0]).abs() > 1.0 && (after[1] - before[1]).abs() > 1.0, "callout placement moved: {before:?} -> {after:?}");
+        let meta = &drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.bend_callouts"][key.as_str()]["placement"];
+        assert_eq!(meta.as_array().map(|arr| arr.len()), Some(2), "manual placement persisted in document: {meta}");
+        assert!((meta[0].as_f64().unwrap() - after[0]).abs() < 1e-6 && (meta[1].as_f64().unwrap() - after[1]).abs() < 1e-6);
+
+        // Undo resets to the automatic position; redo restores the manual one.
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let undone = drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(!undone.is_manual);
+        assert_eq!(undone.placement, before, "undo restores automatic placement");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let redone = drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(redone.is_manual);
+        assert_eq!(redone.placement, after, "redo restores manual placement");
+
+        // Escape cancels an active drag without changing the placement.
+        idle_frames(&mut drawing, &ctx, screen);
+        let manual_pos = bend_callout_screen_center(&drawing, screen, &key);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(manual_pos));
+        assert_eq!(drawing.view.selected_bend_callout(), Some((0, key.clone())));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(manual_pos),
+                egui::Event::PointerButton { pos: manual_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(manual_pos + Vec2::new(40.0, 0.0))]);
+        assert!(drawing.view.bend_callout_drag.is_some());
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        assert!(drawing.view.bend_callout_drag.is_none(), "Escape cancels the drag");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: manual_pos + Vec2::new(40.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let cancelled = drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(cancelled.placement, after, "cancelled drag keeps the previous placement");
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_callout_delete_undo_redo_show_all_and_tree_menu() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = make_sheet_bends_drawing("delete-show");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let key = bend_test_callout_key(&drawing);
+        let pos = bend_callout_screen_center(&drawing, screen, &key);
+        let lang = crate::i18n::I18n::of("ru");
+        let show_all_label = lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts");
+        {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([420.0, 900.0])
+                .build_ui_state(|ui, drawing: &mut Standalone| drawing.decoration_section(ui, &lang, OpenModels::default), drawing);
+            h.run();
+            let button = h.query_by_label(show_all_label).expect("show hidden callouts button");
+            assert!(button.accesskit_node().is_disabled(), "show-all is disabled when nothing is hidden");
+            drawing = h.into_state();
+        }
+
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_bend_callout(), Some((0, key.clone())));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let hidden = drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(hidden.hidden, "Delete hides the selected bend callout");
+        assert_eq!(drawing.view.selected_bend_callout(), None, "Delete clears the selection");
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.bend_callouts"][key.as_str()]["hidden"], serde_json::json!(true));
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "Undo restores the callout");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "Redo hides it again");
+
+        // The decoration section button restores hidden callouts and is enabled while any are hidden.
+        {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([420.0, 900.0])
+                .build_ui_state(|ui, drawing: &mut Standalone| drawing.decoration_section(ui, &lang, OpenModels::default), drawing);
+            h.run();
+            let button = h.query_by_label(show_all_label).expect("show hidden callouts button");
+            assert!(!button.accesskit_node().is_disabled(), "show-all is enabled while a callout is hidden");
+            button.click();
+            h.run();
+            harness_wait_ready(&mut h);
+            h.run();
+            assert!(!h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden);
+            h.state_mut().undo().unwrap();
+            h.run();
+            let ctx = h.ctx.clone();
+            h.state_mut().start_render(ctx, OpenModels::default());
+            harness_wait_ready(&mut h);
+            h.run();
+            assert!(h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden);
+            drawing = h.into_state();
+        }
+
+        // Tree keeps hidden rows selectable and its context menu shows, resets and restores callouts.
+        let mut h = bend_tree_canvas_harness(drawing, crate::i18n::I18n::of("ru"));
+        h.run();
+        let base_row = lang.f("drawing-bend-callout-row", "{ $text } — bend callout", &[("text", "1")]);
+        let hidden_row = format!("{} {}", base_row, lang.t("drawing-bend-callout-hidden-suffix", "(hidden)"));
+        h.get_by_label(&hidden_row).click();
+        h.run();
+        assert_eq!(h.state().view.selected_bend_callout(), Some((0, key.clone())), "hidden tree row stays selectable");
+
+        let context_menu_click = |h: &mut egui_kittest::Harness<'_, Standalone>, row_label: &str, item_label: &str| {
+            let pos = h.get_by_label(row_label).rect().center();
+            h.hover_at(pos);
+            h.input_mut().events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            h.run();
+            h.get_by_label(item_label).click();
+            h.run();
+        };
+        context_menu_click(&mut h, &hidden_row, lang.t("drawing-bend-callout-show", "Show"));
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(!h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "tree `Show` restores the callout");
+
+        // Reset auto position from the tree menu.
+        let page_name = h.state().pages()[0].name.clone();
+        let sheet = h.state().sheet_index(&page_name).unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_bend_callout_placement(sheet, &key, Some([120.0, 80.0]), ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        let row_pos = h.get_by_label(&base_row).rect().center();
+        h.hover_at(row_pos);
+        h.input_mut().events.push(egui::Event::PointerMoved(row_pos));
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: row_pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        h.run();
+        h.get_by_label(lang.t("drawing-bend-callout-reset-position", "Reset to auto position")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(
+            !h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().is_manual,
+            "tree reset clears manual placement"
+        );
+
+        // Hide from the tree, then restore all hidden callouts from the hidden row menu.
+        context_menu_click(&mut h, &base_row, lang.t("drawing-bend-callout-hide", "Hide"));
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "tree `Hide` hides the callout");
+        context_menu_click(&mut h, &hidden_row, show_all_label);
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(
+            !h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden,
+            "tree show-all restores hidden callouts"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_callout_note_popup_reset_escape_and_empty_note() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_bends_drawing("note-popup");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        assert!(h.state().pending.is_none());
+        let key = bend_test_callout_key(h.state());
+        let pos = bend_callout_screen_center(h.state(), screen, &key);
+
+        harness_double_click(&mut h, pos);
+        assert!(
+            matches!(&h.state().view.inline_note_edit, Some(InlineNoteEdit::BendCallout { key: edited, .. }) if edited == &key),
+            "double click on a callout opens the note popup"
+        );
+        h.input_mut().events.push(egui::Event::Text("Прим.".into()));
+        h.run();
+        h.input_mut().events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().view.inline_note_edit.is_none(), "Enter closes the note popup");
+        let noted = h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(noted.note.as_deref(), Some("Прим."));
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Прим."), "note renders as a second callout line");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.bend_callouts"][key.as_str()]["note"], serde_json::json!("Прим."));
+
+        // Esc cancels edits without changing the saved note.
+        let pos = bend_callout_screen_center(h.state(), screen, &key);
+        h.run_steps(4);
+        harness_double_click(&mut h, pos);
+        assert!(matches!(h.state().view.inline_note_edit, Some(InlineNoteEdit::BendCallout { .. })));
+        h.input_mut().events.push(egui::Event::Text("Лишнее".into()));
+        h.run();
+        h.input_mut().events.push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        h.run();
+        assert!(h.state().view.inline_note_edit.is_none(), "Esc closes the note popup");
+        let noted = h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(noted.note.as_deref(), Some("Прим."), "Esc keeps the previous note");
+
+        // A manual placement shows the reset button; clicking it returns to automatic placement.
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_bend_callout_placement(0, &key, Some([120.0, 80.0]), ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        let manual_pos = bend_callout_screen_center(h.state(), screen, &key);
+        assert!(h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().is_manual);
+        h.run_steps(4);
+        harness_double_click(&mut h, manual_pos);
+        let reset_label = lang.t("drawing-bend-callout-reset-position", "Reset to auto position");
+        assert!(h.query_by_label(reset_label).is_some(), "manual callout popup offers reset");
+        h.get_by_label(reset_label).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        let reset = h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert!(!reset.is_manual, "reset button clears manual placement");
+        assert_ne!(reset.placement, [120.0, 80.0]);
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.bend_callouts"][key.as_str()].get("placement").is_none());
+        h.input_mut().events.push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        h.run();
+        assert!(h.state().view.inline_note_edit.is_none(), "Esc closes the popup after reset");
+
+        // An empty note removes the second line.
+        let auto_pos = bend_callout_screen_center(h.state(), screen, &key);
+        h.run_steps(4);
+        harness_double_click(&mut h, auto_pos);
+        assert!(matches!(h.state().view.inline_note_edit, Some(InlineNoteEdit::BendCallout { .. })));
+        if let Some(InlineNoteEdit::BendCallout { note, .. }) = &mut h.state_mut().view.inline_note_edit {
+            note.clear();
+        }
+        h.input_mut().events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        let cleared = h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap();
+        assert_eq!(cleared.note, None, "empty note clears the stored note");
+        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "Прим."), "removed note disappears from the sheet");
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_callout_sheet_context_menu_hides_and_shows_hidden() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_bends_drawing("context-menu");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let key = bend_test_callout_key(h.state());
+        let pos = bend_callout_screen_center(h.state(), screen, &key);
+        h.hover_at(pos);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        h.run();
+        assert!(
+            matches!(h.state().view.label_context_menu, Some((LabelHit::BendCallout { .. }, _))),
+            "right click on a callout opens its context menu"
+        );
+        h.get_by_label(lang.t("drawing-bend-callout-hide", "Hide")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden, "context menu hides the callout");
+
+        // The bend table menu also offers showing hidden callouts.
+        let table_center = h.state().pages()[0].bend_table_rect.expect("bend table rect");
+        let table_pos = {
+            let page = &h.state().pages()[0];
+            let point = |[x, y]: [f64; 2]| h.state().view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+            point([table_center[0] + table_center[2] * 0.5, table_center[1] + table_center[3] * 0.5])
+        };
+        h.hover_at(table_pos);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: table_pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        h.run();
+        assert!(matches!(h.state().view.label_context_menu, Some((LabelHit::BendTable { .. }, _))));
+        h.get_by_label(lang.t("drawing-bend-callout-show-all", "Show hidden bend callouts")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(
+            !h.state().pages()[0].bend_callouts.iter().find(|callout| callout.key == key).unwrap().hidden,
+            "show-all from the table menu restores callouts"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_table_selection_modes_tree_and_highlight() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = make_sheet_bends_drawing("table-selection");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        assert!(drawing.pages()[0].bend_table_shown, "fixture shows the bend table");
+        assert!(drawing.pages()[0].bend_table_rect.is_some());
+        let center = bend_table_screen_center(&drawing, screen);
+        let key = bend_test_callout_key(&drawing);
+        let callout_center = bend_callout_screen_center(&drawing, screen, &key);
+
+        // All: clicking the sheet picks the bend table and highlights it.
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, 0)), "All mode selects the bend table");
+        assert_eq!(drawing.view.selected_bend_callout(), None);
+        assert_eq!(drawing.view.selected_view(), None);
+        let expected = {
+            let page = &drawing.pages()[0];
+            let bt = page.bend_table_rect.unwrap();
+            let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+            paper_rect_screen(bt, point).expand(2.0)
+        };
+        let mut output = step_drawing(&mut drawing, &ctx, screen, vec![]);
+        output.textures_delta.clear();
+        let mut selected_rects = Vec::new();
+        for clipped in &output.shapes {
+            selected_rect_shapes(&clipped.shape, &mut selected_rects);
+        }
+        assert!(
+            selected_rects.iter().any(|rect| (rect.center() - expected.center()).length() < 2.0 && (rect.width() - expected.width()).abs() < 2.0),
+            "selected table highlight frames its rect: {selected_rects:?} expected {expected:?}"
+        );
+
+        // Picking a bend callout clears the table selection, and the reverse too.
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(callout_center));
+        assert_eq!(drawing.view.selected_bend_callout(), Some((0, key.clone())));
+        assert_eq!(drawing.view.selected_table, None, "picking a bend callout clears the table selection");
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, 0)));
+        assert_eq!(drawing.view.selected_bend_callout(), None, "picking the table clears the callout selection");
+
+        // Selection modes other than All/Tables do not pick the table; Tables does.
+        for mode in [DrawingSelectionMode::Views, DrawingSelectionMode::Dimensions, DrawingSelectionMode::Leaders] {
+            drawing.clear_selection();
+            drawing.set_drawing_selection_mode(mode);
+            idle_frames(&mut drawing, &ctx, screen);
+            run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+            assert_eq!(drawing.view.selected_table, None, "{mode:?} must not pick the bend table");
+        }
+        drawing.clear_selection();
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Tables);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, 0)), "Tables mode picks the bend table");
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::All);
+
+        // The tree row reflects the sheet selection; clicking the row selects the table.
+        let lang = crate::i18n::I18n::of("ru");
+        let table_label = lang.t("drawing-bend-table", "Bend table");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        h.run();
+        assert_eq!(
+            h.get_by_label(table_label).accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "sheet selection highlights the table row in the tree"
+        );
+        h.state_mut().clear_selection();
+        h.run();
+        assert_eq!(h.get_by_label(table_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+        let row = h.get_by_label(table_label);
+        row.click();
+        h.run();
+        assert_eq!(h.state().view.selected_table, Some((0, 0)), "tree row click selects the table");
+        assert_eq!(h.state().selected_sheet(), 0);
+        assert_eq!(h.state().view.selected_bend_callout(), None);
+        assert_eq!(h.state().view.selected_view(), None);
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_table_drag_origin_undo_redo_and_escape() {
+        let (dir, path) = make_sheet_bends_drawing("table-drag");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let before = drawing.pages()[0].bend_table_rect.expect("bend table rect");
+        let from = bend_table_screen_center(&drawing, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(from));
+        assert_eq!(drawing.view.selected_table, Some((0, 0)));
+
+        // A selected table drags with a live preview; the origin is stored in the document.
+        idle_frames(&mut drawing, &ctx, screen);
+        let to = from + Vec2::new(-60.0, -40.0);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(to)]);
+        assert!(drawing.view.bend_table_drag.is_some(), "selected table starts dragging");
+        assert!(
+            drawing.view.bend_table_drag.as_ref().is_some_and(|drag| drag.delta[0].abs() > 1.0 && drag.delta[1].abs() > 1.0),
+            "drag delta follows the pointer in paper millimetres"
+        );
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let after = drawing.pages()[0].bend_table_rect.expect("moved bend table rect");
+        assert!((after[0] - before[0]).abs() > 1.0 || (after[1] - before[1]).abs() > 1.0, "table moved: {before:?} -> {after:?}");
+        let origin = &drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.bend_table_origin"];
+        assert_eq!(origin.as_array().map(|arr| arr.len()), Some(2), "origin stored in document: {origin}");
+        assert!((origin[0].as_f64().unwrap() - after[0]).abs() < 1e-6 && (origin[1].as_f64().unwrap() - after[1]).abs() < 1e-6);
+
+        // Undo restores the automatic position; redo brings the manual one back.
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let undone = drawing.pages()[0].bend_table_rect.expect("undone bend table rect");
+        assert!((undone[0] - before[0]).abs() < 1e-6 && (undone[1] - before[1]).abs() < 1e-6, "undo restores the table position");
+        assert!(drawing.doc().unwrap().sheets()[0]["metadata"].get("drawing.bend_table_origin").is_none());
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let redone = drawing.pages()[0].bend_table_rect.expect("redone bend table rect");
+        assert!((redone[0] - after[0]).abs() < 1e-6 && (redone[1] - after[1]).abs() < 1e-6, "redo restores the manual position");
+
+        // Escape cancels an active drag without moving the table.
+        idle_frames(&mut drawing, &ctx, screen);
+        let from = bend_table_screen_center(&drawing, screen);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(from + Vec2::new(30.0, 20.0))]);
+        assert!(drawing.view.bend_table_drag.is_some());
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        assert!(drawing.view.bend_table_drag.is_none(), "Escape cancels the table drag");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: from + Vec2::new(30.0, 20.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let cancelled = drawing.pages()[0].bend_table_rect.expect("cancelled bend table rect");
+        assert!((cancelled[0] - after[0]).abs() < 1e-6 && (cancelled[1] - after[1]).abs() < 1e-6, "cancelled drag keeps the table");
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_table_delete_hides_and_undo_restores() {
+        let (dir, path) = make_sheet_bends_drawing("table-delete");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let center = bend_table_screen_center(&drawing, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, 0)));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[0].bend_table_shown, "Delete hides the bend table");
+        assert!(drawing.pages()[0].bend_table_rect.is_none());
+        assert_eq!(drawing.view.selected_table, None, "Delete clears the table selection");
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.bend_table"], serde_json::json!(false));
+
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].bend_table_shown, "Undo restores the bend table");
+        assert!(drawing.pages()[0].bend_table_rect.is_some(), "Undo restores the bend table rect");
+        assert!(drawing.doc().unwrap().sheets()[0]["metadata"].get("drawing.bend_table").is_none());
+        let center = bend_table_screen_center(&drawing, screen);
+        idle_frames(&mut drawing, &ctx, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, 0)), "selection works after Undo");
+
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[0].bend_table_shown, "Redo hides the bend table again");
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_table_editor_template_settings_reset_close_and_tree_open() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_bends_drawing("table-editor");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        assert!(h.state().pending.is_none());
+        let before = h.state().pages()[0].bend_table_rect.expect("bend table rect");
+        let center = bend_table_screen_center(h.state(), screen);
+        harness_double_click(&mut h, center);
+        assert!(h.state().view.bend_table_editor_open(), "double click on the sheet opens the bend table editor");
+        assert_eq!(h.state().view.selected_table, Some((0, 0)));
+        assert!(h.query_by_label(lang.t("drawing-bend-table-editor-title", "Bend table")).is_some());
+        assert!(h.query_by_label(lang.t("drawing-bend-table-editor-template-hint", "The template defines the bend table columns")).is_some());
+
+        // Choosing another template updates the active template, the sheet and reports the change once.
+        let simple = "Простой";
+        let macros = "Производство (Macros)";
+        assert_eq!(h.state().bending_config.active_table_template_resolved().name, simple);
+        assert!(
+            !h.state().pages()[0].sheet.texts.iter().any(|text| text.text.contains("Код оборудования")),
+            "simple template texts: {:?}",
+            h.state().pages()[0].sheet.texts.iter().map(|text| text.text.as_str()).collect::<Vec<_>>()
+        );
+        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        h.run();
+        h.get_by_label(macros).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().bending_config.active_table_template, macros);
+        assert!(
+            h.state().pages()[0].sheet.texts.iter().any(|text| text.text.contains("Код оборудования")),
+            "Macros template renders its equipment column"
+        );
+        let change = h.state_mut().take_bending_config_change().expect("template change reported once");
+        assert_eq!(change.active_table_template, macros);
+        assert!(h.state_mut().take_bending_config_change().is_none(), "template change is reported only once");
+
+        // Reset position clears a manual origin and re-renders the sheet.
+        let ctx = h.ctx.clone();
+        h.state_mut().set_sheet_bend_table_origin(0, Some([40.0, 80.0]), ctx, OpenModels::default());
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].bend_table_rect.expect("manual table rect")[0], 40.0);
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"]["drawing.bend_table_origin"].is_array());
+        let reset_label = lang.t("drawing-bend-table-reset-position", "Reset bend table position");
+        h.get_by_label(reset_label).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"].get("drawing.bend_table_origin").is_none());
+        let reset = h.state().pages()[0].bend_table_rect.expect("reset table rect");
+        assert!((reset[0] - before[0]).abs() < 1e-6 && (reset[1] - before[1]).abs() < 1e-6, "reset restores the automatic position");
+
+        // The settings request is taken once and closes the editor popup.
+        h.get_by_label(lang.t("drawing-bend-table-editor-open-settings", "Bending settings…")).click();
+        h.run();
+        assert!(h.state_mut().take_open_bend_settings(), "settings request is reported");
+        assert!(!h.state_mut().take_open_bend_settings(), "settings request is reported once");
+        assert!(!h.state().view.bend_table_editor_open(), "opening settings closes the bend table editor");
+
+        // Esc closes the popup.
+        let center = bend_table_screen_center(h.state(), screen);
+        h.run_steps(4);
+        harness_double_click(&mut h, center);
+        assert!(h.state().view.bend_table_editor_open());
+        h.input_mut().events.push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        h.run();
+        assert!(!h.state().view.bend_table_editor_open(), "Esc closes the bend table editor");
+
+        // A click outside closes the popup without changing the template.
+        h.run_steps(4);
+        harness_double_click(&mut h, center);
+        assert!(h.state().view.bend_table_editor_open());
+        let outside = Pos2::new(screen.left() + 30.0, screen.top() + 30.0);
+        h.hover_at(outside);
+        h.input_mut().events.push(egui::Event::PointerMoved(outside));
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        h.run();
+        assert!(!h.state().view.bend_table_editor_open(), "clicking outside closes the bend table editor");
+        assert_eq!(h.state().bending_config.active_table_template, macros);
+
+        // Double click on the tree row opens the editor too.
+        let drawing = h.into_state();
+        let mut tree = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        tree.run();
+        let row = tree.get_by_label(lang.t("drawing-bend-table", "Bend table")).rect();
+        harness_double_click(&mut tree, row.center());
+        assert!(tree.state().view.bend_table_editor_open(), "double click on the tree row opens the bend table editor");
+        assert_eq!(tree.state().view.selected_table, Some((0, 0)));
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_table_embedded_preview_clears_pending_callout_action() {
+        let (dir, path) = make_sheet_bends_drawing("embedded-pending-callout");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let preview = drawing.loaded.as_ref().and_then(|loaded| loaded.as_ref().ok()).expect("loaded preview");
+        let mut view = DrawingView { pending_bend_callout_action: Some(BendCalloutAction::ShowAll { page_index: 0 }), ..Default::default() };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let lang = crate::i18n::I18n::of("ru");
+        let mut output = ctx.run_ui(input, |ui| {
+            preview.preview.show(ui, &mut view, &BTreeMap::new(), &lang, |_, _| false);
+        });
+        output.textures_delta.clear();
+        assert!(view.pending_bend_callout_action.is_none(), "embedded preview must not keep a bend callout action for a host that never applies it");
+        let _ = dir;
+    }
+
+    #[test]
+    fn bend_table_context_menu_resets_manual_origin() {
+        use egui_kittest::kittest::Queryable;
+        let (dir, path) = make_sheet_bends_drawing("table-context-reset");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let before = drawing.pages()[0].bend_table_rect.expect("bend table rect");
+        let ctx = ctx.clone();
+        drawing.set_sheet_bend_table_origin(0, Some([40.0, 80.0]), ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.pages()[0].bend_table_rect.expect("manual table rect")[0], 40.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        let lang = crate::i18n::I18n::of("ru");
+        let mut h = egui_kittest::Harness::builder().with_size([1100.0, 750.0]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let table_pos = bend_table_screen_center(h.state(), screen);
+        h.hover_at(table_pos);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: table_pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        h.run();
+        assert!(matches!(h.state().view.label_context_menu, Some((LabelHit::BendTable { .. }, _))));
+        h.get_by_label(lang.t("drawing-bend-table-reset-position", "Reset bend table position")).click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().doc().unwrap().sheets()[0]["metadata"].get("drawing.bend_table_origin").is_none());
+        let reset = h.state().pages()[0].bend_table_rect.expect("reset table rect");
+        assert!((reset[0] - before[0]).abs() < 1e-6 && (reset[1] - before[1]).abs() < 1e-6, "context reset restores the automatic position");
         let _ = dir;
     }
 }

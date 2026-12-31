@@ -5,6 +5,74 @@ use serde::{Deserialize, Serialize};
 pub const TABLE_KEY: &str = "drawing.linked_table";
 pub const BEND_TABLE_KEY: &str = "drawing.bend_table";
 pub const BEND_TABLE_ORIGIN_KEY: &str = "drawing.bend_table_origin";
+pub const BEND_CALLOUTS_KEY: &str = "drawing.bend_callouts";
+pub const BEND_LS_CALLOUT_KEY: &str = "bend-ls";
+
+/// Manual overrides for one flat-pattern bend callout (or the `ЛС (N)` summary).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct BendCalloutOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub hidden: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl BendCalloutOverride {
+    fn normalized(mut self) -> Self {
+        self.note = self.note.map(|note| note.trim().to_owned()).filter(|note| !note.is_empty());
+        self
+    }
+
+    fn is_default(&self) -> bool {
+        self.placement.is_none() && !self.hidden && self.note.is_none()
+    }
+}
+
+fn valid_bend_callout_override(value: &BendCalloutOverride) -> bool {
+    value.placement.is_none_or(|placement| placement.iter().all(|v| v.is_finite()))
+}
+
+/// Tolerant reader for the `drawing.bend_callouts` sheet metadata map.
+///
+/// Invalid records and empty keys are skipped; a missing value means no overrides.
+pub fn parse_bend_callout_overrides(value: Option<&serde_json::Value>) -> BTreeMap<String, BendCalloutOverride> {
+    let mut out = BTreeMap::new();
+    let Some(entries) = value.and_then(serde_json::Value::as_object) else {
+        return out;
+    };
+    for (key, entry) in entries {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_value::<BendCalloutOverride>(entry.clone()) else {
+            continue;
+        };
+        let parsed = parsed.normalized();
+        if valid_bend_callout_override(&parsed) && !parsed.is_default() {
+            out.insert(key.to_owned(), parsed);
+        }
+    }
+    out
+}
+
+/// Serializes overrides for the `drawing.bend_callouts` sheet metadata; `None` when empty.
+pub fn bend_callout_overrides_value(map: &BTreeMap<String, BendCalloutOverride>) -> Option<serde_json::Value> {
+    let mut object = serde_json::Map::new();
+    for (key, entry) in map {
+        let entry = entry.clone().normalized();
+        if key.trim().is_empty() || !valid_bend_callout_override(&entry) || entry.is_default() {
+            continue;
+        }
+        if let Ok(value) = serde_json::to_value(&entry) {
+            object.insert(key.clone(), value);
+        }
+    }
+    (!object.is_empty()).then_some(serde_json::Value::Object(object))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +116,8 @@ pub(super) struct BendTableContext<'a> {
     pub doc_props: Option<&'a BTreeMap<String, String>>,
     pub bending_config: Option<&'a mcadr_bends::PartBendingConfig>,
     pub external_flat: Option<ExternalFlat<'a>>,
+    /// Angle convention of the sheet standard for bend table rows.
+    pub bend_angle_mode: mcadr_bends::BendTableAngleMode,
 }
 
 impl TableSource {
@@ -146,7 +216,7 @@ impl TableSource {
                 doc_props,
             );
             let collapsed = mcadr_bends::collapse_step_bend_rows(&resolved.bends, &resolved.step_sequences);
-            return Ok(bend_rows_from_resolved(&collapsed));
+            return Ok(bend_rows_from_resolved_with_angle_mode(&collapsed, ctx.bend_angle_mode));
         }
 
         // 2. Otherwise check for an enabled `Op::Unfold` feature in the model graph.
@@ -171,7 +241,7 @@ impl TableSource {
                     doc_props,
                 );
                 let collapsed = mcadr_bends::collapse_step_bend_rows(&resolved.bends, &resolved.step_sequences);
-                return Ok(bend_rows_from_resolved(&collapsed));
+                return Ok(bend_rows_from_resolved_with_angle_mode(&collapsed, ctx.bend_angle_mode));
             }
         }
 
@@ -209,7 +279,7 @@ impl TableSource {
                 );
                 if !resolved.bends.is_empty() {
                     let collapsed = mcadr_bends::collapse_step_bend_rows(&resolved.bends, &resolved.step_sequences);
-                    return Ok(bend_rows_from_resolved(&collapsed));
+                    return Ok(bend_rows_from_resolved_with_angle_mode(&collapsed, ctx.bend_angle_mode));
                 }
             }
         }
@@ -221,12 +291,17 @@ impl TableSource {
 
 /// Converts resolved bends into linked table rows with semantic field placeholders.
 pub fn bend_rows_from_resolved(resolved: &[mcadr_bends::ResolvedBend]) -> Vec<TableRow> {
+    bend_rows_from_resolved_with_angle_mode(resolved, mcadr_bends::BendTableAngleMode::InnerAngle)
+}
+
+/// Converts resolved bends into linked table rows, formatting `"angle"` according to `mode`.
+pub fn bend_rows_from_resolved_with_angle_mode(resolved: &[mcadr_bends::ResolvedBend], mode: mcadr_bends::BendTableAngleMode) -> Vec<TableRow> {
     resolved
         .iter()
         .map(|b| {
-            let key = b.faces.first().map(|f| format!("bend-{f:?}")).unwrap_or_else(|| format!("bend-{}", b.order));
-            let values = b.macros_row_values();
-            let fields = b.table_fields();
+            let key = mcadr_bends::bend_group_key(&b.faces, b.order);
+            let values = b.macros_row_values_with_angle_mode(mode);
+            let fields = b.table_fields_with_angle_mode(mode);
             TableRow { key, values, fields }
         })
         .collect()
@@ -712,5 +787,59 @@ mod tests {
         let eq = filled.cells.iter().find(|c| c.row == h + 3 && c.col == 4).expect("equipment cell");
         assert_eq!(eq.text, "1");
         assert_eq!(eq.col_span, 1);
+    }
+
+    #[test]
+    fn bend_rows_respect_the_angle_mode() {
+        let bend = mcadr_bends::ResolvedBend {
+            order: 1,
+            order_label: None,
+            faces: vec![mcadr_brep::TopoId::derive("test.angle_mode").index(1).finish()],
+            kind: mcadr_bends::BendKind::Bend,
+            direction: mcadr_bends::BendDirection::Up,
+            angle_deg: 60.0,
+            inner_angle_deg: 120.0,
+            inner_radius: 2.0,
+            bend_length: 100.0,
+            equipment: None,
+            die: None,
+            punch: None,
+            tool_length_mm: None,
+            backgauge_mm: None,
+            note: None,
+            matched_rule: None,
+            diagnostics: Vec::new(),
+        };
+        for (mode, expected) in [(mcadr_bends::BendTableAngleMode::InnerAngle, "120"), (mcadr_bends::BendTableAngleMode::TurnAngle, "60")] {
+            let rows = bend_rows_from_resolved_with_angle_mode(std::slice::from_ref(&bend), mode);
+            assert_eq!(rows[0].fields.get("angle").map(String::as_str), Some(expected));
+            assert_eq!(rows[0].values.get(2).map(String::as_str), Some(expected));
+        }
+        let default_rows = bend_rows_from_resolved(std::slice::from_ref(&bend));
+        assert_eq!(default_rows[0].fields.get("angle").map(String::as_str), Some("120"));
+    }
+
+    #[test]
+    fn bend_callout_overrides_parse_and_serialize_tolerantly() {
+        let value = json!({
+            "bend-a": {"placement": [10.0, 20.0], "hidden": true, "note": "  прим.  "},
+            "bend-b": {"note": "   "},
+            "bend-c": {"hidden": false},
+            "bend-bad": {"placement": "oops"},
+            "bend-unknown": {"bogus": 1}
+        });
+        let parsed = parse_bend_callout_overrides(Some(&value));
+        assert_eq!(parsed.len(), 1);
+        let entry = &parsed["bend-a"];
+        assert_eq!(entry.placement, Some([10.0, 20.0]));
+        assert!(entry.hidden);
+        assert_eq!(entry.note.as_deref(), Some("прим."));
+        let serialized = bend_callout_overrides_value(&parsed).unwrap();
+        assert_eq!(serialized, json!({"bend-a": {"placement": [10.0, 20.0], "hidden": true, "note": "прим."}}));
+        assert_eq!(parse_bend_callout_overrides(Some(&serialized)), parsed);
+        assert!(bend_callout_overrides_value(&BTreeMap::new()).is_none());
+        assert!(parse_bend_callout_overrides(None).is_empty());
+        let defaults = BTreeMap::from([("bend-x".to_string(), BendCalloutOverride::default())]);
+        assert!(bend_callout_overrides_value(&defaults).is_none());
     }
 }

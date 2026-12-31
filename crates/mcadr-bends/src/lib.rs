@@ -32,6 +32,24 @@ pub const BEND_TABLE_FIELDS: &[&str] = &[
 pub const MACROS_DEFAULT_FIELDS: &[&str] =
     &["order", "direction", "angle", "radius", "equipment", "die_angle", "die_radius", "die_b", "punch_angle", "punch_radius", "length", "note"];
 
+/// Which angle is shown in bend tables and callout macros.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendTableAngleMode {
+    /// Interior angle between flanges (`180° - turn angle`).
+    #[default]
+    InnerAngle,
+    /// Turn angle between the incoming and outgoing flange directions.
+    TurnAngle,
+}
+
+/// Stable key linking a bend table row to its leader callout.
+///
+/// Uses the first face's `TopoId` when present, falling back to the bend order.
+pub fn bend_group_key(faces: &[TopoId], order: u32) -> String {
+    faces.first().map(|face| format!("bend-{face:?}")).unwrap_or_else(|| format!("bend-{order}"))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -939,11 +957,24 @@ impl ResolvedBend {
         self.kind == BendKind::Rolled || (self.inner_radius.is_finite() && self.inner_radius > 10.0)
     }
 
+    /// Bend angle formatted according to `mode`: inner angle or turn angle.
+    pub fn angle_deg(&self, mode: BendTableAngleMode) -> f64 {
+        match mode {
+            BendTableAngleMode::InnerAngle => self.inner_angle_deg,
+            BendTableAngleMode::TurnAngle => self.angle_deg,
+        }
+    }
+
     /// Returns semantic field values for configurable bend tables (Macros default and custom templates).
     ///
     /// Missing tooling, equipment, or notes are formatted as `"-"`. For non-rolling bends without
     /// an explicit note, a populated `backgauge_mm` is formatted as `"Упор=<value> мм"`.
     pub fn table_fields(&self) -> BTreeMap<String, String> {
+        self.table_fields_with_angle_mode(BendTableAngleMode::InnerAngle)
+    }
+
+    /// Same as [`Self::table_fields`], formatting `"angle"` according to `mode`.
+    pub fn table_fields_with_angle_mode(&self, mode: BendTableAngleMode) -> BTreeMap<String, String> {
         let mut fields = BTreeMap::new();
         let dash = || "-".to_string();
         let direction = match self.direction {
@@ -952,7 +983,7 @@ impl ResolvedBend {
         };
         fields.insert("order".into(), self.order_label.clone().unwrap_or_else(|| self.order.to_string()));
         fields.insert("direction".into(), direction.into());
-        fields.insert("angle".into(), format_gost_number(self.inner_angle_deg));
+        fields.insert("angle".into(), format_gost_number(self.angle_deg(mode)));
         fields.insert("radius".into(), format_gost_number(self.inner_radius));
         fields.insert("equipment".into(), self.equipment.clone().unwrap_or_else(dash));
         fields.insert("die_angle".into(), self.die.as_ref().map(|d| format_gost_number(d.angle_deg)).unwrap_or_else(dash));
@@ -975,7 +1006,12 @@ impl ResolvedBend {
 
     /// Returns the 12 default Macros columns in canonical order.
     pub fn macros_row_values(&self) -> Vec<String> {
-        let fields = self.table_fields();
+        self.macros_row_values_with_angle_mode(BendTableAngleMode::InnerAngle)
+    }
+
+    /// Same as [`Self::macros_row_values`], formatting `"angle"` according to `mode`.
+    pub fn macros_row_values_with_angle_mode(&self, mode: BendTableAngleMode) -> Vec<String> {
+        let fields = self.table_fields_with_angle_mode(mode);
         MACROS_DEFAULT_FIELDS.iter().map(|k| fields.get(*k).cloned().unwrap_or_else(|| "-".into())).collect()
     }
 }
@@ -2122,5 +2158,37 @@ mod tests {
 
         let manual = mk_resolved(5, BendKind::Bend, 1.0, Some(48.2), Some("custom"));
         assert_eq!(manual.table_fields().get("note").map(String::as_str), Some("custom"));
+    }
+
+    #[test]
+    fn table_angle_mode_formats_inner_and_turn_angles() {
+        let group = sample_group(1, 7, BendKind::Bend, 60.0, 1.5, 100.0);
+        let resolved = resolve_bend_groups(&[group], &PartBendingConfig::default(), &SheetContext::default(), &BTreeMap::new(), &[]);
+        let bend = &resolved[0];
+        assert_eq!(bend.angle_deg, 60.0);
+        assert_eq!(bend.inner_angle_deg, 120.0);
+        assert_eq!(bend.angle_deg(BendTableAngleMode::InnerAngle), 120.0);
+        assert_eq!(bend.angle_deg(BendTableAngleMode::TurnAngle), 60.0);
+
+        let default_fields = bend.table_fields();
+        assert_eq!(default_fields, bend.table_fields_with_angle_mode(BendTableAngleMode::InnerAngle));
+        assert_eq!(default_fields.get("angle").map(String::as_str), Some("120"));
+        assert_eq!(bend.table_fields_with_angle_mode(BendTableAngleMode::TurnAngle).get("angle").map(String::as_str), Some("60"));
+
+        let row = bend.macros_row_values();
+        assert_eq!(row.len(), 12);
+        assert_eq!(row, bend.macros_row_values_with_angle_mode(BendTableAngleMode::InnerAngle));
+        assert_eq!(row[2], "120");
+        let turn_row = bend.macros_row_values_with_angle_mode(BendTableAngleMode::TurnAngle);
+        assert_eq!(turn_row.len(), 12);
+        assert_eq!(turn_row[2], "60");
+    }
+
+    #[test]
+    fn bend_group_key_uses_first_face_or_order() {
+        let group = sample_group(4, 9, BendKind::Bend, 90.0, 1.5, 100.0);
+        let face = group.faces[0];
+        assert_eq!(bend_group_key(&group.faces, group.order), format!("bend-{face:?}"));
+        assert_eq!(bend_group_key(&[], 4), "bend-4");
     }
 }

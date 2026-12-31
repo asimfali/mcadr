@@ -155,6 +155,29 @@ pub enum DrawingEdit {
     AutoLayoutFlat {
         index: usize,
     },
+    MoveBendCallout {
+        index: usize,
+        key: String,
+        placement: [f64; 2],
+    },
+    ResetBendCallout {
+        index: usize,
+        key: String,
+    },
+    SetBendCalloutNote {
+        index: usize,
+        key: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    SetBendCalloutHidden {
+        index: usize,
+        key: String,
+        hidden: bool,
+    },
+    ShowAllBendCallouts {
+        index: usize,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -254,6 +277,21 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             }
             DrawingEdit::AutoLayoutFlat { index } => {
                 session.auto_layout_flat(*index, &mut preview, &|_| None)?;
+            }
+            DrawingEdit::MoveBendCallout { index, key, placement } => {
+                session.set_sheet_bend_callout_placement(*index, key, Some(*placement))?;
+            }
+            DrawingEdit::ResetBendCallout { index, key } => {
+                session.set_sheet_bend_callout_placement(*index, key, None)?;
+            }
+            DrawingEdit::SetBendCalloutNote { index, key, note } => {
+                session.set_sheet_bend_callout_note(*index, key, note.clone())?;
+            }
+            DrawingEdit::SetBendCalloutHidden { index, key, hidden } => {
+                session.set_sheet_bend_callout_hidden(*index, key, *hidden)?;
+            }
+            DrawingEdit::ShowAllBendCallouts { index } => {
+                session.show_all_bend_callouts(*index)?;
             }
         }
     }
@@ -1152,6 +1190,131 @@ mod tests {
         assert_eq!(annotations[0]["text_above"], json!(["Выноска"]));
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn drawing_command_edits_bend_callout_overrides_and_rejects_bad_values() {
+        let dir = project_dir("bend-callouts");
+        let model_path = dir.join("models/sheet_v_tabs.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_v_tabs.json");
+        fs::copy(fixture, &model_path).unwrap();
+        let doc = crate::parse_doc(&fs::read_to_string(&model_path).unwrap()).unwrap();
+        let path = dir.join("drawings/bends.drawing.json");
+        let choice = super::super::ViewSource::flat_choices(&path, &model_path, &doc, None).unwrap().remove(0);
+        let mut setup = DrawingSession::new_empty(&path).unwrap();
+        setup.update_sheet_format(0, "A4", Some("landscape")).unwrap();
+        setup
+            .set_sheet_flat(
+                0,
+                Some(super::super::FlatView { source: choice.source, origin: None, scale: None, rotated_90: false, breaks: Vec::new() }),
+            )
+            .unwrap();
+        setup.save().unwrap();
+        let mut preview = super::super::DrawingPreview::default();
+        let page = preview.render(setup.doc()).unwrap().pages.remove(0);
+        let key_a = page.bend_callouts.iter().find(|callout| callout.order == 1).unwrap().key.clone();
+        let key_b = page.bend_callouts.iter().find(|callout| callout.order == 2).unwrap().key.clone();
+
+        let parsed: DrawingCommand = serde_json::from_value(json!({
+            "path": path,
+            "edits": [
+                {"op": "move_bend_callout", "index": 0, "key": "bend-x", "placement": [1.0, 2.0]},
+                {"op": "reset_bend_callout", "index": 0, "key": "bend-x"},
+                {"op": "set_bend_callout_note", "index": 0, "key": "bend-x", "note": null},
+                {"op": "set_bend_callout_hidden", "index": 0, "key": "bend-x", "hidden": true},
+                {"op": "show_all_bend_callouts", "index": 0}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.edits.len(), 5);
+
+        let result = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![
+                DrawingEdit::MoveBendCallout { index: 0, key: key_a.clone(), placement: [110.0, 70.0] },
+                DrawingEdit::SetBendCalloutNote { index: 0, key: key_a.clone(), note: Some("  сноска  ".into()) },
+                DrawingEdit::SetBendCalloutHidden { index: 0, key: key_b.clone(), hidden: true },
+            ],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        assert_eq!(result["saved"], json!(true));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let meta = &saved["sheets"][0]["metadata"][super::super::BEND_CALLOUTS_KEY];
+        assert_eq!(meta[key_a.as_str()]["placement"], json!([110.0, 70.0]));
+        assert_eq!(meta[key_a.as_str()]["note"], json!("сноска"));
+        assert_eq!(meta[key_b.as_str()]["hidden"], json!(true));
+
+        let reopened = DrawingDocument::open(&path).unwrap();
+        let mut reopened_preview = super::super::DrawingPreview::default();
+        let page = reopened_preview.render(&reopened).unwrap().pages.remove(0);
+        let callout_a = page.bend_callouts.iter().find(|callout| callout.key == key_a).unwrap();
+        assert!(callout_a.is_manual && !callout_a.hidden);
+        assert_eq!(callout_a.placement, [110.0, 70.0]);
+        assert_eq!(callout_a.note.as_deref(), Some("сноска"));
+        assert!(page.bend_callouts.iter().find(|callout| callout.key == key_b).unwrap().hidden);
+
+        // Saving without edits leaves the file byte-identical; preview edits do not write.
+        let bytes_before = fs::read(&path).unwrap();
+        run_drawing(&DrawingCommand { path: path.clone(), edits: Vec::new(), save: true, pdf: None, monochrome: None, thin_lines: None }).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+        let preview_only = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::ShowAllBendCallouts { index: 0 }],
+            save: false,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        assert_eq!(preview_only["saved"], json!(false));
+        assert!(preview_only["sheets"][0]["metadata"][super::super::BEND_CALLOUTS_KEY].get(key_b.as_str()).is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+
+        // Reset + show all clears every override and removes the metadata key.
+        run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![
+                DrawingEdit::ShowAllBendCallouts { index: 0 },
+                DrawingEdit::ResetBendCallout { index: 0, key: key_a.clone() },
+                DrawingEdit::SetBendCalloutNote { index: 0, key: key_a.clone(), note: None },
+            ],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["sheets"][0]["metadata"].get(super::super::BEND_CALLOUTS_KEY).is_none());
+        let bytes_clean = fs::read(&path).unwrap();
+
+        let bad_coords = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::MoveBendCallout { index: 0, key: key_a.clone(), placement: [f64::NAN, 0.0] }],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap_err();
+        assert!(bad_coords.contains("finite"), "{bad_coords}");
+        let bad_key = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::SetBendCalloutHidden { index: 0, key: "  ".into(), hidden: true }],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap_err();
+        assert!(bad_key.contains("empty"), "{bad_key}");
+        assert_eq!(fs::read(&path).unwrap(), bytes_clean);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn drawing_session_normcontrol_reports_a_clean_sheet() {
         let dir = project_dir("normcontrol-session");
