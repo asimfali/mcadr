@@ -621,6 +621,7 @@ fn lines_only_projection(lines: Vec<[Vec2; 2]>, line_sources: Vec<Option<TopoId>
         hole_faces: BTreeMap::new(),
         cylinders: BTreeMap::new(),
         spheres: std::collections::BTreeSet::new(),
+        visible_faces: std::collections::BTreeSet::new(),
     }
 }
 

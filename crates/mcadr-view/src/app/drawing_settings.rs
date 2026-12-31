@@ -38,6 +38,7 @@ enum DrawingSettingsSection {
     AutomationViews,
     AutomationBends,
     AutomationFlat,
+    AutomationLeaders,
     TechReq,
     Tables,
     Pdf,
@@ -59,8 +60,12 @@ const VIEW_SECTIONS: &[DrawingSettingsSection] =
 const APPEARANCE_AFTER_VIEWS: &[DrawingSettingsSection] =
     &[DrawingSettingsSection::TechReq, DrawingSettingsSection::Tables, DrawingSettingsSection::Pdf];
 
-const AUTOMATION_SECTIONS: &[DrawingSettingsSection] =
-    &[DrawingSettingsSection::AutomationViews, DrawingSettingsSection::AutomationBends, DrawingSettingsSection::AutomationFlat];
+const AUTOMATION_SECTIONS: &[DrawingSettingsSection] = &[
+    DrawingSettingsSection::AutomationViews,
+    DrawingSettingsSection::AutomationBends,
+    DrawingSettingsSection::AutomationFlat,
+    DrawingSettingsSection::AutomationLeaders,
+];
 
 const AUTOMATION_VIEWS_FIELDS: &[&str] = &[
     "auto_symmetry_axes",
@@ -86,6 +91,9 @@ const AUTOMATION_BENDS_FIELDS: &[&str] = &[
     "mark_overall_reference",
     "mark_bend_angles_controlled",
 ];
+
+const AUTOMATION_LEADERS_FIELDS: &[&str] =
+    &["leader_auto_ending_by_target", "leader_avoid_obstacles", "leader_check_intersections", "tt_check_reference_sync", "tt_check_letter_links"];
 
 const AUTOMATION_FLAT_FIELDS: &[&str] = &[
     "flat_orientation",
@@ -116,6 +124,7 @@ impl DrawingSettingsSection {
             Self::AutomationViews => i18n.t("drawing-settings-sec-auto-views", "Views & density").to_owned(),
             Self::AutomationBends => i18n.t("drawing-settings-sec-auto-bends", "Bends").to_owned(),
             Self::AutomationFlat => i18n.t("drawing-settings-sec-auto-flat", "Flat pattern").to_owned(),
+            Self::AutomationLeaders => i18n.t("drawing-settings-sec-auto-leaders", "Leaders & notes").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
             Self::Tables => i18n.t("drawing-settings-sec-tables", "Tables").to_owned(),
             Self::Pdf => i18n.t("drawing-settings-sec-pdf", "PDF output").to_owned(),
@@ -514,6 +523,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::AutomationViews => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationViews),
                 DrawingSettingsSection::AutomationBends => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationBends),
                 DrawingSettingsSection::AutomationFlat => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationFlat),
+                DrawingSettingsSection::AutomationLeaders => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationLeaders),
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
                 DrawingSettingsSection::Tables => state.show_tables_section(ui, i18n),
                 DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
@@ -730,6 +740,10 @@ impl DrawingSettings {
             DrawingSettingsSection::AutomationFlat => {
                 let obj = json!(d.automation);
                 AUTOMATION_FLAT_FIELDS.iter().filter(|&&k| obj.get(k).is_some_and(|v| prov.is_overridden(&["automation", k], v))).count()
+            }
+            DrawingSettingsSection::AutomationLeaders => {
+                let obj = json!(d.automation);
+                AUTOMATION_LEADERS_FIELDS.iter().filter(|&&k| obj.get(k).is_some_and(|v| prov.is_overridden(&["automation", k], v))).count()
             }
             DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
             DrawingSettingsSection::Tables => {
@@ -1933,6 +1947,60 @@ impl DrawingSettings {
                 |l| &mut l.dot_diameter_mm,
                 |ui, v| edit_limit(ui, v, current.dot_diameter(arrow_width), i18n, edit_distance),
             );
+            let ending_combo = |ui: &mut egui::Ui, v: &mut LeaderEnding, id: &str| {
+                let arrow = i18n.t("drawing-settings-leader-ending-arrow", "Arrow");
+                let dot = i18n.t("drawing-settings-mark-dot", "Dot");
+                let none = i18n.t("drawing-settings-leader-ending-none", "None");
+                let selected = match *v {
+                    LeaderEnding::Arrow => arrow,
+                    LeaderEnding::Dot => dot,
+                    LeaderEnding::None => none,
+                };
+                egui::ComboBox::from_id_salt(id).selected_text(selected).show_ui(ui, |ui| {
+                    ui.selectable_value(v, LeaderEnding::Arrow, arrow);
+                    ui.selectable_value(v, LeaderEnding::Dot, dot);
+                    ui.selectable_value(v, LeaderEnding::None, none);
+                });
+            };
+            grid.row(
+                ui,
+                "contour_ending",
+                i18n.t("drawing-settings-leader-contour-ending", "Contour ending"),
+                |l| &mut l.contour_ending,
+                |ui, v| ending_combo(ui, v, "leader-contour-ending"),
+            );
+            grid.row(
+                ui,
+                "surface_ending",
+                i18n.t("drawing-settings-leader-surface-ending", "Surface ending"),
+                |l| &mut l.surface_ending,
+                |ui, v| ending_combo(ui, v, "leader-surface-ending"),
+            );
+            grid.row(
+                ui,
+                "below_text_gap_mm",
+                i18n.t("drawing-settings-leader-below-gap", "Gap under shelf for text, mm"),
+                |l| &mut l.below_text_gap_mm,
+                |ui, v| edit_limit(ui, v, current.below_text_gap(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "line_spacing_factor",
+                i18n.t("drawing-settings-leader-line-spacing", "Line spacing factor (> 1)"),
+                |l| &mut l.line_spacing_factor,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).range(1.01..=3.0).min_decimals(2).max_decimals(4));
+                },
+            );
+            grid.row(
+                ui,
+                "position_text_scale",
+                i18n.t("drawing-settings-leader-position-scale", "Position number scale (>= 1)"),
+                |l| &mut l.position_text_scale,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).range(1.0..=3.0).min_decimals(2).max_decimals(4));
+                },
+            );
         });
         if !grid.shown {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
@@ -2586,6 +2654,57 @@ impl DrawingSettings {
                     "flat_overflow_to_new_sheet",
                     i18n.t("drawing-settings-auto-flat-sheet2", "Move flat to sheet 2 if tight"),
                     |a| &mut a.flat_overflow_to_new_sheet,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+            });
+        }
+
+        if section == DrawingSettingsSection::AutomationLeaders {
+            ui.strong(i18n.t("drawing-settings-auto-grp-leaders", "Leaders, notes & norm control"));
+            show_param_grid("drawing-auto-leaders-grid", ui, i18n, |ui| {
+                grid.row(
+                    ui,
+                    "leader_auto_ending_by_target",
+                    i18n.t("drawing-settings-auto-leader-target-ending", "Pick ending by support (contour / surface)"),
+                    |a| &mut a.leader_auto_ending_by_target,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "leader_avoid_obstacles",
+                    i18n.t("drawing-settings-auto-leader-avoid", "Avoid obstacles and neighbors"),
+                    |a| &mut a.leader_avoid_obstacles,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "leader_check_intersections",
+                    i18n.t("drawing-settings-auto-leader-intersections", "Check leader intersections"),
+                    |a| &mut a.leader_check_intersections,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "tt_check_reference_sync",
+                    i18n.t("drawing-settings-auto-tt-references", "Check * / ** notes against the sheet"),
+                    |a| &mut a.tt_check_reference_sync,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "tt_check_letter_links",
+                    i18n.t("drawing-settings-auto-tt-letters", "Check letter links from technical requirements"),
+                    |a| &mut a.tt_check_letter_links,
                     |ui, v| {
                         ui.checkbox(v, "");
                     },
@@ -3872,6 +3991,8 @@ mod tests {
         stp.dimensions.decimals = 3;
         stp.dimensions.text_gap_mm = Some(1.25);
         stp.leaders.min_shelf_length_mm = 8.0;
+        stp.leaders.contour_ending = LeaderEnding::Dot;
+        stp.leaders.position_text_scale = 1.5;
         stp.hatch.angle_deg = 30.0;
         stp.hatch.step_mm = 4.0;
         stp.section_mark.stroke_length_mm = 12.0;
@@ -3882,6 +4003,7 @@ mod tests {
         stp.part_break.default_style = PartBreakStyle::Zigzag;
         stp.automation.bend_flange_mode = BendFlangeDimMode::Inner;
         stp.automation.max_dim_tiers_per_side = 5;
+        stp.automation.leader_avoid_obstacles = false;
         stp.smart_dimensions.direction_zone_deg = 25.0;
         stp.smart_dimensions.chamfer_before_linear = false;
         stp.table_pagination.max_body_rows = Some(16);
@@ -3898,13 +4020,14 @@ mod tests {
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SheetFrame), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Dimensions), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SmartDimensions), 2);
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 1);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 3);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Hatch), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SectionMark), 4);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::PartBreak), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationViews), 1);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationBends), 1);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationFlat), 0);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 1);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tables), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Pdf), 2);
         assert!(settings.draft.pdf.monochrome);
@@ -3938,6 +4061,22 @@ mod tests {
         assert_eq!(placeholder_template().automation, DrawingAutomationSettings::default());
         assert_eq!(placeholder_template().smart_dimensions, SmartDimensionRules::default());
         assert_eq!(settings.field_origin(&["automation", "max_dim_tiers_per_side"], &json!(5)), Some(ValueOrigin::Overridden));
+        assert_eq!(settings.field_origin(&["leaders", "contour_ending"], &json!("dot")), Some(ValueOrigin::Overridden));
+        assert_eq!(settings.field_origin(&["leaders", "position_text_scale"], &json!(1.5)), Some(ValueOrigin::Overridden));
+        assert_eq!(settings.field_origin(&["automation", "leader_avoid_obstacles"], &json!(false)), Some(ValueOrigin::Overridden));
+        assert!(matches!(
+            settings.field_origin(&["automation", "leader_check_intersections"], &json!(true)),
+            Some(ValueOrigin::Root(_) | ValueOrigin::Inherited(_))
+        ));
+        // Reset/inherit of the new leaders rules restores defaults and clears their override count.
+        let saved_leaders = settings.draft.leaders;
+        let saved_automation = settings.draft.automation.clone();
+        settings.draft.leaders = eskd.leaders;
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 0);
+        settings.draft.automation.leader_avoid_obstacles = DrawingAutomationSettings::default().leader_avoid_obstacles;
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 0);
+        settings.draft.leaders = saved_leaders;
+        settings.draft.automation = saved_automation;
         assert!(matches!(
             settings.field_origin(&["automation", "auto_symmetry_axes"], &json!(true)),
             Some(ValueOrigin::Root(_) | ValueOrigin::Inherited(_))
@@ -3975,6 +4114,7 @@ mod tests {
             DrawingSettingsSection::AutomationViews,
             DrawingSettingsSection::AutomationBends,
             DrawingSettingsSection::AutomationFlat,
+            DrawingSettingsSection::AutomationLeaders,
             DrawingSettingsSection::TechReq,
             DrawingSettingsSection::Tables,
             DrawingSettingsSection::Pdf,
@@ -3990,6 +4130,7 @@ mod tests {
         render(DrawingSettingsSection::AutomationViews, true);
         render(DrawingSettingsSection::AutomationBends, true);
         render(DrawingSettingsSection::AutomationFlat, true);
+        render(DrawingSettingsSection::AutomationLeaders, true);
         render(DrawingSettingsSection::Tables, true);
         render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();

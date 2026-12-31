@@ -186,6 +186,8 @@ pub struct OrthographicProjection {
     pub hole_faces: BTreeMap<TopoId, TopoId>,
     pub cylinders: BTreeMap<TopoId, ProjectedCylinder>,
     pub spheres: BTreeSet<TopoId>,
+    /// Body face IDs visible at least as a boundary on this projection.
+    pub visible_faces: BTreeSet<TopoId>,
 }
 
 pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
@@ -1426,6 +1428,16 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         line_meta = kept_meta;
     }
 
+    let mut visible_faces = BTreeSet::new();
+    for &(_, faces) in &line_meta {
+        for face_ix in faces.into_iter().flatten() {
+            let (body_index, local_face) = prepared.face(face_ix);
+            let view = prepared.bodies[body_index].view;
+            let body = view.body;
+            visible_faces.insert(view.id(body.faces()[local_face as usize].id));
+        }
+    }
+    visible_faces.extend(hole_faces.values().copied());
     OrthographicProjection {
         line_sources: line_meta.into_iter().map(|(edge, _)| edge).collect(),
         lines,
@@ -1443,6 +1455,7 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         hole_faces,
         cylinders,
         spheres,
+        visible_faces,
     }
 }
 

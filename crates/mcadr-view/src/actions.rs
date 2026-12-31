@@ -103,6 +103,7 @@ pub enum Act {
     DrawingViewFlat,
     DrawingSmartView,
     LinkedProperties,
+    DrawingLeader,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
@@ -157,7 +158,7 @@ const fn alt(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, ModelOrSketch, Sketch};
 
-pub const ACTIONS: [Action; 95] = [
+pub const ACTIONS: [Action; 96] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -672,6 +673,14 @@ pub const ACTIONS: [Action; 95] = [
         alt(Key::C),
         Anywhere,
     ),
+    action(
+        Act::DrawingLeader,
+        "drawing.leader",
+        "Leader / note",
+        "Click a contour, surface or point (N adds another pointer), then the shelf position; type above/below inline, Enter places it and keeps the tool active, Esc cancels/closes",
+        plain(Key::L),
+        Drawing,
+    ),
 ];
 
 impl Act {
@@ -773,12 +782,13 @@ mod tests {
     }
 
     #[test]
-    fn l_starts_loft_in_model_and_line_in_sketch() {
+    fn l_starts_loft_in_model_line_in_sketch_and_leader_in_drawing() {
         let keys = Keys::default();
         let key = KeyboardShortcut::new(Modifiers::NONE, Key::L);
-        assert_eq!(keys.with(&key), [Act::Line, Act::Loft]);
+        assert_eq!(keys.with(&key), [Act::Line, Act::Loft, Act::DrawingLeader]);
         assert_eq!(Act::Loft.action().context, Context::Model);
         assert_eq!(Act::Line.action().context, Context::Sketch);
+        assert_eq!(Act::DrawingLeader.action().context, Context::Drawing);
     }
 
     #[test]
@@ -788,6 +798,13 @@ mod tests {
         assert_eq!(keys.with(&key), [Act::Dimension, Act::DrawingDimension]);
         assert_eq!(Act::Dimension.action().context, Context::Sketch);
         assert_eq!(Act::DrawingDimension.action().context, Context::Drawing);
+    }
+
+    #[test]
+    fn n_is_free_for_extra_pointer_in_a_drawing() {
+        let key = KeyboardShortcut::new(Modifiers::NONE, Key::N);
+        assert!(!Keys::default().with(&key).contains(&Act::DrawingLeader));
+        assert!(Keys::default().with(&key).contains(&Act::Polygon));
     }
 
     #[test]

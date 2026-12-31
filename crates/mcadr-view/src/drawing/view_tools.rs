@@ -5897,7 +5897,7 @@ mod tests {
         let dim_pos = screen_on(&h, 0, size, dim_mark.center);
         let base_dim_text = dim_mark.text.clone();
         dbl_click(&mut h, dim_pos);
-        assert!(h.state().view.inline_note_edit.is_some(), "double-click on dimension label should open inline editor");
+        assert!(h.state().view.dimension_editor_open(), "double-click on dimension label should open the inline 2-row editor");
         h.input_mut().events.push(egui::Event::Text("2 места".into()));
         h.run();
         h.input_mut().events.push(egui::Event::Key {

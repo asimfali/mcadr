@@ -19,13 +19,14 @@ use mcadr_drawing::dimension::{
 };
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
+use mcadr_drawing::leader::{LeaderCallout, LeaderObstacles};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 #[cfg(test)]
 use mcadr_drawing::sheet::layout_sheet;
 use mcadr_drawing::sheet::{
     Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec, StandardTemplate,
-    TitleCellOverride, ViewCenters, layout_sheet_with_overrides, layout_technical_requirements, merge_properties, reserved_rects, title_block_rect,
-    view_area,
+    TitleCellOverride, ViewCenters, layout_sheet_with_overrides, layout_technical_requirements_detailed, merge_properties, reserved_rects,
+    title_block_rect, view_area,
 };
 pub use mcadr_drawing::sheet::{PartBreakSettings, PartBreakStyle};
 use mcadr_graph::{Evaluation, Graph};
@@ -37,6 +38,7 @@ use serde_json::Value;
 use crate::{library, workspace};
 
 pub mod automation;
+pub use automation::{NormcontrolIssue, NormcontrolReport, analyze_leaders_and_tt_normcontrol, suggest_leader_placement};
 mod command;
 pub mod deletion;
 pub mod dimensions;
@@ -263,6 +265,8 @@ pub struct DrawingPage {
     /// Sheet positions of manual dimensions whose geometry no longer resolves.
     pub unresolved_dimensions: Vec<[f64; 2]>,
     pub technical_requirements: Vec<String>,
+    /// Occupied rectangles of the technical requirement columns on the sheet.
+    pub tech_req_rects: Vec<SheetRect>,
     /// Active title-block bounding box `[x, y, w, h]` in sheet millimetres (relative to sheet origin).
     pub title_block_rect: Option<[f64; 4]>,
     /// Template of the active title block on this sheet (before per-cell overrides).
@@ -319,6 +323,7 @@ struct PlacedDimension {
     view: DimensionView,
     placement: [f64; 2],
     note: Option<String>,
+    note_below: Option<String>,
     geometry: PlacedGeometry,
 }
 
@@ -333,13 +338,23 @@ enum PlacedGeometry {
     Chamfer(usize, ChamferCallout),
     RectSection(RectSectionLine),
     Slope(SlopeLine, SlopeFormat),
+    Leader(LeaderCallout),
 }
 
 #[derive(Clone, Debug)]
 pub struct DimensionHit {
     pub annotation: usize,
     pub text: usize,
+    pub text_end: usize,
     pub strokes: std::ops::Range<usize>,
+}
+
+impl DimensionHit {
+    /// All sheet text indices belonging to this annotation (one line for dimensions, every
+    /// above/below line for leaders).
+    pub fn texts(&self) -> std::ops::Range<usize> {
+        self.text..self.text_end
+    }
 }
 
 #[derive(Default)]
@@ -368,6 +383,16 @@ impl DimensionOverlay {
 }
 
 impl DrawingPage {
+    /// Placed text lines of the technical requirements block on this sheet.
+    pub fn technical_requirement_texts(&self) -> &[PlacedText] {
+        self.sheet.texts.get(self.dimensions.tech_req_texts.clone()).unwrap_or(&[])
+    }
+
+    /// Drawing automation settings carried by the view geometries of this sheet.
+    pub fn automation_settings(&self) -> mcadr_drawing::sheet::DrawingAutomationSettings {
+        self.dimension_views.values().next().map(|geometry| geometry.automation.clone()).unwrap_or_default()
+    }
+
     pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
         self.dimensions.lost_indices.iter().map(|&index| &self.dimensions.annotations[index])
     }
@@ -593,11 +618,13 @@ impl DrawingPage {
             }
             DrawingAnnotation::Slope(d) => PlacedGeometry::Slope(anchors.resolve_slope(d)?, d.format),
             DrawingAnnotation::RectSection(dimension) => PlacedGeometry::RectSection(anchors.resolve_rect_section(dimension)?),
+            DrawingAnnotation::Leader(leader) => PlacedGeometry::Leader(anchors.resolve_leader(leader)?),
         };
         let grid_pitch = if let DrawingAnnotation::Linear(d) = dimension { anchors.grid_pitch(d) } else { None };
         let angular_pitch = if let DrawingAnnotation::Angular(d) = dimension { anchors.angular_pitch(d) } else { None };
         let note = dimension.note().map(str::to_owned);
-        Some(PlacedDimension { grid_pitch, angular_pitch, view, placement: dimension.placement(), note, geometry })
+        let note_below = dimension.note_below().map(str::to_owned);
+        Some(PlacedDimension { grid_pitch, angular_pitch, view, placement: dimension.placement(), note, note_below, geometry })
     }
 
     pub(crate) fn dimension_resolves(&self, dimension: &DrawingAnnotation) -> bool {
@@ -725,7 +752,8 @@ impl DrawingPage {
                 | PlacedGeometry::Diameter(..)
                 | PlacedGeometry::Slope(..)
                 | PlacedGeometry::Chamfer(..)
-                | PlacedGeometry::RectSection(_) => None,
+                | PlacedGeometry::RectSection(_)
+                | PlacedGeometry::Leader(_) => None,
             })
             .collect();
         let (indices, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
@@ -779,12 +807,17 @@ impl DrawingPage {
         let mut diameters: BTreeMap<_, Vec<DiameterNeighbor>> = BTreeMap::new();
         let mut strokes = Vec::new();
         let mut numbers = Vec::with_capacity(dimensions.len());
+        let mut leader_items = Vec::new();
         for (index, &(placed, annotation, is_preview)) in dimensions.iter().enumerate() {
             let start = strokes.len();
             let mut zero = None;
             let mut aligned = None;
             let mut angular_ordinate = None;
             let mut zero_mark = false;
+            if let PlacedGeometry::Leader(callout) = &placed.geometry {
+                leader_items.push((callout.clone(), placed.view, placed.placement, annotation, is_preview));
+                continue;
+            }
             let (layout, guide_count) = match &placed.geometry {
                 PlacedGeometry::Linear(dimension, guides) => {
                     let Some((_, ((_, line), ends))) = linear_layouts.next_if(|(line_index, _)| *line_index == index) else { continue };
@@ -876,6 +909,7 @@ impl DrawingPage {
                 }
                 PlacedGeometry::Chamfer(_, line) => (geometry.layout_chamfer(line, placed.note.as_deref(), face, &mut strokes), 0),
                 PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, placed.note.as_deref(), face, &mut strokes), 0),
+                PlacedGeometry::Leader(_) => continue,
             };
             let forbidden_rects: Vec<SheetRect> =
                 view_bounds.iter().filter(|&(&v, _)| v != placed.view).map(|(_, &r)| r).chain(layers.reserved_rects.iter().copied()).collect();
@@ -892,7 +926,7 @@ impl DrawingPage {
             let DimensionLayout { number, extension_lines, arrows } = layout;
             arrow_masks.entry(placed.view).or_default().extend(arrows);
             if let Some(zero) = zero {
-                numbers.push((zero, placed.placement, false, None, placed.view, start..start, 0, forbidden_rects.clone()));
+                numbers.push((zero, placed.placement, false, None, placed.view, start..start, 0, forbidden_rects.clone(), None));
             }
             if let Some(line) = angular_ordinate {
                 let measured = line.start_rad + line.sweep_rad;
@@ -908,6 +942,7 @@ impl DrawingPage {
                 start..strokes.len(),
                 guide_count + extension_lines,
                 forbidden_rects,
+                placed.note_below.clone(),
             ));
         }
 
@@ -940,7 +975,7 @@ impl DrawingPage {
             }
         }
         let mut placement_items = Vec::with_capacity(numbers.len());
-        for (number, placement, preview, annotation, view, range, extensions, other_views) in numbers {
+        for (number, placement, preview, annotation, view, range, extensions, other_views, note_below) in numbers {
             let start = overlay.strokes.len();
             let (extensions, marks) = strokes[range.clone()].split_at(extensions);
             for &stroke in extensions {
@@ -951,11 +986,11 @@ impl DrawingPage {
             if preview {
                 overlay.preview_strokes = overlay_range.clone();
             }
-            placement_items.push((number, placement, preview, annotation, overlay_range, other_views));
+            placement_items.push((number, placement, preview, annotation, overlay_range, other_views, note_below));
         }
         let mut masks = text_clearances(&self.sheet.texts[layers.tech_req_texts.clone()], face);
-        masks.reserve(placement_items.len());
-        for (number, placement, preview, annotation, own_strokes, other_views) in placement_items {
+        masks.reserve(placement_items.len() + leader_items.len());
+        for (number, placement, preview, annotation, own_strokes, other_views, note_below) in placement_items {
             let shelf = overlay.strokes.len();
             let own_start = own_strokes.start;
             if let Some(label) = number.with_leaders(geometry.leaders).place(
@@ -968,16 +1003,106 @@ impl DrawingPage {
                 &mut overlay.strokes,
                 &mut masks,
             ) {
+                let below = mcadr_drawing::dimension::below_note_texts(&label, note_below.as_deref(), face, geometry.leaders);
                 let text = overlay.texts.len();
                 if preview {
                     overlay.preview_shelf = shelf..overlay.strokes.len();
                     overlay.preview_text = Some(text);
                 } else if let Some(annotation) = annotation {
-                    overlay.hits.push(DimensionHit { annotation, text, strokes: own_start..overlay.strokes.len() });
+                    overlay.hits.push(DimensionHit { annotation, text, text_end: text + 1 + below.len(), strokes: own_start..overlay.strokes.len() });
+                }
+                if !below.is_empty() {
+                    masks.extend(text_clearances(&below, face));
                 }
                 overlay.texts.push(label);
+                overlay.texts.extend(below);
             } else {
                 overlay.blocked.push(placement);
+            }
+        }
+
+        // Leaders are placed after dimensions so their solver sees all dimension lines and text masks,
+        // and each placed leader extends obstacles for the following leaders in the same group.
+        let mut dynamic_forbidden: Vec<SheetRect> = masks.iter().map(|mask| mask.bounds_rect()).collect();
+        let mut existing_lines: Vec<[[f64; 2]; 2]> = overlay
+            .strokes
+            .iter()
+            .filter_map(|stroke| {
+                if stroke.element != DrawingElement::DimensionLine {
+                    return None;
+                }
+                let Geometry::Line { from, to } = stroke.geometry else { return None };
+                (from != to).then_some([from, to])
+            })
+            .collect();
+        let avoid_obstacles = geometry.automation.leader_avoid_obstacles;
+        for (callout, view, original_placement, annotation, preview) in leader_items {
+            let forbidden_rects: Vec<SheetRect> = view_bounds
+                .iter()
+                .filter(|&(&v, _)| v != view)
+                .map(|(_, &r)| r)
+                .chain(layers.reserved_rects.iter().copied())
+                .chain(self.tech_req_rects.iter().copied())
+                .chain(self.bend_table_rect.map(|[x, y, w, h]| SheetRect { x, y, w, h }))
+                .chain(dynamic_forbidden.iter().copied())
+                .collect();
+            let obstacles = LeaderObstacles { frame: self.sheet.frame, forbidden_rects, existing_lines: existing_lines.clone() };
+            let laid = callout.layout_avoiding_obstacles(
+                geometry.style,
+                geometry.leaders,
+                geometry.width_mm(),
+                geometry.text_style(),
+                face,
+                &obstacles,
+                avoid_obstacles,
+            );
+            let bbox = laid.bbox;
+            let inside = bbox.x >= self.sheet.frame.x
+                && bbox.y >= self.sheet.frame.y
+                && bbox.x + bbox.w <= self.sheet.frame.x + self.sheet.frame.w
+                && bbox.y + bbox.h <= self.sheet.frame.y + self.sheet.frame.h;
+            if !inside {
+                overlay.blocked.push(original_placement);
+                continue;
+            }
+            let start = overlay.strokes.len();
+            overlay.strokes.extend_from_slice(&laid.strokes);
+            let overlay_range = start..overlay.strokes.len();
+            if preview {
+                overlay.preview_strokes = overlay_range.clone();
+            }
+            let first_text = overlay.texts.len();
+            let leader_text_count = laid.texts.len();
+            if !laid.texts.is_empty() {
+                if preview {
+                    overlay.preview_text = Some(first_text);
+                } else if let Some(annotation) = annotation {
+                    overlay.hits.push(DimensionHit {
+                        annotation,
+                        text: first_text,
+                        text_end: first_text + leader_text_count,
+                        strokes: overlay_range.clone(),
+                    });
+                }
+                masks.extend(text_clearances(&laid.texts, face));
+                for text in laid.texts {
+                    dynamic_forbidden.push(SheetRect { x: text.anchor[0], y: text.anchor[1], w: text.width_mm, h: text.style.height_mm });
+                    overlay.texts.push(text);
+                }
+            }
+            let left = laid.shelf[0][0].min(laid.shelf[1][0]);
+            let right = laid.shelf[0][0].max(laid.shelf[1][0]);
+            let y = laid.shelf[0][1];
+            let width_mm = geometry.width_mm();
+            dynamic_forbidden.push(SheetRect { x: left, y: y - width_mm * 0.5, w: right - left, h: width_mm });
+            for stroke in &laid.strokes {
+                if stroke.element != DrawingElement::DimensionLine {
+                    continue;
+                }
+                let Geometry::Line { from, to } = stroke.geometry else { continue };
+                if from != to && from[1] != to[1] {
+                    existing_lines.push([from, to]);
+                }
             }
         }
         for &(stroke, source) in &layers.masked_lines {
@@ -1063,6 +1188,7 @@ impl DrawingPage {
             view: dimension.view,
             placement,
             note: dimension.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            note_below: dimension.note_below.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
             geometry: PlacedGeometry::Linear(measured, geometry.corner_guides(dimension)),
         };
         let mut overlay = self.layout_dimension_layers(Some(extra), None, fonts).ok()?;
@@ -1532,6 +1658,7 @@ fn layout_sources(
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements,
+            tech_req_rects: Vec::new(),
             title_block_rect: tb_rect,
             title_block_template: tb_template_for_page,
             title_block_overrides: title_block_overrides.clone(),
@@ -1894,9 +2021,10 @@ fn layout_sources(
                 req_base_y = req_base_y.max(r.y + r.h + 2.0);
             }
         }
-        let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
+        let req_layout = layout_technical_requirements_detailed(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
         let req_start = page.sheet.texts.len();
-        page.sheet.append_texts(req_texts);
+        page.sheet.append_texts(req_layout.texts);
+        page.tech_req_rects = req_layout.column_rects;
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
         page.dimensions.texts_at = page.sheet.texts.len();
         let DimensionOverlay { strokes, texts, contour, contour_sources, view_ranges, masked_lines, hits, blocked, .. } =
@@ -1947,6 +2075,7 @@ fn layout_sources(
             .map(|hit| DimensionHit {
                 annotation: hit.annotation,
                 text: dimension_text_start + hit.text,
+                text_end: dimension_text_start + hit.text_end,
                 strokes: dimension_stroke_start + hit.strokes.start..dimension_stroke_start + hit.strokes.end,
             })
             .collect();
@@ -2011,6 +2140,7 @@ fn layout_sources(
                 page.dimensions.texts_at += added_texts;
                 for hit in &mut page.dimensions.hits {
                     hit.text += added_texts;
+                    hit.text_end += added_texts;
                 }
                 page.sheet.append_texts(mark_labels);
                 page.sheet.append_texts(tail_texts);
@@ -4878,6 +5008,7 @@ fn compute_section_geometry(
             let t1 = (q1.x - axis_origin.x) * axis_dir.x + (q1.y - axis_origin.y) * axis_dir.y;
             SectionCylinderView {
                 id: c.id,
+                face_ids: c.face_ids.clone(),
                 rim_circle_ids: c.rim_circle_ids.clone(),
                 internal: c.internal,
                 through_axis: c.through_axis,
@@ -9003,6 +9134,7 @@ fn layout_flat(
                 view: DimensionView::Flat,
                 placement: dimension.placement,
                 note: None,
+                note_below: None,
                 geometry: PlacedGeometry::Linear(dimension, [None; 2]),
             }),
         );
@@ -9055,6 +9187,7 @@ fn layout_flat(
                 view: DimensionView::Flat,
                 placement,
                 note: None,
+                note_below: None,
                 geometry: PlacedGeometry::Linear(
                     LinearDimension { anchors, direction, placement, nominal_mm, mark: LinearMark::Plain, reference, label_offset: None },
                     [None; 2],
@@ -9669,7 +9802,7 @@ fn view_has_ls_callout(view_texts: &[PlacedText], sheet_text_start: usize, dimen
     if dimensions.annotations.iter().any(|ann| ann.note().is_some_and(|n| n.trim_start().starts_with("ЛС"))) {
         return true;
     }
-    let dim_text_indices: BTreeSet<usize> = dimensions.hits.iter().map(|hit| hit.text).collect();
+    let dim_text_indices: BTreeSet<usize> = dimensions.hits.iter().flat_map(|hit| hit.texts()).collect();
     view_texts.iter().enumerate().any(|(offset, placed)| {
         let abs = sheet_text_start + offset;
         if dimensions.tech_req_texts.contains(&abs) || dimensions.bend_table_texts.contains(&abs) || dim_text_indices.contains(&abs) {
@@ -10902,6 +11035,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let set = |graph: &mut Graph, dimensions: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), dimensions)]));
@@ -10978,6 +11112,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let set = |graph: &mut Graph, dims: &[DrawingDimension]| {
             let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dims).unwrap())]);
@@ -11068,6 +11203,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let set = |graph: &mut Graph, dimensions: &[DrawingDimension]| {
             let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dimensions).unwrap())]);
@@ -11188,6 +11324,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let preview = page.preview_dimension(&dimension, &fonts).unwrap();
         assert!(preview.can_place(page));
@@ -11782,6 +11919,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let resolved = geometry.resolve(&dimension).expect("height dimension between section contour lines resolves");
         assert!((resolved.nominal_mm - height).abs() < 1e-9, "{} != {height}", resolved.nominal_mm);
@@ -13084,6 +13222,7 @@ mod tests {
                     no_removal: false,
                     label_offset: None,
                     note: None,
+                    note_below: None,
                 };
                 if geometry.resolve(&candidate).is_some() {
                     dimension = Some(candidate);
@@ -13773,6 +13912,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let first = dimension(DimensionView::Front, [143., 267.]);
         let second = dimension(DimensionView::Instance(17), [148., 159.]);
@@ -13906,6 +14046,7 @@ mod tests {
                 hole_group: None,
                 label_offset: None,
                 note: None,
+                note_below: None,
             };
             let fraction = if n == 12 { 1. / 24. } else { 1. / 12. };
             let (sin, cos) = libm::sincos(fraction * std::f64::consts::TAU);
@@ -13920,6 +14061,7 @@ mod tests {
                 hole_group: None,
                 label_offset: None,
                 note: None,
+                note_below: None,
             };
             assert_eq!(
                 geometry.resolve_diameter(&diameter).map(|line| match line {
@@ -13945,6 +14087,7 @@ mod tests {
                     from_zero: false,
                     reference: false,
                     note: None,
+                    note_below: None,
                 }));
             }
             model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):dimensions});
@@ -14045,6 +14188,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let [x, y] = centers[0].2[0];
         let [right, _] = centers[2].2[0];
@@ -14059,6 +14203,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let overall = linear(2, 0, [x + 30., y - 27.]);
         assert_eq!(geometry.grid_pitch(&overall), Some((2, 30.)));
@@ -14141,6 +14286,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         });
         let dimension = DrawingDimension {
             view,
@@ -14153,6 +14299,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         assert_eq!(geometry.grid_pitch(&dimension), Some((2, 14.)));
         model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):[diameter,dimension]});
@@ -14262,6 +14409,7 @@ mod tests {
                 hole_group: None,
                 label_offset: None,
                 note: None,
+                note_below: None,
             })
         };
         model["features"][2]["metadata"] = json!({(METADATA_KEY):[
@@ -14363,6 +14511,7 @@ mod tests {
                 from_zero: false,
                 reference: false,
                 note: None,
+                note_below: None,
             })
         };
         let diameter = DiameterDimension {
@@ -14375,6 +14524,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):[
             diameter,
@@ -14501,6 +14651,7 @@ mod tests {
                 hole_group: None,
                 label_offset: None,
                 note: None,
+                note_below: None,
             })
         };
         model["features"][2]["metadata"] = json!({(METADATA_KEY):[
@@ -14549,6 +14700,7 @@ mod tests {
                 hole_group: None,
                 label_offset: None,
                 note: None,
+                note_below: None,
             })
         };
         let linear = |geometry: &dimensions::DimensionGeometry, a: [f64; 2], b: [f64; 2], direction: LinearDirection| {
@@ -14565,6 +14717,7 @@ mod tests {
                 no_removal: false,
                 label_offset: None,
                 note: None,
+                note_below: None,
             }
         };
 
@@ -14796,6 +14949,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         assert_eq!(geometry.resolve(&dimension).unwrap().nominal_mm, flat.size.x);
         assert!(geometry.corner_guides(&dimension)[0].is_some());
@@ -14806,6 +14960,7 @@ mod tests {
             arc: format!("{id:?}"),
             placement: [center[0] + 10.0, center[1]],
             note: None,
+            note_below: None,
         };
         let resolved = geometry.resolve_arc_length(&arc).unwrap();
         assert_eq!(radius_mm, 1.0);
@@ -14819,6 +14974,7 @@ mod tests {
             shared_arcs: Vec::new(),
             sphere: SpherePrefix::None,
             note: None,
+            note_below: None,
         };
         let radius = geometry.resolve_radius(&radius).unwrap();
         assert_eq!(radius.nominal_mm, 2.0);
@@ -14864,6 +15020,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let initial = geometry.resolve(&dimension).unwrap();
         assert_eq!(initial.nominal_mm, 2.0);
@@ -14905,7 +15062,7 @@ mod tests {
         let page = &original[0];
         let (&view, geometry) = page.dimension_views.iter().find(|(_, geometry)| geometry.arc_targets().next().is_some()).unwrap();
         let (id, Geometry::Line { from, .. }) = geometry.arc_targets().next().unwrap() else { panic!("expected a visible arc chord") };
-        let mut dimension = ArcLengthDimension { view, arc: format!("{id:?}"), placement: from, note: None };
+        let mut dimension = ArcLengthDimension { view, arc: format!("{id:?}"), placement: from, note: None, note_below: None };
         dimension.placement[1] += 10.0;
         let line = geometry.resolve_arc_length(&dimension).unwrap();
         assert_eq!(line.nominal_mm, std::f64::consts::PI);
@@ -14985,6 +15142,7 @@ mod tests {
             shared_arcs: Vec::new(),
             sphere: SpherePrefix::None,
             note: None,
+            note_below: None,
         };
         let line = geometry.resolve_radius(&dimension).unwrap();
         let [x, y] = line.direction;
@@ -15053,6 +15211,7 @@ mod tests {
             shared_arcs: Vec::new(),
             sphere: SpherePrefix::None,
             note: None,
+            note_below: None,
         };
         let line = geometry.resolve_radius(&radius).unwrap();
         radius.placement = std::array::from_fn(|i| line.center[i] + 25.0 * line.direction[i]);
@@ -15160,6 +15319,7 @@ mod tests {
                     no_removal: false,
                     label_offset: None,
                     note: None,
+                    note_below: None,
                 })
             };
             let horizontal = linear(Horizontal, [x - 8., y - 13.]);
@@ -15173,6 +15333,7 @@ mod tests {
                     from_zero: false,
                     reference: false,
                     note: None,
+                    note_below: None,
                 })
             };
             let (annotations, param, new, labels) = match reference {
@@ -15239,6 +15400,7 @@ mod tests {
             from_zero: false,
             reference: false,
             note: None,
+            note_below: None,
         };
         let outer = sector(0, 90, 31.0);
         for (start, expected) in [(15, "60°"), (0, "75°")] {
@@ -15299,6 +15461,7 @@ mod tests {
             from_zero: false,
             reference: false,
             note: None,
+            note_below: None,
         };
         let line = geometry.resolve_angle(&dimension).unwrap();
         assert_eq!(line.sweep_rad.to_degrees(), 45.0);
@@ -15352,6 +15515,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let original = top.resolve(&dimension).unwrap();
         assert!(original.nominal_mm > 0.0 && original.nominal_mm < 40.0);
@@ -15676,6 +15840,7 @@ mod tests {
             from_zero: false,
             reference: false,
             note: None,
+            note_below: None,
         });
         for &(placement, expected, rotation) in cases {
             dim.set_placement(placement);
@@ -15729,6 +15894,7 @@ mod tests {
                 shared_arcs: Vec::new(),
                 sphere: SpherePrefix::None,
                 note: None,
+                note_below: None,
             };
             let [x, y] = g.resolve_radius(&radius).unwrap().center;
             radius.placement = [x + 24., y + 8.];
@@ -15859,6 +16025,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         dim_graph.set_metadata(dim_graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::json!([dim]))]));
         let broken_eval = Evaluator::default().evaluate(&dim_graph);
@@ -15914,6 +16081,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         graph.set_metadata(graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
 
@@ -15980,6 +16148,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let nominal = geometry.resolve(&dimension).unwrap().nominal_mm;
         let bends: Vec<_> = geometry.targets(LinearDirection::Vertical).filter(|(_, kind, _)| *kind == AnchorKind::Bend).collect();
@@ -15994,6 +16163,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         assert!(geometry.resolve(&bend_dimension).unwrap().nominal_mm > 0.0);
         let initial_texts = pages[1].sheet.texts.len();
@@ -16297,6 +16467,7 @@ mod tests {
             shared_arcs: Vec::new(),
             sphere: SpherePrefix::None,
             note: None,
+            note_below: None,
         };
         let shared = RadiusDimension {
             view,
@@ -16307,6 +16478,7 @@ mod tests {
             shared_arcs: vec![RadiusAnchor { arc: format!("{:?}", arcs[1]), fraction: 0.5 }],
             sphere: SpherePrefix::None,
             note: None,
+            note_below: None,
         };
         session.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": single})).unwrap();
         session.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": shared})).unwrap();
@@ -16345,6 +16517,7 @@ mod tests {
             shared_arcs: vec![RadiusAnchor { arc: format!("{b:?}"), fraction: 0.5 }],
             sphere: SpherePrefix::None,
             note: None,
+            note_below: None,
         };
         assert!(g_unequal.resolve_shared_radius(&bad_shared).is_none());
 
@@ -16421,6 +16594,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let broken = DiameterDimension {
             view: DimensionView::Left,
@@ -16432,6 +16606,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let collinear_hole = DiameterDimension {
             view: DimensionView::Left,
@@ -16443,6 +16618,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
 
         // Front view: grouped longitudinal cylinders (3 unique steps: ⌀82, ⌀72, ⌀55).
@@ -16467,6 +16643,7 @@ mod tests {
                 hole_group: None,
                 label_offset: None,
                 note: None,
+                note_below: None,
             };
             if let Some(DiameterLine::Stepped { nominal_mm, .. }) = front.resolve_diameter(&probe) {
                 unique_cyls.push((*id, nominal_mm));
@@ -16485,6 +16662,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let outside = DiameterDimension {
             view: DimensionView::Front,
@@ -16496,6 +16674,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         // Cross-view, out-of-frame, and stamp-overlap rejections.
         let cross_view = DiameterDimension {
@@ -16508,6 +16687,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let out_of_frame = DiameterDimension {
             view: DimensionView::Front,
@@ -16519,6 +16699,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let stamp_overlap = DiameterDimension {
             view: DimensionView::Front,
@@ -16530,6 +16711,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         for (label, bad) in [("cross-view", cross_view), ("out-of-frame", out_of_frame), ("stamp-overlap", stamp_overlap)] {
             let preview = page.preview_annotation(&DrawingAnnotation::Diameter(bad), &fonts).unwrap();
@@ -16609,6 +16791,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         });
         let placement = page.smart_placement(&dimension, None, &fonts).expect("smart placement over the central hole");
         let mut placed = dimension.clone();
@@ -16656,6 +16839,7 @@ mod tests {
             shared_arcs: Vec::new(),
             sphere: SpherePrefix::Symbol,
             note: None,
+            note_below: None,
         };
         let front = &ball_pages[0].dimension_views[&DimensionView::Front];
         let (sphere_f_id, Geometry::Arc { center: fc, radius_mm: fr, .. }) =
@@ -16673,6 +16857,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_r})).unwrap();
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_d})).unwrap();
@@ -16718,6 +16903,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
 
         // Rectangular section 60×40 (bottom edge -> below) and 40×60 (right edge -> right) on Top view.
@@ -16749,6 +16935,7 @@ mod tests {
             fraction: 0.5,
             placement: [mid_x, bot_y - 12.0],
             note: None,
+            note_below: None,
         };
         let rect_40_60 = RectSectionDimension {
             view: DimensionView::Top,
@@ -16756,6 +16943,7 @@ mod tests {
             fraction: 0.5,
             placement: [right_x + 12.0, mid_y],
             note: None,
+            note_below: None,
         };
 
         s_rect.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": square_dim})).unwrap();
@@ -17048,6 +17236,7 @@ mod tests {
             from_zero: true,
             reference: false,
             note: None,
+            note_below: None,
         };
         let set = |graph: &mut Graph, values: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
@@ -17115,6 +17304,7 @@ mod tests {
             from_zero: true,
             reference: false,
             note: None,
+            note_below: None,
         };
         let set = |graph: &mut Graph, values: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
@@ -17143,8 +17333,15 @@ mod tests {
         let edge = |angle: f64| rays.iter().find(|(a, _)| (a - angle).abs() < 1e-3).unwrap().1.clone();
         let placement = [center[0] + outer + 2.0, center[1]];
         // The vertical edge lies on the symmetry axis; the 30° flank is the inclined surface.
-        let dimension =
-            AngularDimension { view: DimensionView::Top, edges: [edge(90.0), edge(30.0)], placement, from_zero: true, reference: false, note: None };
+        let dimension = AngularDimension {
+            view: DimensionView::Top,
+            edges: [edge(90.0), edge(30.0)],
+            placement,
+            from_zero: true,
+            reference: false,
+            note: None,
+            note_below: None,
+        };
         graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
         let annotated = pages(&graph);
         let texts: Vec<_> = annotated[0].sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).map(|t| t.text.clone()).collect();
@@ -17175,6 +17372,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let set = |graph: &mut Graph, values: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
@@ -17219,6 +17417,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         session
             .execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": dimension(centers[1].clone(), centers[0].clone(), chain)}))
@@ -17312,6 +17511,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         for (index, distance) in [(3, 12.), (4, 22.)] {
             add(&mut s1, json!(offset(centers[index].clone(), distance)));
@@ -17342,6 +17542,7 @@ mod tests {
                 no_removal: false,
                 label_offset: None,
                 note: None,
+                note_below: None,
             }),
         );
         let (done1, _) = s1.drawing_pages().unwrap();
@@ -17370,6 +17571,7 @@ mod tests {
             from_zero: true,
             reference: false,
             note: None,
+            note_below: None,
         };
         for measured in [30.0, 60.0, 90.0] {
             add(&mut s2, json!(member(measured)));
@@ -17399,6 +17601,7 @@ mod tests {
                 no_removal: false,
                 label_offset: None,
                 note: None,
+                note_below: None,
             };
             add(&mut s3, json!(plain(centers[1].clone(), centers[0].clone(), chain)));
             add(&mut s3, json!(plain(centers[2].clone(), centers[1].clone(), chain)));
@@ -18527,6 +18730,7 @@ mod tests {
             hole_group: Some(group_id.clone()),
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let ann_json = serde_json::to_value(&dim).unwrap();
         let with_dim = flange_model_with_section(10.0, 8, 0.0, Some(ann_json.clone()));
@@ -18711,6 +18915,7 @@ mod tests {
                 hole_group: None,
                 label_offset: None,
                 note: None,
+                note_below: None,
             };
             if let Some(DiameterLine::Broken { nominal_mm, .. }) = geom.resolve_diameter(&probe) {
                 unique_cyls.push((id, nominal_mm));
@@ -18732,6 +18937,7 @@ mod tests {
                     hole_group: None,
                     label_offset: None,
                     note: None,
+                    note_below: None,
                 })
                 .unwrap(),
             );
@@ -18869,6 +19075,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         })
         .unwrap();
         let build_with_dim = |views: Value, diameter: f64| {
@@ -19193,6 +19400,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         })
         .unwrap();
         let page = build(cropped_views.clone(), json!([dim]));
@@ -19450,6 +19658,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: None,
+            note_below: None,
         })
         .unwrap();
 
@@ -20166,6 +20375,7 @@ mod tests {
             no_removal: false,
             label_offset: None,
             note: Some("2 места".into()),
+            note_below: None,
         });
         let (circle_id, center, radius) = geom
             .diameter_targets(DiameterStyle::Outside)
@@ -20185,6 +20395,7 @@ mod tests {
             hole_group: None,
             label_offset: None,
             note: Some("2 места".into()),
+            note_below: None,
         });
 
         // Empty / whitespace-only notes normalize to None and omit the JSON key.
@@ -20442,6 +20653,7 @@ mod tests {
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements: Vec::new(),
+            tech_req_rects: Vec::new(),
             title_block_rect: None,
             title_block_template: None,
             title_block_overrides: BTreeMap::new(),

@@ -145,6 +145,10 @@ pub enum DrawingEdit {
         index: usize,
         flat: Option<super::FlatView>,
     },
+    AddLeader {
+        index: usize,
+        leader: super::dimensions::LeaderAnnotation,
+    },
     AutoDimensionBends {
         index: usize,
     },
@@ -241,6 +245,9 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             }
             DrawingEdit::SetSheetFlat { index, flat } => {
                 session.set_sheet_flat(*index, flat.clone())?;
+            }
+            DrawingEdit::AddLeader { index, leader } => {
+                session.add_leader(*index, leader.clone(), &mut preview, &|_| None)?;
             }
             DrawingEdit::AutoDimensionBends { index } => {
                 session.auto_dimension_bends(*index, &mut preview, &|_| None)?;
@@ -1110,6 +1117,50 @@ mod tests {
         assert!(embedded_bytes.contains(dash_double_dot_pattern), "expected dash_double_dot in embedded PDF");
         assert!(embedded_bytes.contains(dashed_pattern), "expected dashed in embedded PDF");
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_command_applies_add_leader_edit_and_exports_pdf() {
+        let dir = project_dir("add-leader");
+        let path = dir.join("drawings/leader.drawing.json");
+        fs::write(&path, drawing_text()).unwrap();
+        let leader: crate::drawing::dimensions::LeaderAnnotation = serde_json::from_value(json!({
+            "view": "front",
+            "tips": [{"target": {"kind": "point", "point": [120.0, 200.0]}}],
+            "text_above": ["Выноска"],
+            "placement": [140.0, 240.0],
+            "shelf_side": "left"
+        }))
+        .unwrap();
+        let pdf = dir.join("leader.pdf");
+        let result = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::AddLeader { index: 0, leader }],
+            save: true,
+            pdf: Some(pdf.clone()),
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        assert_eq!(result["saved"], json!(true));
+        assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let annotations = saved["sheets"][0]["metadata"]["drawing.dimensions"].as_array().unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0]["tips"][0]["target"]["kind"], json!("point"));
+        assert_eq!(annotations[0]["text_above"], json!(["Выноска"]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn drawing_session_normcontrol_reports_a_clean_sheet() {
+        let dir = project_dir("normcontrol-session");
+        let path = dir.join("drawings/clean.drawing.json");
+        fs::write(&path, drawing_text()).unwrap();
+        let session = DrawingSession::open(&path).unwrap();
+        let mut preview = crate::drawing::DrawingPreview::default();
+        let report = session.check_normcontrol(0, &mut preview, &|_| None).unwrap();
+        assert!(report.is_empty(), "{report:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 }

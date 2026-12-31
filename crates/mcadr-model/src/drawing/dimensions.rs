@@ -9,8 +9,11 @@ use mcadr_drawing::dimension::{
     LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, angle_text,
 };
 use mcadr_drawing::font::{FontFace, TextStyle};
+use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderShelfSide, LeaderTip};
 use mcadr_drawing::pdf::{Geometry, Stroke};
-use mcadr_drawing::sheet::{DimensionStyle, DrawingElement, LeaderStyle, ResolvedLayer, SmartDimensionRules, StandardTemplate};
+use mcadr_drawing::sheet::{
+    DimensionStyle, DrawingAutomationSettings, DrawingElement, LeaderEnding, LeaderStyle, ResolvedLayer, SmartDimensionRules, StandardTemplate,
+};
 use mcadr_math::{Vec2, orient2d_det, parallel2d};
 use mcadr_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
@@ -85,6 +88,8 @@ pub struct DrawingDimension {
     pub label_offset: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -101,6 +106,8 @@ pub struct AngularDimension {
     pub reference: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -112,6 +119,8 @@ pub struct ArcLengthDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -138,6 +147,8 @@ pub struct RadiusDimension {
     pub sphere: SpherePrefix,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -159,6 +170,8 @@ pub struct DiameterDimension {
     pub label_offset: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -171,6 +184,8 @@ pub struct RectSectionDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -184,6 +199,8 @@ pub struct ChamferDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -201,6 +218,49 @@ pub struct SlopeDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_below: Option<String>,
+}
+
+/// Support a leader pointer attaches to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LeaderTarget {
+    /// A named topology anchor of the view.
+    Contour { anchor: Anchor },
+    /// A body face visible on the view, with its sheet-local attachment point.
+    Surface { face_id: String, point: [f64; 2] },
+    /// A free sheet-local point on the view or sheet.
+    Point { point: [f64; 2] },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeaderTipSpec {
+    pub target: LeaderTarget,
+    /// Explicit ending override; otherwise the support type and `LeaderStyle` choose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<LeaderEnding>,
+    /// Optional intermediate bend point in sheet millimetres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend: Option<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeaderAnnotation {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub tips: Vec<LeaderTipSpec>,
+    #[serde(default)]
+    pub kind: LeaderKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_above: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_below: Vec<String>,
+    pub placement: [f64; 2],
+    #[serde(default)]
+    pub shelf_side: LeaderShelfSide,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -214,6 +274,7 @@ pub enum DrawingAnnotation {
     RectSection(RectSectionDimension),
     Chamfer(ChamferDimension),
     Slope(SlopeDimension),
+    Leader(LeaderAnnotation),
 }
 
 impl DrawingAnnotation {
@@ -227,6 +288,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.view,
             Self::Chamfer(dimension) => dimension.view,
             Self::Slope(dimension) => dimension.view,
+            Self::Leader(dimension) => dimension.view,
         }
     }
 
@@ -240,6 +302,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.placement,
             Self::Chamfer(dimension) => dimension.placement,
             Self::Slope(dimension) => dimension.placement,
+            Self::Leader(dimension) => dimension.placement,
         }
     }
 
@@ -253,6 +316,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.placement = placement,
             Self::Chamfer(dimension) => dimension.placement = placement,
             Self::Slope(dimension) => dimension.placement = placement,
+            Self::Leader(dimension) => dimension.placement = placement,
         }
     }
 
@@ -291,6 +355,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.note.as_deref(),
             Self::Chamfer(dimension) => dimension.note.as_deref(),
             Self::Slope(dimension) => dimension.note.as_deref(),
+            Self::Leader(_) => None,
         };
         raw.map(str::trim).filter(|s| !s.is_empty())
     }
@@ -310,8 +375,58 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.note = normalized,
             Self::Chamfer(dimension) => dimension.note = normalized,
             Self::Slope(dimension) => dimension.note = normalized,
+            Self::Leader(_) => {}
         }
         updated
+    }
+
+    /// Optional second text row below the dimension line/shelf.
+    pub fn note_below(&self) -> Option<&str> {
+        let raw = match self {
+            Self::Linear(dimension) => dimension.note_below.as_deref(),
+            Self::Angular(dimension) => dimension.note_below.as_deref(),
+            Self::ArcLength(dimension) => dimension.note_below.as_deref(),
+            Self::Radius(dimension) => dimension.note_below.as_deref(),
+            Self::Diameter(dimension) => dimension.note_below.as_deref(),
+            Self::RectSection(dimension) => dimension.note_below.as_deref(),
+            Self::Chamfer(dimension) => dimension.note_below.as_deref(),
+            Self::Slope(dimension) => dimension.note_below.as_deref(),
+            Self::Leader(_) => None,
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn set_note_below(&mut self, note_below: Option<String>) {
+        let normalized = note_below.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        match self {
+            Self::Linear(dimension) => dimension.note_below = normalized,
+            Self::Angular(dimension) => dimension.note_below = normalized,
+            Self::ArcLength(dimension) => dimension.note_below = normalized,
+            Self::Radius(dimension) => dimension.note_below = normalized,
+            Self::Diameter(dimension) => dimension.note_below = normalized,
+            Self::RectSection(dimension) => dimension.note_below = normalized,
+            Self::Chamfer(dimension) => dimension.note_below = normalized,
+            Self::Slope(dimension) => dimension.note_below = normalized,
+            Self::Leader(_) => {}
+        }
+    }
+
+    pub fn with_note_below(&self, note_below: Option<String>) -> Self {
+        let mut updated = self.clone();
+        updated.set_note_below(note_below);
+        updated
+    }
+
+    /// Whether this annotation has a reference-weight flag editable in the UI.
+    pub fn reference(&self) -> Option<bool> {
+        match self {
+            Self::Linear(dimension) => Some(dimension.reference),
+            Self::Angular(dimension) => Some(dimension.reference),
+            _ => None,
+        }
     }
 }
 
@@ -363,6 +478,7 @@ pub struct SectionHoleLink {
 #[derive(Clone, Debug)]
 pub(super) struct SectionCylinderView {
     pub id: TopoId,
+    pub face_ids: Vec<TopoId>,
     pub rim_circle_ids: Vec<TopoId>,
     pub internal: bool,
     pub through_axis: bool,
@@ -1095,6 +1211,8 @@ pub(super) struct ProjectionTargets {
     corners: BTreeMap<TopoId, [Vec2; 2]>,
     small_fillet_corners: BTreeMap<TopoId, Vec2>,
     section_hole_links: BTreeMap<TopoId, SectionHoleLink>,
+    /// Face IDs visible on this view, for validating surface leader targets.
+    faces: BTreeSet<TopoId>,
 }
 
 impl ProjectionTargets {
@@ -1166,6 +1284,7 @@ impl ProjectionTargets {
             corners,
             small_fillet_corners,
             section_hole_links,
+            faces: self.faces.clone(),
         }
     }
 
@@ -1248,6 +1367,7 @@ impl ProjectionTargets {
             corners,
             small_fillet_corners,
             section_hole_links,
+            faces: self.faces.clone(),
         }
     }
 
@@ -1286,6 +1406,7 @@ impl ProjectionTargets {
         for (id, link) in inner.section_hole_links {
             out.section_hole_links.entry(id).or_insert(link);
         }
+        out.faces.extend(inner.faces);
         out
     }
 
@@ -1396,6 +1517,7 @@ impl ProjectionTargets {
             corners,
             small_fillet_corners,
             section_hole_links,
+            faces: self.faces.clone(),
         }
     }
 
@@ -1476,6 +1598,15 @@ fn section_edge_line([a, b]: [Vec2; 2]) -> Option<(TopoId, [Vec2; 2])> {
     Some((id, [start, end]))
 }
 
+fn flat_faces(flat: &Flat) -> BTreeSet<TopoId> {
+    let mut faces = BTreeSet::new();
+    faces.extend(flat.home);
+    faces.extend(flat.ids.iter().copied());
+    faces.extend(flat.bend_centers.iter().map(|bend| bend.face));
+    faces.extend(flat.bend_ids.iter().copied());
+    faces
+}
+
 /// Selectable points and straight bend axes. Positions are in model or blank millimetres.
 #[derive(Clone)]
 pub struct DimensionGeometry {
@@ -1486,6 +1617,7 @@ pub struct DimensionGeometry {
     pub(super) style: DimensionStyle,
     pub(super) smart: SmartDimensionRules,
     pub(super) leaders: LeaderStyle,
+    pub(super) automation: DrawingAutomationSettings,
     dim_line: ResolvedLayer,
     arrow: ResolvedLayer,
     ext_line: ResolvedLayer,
@@ -1670,11 +1802,13 @@ impl DimensionGeometry {
                 corners,
                 small_fillet_corners,
                 section_hole_links: BTreeMap::new(),
+                faces: flat_faces(flat),
             }),
             transform,
             style: template.dimensions,
             smart: template.smart_dimensions,
             leaders: template.leaders,
+            automation: template.automation.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -1765,6 +1899,7 @@ impl DimensionGeometry {
             corners,
             small_fillet_corners,
             section_hole_links: BTreeMap::new(),
+            faces: std::mem::take(&mut projection.visible_faces),
         })
     }
 
@@ -1828,13 +1963,15 @@ impl DimensionGeometry {
                 }
             }
         }
+        let faces: BTreeSet<TopoId> = cylinders_in.iter().flat_map(|cyl| cyl.face_ids.iter().copied()).collect();
         Self {
             chamfer_legs: BTreeMap::new(),
-            data: std::sync::Arc::new(ProjectionTargets { targets, straight_edges, cylinders, section_hole_links, ..Default::default() }),
+            data: std::sync::Arc::new(ProjectionTargets { targets, straight_edges, cylinders, section_hole_links, faces, ..Default::default() }),
             transform,
             style: template.dimensions,
             smart: template.smart_dimensions,
             leaders: template.leaders,
+            automation: template.automation.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -1891,6 +2028,7 @@ impl DimensionGeometry {
             style: template.dimensions,
             smart: template.smart_dimensions,
             leaders: template.leaders,
+            automation: template.automation.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -1907,6 +2045,7 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            automation: self.automation.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -1923,6 +2062,7 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            automation: self.automation.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -1939,6 +2079,7 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            automation: self.automation.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -1955,6 +2096,7 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            automation: self.automation.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -2723,10 +2865,75 @@ impl DimensionGeometry {
         counts.into_values().max_by(|(r_a, c_a), (r_b, c_b)| c_a.cmp(c_b).then_with(|| r_b.total_cmp(r_a)))
     }
 
+    /// First visible face ID on this view, if any (used by the interactive leader pointer picker).
+    pub fn any_visible_face(&self) -> Option<String> {
+        self.data.faces.iter().next().map(|id| format!("{id:?}"))
+    }
+
     /// Model-space point of a linear anchor, for closed-chain detection.
     pub(super) fn anchor_point(&self, anchor: &Anchor) -> Option<[f64; 2]> {
         let points = self.data.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
         Some(points[0])
+    }
+
+    fn leader_target_point(&self, target: &LeaderTarget, placement: [f64; 2]) -> Option<[f64; 2]> {
+        match target {
+            LeaderTarget::Contour { anchor } => {
+                let points = self.data.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
+                let [a, b] = points.map(|point| self.transform.paper(point));
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len2 = dx * dx + dy * dy;
+                if len2 == 0.0 {
+                    return Some(a);
+                }
+                let t = (((placement[0] - a[0]) * dx + (placement[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                Some([a[0] + dx * t, a[1] + dy * t])
+            }
+            LeaderTarget::Surface { face_id, point } => {
+                if !point.iter().all(|value| value.is_finite()) {
+                    return None;
+                }
+                let id = TopoId::parse(face_id)?;
+                self.data.faces.contains(&id).then_some(*point)
+            }
+            LeaderTarget::Point { point } => point.iter().all(|value| value.is_finite()).then_some(*point),
+        }
+    }
+
+    fn leader_ending(&self, target: &LeaderTarget, explicit: Option<LeaderEnding>) -> LeaderEnding {
+        if let Some(ending) = explicit {
+            return ending;
+        }
+        if self.automation.leader_auto_ending_by_target {
+            match target {
+                LeaderTarget::Contour { .. } => self.leaders.contour_ending,
+                LeaderTarget::Surface { .. } | LeaderTarget::Point { .. } => self.leaders.surface_ending,
+            }
+        } else {
+            self.leaders.ending
+        }
+    }
+
+    pub(super) fn resolve_leader(&self, leader: &LeaderAnnotation) -> Option<LeaderCallout> {
+        if leader.tips.is_empty() || !leader.placement.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let mut tips = Vec::with_capacity(leader.tips.len());
+        for spec in &leader.tips {
+            if spec.bend.is_some_and(|bend| !bend.iter().all(|value| value.is_finite())) {
+                return None;
+            }
+            let point = self.leader_target_point(&spec.target, leader.placement)?;
+            tips.push(LeaderTip { point, ending: self.leader_ending(&spec.target, spec.ending), bend: spec.bend });
+        }
+        Some(LeaderCallout {
+            tips,
+            placement: leader.placement,
+            shelf_side: leader.shelf_side,
+            kind: leader.kind,
+            text_above: leader.text_above.clone(),
+            text_below: leader.text_below.clone(),
+        })
     }
 
     pub fn targets(&self, direction: LinearDirection) -> impl Iterator<Item = (TopoId, AnchorKind, [[f64; 2]; 2])> + '_ {
@@ -2900,7 +3107,7 @@ impl DimensionGeometry {
                     self.smart_chamfer_placements(dimension, cursor, first, spacing, max_level, &mut out);
                 }
             }
-            DrawingAnnotation::ArcLength(_) | DrawingAnnotation::RectSection(_) | DrawingAnnotation::Slope(_) => {}
+            DrawingAnnotation::ArcLength(_) | DrawingAnnotation::RectSection(_) | DrawingAnnotation::Slope(_) | DrawingAnnotation::Leader(_) => {}
         }
         out
     }
@@ -3877,6 +4084,19 @@ pub(super) fn analyze_part_break_impact(
             DrawingAnnotation::Slope(d) => {
                 TopoId::parse(&d.slope_edge).is_some_and(|id| unbroken.straight_edges.contains_key(&id) && !clipped.straight_edges.contains_key(&id))
             }
+            DrawingAnnotation::Leader(d) => d.tips.iter().any(|spec| match &spec.target {
+                LeaderTarget::Contour { anchor } => {
+                    let Some(id) = TopoId::parse(&anchor.id) else { return false };
+                    match anchor.kind {
+                        AnchorKind::Edge | AnchorKind::Bend => unbroken.straight_edges.contains_key(&id) && !clipped.straight_edges.contains_key(&id),
+                        _ => unbroken.targets.contains_key(&(id, anchor.kind)) && !clipped.targets.contains_key(&(id, anchor.kind)),
+                    }
+                }
+                LeaderTarget::Surface { face_id, .. } => {
+                    TopoId::parse(face_id).is_some_and(|id| unbroken.faces.contains(&id) && !clipped.faces.contains(&id))
+                }
+                LeaderTarget::Point { .. } => false,
+            }),
         })
         .count();
     super::PartBreakImpact { hidden_holes, partial_holes, lost_dimensions }
@@ -4120,6 +4340,7 @@ mod hole_pattern_tests {
             no_removal: false,
             label_offset: None,
             note: None,
+            note_below: None,
         };
         let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
         assert!(resolved.nominal_mm > 0.0);

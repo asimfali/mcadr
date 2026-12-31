@@ -577,6 +577,42 @@ impl DimensionLine {
     }
 }
 
+pub(crate) struct DrawnLeaderEnding {
+    pub line_start: [f64; 2],
+    pub arrow: Option<ArrowClearance>,
+}
+
+/// Draw a GOST 2.316 leader ending at `tip` and return where its line continues.
+pub(crate) fn draw_leader_ending(
+    strokes: &mut Vec<Stroke<'static>>,
+    tip: [f64; 2],
+    ray: [f64; 2],
+    ending: LeaderEnding,
+    style: DimensionStyle,
+    dot_diameter: f64,
+    width_mm: f64,
+) -> DrawnLeaderEnding {
+    match ending {
+        LeaderEnding::Arrow => {
+            let base = [tip[0] + ray[0] * style.arrow_length_mm, tip[1] + ray[1] * style.arrow_length_mm];
+            let arrow = draw_arrow(strokes, tip, base, ray, style, width_mm);
+            DrawnLeaderEnding { line_start: base, arrow: Some(arrow) }
+        }
+        LeaderEnding::Dot => {
+            strokes.push(Stroke {
+                element: DrawingElement::DimensionArrow,
+                geometry: Geometry::Line { from: tip, to: tip },
+                width_mm: dot_diameter,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            });
+            DrawnLeaderEnding { line_start: tip, arrow: None }
+        }
+        LeaderEnding::None => DrawnLeaderEnding { line_start: tip, arrow: None },
+    }
+}
+
 fn draw_arrow(
     strokes: &mut Vec<Stroke<'static>>,
     tip: [f64; 2],
@@ -1143,7 +1179,7 @@ impl SharedRadiusLine {
         let left_over = leaders.shelf_overrun_left(text_style.height_mm);
         let right_over = leaders.shelf_overrun_right(text_style.height_mm);
         let side_gap = left_over.max(right_over);
-        let arrow_length = style.arrow_length_mm;
+        let dot_diameter = leaders.dot_diameter(style.arrow_width_mm);
         let text = append_note(format!("R{}", style.format_length(self.nominal_mm)), note);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
@@ -1169,27 +1205,11 @@ impl SharedRadiusLine {
             let len = libm::hypot(dx, dy);
             if len > 0.0 {
                 let ray = [dx / len, dy / len];
-                match leaders.ending {
-                    LeaderEnding::Arrow => {
-                        let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
-                        arrows.push(draw_arrow(strokes, tip, base, ray, style, width_mm));
-                        line_segment(strokes, base, knee, width_mm);
-                    }
-                    LeaderEnding::Dot => {
-                        strokes.push(Stroke {
-                            element: DrawingElement::DimensionArrow,
-                            geometry: Geometry::Line { from: tip, to: tip },
-                            width_mm: leaders.dot_diameter(style.arrow_width_mm),
-                            dash_mm: &[],
-                            dash_phase_mm: 0.0,
-                            round_caps: true,
-                        });
-                        line_segment(strokes, tip, knee, width_mm);
-                    }
-                    LeaderEnding::None => {
-                        line_segment(strokes, tip, knee, width_mm);
-                    }
+                let drawn = draw_leader_ending(strokes, tip, ray, leaders.ending, style, dot_diameter, width_mm);
+                if let Some(arrow) = drawn.arrow {
+                    arrows.push(arrow);
                 }
+                line_segment(strokes, drawn.line_start, knee, width_mm);
             }
         }
         line_segment(strokes, [left, y], [right, y], width_mm);
@@ -1480,7 +1500,6 @@ pub fn callout_with_leaders(
     face: &FontFace,
     strokes: &mut Vec<Stroke<'static>>,
 ) -> DimensionLayout {
-    let arrow_length = style.arrow_length_mm;
     let dx = placement[0] - tip[0];
     let dy = placement[1] - tip[1];
     let len = libm::hypot(dx, dy);
@@ -1488,24 +1507,11 @@ pub fn callout_with_leaders(
     let mut start = tip;
     if len > 0.0 {
         let ray = [dx / len, dy / len];
-        match leaders.ending {
-            LeaderEnding::Arrow => {
-                let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
-                arrows.push(draw_arrow(strokes, tip, base, ray, style, width_mm));
-                start = base;
-            }
-            LeaderEnding::Dot => {
-                strokes.push(Stroke {
-                    element: DrawingElement::DimensionArrow,
-                    geometry: Geometry::Line { from: tip, to: tip },
-                    width_mm: leaders.dot_diameter(style.arrow_width_mm),
-                    dash_mm: &[],
-                    dash_phase_mm: 0.0,
-                    round_caps: true,
-                });
-            }
-            LeaderEnding::None => {}
+        let drawn = draw_leader_ending(strokes, tip, ray, leaders.ending, style, leaders.dot_diameter(style.arrow_width_mm), width_mm);
+        if let Some(arrow) = drawn.arrow {
+            arrows.push(arrow);
         }
+        start = drawn.line_start;
     }
     let mut layout = leader_shelf(start, placement, text, style, leaders, width_mm, text_style, face, strokes);
     layout.arrows = arrows;
@@ -2148,6 +2154,30 @@ impl DimensionArc {
         };
         DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
+}
+
+/// Builds the optional second text row below a placed dimension number. Lines keep the
+/// number's rotation and are centred under its primary text, separated by the leader style's
+/// below-text gap and line spacing.
+pub fn below_note_texts(label: &PlacedText, note_below: Option<&str>, face: &FontFace, leaders: LeaderStyle) -> Vec<PlacedText> {
+    let Some(note) = note_below.map(str::trim).filter(|note| !note.is_empty()) else { return Vec::new() };
+    let (sin, cos) = libm::sincos(label.style.angle_deg.to_radians());
+    let along = [cos, sin];
+    let down = [sin, -cos];
+    let line_height = label.style.height_mm;
+    let gap = leaders.below_text_gap(line_height);
+    let spacing = if leaders.line_spacing_factor.is_finite() && leaders.line_spacing_factor > 1.0 { leaders.line_spacing_factor } else { 1.35 };
+    let mut texts = Vec::new();
+    let mut baseline_drop = line_height + gap;
+    for line in note.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let style = TextStyle { height_mm: line_height, angle_deg: label.style.angle_deg, ..label.style.clone() };
+        let width_mm = face.measure_width_mm(line, line_height, style.width_factor);
+        let shift = (label.width_mm - width_mm) * 0.5;
+        let anchor = [label.anchor[0] + along[0] * shift + down[0] * baseline_drop, label.anchor[1] + along[1] * shift + down[1] * baseline_drop];
+        texts.push(PlacedText { element: label.element, text: line.to_owned(), anchor, width_mm, style, align: label.align, compressed: false });
+        baseline_drop += line_height * spacing;
+    }
+    texts
 }
 
 fn append_note(mut text: String, note: Option<&str>) -> String {
@@ -3139,7 +3169,7 @@ fn line_segment(strokes: &mut Vec<Stroke<'static>>, from: [f64; 2], to: [f64; 2]
     strokes.push(line_stroke(from, to, width_mm));
 }
 
-fn line_stroke(from: [f64; 2], to: [f64; 2], width_mm: f64) -> Stroke<'static> {
+pub(crate) fn line_stroke(from: [f64; 2], to: [f64; 2], width_mm: f64) -> Stroke<'static> {
     Stroke {
         element: DrawingElement::DimensionLine,
         geometry: Geometry::Line { from, to },
@@ -3188,6 +3218,16 @@ impl SheetClearance {
 
     fn inside(&self, frame: SheetRect) -> bool {
         self.corners().into_iter().all(|[x, y]| x >= frame.x && x <= frame.x + frame.w && y >= frame.y && y <= frame.y + frame.h)
+    }
+
+    /// Axis-aligned bounding rectangle of this clearance in sheet coordinates.
+    pub fn bounds_rect(&self) -> SheetRect {
+        let corners = self.corners();
+        let min_x = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let max_x = corners.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let max_y = corners.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        SheetRect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }
     }
 
     /// True when a drawing stroke crosses the reserved text clearance.
@@ -3517,6 +3557,37 @@ mod tests {
         check(large, 5, "5 отв. ⌀8", [20.0, 10.0], false);
         let small = DiameterLine::Inside { center: [0.0; 2], radius_mm: 2.0, direction: [-1.0, 0.0], placement: [20.0, -10.0], nominal_mm: 4.0 };
         check(small, 6, "6 отв. ⌀4", [20.0, -10.0], true);
+    }
+
+    #[test]
+    fn below_note_text_is_centered_under_the_primary_dimension_text() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let dimension = LinearDimension {
+            anchors: [[0.0, 0.0], [40.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [20.0, 10.0],
+            nominal_mm: 40.0,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: None,
+        };
+        let (_, label) = layout(dimension);
+        let leaders = LeaderStyle::default();
+        let below = below_note_texts(&label, Some("Примечание"), face, leaders);
+        assert_eq!(below.len(), 1);
+        let note = &below[0];
+        assert_eq!(note.text, "Примечание");
+        assert_eq!(note.style.angle_deg, label.style.angle_deg);
+        let label_center = [label.anchor[0] + label.width_mm * 0.5, label.anchor[1]];
+        let note_center = [note.anchor[0] + note.width_mm * 0.5, note.anchor[1]];
+        assert!((note_center[0] - label_center[0]).abs() < 1e-9, "below note is centred under the number");
+        let expected_drop = label.style.height_mm + leaders.below_text_gap(label.style.height_mm);
+        assert!((label_center[1] - note_center[1] - expected_drop).abs() < 1e-9, "below note sits under the text by the below gap");
+        let multiline = below_note_texts(&label, Some("Первая\nВторая"), face, leaders);
+        assert_eq!(multiline.iter().map(|text| text.text.as_str()).collect::<Vec<_>>(), ["Первая", "Вторая"]);
+        assert!(multiline[1].anchor[1] < multiline[0].anchor[1]);
     }
 
     #[test]

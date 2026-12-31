@@ -2582,6 +2582,110 @@ impl DrawingSession {
         Ok((added, flat_outcome))
     }
 
+    /// Run deterministic norm-control checks on standalone drawing sheet `index`.
+    pub fn check_normcontrol(
+        &self,
+        index: usize,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<super::automation::NormcontrolReport, String> {
+        let sheet_name = self
+            .doc
+            .file
+            .sheets
+            .get(index)
+            .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("missing sheet name")?
+            .to_owned();
+        let template = self.doc.sheet_standard(index)?;
+        let rendered = preview.render_with(&self.doc, lookup)?;
+        let page = rendered.pages.iter().find(|page| page.name == sheet_name).ok_or_else(|| format!("missing drawing page `{sheet_name}`"))?;
+        Ok(super::automation::analyze_leaders_and_tt_normcontrol(page, &template.automation))
+    }
+
+    /// Set technical requirements lines on standalone drawing sheet `index` as one undoable edit.
+    pub fn set_technical_requirements(&mut self, index: usize, lines: Vec<String>) -> Result<(), String> {
+        use super::dimensions::TECHNICAL_REQUIREMENTS_KEY;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            let metadata =
+                sheet.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            let cleaned: Vec<String> = lines.into_iter().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect();
+            if cleaned.is_empty() {
+                metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
+            } else {
+                metadata.insert(TECHNICAL_REQUIREMENTS_KEY.into(), serde_json::to_value(cleaned).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
+    /// Remove one annotation from standalone drawing sheet `index` as one undoable edit.
+    pub fn remove_annotation(&mut self, index: usize, annotation: &super::dimensions::DrawingAnnotation) -> Result<(), String> {
+        use super::dimensions::METADATA_KEY;
+        let expected = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            let metadata = sheet.get_mut("metadata").and_then(Value::as_object_mut).ok_or("sheet metadata is missing")?;
+            let annotations = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing annotations are missing")?;
+            let position = annotations
+                .iter()
+                .position(|entry| {
+                    serde_json::from_value::<super::dimensions::DrawingAnnotation>(entry.clone())
+                        .ok()
+                        .and_then(|parsed| serde_json::to_value(parsed).ok())
+                        .is_some_and(|value| value == expected)
+                })
+                .ok_or("the annotation was not found on the sheet")?;
+            annotations.remove(position);
+            Ok(())
+        })
+    }
+
+    /// Add a leader/note annotation to sheet `index` as one undoable edit after verifying its
+    /// supports resolve on the rendered sheet.
+    pub fn add_leader(
+        &mut self,
+        index: usize,
+        leader: super::dimensions::LeaderAnnotation,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        use super::dimensions::{DrawingAnnotation, METADATA_KEY};
+        let sheet_name = self
+            .doc
+            .file
+            .sheets
+            .get(index)
+            .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("missing sheet name")?
+            .to_owned();
+        let leader_value = serde_json::to_value(&leader).map_err(|e| e.to_string())?;
+        self.edit(|doc| {
+            {
+                let target = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+                let meta =
+                    target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+                if meta.contains_key(super::TABLE_KEY) {
+                    return Err("Cannot add leaders to a linked table sheet".into());
+                }
+                let dims =
+                    meta.entry(METADATA_KEY).or_insert_with(|| serde_json::json!([])).as_array_mut().ok_or("drawing annotations must be an array")?;
+                dims.push(leader_value.clone());
+            }
+            let rendered = preview.render_with(doc, lookup)?;
+            let page = rendered.pages.iter().find(|p| p.name == sheet_name).ok_or_else(|| format!("missing drawing page `{sheet_name}`"))?;
+            if !page.dimension_resolves(&DrawingAnnotation::Leader(leader.clone())) {
+                return Err(format!("drawing leader has invalid anchors or support on sheet `{sheet_name}`"));
+            }
+            Ok(())
+        })
+    }
+
     /// Automatically synthesizes and appends missing 3D bend/sheet dimensions on sheet `index`
     /// using the sheet's standard automation settings without modifying existing dimensions.
     /// Returns the number of newly added annotations.
