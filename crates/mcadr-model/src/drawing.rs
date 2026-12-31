@@ -344,7 +344,16 @@ enum PlacedGeometry {
 pub struct DimensionHit {
     pub annotation: usize,
     pub text: usize,
+    pub text_end: usize,
     pub strokes: std::ops::Range<usize>,
+}
+
+impl DimensionHit {
+    /// All sheet text indices belonging to this annotation (one line for dimensions, every
+    /// above/below line for leaders).
+    pub fn texts(&self) -> std::ops::Range<usize> {
+        self.text..self.text_end
+    }
 }
 
 #[derive(Default)]
@@ -373,6 +382,11 @@ impl DimensionOverlay {
 }
 
 impl DrawingPage {
+    /// Placed text lines of the technical requirements block on this sheet.
+    pub fn technical_requirement_texts(&self) -> &[PlacedText] {
+        self.sheet.texts.get(self.dimensions.tech_req_texts.clone()).unwrap_or(&[])
+    }
+
     /// Drawing automation settings carried by the view geometries of this sheet.
     pub fn automation_settings(&self) -> mcadr_drawing::sheet::DrawingAutomationSettings {
         self.dimension_views.values().next().map(|geometry| geometry.automation.clone()).unwrap_or_default()
@@ -991,7 +1005,7 @@ impl DrawingPage {
                     overlay.preview_shelf = shelf..overlay.strokes.len();
                     overlay.preview_text = Some(text);
                 } else if let Some(annotation) = annotation {
-                    overlay.hits.push(DimensionHit { annotation, text, strokes: own_start..overlay.strokes.len() });
+                    overlay.hits.push(DimensionHit { annotation, text, text_end: text + 1, strokes: own_start..overlay.strokes.len() });
                 }
                 overlay.texts.push(label);
             } else {
@@ -1050,11 +1064,17 @@ impl DrawingPage {
                 overlay.preview_strokes = overlay_range.clone();
             }
             let first_text = overlay.texts.len();
+            let leader_text_count = laid.texts.len();
             if !laid.texts.is_empty() {
                 if preview {
                     overlay.preview_text = Some(first_text);
                 } else if let Some(annotation) = annotation {
-                    overlay.hits.push(DimensionHit { annotation, text: first_text, strokes: overlay_range.clone() });
+                    overlay.hits.push(DimensionHit {
+                        annotation,
+                        text: first_text,
+                        text_end: first_text + leader_text_count,
+                        strokes: overlay_range.clone(),
+                    });
                 }
                 masks.extend(text_clearances(&laid.texts, face));
                 for text in laid.texts {
@@ -2046,6 +2066,7 @@ fn layout_sources(
             .map(|hit| DimensionHit {
                 annotation: hit.annotation,
                 text: dimension_text_start + hit.text,
+                text_end: dimension_text_start + hit.text_end,
                 strokes: dimension_stroke_start + hit.strokes.start..dimension_stroke_start + hit.strokes.end,
             })
             .collect();
@@ -2110,6 +2131,7 @@ fn layout_sources(
                 page.dimensions.texts_at += added_texts;
                 for hit in &mut page.dimensions.hits {
                     hit.text += added_texts;
+                    hit.text_end += added_texts;
                 }
                 page.sheet.append_texts(mark_labels);
                 page.sheet.append_texts(tail_texts);
@@ -9769,7 +9791,7 @@ fn view_has_ls_callout(view_texts: &[PlacedText], sheet_text_start: usize, dimen
     if dimensions.annotations.iter().any(|ann| ann.note().is_some_and(|n| n.trim_start().starts_with("ЛС"))) {
         return true;
     }
-    let dim_text_indices: BTreeSet<usize> = dimensions.hits.iter().map(|hit| hit.text).collect();
+    let dim_text_indices: BTreeSet<usize> = dimensions.hits.iter().flat_map(|hit| hit.texts()).collect();
     view_texts.iter().enumerate().any(|(offset, placed)| {
         let abs = sheet_text_start + offset;
         if dimensions.tech_req_texts.contains(&abs) || dimensions.bend_table_texts.contains(&abs) || dim_text_indices.contains(&abs) {

@@ -169,11 +169,20 @@ impl LeaderCallout {
                     let sign = if dx != 0.0 { dx.signum() } else { dir };
                     let target_run = dy.abs() * target_run_factor;
                     knee_x = from[0] + sign * target_run;
-                    shelf_left = shelf_left.min(knee_x);
-                    shelf_right = shelf_right.max(knee_x);
                 }
             }
             knees.push([knee_x, py]);
+        }
+        if !knees.is_empty() {
+            let min_knee_x = knees.iter().map(|knee| knee[0]).fold(f64::INFINITY, f64::min);
+            let max_knee_x = knees.iter().map(|knee| knee[0]).fold(f64::NEG_INFINITY, f64::max);
+            if dir > 0.0 {
+                shelf_left = min_knee_x;
+                shelf_right = max_knee_x.max(shelf_left + text_shelf);
+            } else {
+                shelf_right = max_knee_x;
+                shelf_left = min_knee_x.min(shelf_right - text_shelf);
+            }
         }
 
         let mut strokes = Vec::new();
@@ -757,5 +766,35 @@ mod tests {
         assert_eq!(laid.shelf[0][0], 100.0);
         assert!(laid.shelf[1][0] > 100.0);
         assert!(overlaps_any(&laid, &obstacles, 0.25));
+    }
+
+    #[test]
+    fn far_placement_keeps_the_shelf_compact_at_text_width() {
+        let (fonts, text_style) = font();
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle::default();
+        let expected = (leaders.shelf_overrun_left(text_style.height_mm)
+            + face.measure_width_mm("A", text_style.height_mm, text_style.width_factor)
+            + leaders.shelf_overrun_right(text_style.height_mm))
+        .max(leaders.min_shelf_length_mm);
+        let right = LeaderCallout {
+            tips: vec![LeaderTip { point: [0.0, 0.0], ending: LeaderEnding::None, bend: None }],
+            placement: [100.0, 10.0],
+            shelf_side: LeaderShelfSide::Right,
+            kind: LeaderKind::Note,
+            text_above: vec!["A".into()],
+            text_below: Vec::new(),
+        };
+        let laid = right.layout(style, leaders, 0.25, &text_style, face);
+        let shelf_width = laid.shelf[1][0] - laid.shelf[0][0];
+        assert!((shelf_width - expected).abs() < 1e-9, "shelf width {shelf_width} should equal text shelf {expected}");
+        assert!((laid.shelf[0][0] - 10.0).abs() < 1e-9, "right shelf starts at the adjusted knee: {:?}", laid.shelf);
+
+        let left = LeaderCallout { shelf_side: LeaderShelfSide::Left, ..right.clone() };
+        let laid_left = left.layout(style, leaders, 0.25, &text_style, face);
+        let left_width = laid_left.shelf[1][0] - laid_left.shelf[0][0];
+        assert!((left_width - expected).abs() < 1e-9, "left shelf width {left_width} should equal text shelf {expected}");
+        assert!((laid_left.shelf[1][0] - 10.0).abs() < 1e-9, "left shelf ends at the adjusted knee: {:?}", laid_left.shelf);
     }
 }

@@ -3745,7 +3745,7 @@ pub fn suggest_leader_placement(page: &DrawingPage, leader: &LeaderAnnotation, s
         forbidden_rects.push(SheetRect { x, y, w, h });
     }
     for (index, mask) in nominal_text_masks(page.sheet.texts.iter()).into_iter().enumerate() {
-        if target_hit.is_some_and(|hit| hit.text == index) {
+        if target_hit.is_some_and(|hit| hit.texts().contains(&index)) {
             continue;
         }
         let [x0, y0, x1, y1] = mask;

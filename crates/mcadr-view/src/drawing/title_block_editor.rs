@@ -18,10 +18,11 @@ use crate::rich_text_editor::DRAWING_FIELDS;
 
 const TOOLBAR_HEIGHT_PX: f32 = 42.0;
 const FONT_HEIGHTS_MM: &[f64] = &[2.5, 3.5, 5.0, 7.0];
-const QUICK_SYMBOLS: &[(&str, &str)] = &[("⌀", "Диаметр"), ("±", "Плюс-минус"), ("°", "Градус"), ("×", "Умножение"), ("²", "Квадрат (степень)")];
+pub(crate) const QUICK_SYMBOLS: &[(&str, &str)] =
+    &[("⌀", "Диаметр"), ("±", "Плюс-минус"), ("°", "Градус"), ("×", "Умножение"), ("²", "Квадрат (степень)")];
 const SYMBOL_CATEGORIES: &[&str] = &["Все", "Размеры", "Допуски формы", "Математика", "Греческие", "Прочие"];
-const ACCENT_COLOR: Color32 = Color32::from_rgb(38, 120, 214);
-const DIM_COLOR: Color32 = Color32::from_rgba_premultiplied(11, 13, 16, 115);
+pub(crate) const ACCENT_COLOR: Color32 = Color32::from_rgb(38, 120, 214);
+pub(crate) const DIM_COLOR: Color32 = Color32::from_rgba_premultiplied(11, 13, 16, 115);
 
 /// Result of one UI frame of [`TitleBlockEditor::show`].
 pub(crate) enum TitleBlockOutcome {
@@ -943,7 +944,7 @@ impl TitleBlockEditor {
     }
 }
 
-fn char_to_byte(s: &str, char_idx: usize) -> usize {
+pub(crate) fn char_to_byte(s: &str, char_idx: usize) -> usize {
     s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
 }
 

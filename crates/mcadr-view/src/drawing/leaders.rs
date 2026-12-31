@@ -6,7 +6,12 @@ use mcadr_model::drawing::DrawingPage;
 use mcadr_model::drawing::automation::{NormcontrolIssue, analyze_leaders_and_tt_normcontrol_with_lines};
 use mcadr_model::drawing::dimensions::{Anchor, DimensionView, DrawingAnnotation, LeaderAnnotation, LeaderTarget, LeaderTipSpec};
 
+use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
+
+use crate::canvas::Canvas;
 use crate::i18n::I18n;
+
+use super::title_block_editor::{ACCENT_COLOR, DIM_COLOR, QUICK_SYMBOLS, char_to_byte};
 
 pub(crate) const TECHNICAL_REQUIREMENT_TEMPLATES: [&str; 4] = [
     "* Размеры для справок.",
@@ -91,6 +96,7 @@ pub(crate) enum LeaderEditorOutcome {
 }
 
 pub(crate) enum RequirementsOutcome {
+    Continue,
     Commit(Vec<String>),
     Cancel,
 }
@@ -364,101 +370,333 @@ impl LeaderEditor {
     }
 }
 
+const TOOLBAR_HEIGHT_PX: f32 = 92.0;
+
+fn technical_requirements_area(page: &DrawingPage) -> [f64; 4] {
+    let frame = page.sheet.frame;
+    let (x, y, w, h) = if !page.tech_req_rects.is_empty() {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut max_column_w = 0.0_f64;
+        for rect in &page.tech_req_rects {
+            min_x = min_x.min(rect.x);
+            min_y = min_y.min(rect.y);
+            max_x = max_x.max(rect.x + rect.w);
+            max_y = max_y.max(rect.y + rect.h);
+            max_column_w = max_column_w.max(rect.w);
+        }
+        let x0 = (min_x - 4.0).max(frame.x);
+        let y0 = (min_y - 3.0).max(frame.y);
+        let x1 = (max_x + 4.0).min(frame.x + frame.w);
+        let y1 = (max_y + 3.0).min(frame.y + frame.h);
+        let width = (x1 - x0).max(max_column_w);
+        (x0, y0, width, (y1 - y0).max(12.0))
+    } else if let Some([tx, ty, tw, th]) = page.title_block_rect {
+        let width = tw.clamp(40.0, 185.0);
+        let height = 40.0_f64.min((frame.y + frame.h - (ty + th)).max(12.0));
+        let x = tx + tw - width;
+        let y = (ty + th + 2.0).min(frame.y + frame.h - height);
+        (x, y, width, height)
+    } else {
+        let width = 185.0_f64.min(frame.w.max(1.0));
+        let height = 40.0_f64.min(frame.h.max(1.0));
+        (frame.x + frame.w - width - 2.0, frame.y + frame.h - height - 2.0, width, height)
+    };
+    [page.sheet.origin_x_mm + x, y, w, h]
+}
+
+fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
+    match issue {
+        NormcontrolIssue::MissingReferenceNote => {
+            lang.t("drawing-tr-issue-missing-ref", "The sheet has * reference dimensions, but TT lacks the * note.").to_owned()
+        }
+        NormcontrolIssue::DanglingReferenceNote => {
+            lang.t("drawing-tr-issue-dangling-ref", "TT has a * reference note, but the sheet has no * dimensions.").to_owned()
+        }
+        NormcontrolIssue::MissingControlledNote => {
+            lang.t("drawing-tr-issue-missing-ctrl", "The sheet has ** controlled dimensions, but TT lacks the ** note.").to_owned()
+        }
+        NormcontrolIssue::DanglingControlledNote => {
+            lang.t("drawing-tr-issue-dangling-ctrl", "TT has a ** controlled note, but the sheet has no ** dimensions.").to_owned()
+        }
+        NormcontrolIssue::DanglingLetterLink { letter, line_index } => lang.f(
+            "drawing-tr-issue-letter",
+            "TT line { $line } refers to designation { $letter }, which is not on the sheet.",
+            &[("line", &(line_index + 1).to_string()), ("letter", letter)],
+        ),
+        NormcontrolIssue::LeaderIntersection { first_annotation, second_annotation } => lang.f(
+            "drawing-tr-issue-intersection",
+            "Leaders { $first } and { $second } intersect.",
+            &[("first", &(first_annotation + 1).to_string()), ("second", &(second_annotation + 1).to_string())],
+        ),
+    }
+}
+
+/// Inline technical-requirements editor anchored over the sheet block, with a compact top
+/// toolbar for GOST templates, symbols, live norm control and apply/cancel.
 pub(crate) struct RequirementsEditor {
     pub(crate) page_index: usize,
     pub(crate) text: String,
     pub(crate) focus_requested: bool,
+    area_rect: [f64; 4],
+    prev_canvas: Option<([f64; 2], f64)>,
+    needs_fit: bool,
+    just_opened: bool,
+    popup_open_prev: bool,
 }
 
 impl RequirementsEditor {
-    pub(crate) fn open(page: &DrawingPage, page_index: usize) -> Self {
-        Self { page_index, text: page.technical_requirements.join("\n"), focus_requested: true }
+    pub(crate) fn open(page: &DrawingPage, page_index: usize, canvas: &mut Canvas, viewport: Option<Rect>) -> Self {
+        let prev_canvas = Some(canvas.view_state());
+        let area_rect = technical_requirements_area(page);
+        let mut editor = Self {
+            page_index,
+            text: page.technical_requirements.join("\n"),
+            focus_requested: true,
+            area_rect,
+            prev_canvas,
+            needs_fit: true,
+            just_opened: true,
+            popup_open_prev: false,
+        };
+        if let Some(viewport) = viewport.filter(|viewport| viewport.is_positive()) {
+            editor.fit(canvas, viewport);
+        }
+        editor
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, lang: &I18n, page: &DrawingPage) -> Option<RequirementsOutcome> {
-        let mut outcome = None;
-        let mut open = true;
-        egui::Window::new(lang.t("drawing-tr-editor-title", "Technical requirements"))
-            .id(egui::Id::new("drawing-tr-editor"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                ui.label(lang.t("drawing-tr-editor-hint", "One requirement per line; numbering is added automatically."));
-                let r = ui.add(egui::TextEdit::multiline(&mut self.text).desired_rows(6).desired_width(360.0));
-                if self.focus_requested {
-                    r.request_focus();
-                    self.focus_requested = false;
-                }
-                ui.label(lang.t("drawing-tr-editor-templates", "Standard notes"));
-                ui.horizontal_wrapped(|ui| {
-                    for template in TECHNICAL_REQUIREMENT_TEMPLATES {
-                        if ui.button(template).clicked() {
-                            if !self.text.trim().is_empty() && !self.text.ends_with('\n') {
-                                self.text.push('\n');
-                            }
-                            self.text.push_str(template);
-                        }
-                    }
-                });
-                ui.separator();
-                ui.strong(lang.t("drawing-tr-normcontrol", "Norm control"));
-                let settings = page.automation_settings();
-                let lines = split_lines(&self.text);
-                let report = analyze_leaders_and_tt_normcontrol_with_lines(page, &settings, &lines);
-                if report.issues.is_empty() {
-                    ui.weak(lang.t("drawing-tr-normcontrol-ok", "No remarks."));
-                } else {
-                    for issue in &report.issues {
-                        let line = match issue {
-                            NormcontrolIssue::MissingReferenceNote => {
-                                lang.t("drawing-tr-issue-missing-ref", "The sheet has * reference dimensions, but TT lacks the * note.").to_owned()
-                            }
-                            NormcontrolIssue::DanglingReferenceNote => {
-                                lang.t("drawing-tr-issue-dangling-ref", "TT has a * reference note, but the sheet has no * dimensions.").to_owned()
-                            }
-                            NormcontrolIssue::MissingControlledNote => lang
-                                .t("drawing-tr-issue-missing-ctrl", "The sheet has ** controlled dimensions, but TT lacks the ** note.")
-                                .to_owned(),
-                            NormcontrolIssue::DanglingControlledNote => lang
-                                .t("drawing-tr-issue-dangling-ctrl", "TT has a ** controlled note, but the sheet has no ** dimensions.")
-                                .to_owned(),
-                            NormcontrolIssue::DanglingLetterLink { letter, line_index } => lang.f(
-                                "drawing-tr-issue-letter",
-                                "TT line { $line } refers to designation { $letter }, which is not on the sheet.",
-                                &[("line", &(line_index + 1).to_string()), ("letter", letter)],
-                            ),
-                            NormcontrolIssue::LeaderIntersection { first_annotation, second_annotation } => lang.f(
-                                "drawing-tr-issue-intersection",
-                                "Leaders { $first } and { $second } intersect.",
-                                &[("first", &(first_annotation + 1).to_string()), ("second", &(second_annotation + 1).to_string())],
-                            ),
-                        };
-                        ui.colored_label(ui.visuals().warn_fg_color, format!("• {line}"));
-                    }
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if crate::icons::button(
-                        ui,
-                        crate::icons::Icon::Done,
-                        lang.t("drawing-view-apply", "Apply"),
-                        lang.t("drawing-view-apply", "Apply"),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        outcome = Some(RequirementsOutcome::Commit(split_lines(&self.text)));
-                    }
-                    if crate::icons::button(ui, crate::icons::Icon::Failed, lang.t("cancel", "Cancel"), lang.t("cancel", "Cancel"), true).clicked() {
-                        outcome = Some(RequirementsOutcome::Cancel);
+    pub(crate) fn prev_canvas(&self) -> Option<([f64; 2], f64)> {
+        self.prev_canvas
+    }
+
+    fn fit(&mut self, canvas: &mut Canvas, viewport: Rect) {
+        canvas.fit_subrect(self.area_rect, viewport, 0.78, TOOLBAR_HEIGHT_PX);
+        self.needs_fit = false;
+    }
+
+    fn area_screen_rect(&self, canvas: &Canvas, viewport: Rect) -> Rect {
+        let [x, y, w, h] = self.area_rect;
+        Rect::from_two_pos(canvas.screen(viewport, [x, y + h]), canvas.screen(viewport, [x + w, y]))
+    }
+
+    fn edit_widget_id() -> egui::Id {
+        egui::Id::new("tt-inline-multiline-edit")
+    }
+
+    fn append_requirement(&mut self, snippet: &str) {
+        if !self.text.trim().is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        self.text.push_str(snippet);
+        self.focus_requested = true;
+    }
+
+    fn insert_symbol(&mut self, ctx: &egui::Context, snippet: &str) {
+        let id = Self::edit_widget_id();
+        let inserted = if let Some(mut state) = egui::TextEdit::load_state(ctx, id)
+            && let Some(range) = state.cursor.char_range()
+        {
+            let start: usize = range.primary.index.min(range.secondary.index).into();
+            let end: usize = range.primary.index.max(range.secondary.index).into();
+            let byte_start = char_to_byte(&self.text, start);
+            let byte_end = char_to_byte(&self.text, end);
+            self.text.replace_range(byte_start..byte_end, snippet);
+            let new_idx = start + snippet.chars().count();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(new_idx))));
+            state.store(ctx, id);
+            true
+        } else {
+            false
+        };
+        if !inserted {
+            self.text.push_str(snippet);
+        }
+        self.focus_requested = true;
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, viewport: Rect, canvas: &mut Canvas, lang: &I18n, page: &DrawingPage) -> RequirementsOutcome {
+        if self.needs_fit && viewport.is_positive() {
+            self.fit(canvas, viewport);
+        }
+        let mut commit = false;
+        let mut cancel = false;
+        let (esc, ctrl_enter) = ui.input_mut(|input| {
+            (input.consume_key(egui::Modifiers::NONE, egui::Key::Escape), input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+        });
+        if esc {
+            cancel = true;
+        }
+        if ctrl_enter {
+            commit = true;
+        }
+
+        let area_rect = self.area_screen_rect(canvas, viewport);
+        let painter = ui.painter_at(viewport);
+        let clip_area = area_rect.intersect(viewport);
+        if clip_area.is_positive() {
+            if clip_area.top() > viewport.top() {
+                painter.rect_filled(Rect::from_min_max(viewport.min, Pos2::new(viewport.max.x, clip_area.top())), 0.0, DIM_COLOR);
+            }
+            if clip_area.bottom() < viewport.bottom() {
+                painter.rect_filled(Rect::from_min_max(Pos2::new(viewport.left(), clip_area.bottom()), viewport.max), 0.0, DIM_COLOR);
+            }
+            if clip_area.left() > viewport.left() {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(viewport.left(), clip_area.top()), Pos2::new(clip_area.left(), clip_area.bottom())),
+                    0.0,
+                    DIM_COLOR,
+                );
+            }
+            if clip_area.right() < viewport.right() {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(clip_area.right(), clip_area.top()), Pos2::new(viewport.right(), clip_area.bottom())),
+                    0.0,
+                    DIM_COLOR,
+                );
+            }
+        } else {
+            painter.rect_filled(viewport, 0.0, DIM_COLOR);
+        }
+        painter.rect_stroke(area_rect.expand(1.5), 0.0, Stroke::new(2.0, ACCENT_COLOR), egui::StrokeKind::Outside);
+
+        let (toolbar_rect, toolbar_commit, toolbar_cancel) = self.show_toolbar(ui, viewport, lang, page);
+        if toolbar_commit {
+            commit = true;
+        }
+        if toolbar_cancel {
+            cancel = true;
+        }
+        if !commit && !cancel {
+            self.show_area_editor(ui, area_rect, canvas, lang);
+        }
+
+        let pointer_clicked = !self.just_opened && ui.input(|input| input.pointer.primary_clicked());
+        let click_pos = ui.input(|input| input.pointer.interact_pos());
+        let any_popup_now = egui::Popup::is_any_open(ui.ctx());
+        if !commit
+            && !cancel
+            && pointer_clicked
+            && !self.popup_open_prev
+            && !any_popup_now
+            && let Some(pos) = click_pos
+            && viewport.contains(pos)
+            && !area_rect.contains(pos)
+            && !toolbar_rect.contains(pos)
+        {
+            commit = true;
+        }
+        self.popup_open_prev = any_popup_now;
+        self.just_opened = false;
+
+        if cancel {
+            RequirementsOutcome::Cancel
+        } else if commit {
+            RequirementsOutcome::Commit(split_lines(&self.text))
+        } else {
+            RequirementsOutcome::Continue
+        }
+    }
+
+    fn show_area_editor(&mut self, ui: &mut egui::Ui, area_rect: Rect, canvas: &Canvas, lang: &I18n) {
+        egui::Area::new(egui::Id::new("tt-inline-area-editor")).order(egui::Order::Foreground).fixed_pos(area_rect.min).show(ui.ctx(), |ui| {
+            let frame = egui::Frame::NONE
+                .fill(Color32::from_rgb(255, 255, 252))
+                .stroke(Stroke::new(1.8, ACCENT_COLOR))
+                .inner_margin(egui::Margin::symmetric(6, 4));
+            frame.show(ui, |ui| {
+                let font_px = (3.5 * canvas.scale as f32 * 1.15).clamp(11.0, 24.0);
+                let inner_size = (area_rect.size() - Vec2::new(16.0, 12.0)).max(Vec2::new(120.0, 48.0));
+                ui.set_min_size(inner_size);
+                ui.set_max_size(inner_size);
+                let rows = (inner_size.y / (font_px * 1.25)).floor().max(3.0) as usize;
+                let hint = lang.t("drawing-tr-editor-hint", "One requirement per line; numbering is added automatically.");
+                egui::ScrollArea::vertical().id_salt("tt-inline-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    let edit = egui::TextEdit::multiline(&mut self.text)
+                        .id(Self::edit_widget_id())
+                        .font(FontId::proportional(font_px))
+                        .text_color(Color32::from_rgb(20, 24, 30))
+                        .frame(egui::Frame::NONE)
+                        .desired_width(inner_size.x)
+                        .desired_rows(rows);
+                    let resp = ui.add(edit).on_hover_text(hint);
+                    if self.focus_requested {
+                        resp.request_focus();
+                        self.focus_requested = false;
                     }
                 });
             });
-        if !open && outcome.is_none() {
-            outcome = Some(RequirementsOutcome::Cancel);
+        });
+    }
+
+    fn show_toolbar(&mut self, ui: &mut egui::Ui, viewport: Rect, lang: &I18n, page: &DrawingPage) -> (Rect, bool, bool) {
+        let settings = page.automation_settings();
+        let lines = split_lines(&self.text);
+        let report = analyze_leaders_and_tt_normcontrol_with_lines(page, &settings, &lines);
+        let issue_lines: Vec<String> = report.issues.iter().map(|issue| normcontrol_issue_text(lang, issue)).collect();
+        let title = lang.t("drawing-tr-editor-title", "Technical requirements");
+        let templates_label = lang.t("drawing-tr-editor-templates", "Standard notes");
+        let normcontrol_label = lang.t("drawing-tr-normcontrol", "Norm control");
+        let ok_text = lang.t("drawing-tr-normcontrol-ok", "No remarks.");
+        let apply_label = lang.t("drawing-view-apply", "Apply");
+        let cancel_label = lang.t("cancel", "Cancel");
+
+        let mut append_template: Option<&'static str> = None;
+        let mut insert_symbol: Option<&'static str> = None;
+        let mut commit = false;
+        let mut cancel = false;
+        let area_resp =
+            egui::Area::new(egui::Id::new("tt-inline-toolbar")).order(egui::Order::Foreground).fixed_pos(viewport.min).show(ui.ctx(), |ui| {
+                let frame = egui::Frame::NONE
+                    .fill(ui.visuals().panel_fill)
+                    .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+                    .inner_margin(egui::Margin::symmetric(8, 6));
+                frame.show(ui, |ui| {
+                    ui.set_min_width((viewport.width() - 16.0).max(120.0));
+                    ui.set_max_width((viewport.width() - 16.0).max(120.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(title);
+                        ui.separator();
+                        ui.label(templates_label);
+                        for template in TECHNICAL_REQUIREMENT_TEMPLATES {
+                            if ui.button(template).clicked() {
+                                append_template = Some(template);
+                            }
+                        }
+                        ui.separator();
+                        for &(symbol, name) in QUICK_SYMBOLS {
+                            if ui.button(symbol).on_hover_text(name).clicked() {
+                                insert_symbol = Some(symbol);
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(egui::RichText::new(apply_label).strong()).clicked() {
+                            commit = true;
+                        }
+                        if ui.button(cancel_label).clicked() {
+                            cancel = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(normcontrol_label);
+                        if issue_lines.is_empty() {
+                            ui.weak(ok_text);
+                        } else {
+                            for issue in &issue_lines {
+                                ui.colored_label(ui.visuals().warn_fg_color, format!("• {issue}"));
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some(template) = append_template {
+            self.append_requirement(template);
         }
-        outcome
+        if let Some(symbol) = insert_symbol {
+            self.insert_symbol(ui.ctx(), symbol);
+        }
+        (area_resp.response.rect, commit, cancel)
     }
 }
 

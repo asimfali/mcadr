@@ -358,7 +358,7 @@ fn leader_avoidance_moves_from_title_block_and_technical_requirements() {
     let tt_rects: Vec<[f64; 4]> = p.tech_req_rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect();
     assert!(!tt_rects.is_empty());
     let placement = [title[0] + title[2] - 5.0, title[1] + title[3] - 2.0];
-    let leader = point_leader(view, [frame.x + 35.0, frame.y + frame.h - 75.0], placement, "left", "А");
+    let leader = point_leader(view, [placement[0] - 30.0, placement[1] + 75.0], placement, "left", "А");
     let annotation: LeaderAnnotation = serde_json::from_value(leader.clone()).unwrap();
     let suggested = suggest_leader_placement(&p, &annotation, &DrawingAutomationSettings::default()).unwrap();
     assert_ne!(suggested, placement);
@@ -393,10 +393,9 @@ fn disabling_leader_avoidance_restores_direct_placement_and_changes_pdf() {
         set_tt(&mut s, &["1. Неуказанные радиусы 4 мм.", "2. Острые кромки притупить."]);
         let p = page(&s);
         let view = p.views[0].key();
-        let frame = p.sheet.frame;
         let title = p.title_block_rect.expect("title block");
         let placement = [title[0] + title[2] - 5.0, title[1] + title[3] - 2.0];
-        let leader = point_leader(view, [frame.x + 35.0, frame.y + frame.h - 75.0], placement, "left", "А");
+        let leader = point_leader(view, [placement[0] - 30.0, placement[1] + 75.0], placement, "left", "А");
         run(&mut s, "add_leader", json!({"sheet": "drawing", "leader": leader}));
         let p = page(&s);
         let hit = &p.dimension_hits()[0];
