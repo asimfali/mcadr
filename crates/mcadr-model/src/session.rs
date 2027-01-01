@@ -379,7 +379,7 @@ const COMMANDS: &[Command] = &[
         name: "drawing",
         description: "Work on an existing standalone drawing file without touching the model or its history: apply sheet `edits` in order \
                       (`rename_sheet`, `add_sheet`, `remove_sheet`, `update_sheet_format`, `update_sheet_standard`, `project_view`, \
-                      `orient_view`, `rename_section`, `add_leader`, `move_bend_callout`, `reset_bend_callout`, `set_bend_callout_note`, \
+                      `orient_view`, `rename_section`, `add_leader`, `add_roughness`, `remove_annotation`, `set_overall_roughness`, `set_hole_group_roughness`, `move_bend_callout`, `reset_bend_callout`, `set_bend_callout_note`, \
                       `set_bend_callout_hidden`, `show_all_bend_callouts`, `set_hole_table`, `move_hole_table`, `move_hole_callout`, \
                       `reset_hole_callout`, `set_hole_callout_note`, `set_hole_callout_hidden`, `show_all_hole_callouts`, `set_dimension_semantics`, `set_all_dimensions_reference`, `sync_reference_technical_requirements`, `mute_normcontrol_issue`, `clear_muted_normcontrol_issues`, `index` from 0), optionally `save` it back, and optionally export `pdf` with \
                       `monochrome`/`thin_lines` overrides. Edits are not written unless `save` is true; PDF of unsaved edits is refused. \
@@ -937,6 +937,58 @@ const COMMANDS: &[Command] = &[
             let leader: crate::drawing::dimensions::LeaderAnnotation =
                 serde_json::from_value(p.get("leader").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid leader: {e}"))?;
             s.place_drawing_leader(text(p, "sheet")?, leader)
+        },
+    },
+    Command {
+        name: "add_roughness",
+        description: "Place a local surface roughness designation (GOST 2.309) on a drawing view: contour anchor, surface face, dimension line, delimited area or standalone shelf; designation holds sign shape, parameters, ranges, processing method, direction and all-around flag. Placement is in sheet-local millimetres. Omit the view for a flat pattern.",
+        params: || {
+            json!({"type": "object", "required": ["sheet", "roughness"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "roughness": schemars::schema_for!(crate::drawing::dimensions::RoughnessAnnotation)}})
+        },
+        run: |s, p| {
+            let roughness: crate::drawing::dimensions::RoughnessAnnotation =
+                serde_json::from_value(p.get("roughness").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid roughness: {e}"))?;
+            s.place_drawing_roughness(text(p, "sheet")?, roughness)
+        },
+    },
+    Command {
+        name: "remove_drawing_annotation",
+        description: "Remove one drawing annotation (dimension, leader, roughness sign) from a drawing sheet by supplying the exact annotation object.",
+        params: || {
+            json!({"type": "object", "required": ["sheet", "annotation"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "annotation": schemars::schema_for!(crate::drawing::dimensions::DrawingAnnotation)}})
+        },
+        run: |s, p| {
+            let annotation: crate::drawing::dimensions::DrawingAnnotation =
+                serde_json::from_value(p.get("annotation").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid annotation: {e}"))?;
+            s.remove_drawing_annotation(text(p, "sheet")?, &annotation)
+        },
+    },
+    Command {
+        name: "set_overall_roughness",
+        description: "Set or clear (`overall: null`) the overall surface roughness in the top-right corner of a drawing sheet (GOST 2.309, cl. 2.3-2.4): main designation, scope (all surfaces or part of surfaces), optional bracketed exception designation or automatic exceptions, and optional manual placement.",
+        params: || {
+            json!({"type": "object", "required": ["sheet"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "overall": schemars::schema_for!(Option<crate::drawing::OverallRoughness>)}})
+        },
+        run: |s, p| {
+            let overall: Option<crate::drawing::OverallRoughness> =
+                serde_json::from_value(p.get("overall").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid overall roughness: {e}"))?;
+            s.set_overall_roughness(text(p, "sheet")?, overall)
+        },
+    },
+    Command {
+        name: "set_hole_group_roughness",
+        description: "Set or clear (`roughness: null`) the surface roughness designation of one hole table group (GOST 2.307-2011, fig. 77 column) by its stable group key (e.g. `dia-10`).",
+        params: || {
+            json!({"type": "object", "required": ["sheet", "key"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "key": {"type": "string"}, "roughness": schemars::schema_for!(Option<mcadr_drawing::roughness::RoughnessDesignation>)}})
+        },
+        run: |s, p| {
+            let roughness: Option<mcadr_drawing::roughness::RoughnessDesignation> =
+                serde_json::from_value(p.get("roughness").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid group roughness: {e}"))?;
+            s.set_hole_group_roughness(text(p, "sheet")?, text(p, "key")?, roughness)
         },
     },
     Command {
@@ -3545,6 +3597,95 @@ impl Session {
 
     fn place_drawing_leader(&mut self, sheet: &str, leader: crate::drawing::dimensions::LeaderAnnotation) -> Result<Value, String> {
         self.place_drawing_annotation(sheet, DrawingAnnotation::Leader(leader), None, "leader")
+    }
+
+    fn place_drawing_roughness(&mut self, sheet: &str, roughness: crate::drawing::dimensions::RoughnessAnnotation) -> Result<Value, String> {
+        self.place_drawing_annotation(sheet, DrawingAnnotation::Roughness(roughness), None, "roughness")
+    }
+
+    fn remove_drawing_annotation(&mut self, sheet: &str, annotation: &DrawingAnnotation) -> Result<Value, String> {
+        use crate::drawing::dimensions::METADATA_KEY;
+        let ix = self.find(sheet)?;
+        let expected = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        if metadata.contains_key(crate::drawing::TABLE_KEY) {
+            return Err("Cannot remove annotations from a linked table sheet".into());
+        }
+        let dimensions = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing annotations are missing")?;
+        let index = dimensions
+            .iter()
+            .position(|entry| {
+                serde_json::from_value::<DrawingAnnotation>(entry.clone())
+                    .ok()
+                    .and_then(|parsed| serde_json::to_value(parsed).ok())
+                    .is_some_and(|value| value == expected)
+            })
+            .ok_or("the annotation was not found on the sheet")?;
+        dimensions.remove(index);
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_overall_roughness(&mut self, sheet: &str, overall: Option<crate::drawing::OverallRoughness>) -> Result<Value, String> {
+        let ix = self.find(sheet)?;
+        if let Some(overall) = &overall
+            && overall.placement.is_some_and(|p| !p.iter().all(|v| v.is_finite()))
+        {
+            return Err("overall roughness placement must be finite".into());
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        if metadata.contains_key(crate::drawing::TABLE_KEY) {
+            return Err("Cannot set overall roughness on a linked table sheet".into());
+        }
+        match overall {
+            Some(overall) => {
+                metadata.insert(crate::drawing::OVERALL_ROUGHNESS_KEY.into(), serde_json::to_value(&overall).map_err(|e| e.to_string())?);
+            }
+            None => {
+                metadata.remove(crate::drawing::OVERALL_ROUGHNESS_KEY);
+            }
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_hole_group_roughness(
+        &mut self,
+        sheet: &str,
+        key: &str,
+        roughness: Option<mcadr_drawing::roughness::RoughnessDesignation>,
+    ) -> Result<Value, String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("hole group key must not be empty".into());
+        }
+        let ix = self.find(sheet)?;
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        if metadata.contains_key(crate::drawing::TABLE_KEY) {
+            return Err("Cannot set hole group roughness on a linked table sheet".into());
+        }
+        let mut map: std::collections::BTreeMap<String, mcadr_drawing::roughness::RoughnessDesignation> = metadata
+            .get(crate::drawing::HOLE_ROUGHNESS_KEY)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid hole roughness map: {e}"))?
+            .unwrap_or_default();
+        match roughness {
+            Some(designation) => {
+                map.insert(key.to_owned(), designation);
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+        if map.is_empty() {
+            metadata.remove(crate::drawing::HOLE_ROUGHNESS_KEY);
+        } else {
+            metadata.insert(crate::drawing::HOLE_ROUGHNESS_KEY.into(), serde_json::to_value(&map).map_err(|e| e.to_string())?);
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
     }
 
     fn place_drawing_annotation(

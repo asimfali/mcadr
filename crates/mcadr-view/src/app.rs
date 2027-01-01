@@ -8021,6 +8021,7 @@ impl Viewer {
                     DrawingSelectionMode::Views => self.i18n.t("drawing-selection-mode-views", "Views"),
                     DrawingSelectionMode::Dimensions => self.i18n.t("drawing-selection-mode-dimensions", "Dimensions"),
                     DrawingSelectionMode::Leaders => self.i18n.t("drawing-selection-mode-leaders", "Leaders"),
+                    DrawingSelectionMode::Roughness => self.i18n.t("drawing-selection-mode-roughness", "Roughness"),
                     DrawingSelectionMode::Tables => self.i18n.t("drawing-selection-mode-tables", "Tables"),
                 };
                 (mode, label.to_owned())
@@ -18380,6 +18381,18 @@ impl Viewer {
             Some(crate::drawing::DrawingAction::AddLeader(page, leader)) => {
                 let params = json!({"sheet": page.name, "leader": leader});
                 self.send(Request::Command("add_leader", params));
+            }
+            Some(crate::drawing::DrawingAction::AddRoughness(page, roughness)) => {
+                let params = json!({"sheet": page.name, "roughness": roughness});
+                self.send(Request::Command("add_roughness", params));
+            }
+            Some(crate::drawing::DrawingAction::SetOverallRoughness(page, overall)) => {
+                let params = json!({"sheet": page.name, "overall": overall});
+                self.send(Request::Command("set_overall_roughness", params));
+            }
+            Some(crate::drawing::DrawingAction::SetHoleGroupRoughness(page, key, roughness)) => {
+                let params = json!({"sheet": page.name, "key": key, "roughness": roughness});
+                self.send(Request::Command("set_hole_group_roughness", params));
             }
             Some(crate::drawing::DrawingAction::MoveDimension(page, previous, dimension)) => {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});

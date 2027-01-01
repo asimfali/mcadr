@@ -553,12 +553,14 @@ pub(crate) enum LeaderToolEditorOutcome {
     Cancel,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LeaderEditorOutcome {
     Continue,
     Commit(DrawingAnnotation),
     Cancel,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum DimensionEditorOutcome {
     Continue,
     Commit(DrawingAnnotation),
@@ -1041,6 +1043,54 @@ pub(crate) fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> S
             "TT line { $line } references dimension { $value }, which is not on the sheet.",
             &[("line", &(line_index + 1).to_string()), ("value", value)],
         ),
+        NormcontrolIssue::RoughnessDuplicateOverall { annotation } => lang.f(
+            "drawing-tr-issue-roughness-duplicate",
+            "Local roughness { $index } repeats the overall roughness of all surfaces.",
+            &[("index", &(annotation + 1).to_string())],
+        ),
+        NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation } => lang.f(
+            "drawing-tr-issue-roughness-no-bracket",
+            "Local roughness { $index } differs from the overall roughness without a bracketed exception at the corner.",
+            &[("index", &(annotation + 1).to_string())],
+        ),
+        NormcontrolIssue::RoughnessExceptionWithoutLocal => lang
+            .t("drawing-tr-issue-roughness-bracket-no-local", "The overall roughness has a bracketed exception but no local sign carries it.")
+            .to_owned(),
+        NormcontrolIssue::RoughnessPartOfSurfacesWithoutLocal => lang
+            .t("drawing-tr-issue-roughness-part-no-local", "The overall roughness applies to part of surfaces, but no local sign marks them.")
+            .to_owned(),
+        NormcontrolIssue::RoughnessLostBinding { annotation } => lang.f(
+            "drawing-tr-issue-roughness-lost",
+            "Roughness sign { $index } lost its support binding.",
+            &[("index", &(annotation + 1).to_string())],
+        ),
+        NormcontrolIssue::RoughnessCollision { annotation, target } => {
+            let target_text = match target {
+                mcadr_model::drawing::automation::RoughnessCollisionTarget::Contour => {
+                    lang.t("drawing-tr-issue-roughness-target-contour", "contour").to_owned()
+                }
+                mcadr_model::drawing::automation::RoughnessCollisionTarget::Dimension(index) => {
+                    lang.f("drawing-tr-issue-roughness-target-dimension", "dimension { $index }", &[("index", &(index + 1).to_string())])
+                }
+                mcadr_model::drawing::automation::RoughnessCollisionTarget::Annotation(index) => {
+                    lang.f("drawing-tr-issue-roughness-target-annotation", "annotation { $index }", &[("index", &(index + 1).to_string())])
+                }
+                mcadr_model::drawing::automation::RoughnessCollisionTarget::Roughness(index) => {
+                    lang.f("drawing-tr-issue-roughness-target-roughness", "roughness sign { $index }", &[("index", &(index + 1).to_string())])
+                }
+                mcadr_model::drawing::automation::RoughnessCollisionTarget::Overall => {
+                    lang.t("drawing-tr-issue-roughness-target-overall", "overall roughness").to_owned()
+                }
+                mcadr_model::drawing::automation::RoughnessCollisionTarget::Table => {
+                    lang.t("drawing-tr-issue-roughness-target-table", "table").to_owned()
+                }
+            };
+            lang.f(
+                "drawing-tr-issue-roughness-collision",
+                "Roughness sign { $index } collides with { $target }.",
+                &[("index", &(annotation + 1).to_string()), ("target", &target_text)],
+            )
+        }
     }
 }
 

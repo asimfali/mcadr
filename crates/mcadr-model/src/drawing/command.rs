@@ -149,6 +149,25 @@ pub enum DrawingEdit {
         index: usize,
         leader: super::dimensions::LeaderAnnotation,
     },
+    AddRoughness {
+        index: usize,
+        roughness: super::dimensions::RoughnessAnnotation,
+    },
+    RemoveAnnotation {
+        index: usize,
+        annotation: super::dimensions::DrawingAnnotation,
+    },
+    SetOverallRoughness {
+        index: usize,
+        #[serde(default)]
+        overall: Option<super::OverallRoughness>,
+    },
+    SetHoleGroupRoughness {
+        index: usize,
+        key: String,
+        #[serde(default)]
+        roughness: Option<mcadr_drawing::roughness::RoughnessDesignation>,
+    },
     AutoDimensionBends {
         index: usize,
     },
@@ -332,6 +351,18 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             }
             DrawingEdit::AddLeader { index, leader } => {
                 session.add_leader(*index, leader.clone(), &mut preview, &|_| None)?;
+            }
+            DrawingEdit::AddRoughness { index, roughness } => {
+                session.add_roughness(*index, roughness.clone(), &mut preview, &|_| None)?;
+            }
+            DrawingEdit::RemoveAnnotation { index, annotation } => {
+                session.remove_annotation(*index, annotation)?;
+            }
+            DrawingEdit::SetOverallRoughness { index, overall } => {
+                session.set_overall_roughness(*index, overall.clone())?;
+            }
+            DrawingEdit::SetHoleGroupRoughness { index, key, roughness } => {
+                session.set_hole_group_roughness(*index, key, roughness.clone())?;
             }
             DrawingEdit::AutoDimensionBends { index } => {
                 session.auto_dimension_bends(*index, &mut preview, &|_| None)?;

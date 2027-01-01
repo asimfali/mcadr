@@ -918,3 +918,358 @@ fn centerline_axes_are_valid_dimension_supports_and_normcontrol_links_them() {
     let issues = issues_of(&run(&mut s, "check_drawing_normcontrol", json!({"sheet": sheet})));
     assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { .. })), "{issues:?}");
 }
+
+fn roughness_designation(value: &str) -> Value {
+    json!({
+        "shape": "material_removal",
+        "entries": [{"parameter": "ra", "value": value}],
+        "processing": "Точить",
+        "base_length": "l = 2,5",
+        "direction": "perpendicular"
+    })
+}
+
+fn roughness_anchor(page: &DrawingPage, view: mcadr_model::drawing::dimensions::DimensionView) -> (Value, [f64; 2]) {
+    let geometry = &page.dimension_views[&view];
+    let (id, kind, points) = geometry
+        .targets(mcadr_drawing::dimension::LinearDirection::Horizontal)
+        .find(|(_, _, points)| points[0].iter().all(|v| v.is_finite()))
+        .expect("contour anchor target");
+    let anchor = json!({"id": format!("{id:?}"), "kind": serde_json::to_value(kind).unwrap()});
+    (anchor, points[0])
+}
+
+fn roughness_issues(s: &mut Session, sheet: &str) -> Vec<NormcontrolIssue> {
+    let report = run(s, "check_drawing_normcontrol", json!({"sheet": sheet}));
+    serde_json::from_value(report["issues"].clone()).unwrap()
+}
+
+fn roughness_dimension(page: &DrawingPage, view: mcadr_model::drawing::dimensions::DimensionView, placement: [f64; 2]) -> Value {
+    let geometry = &page.dimension_views[&view];
+    let targets: Vec<_> = geometry.targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+    let (first, second) = targets
+        .iter()
+        .enumerate()
+        .find_map(|(i, (id_a, kind_a, points_a))| {
+            targets
+                .iter()
+                .skip(i + 1)
+                .find_map(|(id_b, kind_b, points_b)| ((points_a[0][0] - points_b[0][0]).abs() > 1e-6).then_some(((*id_a, *kind_a), (*id_b, *kind_b))))
+        })
+        .expect("two distinct horizontal contour anchors");
+    let anchor = |(id, kind): (mcadr_brep::TopoId, mcadr_model::drawing::dimensions::AnchorKind)| json!({"id": format!("{id:?}"), "kind": serde_json::to_value(kind).unwrap()});
+    json!({
+        "view": view,
+        "anchors": [anchor(first), anchor(second)],
+        "direction": "horizontal",
+        "placement": placement
+    })
+}
+
+#[test]
+fn roughness_commands_render_overall_local_area_and_hole_table() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/roughness_demo.json");
+    let mut s = Session::default();
+    run(&mut s, "open", json!({"path": path.display().to_string()}));
+    let pages = s.drawing_pages().unwrap().0;
+    let page = pages.iter().find(|page| page.name == "roughness").expect("roughness sheet");
+    assert!(page.overall_roughness.is_some());
+    let overall_rect = page.overall_roughness_rect.expect("overall roughness is placed");
+    let frame = page.sheet.frame;
+    assert!(overall_rect[0] > frame.x + frame.w - 90.0 && overall_rect[1] > frame.y + frame.h - 90.0, "{overall_rect:?} not in top-right");
+    let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(texts.contains(&"Ra6,3"), "{texts:?}");
+    assert!(texts.contains(&"Точить"), "{texts:?}");
+    assert!(texts.contains(&"l = 2,5"), "{texts:?}");
+    let hole_rows = &page.hole_table_rows;
+    assert!(!hole_rows.is_empty());
+    assert!(hole_rows.iter().any(|row| row.roughness.is_some()), "hole table roughness group rendered");
+    assert!(texts.iter().any(|text| *text == "Ra3,2" || *text == "Ra1,6"), "hole group roughness signs are in the table: {texts:?}");
+
+    // Local roughness: contour + all-around, area, dimension line.
+    let view = page.dimension_views.keys().next().copied().expect("view");
+    let (anchor, anchor_point) = roughness_anchor(page, view);
+    let all_around = json!({
+        "view": view,
+        "attachment": {"kind": "contour", "anchor": anchor, "all_around": true},
+        "designation": {"shape": "material_removal", "entries": [{"parameter": "rz", "value": "20"}], "direction": "parallel"},
+        "placement": anchor_point,
+        "leader": false
+    });
+    run(&mut s, "add_roughness", json!({"sheet": "roughness", "roughness": all_around}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert_eq!(page.roughness_marks.len(), 1);
+    let mark = &page.roughness_marks[0];
+    assert!(page.strokes.iter().any(|stroke| matches!(stroke.geometry, Geometry::Arc { radius_mm, .. } if (radius_mm - 2.25).abs() < 1e-12)));
+    let hit = page.dimension_hits().iter().find(|hit| hit.annotation == 0).expect("roughness is selectable on the sheet");
+    assert!(!hit.strokes.is_empty());
+    let _ = mark;
+
+    // Area boundary around part of the top view.
+    let face_id = page.dimension_views[&view].any_visible_face().expect("visible face");
+    let view_rect = page.view_contour_rect(view).expect("view contour");
+    let boundary =
+        vec![[view_rect[0] + 2.0, view_rect[1] + 2.0], [view_rect[0] + 20.0, view_rect[1] + 2.0], [view_rect[0] + 20.0, view_rect[1] + 16.0]];
+    let area = json!({
+        "view": view,
+        "attachment": {"kind": "area", "face_id": face_id, "boundary": boundary, "point": boundary[0]},
+        "designation": {"shape": "no_material_removal", "entries": [{"parameter": "ra", "value": "1,6"}], "parenthesized": true},
+        "placement": boundary[0],
+        "leader": true
+    });
+    run(&mut s, "add_roughness", json!({"sheet": "roughness", "roughness": area}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert_eq!(page.roughness_marks.len(), 2);
+    assert!(page.sheet.texts.iter().any(|text| text.text == "Ra1,6"));
+    assert!(page.sheet.texts.iter().any(|text| text.text == "("));
+
+    // Dimension line attachment links to the referenced dimension and is lost with it.
+    let dim = roughness_dimension(&page, view, [frame.x + 60.0, frame.y + 35.0]);
+    run(&mut s, "add_drawing_dimension", json!({"sheet": "roughness", "dimension": dim}));
+    let dim_index = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap().annotations().len() - 1;
+    let on_dimension = json!({
+        "view": view,
+        "attachment": {"kind": "dimension_line", "annotation": dim_index},
+        "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "0,8"}]},
+        "placement": [frame.x + 80.0, frame.y + 40.0],
+        "leader": true
+    });
+    run(&mut s, "add_roughness", json!({"sheet": "roughness", "roughness": on_dimension}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert_eq!(page.roughness_marks.len(), 3);
+    assert!(page.unresolved_dimensions.is_empty());
+
+    // Update local annotation (move + edit), then delete the dimension.
+    let stored_index = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap().annotations().len() - 1;
+    let stored = s.graph().nodes()[s.graph().find("roughness").unwrap() as usize].metadata[mcadr_model::drawing::dimensions::METADATA_KEY]
+        [stored_index]
+        .clone();
+    let mut moved = stored.clone();
+    moved["placement"] = json!([frame.x + 95.0, frame.y + 50.0]);
+    moved["designation"]["entries"][0]["value"] = json!("3,2");
+    run(&mut s, "update_drawing_dimension", json!({"sheet": "roughness", "previous": stored, "dimension": moved}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.sheet.texts.iter().any(|text| text.text == "Ra3,2"));
+    assert!(page.roughness_marks.iter().any(|mark| mark.annotation == stored_index && mark.placement == [frame.x + 95.0, frame.y + 50.0]));
+
+    let dimension_annotation = page.annotations()[dim_index].clone();
+    run(&mut s, "remove_drawing_annotation", json!({"sheet": "roughness", "annotation": dimension_annotation}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.lost_dimensions().any(|annotation| matches!(annotation, mcadr_model::drawing::dimensions::DrawingAnnotation::Roughness(_))));
+
+    // Overall roughness edit: explicit bracketed exception; clear and restore.
+    let overall = json!({
+        "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "12,5"}]},
+        "scope": "all_surfaces",
+        "exception": {"shape": "general", "entries": [{"parameter": "ra", "value": "3,2"}]}
+    });
+    run(&mut s, "set_overall_roughness", json!({"sheet": "roughness", "overall": overall}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.overall_roughness_exception.is_some());
+    assert!(page.sheet.texts.iter().any(|text| text.text == "Ra12,5"));
+    run(&mut s, "set_overall_roughness", json!({"sheet": "roughness", "overall": null}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.overall_roughness.is_none() && page.overall_roughness_rect.is_none());
+
+    // Hole group roughness edit and clear.
+    let row_key = page.hole_table_rows[0].key.clone();
+    run(
+        &mut s,
+        "set_hole_group_roughness",
+        json!({"sheet": "roughness", "key": row_key, "roughness": {"shape": "general", "entries": [{"parameter": "ra", "value": "0,4"}]}}),
+    );
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.hole_table_rows.iter().any(|row| row.key == row_key && row.roughness.is_some()));
+    assert!(page.sheet.texts.iter().any(|text| text.text == "Ra0,4"));
+    run(&mut s, "set_hole_group_roughness", json!({"sheet": "roughness", "key": row_key, "roughness": null}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.hole_table_rows.iter().all(|row| row.key != row_key || row.roughness.is_none()));
+
+    // Undo/redo of the last metadata edit remains available.
+    run(&mut s, "undo", json!({}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.hole_table_rows.iter().any(|row| row.key == row_key && row.roughness.is_some()), "undo restores the hole roughness");
+    run(&mut s, "redo", json!({}));
+    let page = s.drawing_pages().unwrap().0.into_iter().find(|p| p.name == "roughness").unwrap();
+    assert!(page.hole_table_rows.iter().all(|row| row.key != row_key || row.roughness.is_none()), "redo clears it again");
+
+    // Inspect exposes the roughness metadata of the sheet.
+    let inspected = run(&mut s, "inspect", json!({}));
+    let sheet_feature =
+        inspected["features"].as_array().unwrap().iter().find(|feature| feature["name"] == "roughness").expect("roughness sheet in inspect");
+    assert!(
+        sheet_feature["metadata"].get("drawing.hole_roughness").is_some()
+            || sheet_feature["metadata"].get("drawing.overall_roughness").is_some()
+            || sheet_feature["metadata"].get("drawing.dimensions").is_some()
+    );
+}
+
+#[test]
+fn roughness_normcontrol_reports_ambiguity_brackets_and_lost_bindings() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let (anchor, anchor_point) = roughness_anchor(&p, view);
+    let overall = |scope: &str, exception: Option<Value>, auto: bool| {
+        let mut value = json!({
+            "designation": roughness_designation("6,3"),
+            "scope": scope,
+            "auto_exception": auto
+        });
+        if let Some(exception) = exception {
+            value["exception"] = exception;
+        }
+        value
+    };
+    // Part of surfaces without any local sign.
+    run(&mut s, "set_overall_roughness", json!({"sheet": "drawing", "overall": overall("part_of_surfaces", None, false)}));
+    assert!(roughness_issues(&mut s, "drawing").iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessPartOfSurfacesWithoutLocal)));
+
+    // Bracketed exception without a matching local sign.
+    run(&mut s, "set_overall_roughness", json!({"sheet": "drawing", "overall": overall("all_surfaces", Some(roughness_designation("3,2")), false)}));
+    assert!(roughness_issues(&mut s, "drawing").iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessExceptionWithoutLocal)));
+
+    // Local duplicate of overall roughness.
+    run(&mut s, "set_overall_roughness", json!({"sheet": "drawing", "overall": overall("all_surfaces", None, false)}));
+    let same = json!({
+        "view": view,
+        "attachment": {"kind": "contour", "anchor": anchor},
+        "designation": roughness_designation("6,3"),
+        "placement": anchor_point
+    });
+    // Same processing line makes the local sign identical to the overall one.
+    run(&mut s, "add_roughness", json!({"sheet": "drawing", "roughness": same}));
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessDuplicateOverall { annotation: 0 })), "{issues:?}");
+
+    // A different local sign requires a bracketed exception at the corner.
+    let different = json!({
+        "view": view,
+        "attachment": {"kind": "contour", "anchor": anchor},
+        "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "3,2"}]},
+        "placement": anchor_point
+    });
+    run(&mut s, "add_roughness", json!({"sheet": "drawing", "roughness": different}));
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation: 1 })), "{issues:?}");
+
+    // Enabling automatic exceptions resolves the ambiguity and renders the bracketed sign.
+    run(&mut s, "set_overall_roughness", json!({"sheet": "drawing", "overall": overall("all_surfaces", None, true)}));
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { .. })), "{issues:?}");
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessExceptionWithoutLocal)), "{issues:?}");
+    let p = page(&s);
+    assert!(p.overall_roughness_exception.is_some());
+    assert!(p.sheet.texts.iter().any(|text| text.text == "("));
+
+    // Lost binding when the dimension supporting a roughness sign disappears: add a valid
+    // linear dimension first, attach roughness to its line, then remove the dimension.
+    let dim = roughness_dimension(&p, view, [p.sheet.frame.x + 50.0, p.sheet.frame.y + 30.0]);
+    run(&mut s, "add_drawing_dimension", json!({"sheet": "drawing", "dimension": dim}));
+    let p = page(&s);
+    let dimension_index = p.annotations().len() - 1;
+    let on_dimension = json!({
+        "view": view,
+        "attachment": {"kind": "dimension_line", "annotation": dimension_index},
+        "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "1,6"}]},
+        "placement": [p.sheet.frame.x + 90.0, p.sheet.frame.y + 40.0],
+        "leader": true
+    });
+    run(&mut s, "add_roughness", json!({"sheet": "drawing", "roughness": on_dimension}));
+    let p = page(&s);
+    let annotation = p.annotations()[dimension_index].clone();
+    run(&mut s, "remove_drawing_annotation", json!({"sheet": "drawing", "annotation": annotation}));
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessLostBinding { .. })), "{issues:?}");
+
+    // Turning off the checks silences them.
+    run(&mut s, "set_overall_roughness", json!({"sheet": "drawing", "overall": null}));
+    set_automation_flag(&mut s, "roughness_check_lost_bindings", false);
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessLostBinding { .. })), "{issues:?}");
+}
+
+#[test]
+fn roughness_collision_normcontrol_detects_shelf_on_contour() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let rect = p.view_contour_rect(view).unwrap();
+    let placement = [rect[0] + rect[2] - 4.0, rect[1] + rect[3] - 4.0];
+    let standalone = json!({
+        "view": view,
+        "attachment": {"kind": "standalone"},
+        "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "6,3"}]},
+        "placement": placement
+    });
+    run(&mut s, "add_roughness", json!({"sheet": "drawing", "roughness": standalone}));
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(
+        issues.iter().any(|issue| matches!(
+            issue,
+            NormcontrolIssue::RoughnessCollision { annotation: 0, target: mcadr_model::drawing::automation::RoughnessCollisionTarget::Contour }
+        )),
+        "{issues:?}"
+    );
+    set_automation_flag(&mut s, "roughness_check_collisions", false);
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::RoughnessCollision { .. })), "{issues:?}");
+}
+
+#[test]
+fn roughness_acceptance_sheet_renders_and_is_deterministic_on_thread_counts() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("roughness-accept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/roughness_demo.json");
+    let run_thread = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut s = Session::default();
+            run(&mut s, "open", json!({"path": path.display().to_string()}));
+            let p = s.drawing_pages().unwrap().0.into_iter().find(|page| page.name == "roughness").unwrap();
+            let view = p.dimension_views.keys().next().copied().unwrap();
+            let (anchor, anchor_point) = roughness_anchor(&p, view);
+            let contour = json!({
+                "view": view,
+                "attachment": {"kind": "contour", "anchor": anchor, "all_around": true},
+                "designation": {"shape": "material_removal", "entries": [{"parameter": "rz", "value": "20"}], "direction": "perpendicular"},
+                "placement": anchor_point
+            });
+            run(&mut s, "add_roughness", json!({"sheet": "roughness", "roughness": contour}));
+            let face_id = p.dimension_views[&view].any_visible_face().unwrap();
+            let view_rect = p.view_contour_rect(view).unwrap();
+            let boundary =
+                vec![[view_rect[0] + 1.0, view_rect[1] + 1.0], [view_rect[0] + 14.0, view_rect[1] + 1.0], [view_rect[0] + 14.0, view_rect[1] + 12.0]];
+            let area = json!({
+                "view": view,
+                "attachment": {"kind": "area", "face_id": face_id, "boundary": boundary, "point": boundary[0]},
+                "designation": {"shape": "no_material_removal", "entries": [{"parameter": "ra", "value": "3,2"}], "direction": "cross"},
+                "placement": boundary[0],
+                "leader": true
+            });
+            run(&mut s, "add_roughness", json!({"sheet": "roughness", "roughness": area}));
+            let p = s.drawing_pages().unwrap().0.into_iter().find(|page| page.name == "roughness").unwrap();
+            let marks = p.roughness_marks.len();
+            let overall_rect = p.overall_roughness_rect;
+            let hole_rough = p.hole_table_rows.iter().filter(|row| row.roughness.is_some()).count();
+            let pdf_path = dir.join(format!("roughness-{threads}.pdf"));
+            run(&mut s, "export_pdf", json!({"path": pdf_path.display().to_string()}));
+            let bytes = std::fs::read(&pdf_path).unwrap();
+            (marks, overall_rect, hole_rough, bytes)
+        })
+    };
+    let (marks, overall_rect, hole_rough, one) = run_thread(1);
+    assert_eq!(marks, 2);
+    assert!(overall_rect.is_some());
+    assert!(hole_rough >= 1);
+    assert!(one.starts_with(b"%PDF-"));
+    for threads in [4, 16] {
+        let (thread_marks, thread_overall, thread_hole_rough, bytes) = run_thread(threads);
+        assert_eq!(thread_marks, marks);
+        assert_eq!(thread_overall, overall_rect);
+        assert_eq!(thread_hole_rough, hole_rough);
+        assert_eq!(bytes, one, "roughness PDF must be deterministic on {threads} threads");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

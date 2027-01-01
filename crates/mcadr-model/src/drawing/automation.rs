@@ -3487,6 +3487,18 @@ pub enum HoleCollisionTarget {
     HoleTable,
 }
 
+/// What a roughness sign or shelf collides with on the sheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoughnessCollisionTarget {
+    Contour,
+    Dimension(usize),
+    Annotation(usize),
+    Roughness(usize),
+    Overall,
+    Table,
+}
+
 /// One deterministic norm-control finding for leaders, notes and technical requirements.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -3562,6 +3574,18 @@ pub enum NormcontrolIssue {
     MachinedUnmachinedMultipleLinks { direction: LinearDirection, annotations: Vec<usize> },
     /// A technical-requirement line references a dimension value absent from the sheet.
     DanglingTtDimensionRef { value: String, line_index: usize },
+    /// A local roughness sign repeats the overall roughness of all surfaces.
+    RoughnessDuplicateOverall { annotation: usize },
+    /// A local roughness differs from the overall sign without a bracketed exception at the corner.
+    RoughnessLocalWithoutExceptionBracket { annotation: usize },
+    /// The overall sign has a bracketed exception but no local sign carries it.
+    RoughnessExceptionWithoutLocal,
+    /// The overall roughness is marked for part of surfaces but no local sign marks them.
+    RoughnessPartOfSurfacesWithoutLocal,
+    /// A local roughness sign lost its support binding and is shown unresolved.
+    RoughnessLostBinding { annotation: usize },
+    /// A roughness sign or shelf collides with another sheet object.
+    RoughnessCollision { annotation: usize, target: RoughnessCollisionTarget },
 }
 
 impl NormcontrolIssue {
@@ -4368,7 +4392,7 @@ fn dimension_geometry_keys(page: &DrawingPage, annotation: &DrawingAnnotation) -
         }
         DrawingAnnotation::Chamfer(dim) => vec![format!("chamfer:{}", dim.chamfer_edge)],
         DrawingAnnotation::Slope(dim) => vec![format!("slope:{}", dim.slope_edge)],
-        DrawingAnnotation::Leader(_) => Vec::new(),
+        DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_) => Vec::new(),
     }
 }
 
@@ -4752,6 +4776,141 @@ fn push_dangling_tt_dimension_refs(page: &DrawingPage, settings: &DrawingAutomat
 }
 
 /// Checks technical requirement references, letter links and leader intersections on a sheet.
+fn roughness_core_key(designation: &mcadr_drawing::roughness::RoughnessDesignation) -> String {
+    let mut normalized = designation.clone();
+    normalized.parenthesized = false;
+    normalized.all_around = false;
+    normalized.semantic_key()
+}
+
+fn push_roughness_ambiguity_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    let locals = &page.roughness_marks;
+    let Some(overall) = &page.overall_roughness else { return };
+    let main_key = roughness_core_key(&overall.designation);
+    let effective_exception = overall.effective_exception(&locals.iter().map(|mark| mark.designation.clone()).collect::<Vec<_>>());
+    let exception_key = effective_exception.as_ref().map(roughness_core_key);
+    match overall.scope {
+        super::dimensions::OverallRoughnessScope::PartOfSurfaces => {
+            if locals.is_empty() {
+                issues.push(NormcontrolIssue::RoughnessPartOfSurfacesWithoutLocal);
+            }
+            let matching = locals.iter().any(|mark| roughness_core_key(&mark.designation) == main_key);
+            if !locals.is_empty() && !matching {
+                issues.push(NormcontrolIssue::RoughnessPartOfSurfacesWithoutLocal);
+            }
+            for mark in locals {
+                let key = roughness_core_key(&mark.designation);
+                if key != main_key && exception_key.as_deref() != Some(key.as_str()) {
+                    issues.push(NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation: mark.annotation });
+                }
+            }
+        }
+        super::dimensions::OverallRoughnessScope::AllSurfaces => {
+            for mark in locals {
+                let key = roughness_core_key(&mark.designation);
+                if key == main_key {
+                    issues.push(NormcontrolIssue::RoughnessDuplicateOverall { annotation: mark.annotation });
+                } else if exception_key.as_deref() != Some(key.as_str()) {
+                    issues.push(NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation: mark.annotation });
+                }
+            }
+        }
+    }
+    if let Some(exception_key) = exception_key {
+        let has_local = locals.iter().any(|mark| roughness_core_key(&mark.designation) == exception_key);
+        if !has_local {
+            issues.push(NormcontrolIssue::RoughnessExceptionWithoutLocal);
+        }
+    }
+}
+
+fn push_roughness_lost_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    for index in page.lost_dimension_indices() {
+        if matches!(page.annotations().get(index), Some(DrawingAnnotation::Roughness(_))) {
+            issues.push(NormcontrolIssue::RoughnessLostBinding { annotation: index });
+        }
+    }
+}
+
+fn sheet_rects_overlap(a: SheetRect, b: SheetRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn push_roughness_collision_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    let marks = &page.roughness_marks;
+    for (mark_index, mark) in marks.iter().enumerate() {
+        let rect = SheetRect { x: mark.rect[0], y: mark.rect[1], w: mark.rect[2], h: mark.rect[3] };
+        let mut contour_hit = false;
+        if !mark.direct {
+            contour_hit = page.strokes.iter().any(|stroke| stroke.element == DrawingElement::Contour && stroke_intersects_rect(*stroke, rect))
+                || page
+                    .dimensions
+                    .contour_views
+                    .iter()
+                    .any(|(_, range)| page.dimensions.contours[range.clone()].iter().any(|(stroke, _)| stroke_intersects_rect(*stroke, rect)));
+        }
+        if contour_hit {
+            issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Contour });
+        }
+        for (&dimension_index, label) in &page.dimension_labels {
+            if dimension_index == mark.annotation {
+                continue;
+            }
+            let label_rect = SheetRect { x: label.anchor[0], y: label.anchor[1], w: label.width_mm, h: label.height_mm };
+            if sheet_rects_overlap(rect, label_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision {
+                    annotation: mark.annotation,
+                    target: RoughnessCollisionTarget::Dimension(dimension_index),
+                });
+            }
+        }
+        for hit in page.dimension_hits() {
+            if hit.annotation == mark.annotation {
+                continue;
+            }
+            let Some(annotation) = page.annotations().get(hit.annotation) else { continue };
+            if !matches!(annotation, DrawingAnnotation::Leader(_)) {
+                continue;
+            }
+            let text_hit = hit.texts().any(|text_index| {
+                page.sheet.texts.get(text_index).is_some_and(|text| {
+                    let text_rect = SheetRect { x: text.anchor[0], y: text.anchor[1], w: text.width_mm, h: text.style.height_mm };
+                    sheet_rects_overlap(rect, text_rect)
+                })
+            });
+            let stroke_hit =
+                page.strokes.get(hit.strokes.clone()).is_some_and(|strokes| strokes.iter().any(|stroke| stroke_intersects_rect(*stroke, rect)));
+            if text_hit || stroke_hit {
+                issues.push(NormcontrolIssue::RoughnessCollision {
+                    annotation: mark.annotation,
+                    target: RoughnessCollisionTarget::Annotation(hit.annotation),
+                });
+            }
+        }
+        for other in marks.iter().skip(mark_index + 1) {
+            let other_rect = SheetRect { x: other.rect[0], y: other.rect[1], w: other.rect[2], h: other.rect[3] };
+            if sheet_rects_overlap(rect, other_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision {
+                    annotation: mark.annotation,
+                    target: RoughnessCollisionTarget::Roughness(other.annotation),
+                });
+            }
+        }
+        if let Some(overall) = page.overall_roughness_rect {
+            let overall_rect = SheetRect { x: overall[0], y: overall[1], w: overall[2], h: overall[3] };
+            if sheet_rects_overlap(rect, overall_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Overall });
+            }
+        }
+        for table in [page.bend_table_rect, page.hole_table_rect].into_iter().flatten() {
+            let table_rect = SheetRect { x: table[0], y: table[1], w: table[2], h: table[3] };
+            if sheet_rects_overlap(rect, table_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Table });
+            }
+        }
+    }
+}
+
 pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
     analyze_leaders_and_tt_normcontrol_with_lines(page, settings, &page.technical_requirements)
 }
@@ -4911,6 +5070,15 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
     }
     if settings.tt_check_dimension_refs {
         push_dangling_tt_dimension_refs(page, settings, lines, &mut issues);
+    }
+    if settings.roughness_check_overall_ambiguity {
+        push_roughness_ambiguity_issues(page, &mut issues);
+    }
+    if settings.roughness_check_lost_bindings {
+        push_roughness_lost_issues(page, &mut issues);
+    }
+    if settings.roughness_check_collisions {
+        push_roughness_collision_issues(page, &mut issues);
     }
     let mut active = Vec::new();
     let mut muted = Vec::new();

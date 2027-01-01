@@ -21,6 +21,7 @@ use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
 use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderObstacles, LeaderShelfSide, LeaderTip};
 use mcadr_drawing::pdf::{Geometry, Stroke};
+use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessMount, layout_roughness};
 #[cfg(test)]
 use mcadr_drawing::sheet::layout_sheet;
 use mcadr_drawing::sheet::{
@@ -46,6 +47,7 @@ pub use automation::{
 mod command;
 pub mod deletion;
 pub mod dimensions;
+pub use dimensions::{OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment};
 mod document;
 pub mod linked_properties;
 pub mod numbering;
@@ -86,8 +88,8 @@ use dimensions::{
 };
 pub use linked::{
     BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, CalloutOverride, HOLE_CALLOUTS_KEY,
-    HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, TABLE_KEY, bend_callout_overrides_value, callout_overrides_value, hole_callout_key,
-    parse_bend_callout_overrides, parse_callout_overrides,
+    HOLE_ROUGHNESS_KEY, HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, OVERALL_ROUGHNESS_KEY, TABLE_KEY, bend_callout_overrides_value,
+    callout_overrides_value, hole_callout_key, parse_bend_callout_overrides, parse_callout_overrides,
 };
 pub use linked::{
     LinkedTable, TableRow, TableSource, bend_rows_from_resolved, bend_rows_from_resolved_with_angle_mode, bend_table_to_drawing_template,
@@ -275,6 +277,8 @@ pub struct HoleTableRowInfo {
     pub note: Option<String>,
     /// Stable hole callout keys belonging to this row (one for coordinate mode).
     pub hole_keys: Vec<String>,
+    /// Roughness designation of the hole group (GOST 2.307-2011, fig. 77 column).
+    pub roughness: Option<RoughnessDesignation>,
 }
 
 /// One placed coordinate or summary hole callout.
@@ -300,6 +304,29 @@ pub struct PlacedHoleCallout {
     pub diameter_text: String,
     /// Symbol size in sheet millimetres for sign callouts; zero for text callouts.
     pub symbol_size: f64,
+}
+
+/// One placed local roughness designation (GOST 2.309).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedRoughnessMark {
+    /// Source annotation index on the sheet; `None` is not used for local marks.
+    pub annotation: usize,
+    pub view: DimensionView,
+    /// Bounding box `[x, y, w, h]` in sheet millimetres.
+    pub rect: [f64; 4],
+    pub designation: RoughnessDesignation,
+    pub apex: [f64; 2],
+    pub placement: [f64; 2],
+    /// Apex touches the support directly (intentional contact with the contour).
+    pub direct: bool,
+}
+
+/// Resolved roughness annotation support.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedRoughness {
+    pub designation: RoughnessDesignation,
+    pub mount: RoughnessMount,
+    pub boundary: Vec<[f64; 2]>,
 }
 
 /// A sheet and the vector primitives of its optional drawing views.
@@ -351,6 +378,17 @@ pub struct DrawingPage {
     pub hole_callouts: Vec<PlacedHoleCallout>,
     pub hole_table_datum_lost: bool,
     pub hole_table_config: Option<HoleTableConfig>,
+    /// Overall roughness in the top-right corner of the sheet.
+    pub overall_roughness: Option<OverallRoughness>,
+    /// Effective bracketed exception designation of the overall roughness, if any.
+    pub overall_roughness_exception: Option<RoughnessDesignation>,
+    /// Placed rectangle and shelf anchor of the overall roughness block.
+    pub overall_roughness_rect: Option<[f64; 4]>,
+    pub overall_roughness_placement: Option<[f64; 2]>,
+    /// Per-group roughness designations configured on the sheet.
+    pub hole_roughness: BTreeMap<String, RoughnessDesignation>,
+    /// Placed local roughness marks of this layout (for norm-control and the UI).
+    pub roughness_marks: Vec<PlacedRoughnessMark>,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
     pub hatch: HatchStyle,
     /// Section designation style of the sheet standard, reused by draft previews on screen.
@@ -454,6 +492,7 @@ enum PlacedGeometry {
     RectSection(RectSectionLine),
     Slope(SlopeLine, SlopeFormat),
     Leader(LeaderCallout),
+    Roughness(ResolvedRoughness),
 }
 
 #[derive(Clone, Debug)]
@@ -487,6 +526,10 @@ pub struct DimensionOverlay {
     preview_strokes: std::ops::Range<usize>,
     preview_shelf: std::ops::Range<usize>,
     preview_text: Option<usize>,
+    roughness_marks: Vec<PlacedRoughnessMark>,
+    overall_roughness_rect: Option<[f64; 4]>,
+    overall_roughness_placement: Option<[f64; 2]>,
+    overall_roughness_exception: Option<RoughnessDesignation>,
 }
 
 impl DimensionOverlay {
@@ -510,6 +553,11 @@ impl DrawingPage {
 
     pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
         self.dimensions.lost_indices.iter().map(|&index| &self.dimensions.annotations[index])
+    }
+
+    /// Source annotation indices whose geometry no longer resolves on this sheet.
+    pub fn lost_dimension_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.dimensions.lost_indices.iter().copied()
     }
 
     /// Detected active symmetry axes on the sheet (paper millimetres) for a given view.
@@ -744,6 +792,19 @@ impl DrawingPage {
             DrawingAnnotation::Slope(d) => PlacedGeometry::Slope(anchors.resolve_slope(d)?, d.format),
             DrawingAnnotation::RectSection(dimension) => PlacedGeometry::RectSection(anchors.resolve_rect_section(dimension)?),
             DrawingAnnotation::Leader(leader) => PlacedGeometry::Leader(anchors.resolve_leader(leader)?),
+            DrawingAnnotation::Roughness(roughness) => {
+                let dimension_point = match &roughness.attachment {
+                    RoughnessAttachment::DimensionLine { annotation } => {
+                        let target = self.dimensions.annotations.get(*annotation)?;
+                        if matches!(target, DrawingAnnotation::Roughness(_) | DrawingAnnotation::Leader(_)) {
+                            return None;
+                        }
+                        Some(target.placement())
+                    }
+                    _ => None,
+                };
+                PlacedGeometry::Roughness(anchors.resolve_roughness(roughness, dimension_point)?)
+            }
         };
         let grid_pitch = if let DrawingAnnotation::Linear(d) = dimension { anchors.grid_pitch(d) } else { None };
         let angular_pitch = if let DrawingAnnotation::Angular(d) = dimension { anchors.angular_pitch(d) } else { None };
@@ -879,7 +940,8 @@ impl DrawingPage {
                 | PlacedGeometry::Slope(..)
                 | PlacedGeometry::Chamfer(..)
                 | PlacedGeometry::RectSection(_)
-                | PlacedGeometry::Leader(_) => None,
+                | PlacedGeometry::Leader(_)
+                | PlacedGeometry::Roughness(_) => None,
             })
             .collect();
         let (indices, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
@@ -934,6 +996,7 @@ impl DrawingPage {
         let mut strokes = Vec::new();
         let mut numbers = Vec::with_capacity(dimensions.len());
         let mut leader_items = Vec::new();
+        let mut roughness_items = Vec::new();
         for (index, &(placed, annotation, is_preview)) in dimensions.iter().enumerate() {
             let start = strokes.len();
             let mut zero = None;
@@ -942,6 +1005,10 @@ impl DrawingPage {
             let mut zero_mark = false;
             if let PlacedGeometry::Leader(callout) = &placed.geometry {
                 leader_items.push((callout.clone(), placed.view, placed.placement, annotation, is_preview));
+                continue;
+            }
+            if let PlacedGeometry::Roughness(resolved) = &placed.geometry {
+                roughness_items.push((resolved.clone(), placed.view, placed.placement, annotation, is_preview));
                 continue;
             }
             let (layout, guide_count) = match &placed.geometry {
@@ -1038,7 +1105,7 @@ impl DrawingPage {
                 }
                 PlacedGeometry::Chamfer(_, line) => (geometry.layout_chamfer(line, placed.note.as_deref(), face, &mut strokes, &mark_style), 0),
                 PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, placed.note.as_deref(), face, &mut strokes, &mark_style), 0),
-                PlacedGeometry::Leader(_) => continue,
+                PlacedGeometry::Leader(_) | PlacedGeometry::Roughness(_) => continue,
             };
             let forbidden_rects: Vec<SheetRect> =
                 view_bounds.iter().filter(|&(&v, _)| v != placed.view).map(|(_, &r)| r).chain(layers.reserved_rects.iter().copied()).collect();
@@ -1233,6 +1300,175 @@ impl DrawingPage {
                     existing_lines.push([from, to]);
                 }
             }
+        }
+        // Local roughness signs are placed after leaders so they see all text masks.
+        let rough_style = geometry.roughness;
+        let mut roughness_forbidden: Vec<SheetRect> = dynamic_forbidden.iter().copied().chain(layers.reserved_rects.iter().copied()).collect();
+        for (resolved, view, placement, annotation, preview) in roughness_items {
+            let mut laid = layout_roughness(
+                &resolved.designation,
+                rough_style,
+                geometry.style,
+                placement,
+                resolved.mount,
+                geometry.roughness_sign_width_mm,
+                geometry.text_style(),
+                face,
+                1.0,
+            );
+            if !resolved.boundary.is_empty() {
+                let closed = resolved.boundary.len() >= 3;
+                let mut edges: Vec<[[f64; 2]; 2]> = Vec::new();
+                for pair in resolved.boundary.windows(2) {
+                    edges.push([pair[0], pair[1]]);
+                }
+                if closed {
+                    edges.push([resolved.boundary[resolved.boundary.len() - 1], resolved.boundary[0]]);
+                }
+                for [from, to] in edges {
+                    laid.strokes.insert(
+                        0,
+                        Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Line { from, to },
+                            width_mm: geometry.width_mm(),
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: false,
+                        },
+                    );
+                }
+                laid.bbox = layout_bbox_public(&laid.strokes, &laid.texts, laid.placement);
+            }
+            let bbox = laid.bbox;
+            let inside = bbox.x >= self.sheet.frame.x
+                && bbox.y >= self.sheet.frame.y
+                && bbox.x + bbox.w <= self.sheet.frame.x + self.sheet.frame.w
+                && bbox.y + bbox.h <= self.sheet.frame.y + self.sheet.frame.h;
+            if !inside {
+                overlay.blocked.push(placement);
+                continue;
+            }
+            let start = overlay.strokes.len();
+            let stroke_count = laid.strokes.len();
+            overlay.strokes.extend_from_slice(&laid.strokes);
+            let first_text = overlay.texts.len();
+            let text_count = laid.texts.len();
+            let overlay_range = start..start + stroke_count;
+            if preview {
+                overlay.preview_strokes = overlay_range.clone();
+                if text_count > 0 {
+                    overlay.preview_text = Some(first_text);
+                }
+            } else if let Some(annotation) = annotation {
+                overlay.hits.push(DimensionHit { annotation, text: first_text, text_end: first_text + text_count, strokes: overlay_range.clone() });
+            }
+            if let Some(annotation) = annotation {
+                overlay.roughness_marks.push(PlacedRoughnessMark {
+                    annotation,
+                    view,
+                    rect: [bbox.x, bbox.y, bbox.w, bbox.h],
+                    designation: resolved.designation.clone(),
+                    apex: laid.apex,
+                    placement: laid.placement,
+                    direct: matches!(resolved.mount, RoughnessMount::Direct { .. }),
+                });
+            }
+            if text_count > 0 {
+                masks.extend(text_clearances(&laid.texts, face));
+                for text in &laid.texts {
+                    roughness_forbidden.push(SheetRect { x: text.anchor[0], y: text.anchor[1], w: text.width_mm, h: text.style.height_mm });
+                }
+            }
+            roughness_forbidden.push(SheetRect { x: bbox.x, y: bbox.y, w: bbox.w, h: bbox.h });
+            overlay.texts.extend(laid.texts);
+        }
+        // Overall roughness in the top-right corner (only on the full layout).
+        if extra.is_none()
+            && skip_annotation.is_none()
+            && let Some(overall) = &self.overall_roughness
+        {
+            let local: Vec<RoughnessDesignation> = overlay.roughness_marks.iter().map(|mark| mark.designation.clone()).collect();
+            let exception = overall.effective_exception(&local);
+            let mut main_designation = overall.designation.clone();
+            if overall.scope == OverallRoughnessScope::PartOfSurfaces {
+                main_designation.parenthesized = true;
+            }
+            let main = layout_roughness(
+                &main_designation,
+                rough_style,
+                geometry.style,
+                [0.0, 0.0],
+                RoughnessMount::Standalone,
+                geometry.roughness_sign_width_mm,
+                geometry.text_style(),
+                face,
+                rough_style.overall_scale,
+            );
+            let mut strokes = main.strokes.clone();
+            let mut texts = main.texts.clone();
+            let mut bbox = main.bbox;
+            if let Some(exception) = &exception {
+                let gap = geometry.text_style().height_mm * rough_style.overall_scale * 1.2;
+                let laid = layout_roughness(
+                    exception,
+                    rough_style,
+                    geometry.style,
+                    [bbox.x + bbox.w + gap, bbox.y],
+                    RoughnessMount::Standalone,
+                    geometry.roughness_sign_width_mm,
+                    geometry.text_style(),
+                    face,
+                    rough_style.overall_scale,
+                );
+                strokes.extend(laid.strokes.iter().copied());
+                texts.extend(laid.texts.iter().cloned());
+                let right = bbox.x + bbox.w;
+                let laid_right = laid.bbox.x + laid.bbox.w;
+                let lo_x = bbox.x.min(laid.bbox.x);
+                let lo_y = bbox.y.min(laid.bbox.y);
+                let hi_x = right.max(laid_right);
+                let hi_y = (bbox.y + bbox.h).max(laid.bbox.y + laid.bbox.h);
+                bbox = SheetRect { x: lo_x, y: lo_y, w: hi_x - lo_x, h: hi_y - lo_y };
+            }
+            let frame = self.sheet.frame;
+            let margin = if rough_style.overall_margin_mm.is_finite() { rough_style.overall_margin_mm.clamp(5.0, 10.0) } else { 8.0 };
+            let delta = match overall.placement {
+                Some(target) => [target[0], target[1]],
+                None => [frame.x + frame.w - margin - (bbox.x + bbox.w), frame.y + frame.h - margin - (bbox.y + bbox.h)],
+            };
+            let translate_stroke = |stroke: &mut Stroke<'static>| match &mut stroke.geometry {
+                Geometry::Line { from, to } => {
+                    from[0] += delta[0];
+                    from[1] += delta[1];
+                    to[0] += delta[0];
+                    to[1] += delta[1];
+                }
+                Geometry::Arc { center, .. } => {
+                    center[0] += delta[0];
+                    center[1] += delta[1];
+                }
+                Geometry::Triangle { points } => {
+                    for point in points {
+                        point[0] += delta[0];
+                        point[1] += delta[1];
+                    }
+                }
+            };
+            for stroke in &mut strokes {
+                translate_stroke(stroke);
+            }
+            for text in &mut texts {
+                text.anchor[0] += delta[0];
+                text.anchor[1] += delta[1];
+            }
+            let rect = [bbox.x + delta[0], bbox.y + delta[1], bbox.w, bbox.h];
+            let anchor = [main.placement[0] + delta[0], main.placement[1] + delta[1]];
+            overlay.strokes.extend(strokes);
+            overlay.texts.extend(texts);
+            overlay.overall_roughness_rect = Some(rect);
+            overlay.overall_roughness_placement = Some(anchor);
+            overlay.overall_roughness_exception = exception;
         }
         for &(stroke, source) in &layers.masked_lines {
             break_centerline(stroke, &masks, &mut spans, |fragment| overlay.masked_lines.push((fragment, source)));
@@ -1857,6 +2093,18 @@ fn layout_sources(
             .unwrap_or_default()
             .into_iter()
             .collect();
+        let overall_roughness: Option<OverallRoughness> = node
+            .metadata
+            .get(OVERALL_ROUGHNESS_KEY)
+            .map(|value| serde_json::from_value::<Option<OverallRoughness>>(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .flatten();
+        let hole_roughness: BTreeMap<String, RoughnessDesignation> = node
+            .metadata
+            .get(HOLE_ROUGHNESS_KEY)
+            .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .unwrap_or_default();
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let label_style = view_text_style(template);
         let label_margin = 2. * label_style.height_mm;
@@ -1906,6 +2154,12 @@ fn layout_sources(
             hole_callouts: Vec::new(),
             hole_table_datum_lost: false,
             hole_table_config: None,
+            overall_roughness: None,
+            overall_roughness_exception: None,
+            overall_roughness_rect: None,
+            overall_roughness_placement: None,
+            hole_roughness: BTreeMap::new(),
+            roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -1931,6 +2185,8 @@ fn layout_sources(
             title_block_model_source: prop_ctx.and_then(|c| c.model_source.clone()),
             dimensioned_arcs: BTreeSet::new(),
         };
+        page.overall_roughness = overall_roughness;
+        page.hole_roughness = hole_roughness;
         let (previous, drawing_source) = match node.inputs.as_slice() {
             [] => (None, None),
             [first] if matches!(graph.nodes()[*first as usize].op, Op::DrawingSheet { .. }) => (Some(*first), None),
@@ -2275,6 +2531,13 @@ fn layout_sources(
                 page.hole_table_view = Some(config.view);
                 page.hole_table_mode = Some(mode);
                 page.hole_table_rows = build.rows;
+                for row in &mut page.hole_table_rows {
+                    row.roughness = page
+                        .hole_roughness
+                        .get(&row.key)
+                        .cloned()
+                        .or_else(|| row.hole_keys.iter().find_map(|key| page.hole_roughness.get(key).cloned()));
+                }
                 page.hole_table_config = Some(config.clone());
                 page.hole_table_datum_lost = build.datum_lost;
                 let custom_origin = node.metadata.get(HOLE_TABLE_ORIGIN_KEY).and_then(Value::as_array).filter(|arr| arr.len() == 2).and_then(|arr| {
@@ -2288,6 +2551,37 @@ fn layout_sources(
                 {
                     page.hole_table_shown = true;
                     page.hole_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
+                    let marker_mode = config.marker.unwrap_or(style.hole_summary_marker);
+                    if mode == HoleTableMode::Summary && marker_mode == HoleSummaryMarker::Symbol && build.table.columns_mm.len() >= 4 {
+                        let table_style = view_text_style(template);
+                        if let Ok(table_face) = fonts.resolve_style(&table_style) {
+                            let thin_mm = template.resolved_layer(DrawingElement::Thin).width_mm;
+                            let col_x = rect.x + build.table.columns_mm[..3].iter().sum::<f64>();
+                            let col_w = build.table.columns_mm[3];
+                            let mut top = rect.y + rect.h;
+                            let mut rough_texts: Vec<PlacedText> = Vec::new();
+                            for (row_index, row) in page.hole_table_rows.iter().enumerate() {
+                                let row_h = build.table.rows_mm.get(1 + row_index).copied().unwrap_or(6.0);
+                                let cell_rect = SheetRect { x: col_x, y: top - row_h, w: col_w, h: row_h };
+                                top -= row_h;
+                                let Some(designation) = row.roughness.as_ref() else { continue };
+                                let laid = mcadr_drawing::roughness::layout_roughness_centered(
+                                    designation,
+                                    template.roughness,
+                                    template.dimensions,
+                                    cell_rect,
+                                    thin_mm,
+                                    &table_style,
+                                    table_face,
+                                );
+                                hole_axis_strokes.extend(laid.strokes);
+                                rough_texts.extend(laid.texts);
+                            }
+                            if !rough_texts.is_empty() {
+                                page.sheet.append_texts(rough_texts);
+                            }
+                        }
+                    }
                     page.dimensions.hole_table_texts = table_text_start..page.sheet.texts.len();
                     hole_table_rect = Some(rect);
                     if style.hole_show_datum_axes && mode == HoleTableMode::Coordinate {
@@ -2350,6 +2644,7 @@ fn layout_sources(
             }
         }
         let area = page.view_area;
+        page.dimensions.annotations = dimensions.clone();
         for (index, dimension) in dimensions.iter().enumerate() {
             if let DrawingAnnotation::Radius(radius) = dimension {
                 if let Some(id) = TopoId::parse(&radius.arc) {
@@ -2409,8 +2704,25 @@ fn layout_sources(
         page.tech_req_rects = req_layout.column_rects;
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
         page.dimensions.texts_at = page.sheet.texts.len();
-        let DimensionOverlay { strokes, texts, contour, contour_sources, view_ranges, masked_lines, hits, blocked, .. } =
-            page.layout_dimension_layers(None, None, fonts)?;
+        let DimensionOverlay {
+            strokes,
+            texts,
+            contour,
+            contour_sources,
+            view_ranges,
+            masked_lines,
+            hits,
+            blocked,
+            roughness_marks,
+            overall_roughness_rect,
+            overall_roughness_placement,
+            overall_roughness_exception,
+            ..
+        } = page.layout_dimension_layers(None, None, fonts)?;
+        page.roughness_marks = roughness_marks;
+        page.overall_roughness_rect = overall_roughness_rect;
+        page.overall_roughness_placement = overall_roughness_placement;
+        page.overall_roughness_exception = overall_roughness_exception;
         let legend = std::mem::take(&mut page.strokes);
         page.strokes = contour;
         page.sources = contour_sources;
@@ -7106,6 +7418,41 @@ impl ProjectionPreview {
     }
 }
 
+fn layout_bbox_public(strokes: &[Stroke<'_>], texts: &[PlacedText], fallback: [f64; 2]) -> SheetRect {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    let mut include = |point: [f64; 2]| {
+        if point.iter().all(|value| value.is_finite()) {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(point[axis]);
+                hi[axis] = hi[axis].max(point[axis]);
+            }
+        }
+    };
+    for stroke in strokes {
+        match stroke.geometry {
+            Geometry::Line { from, to } => {
+                include(from);
+                include(to);
+            }
+            Geometry::Arc { center, radius_mm, .. } => {
+                include([center[0] - radius_mm, center[1] - radius_mm]);
+                include([center[0] + radius_mm, center[1] + radius_mm]);
+            }
+            Geometry::Triangle { points } => points.into_iter().for_each(&mut include),
+        }
+    }
+    for text in texts {
+        include(text.anchor);
+        include([text.anchor[0] + text.width_mm, text.anchor[1] + text.style.height_mm]);
+    }
+    if lo[0].is_finite() && hi[0].is_finite() && lo[1].is_finite() && hi[1].is_finite() {
+        SheetRect { x: lo[0], y: lo[1], w: hi[0] - lo[0], h: hi[1] - lo[1] }
+    } else {
+        SheetRect { x: fallback[0], y: fallback[1], w: 0.0, h: 0.0 }
+    }
+}
+
 fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
@@ -10850,6 +11197,7 @@ fn build_hole_table(
                     count: 1,
                     note: entry.note.clone(),
                     hole_keys: vec![entry.key.clone()],
+                    roughness: None,
                 });
                 table_rows.push(vec![
                     number.to_string(),
@@ -10922,6 +11270,7 @@ fn build_hole_table(
                     count: u32::try_from(holes.len()).unwrap_or(u32::MAX),
                     note: note.clone(),
                     hole_keys: holes.iter().map(|hole| hole.key.clone()).collect(),
+                    roughness: None,
                 });
                 if let Some(symbol) = symbol {
                     symbols.insert((1 + group_index, 0), symbol);
@@ -22122,6 +22471,12 @@ mod tests {
             hole_callouts: Vec::new(),
             hole_table_datum_lost: false,
             hole_table_config: None,
+            overall_roughness: None,
+            overall_roughness_exception: None,
+            overall_roughness_rect: None,
+            overall_roughness_placement: None,
+            hole_roughness: BTreeMap::new(),
+            roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,

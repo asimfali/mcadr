@@ -1016,6 +1016,82 @@ impl Default for LeaderStyle {
     }
 }
 
+/// Appearance of surface roughness designations (GOST 2.309, GOST 2789).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoughnessStyle {
+    /// Layer element used for sign strokes and shelves (thin solid by default).
+    pub sign_element: DrawingElement,
+    /// Layer element used for designation text.
+    pub text_element: DrawingElement,
+    /// Font height and sign leg height multiplier relative to the sheet text height.
+    pub text_height_factor: f64,
+    /// Long leg height `H / h` (GOST 2.309: 1.5..3).
+    pub height_ratio: f64,
+    /// Gap between the shelf line and text, mm.
+    pub shelf_gap_mm: f64,
+    /// Horizontal shelf padding around the text and sign, mm.
+    pub shelf_padding_mm: f64,
+    /// Minimum horizontal shelf length, mm.
+    pub min_shelf_length_mm: f64,
+    /// Show the `Ra` prefix by default for Ra entries.
+    pub show_ra_prefix: bool,
+    /// Diameter of the `all_around` (closed contour) circle at the sign bend, mm (4..5).
+    pub all_around_diameter_mm: f64,
+    /// Margin of the overall roughness sign from the inner sheet frame, mm (5..10).
+    pub overall_margin_mm: f64,
+    /// Scale of the overall roughness sign in the top-right corner (1.5 by default).
+    pub overall_scale: f64,
+    /// Leader ending of a roughness callout moved onto a shelf.
+    pub leader_ending: LeaderEnding,
+    /// Baseline spacing factor for multiline roughness text.
+    pub line_spacing_factor: f64,
+}
+
+impl Default for RoughnessStyle {
+    fn default() -> Self {
+        Self {
+            sign_element: DrawingElement::Thin,
+            text_element: DrawingElement::Text,
+            text_height_factor: 1.0,
+            height_ratio: 2.0,
+            shelf_gap_mm: 0.8,
+            shelf_padding_mm: 1.5,
+            min_shelf_length_mm: 6.0,
+            show_ra_prefix: true,
+            all_around_diameter_mm: 4.5,
+            overall_margin_mm: 8.0,
+            overall_scale: 1.5,
+            leader_ending: LeaderEnding::Arrow,
+            line_spacing_factor: 1.35,
+        }
+    }
+}
+
+impl RoughnessStyle {
+    pub fn valid(self) -> bool {
+        self.text_height_factor.is_finite()
+            && (0.5..=3.0).contains(&self.text_height_factor)
+            && self.height_ratio.is_finite()
+            && (1.5..=3.0).contains(&self.height_ratio)
+            && self.shelf_gap_mm.is_finite()
+            && (0.0..=10.0).contains(&self.shelf_gap_mm)
+            && self.shelf_padding_mm.is_finite()
+            && (0.0..=10.0).contains(&self.shelf_padding_mm)
+            && self.min_shelf_length_mm.is_finite()
+            && (0.0..=100.0).contains(&self.min_shelf_length_mm)
+            && self.all_around_diameter_mm.is_finite()
+            && (4.0..=5.0).contains(&self.all_around_diameter_mm)
+            && self.overall_margin_mm.is_finite()
+            && (5.0..=10.0).contains(&self.overall_margin_mm)
+            && self.overall_scale.is_finite()
+            && (1.0..=2.5).contains(&self.overall_scale)
+            && self.line_spacing_factor.is_finite()
+            && self.line_spacing_factor > 1.0
+            && self.line_spacing_factor <= 3.0
+    }
+}
+
 /// Layout mode for the coordinate and summary hole tables (GOST 2.307-2011, fig. 77).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1536,6 +1612,12 @@ pub struct DrawingAutomationSettings {
     pub dim_check_machined_unmachined: bool,
     /// Check explicit references from technical requirements to sheet dimensions.
     pub tt_check_dimension_refs: bool,
+    /// Check overall vs local roughness for duplicate and bracketed exception ambiguity (GOST 2.309).
+    pub roughness_check_overall_ambiguity: bool,
+    /// Flag local roughness signs whose support binding was lost.
+    pub roughness_check_lost_bindings: bool,
+    /// Flag roughness sign/shelf collisions with contours, dimensions and annotations.
+    pub roughness_check_collisions: bool,
     /// How norm-control hints are shown on screen.
     pub normcontrol_hint_mode: NormcontrolHintMode,
 }
@@ -1587,6 +1669,9 @@ impl Default for DrawingAutomationSettings {
             dim_check_closed_chains: true,
             dim_check_machined_unmachined: true,
             tt_check_dimension_refs: true,
+            roughness_check_overall_ambiguity: true,
+            roughness_check_lost_bindings: true,
+            roughness_check_collisions: true,
             normcontrol_hint_mode: NormcontrolHintMode::BadgeAndPanel,
         }
     }
@@ -2015,6 +2100,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub leaders: LeaderStyle,
     #[serde(default)]
+    pub roughness: RoughnessStyle,
+    #[serde(default)]
     pub hole_table: HoleTableStyle,
     #[serde(default)]
     pub hatch: HatchStyle,
@@ -2083,6 +2170,12 @@ impl StandardTemplate {
         }
         if !self.hole_table.valid() {
             return Err(SheetError::InvalidTemplate("invalid hole table style".into()));
+        }
+        if !self.roughness.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid roughness style: height ratio must be in 1.5..=3, all-around diameter in 4..=5 mm, overall margin in 5..=10 mm, overall scale in 1..=2.5"
+                    .into(),
+            ));
         }
         if !self.hatch.valid() {
             return Err(SheetError::InvalidTemplate(
