@@ -34,12 +34,13 @@ if [[ $stage == lint ]]; then
 fi
 cargo test --workspace
 
-# The dev profile the tests just built (the kernel at opt-level 2): a release build of its own
-# was a third compilation of the workspace, the longest step on Windows CI. Rust keeps IEEE
-# float semantics at every opt level, so the hashes are the release ones.
+# The test profile the tests just built (the kernel at opt-level 2): a release build of its
+# own was a third compilation of the workspace, the longest step on Windows CI. Building the
+# CLI with that same profile reuses its libraries, and Rust keeps IEEE float semantics at
+# every opt level, so the hashes are the release ones.
 mcadr_bin=""
 if [[ -d apps/mcadr-cli && -d tests/models ]]; then
-    cargo build -q -p mcadr-cli
+    cargo build -q --profile test -p mcadr-cli
     mcadr_bin="${CARGO_TARGET_DIR:-target}/debug/mcadr"
     [[ -f $mcadr_bin ]] || mcadr_bin="$mcadr_bin.exe"
 fi
