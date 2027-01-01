@@ -562,7 +562,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::ReferenceDims => state.show_reference_dims_section(ui, i18n),
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n, dark_paper),
-                DrawingSettingsSection::Roughness => state.show_roughness_section(ui, i18n),
+                DrawingSettingsSection::Roughness => state.show_roughness_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::HoleTable => state.show_hole_table_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
@@ -2271,7 +2271,7 @@ impl DrawingSettings {
         }
     }
 
-    fn show_roughness_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+    fn show_roughness_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, dark_paper: bool) {
         let mut grid = RuleGrid {
             i18n,
             provenance: self.provenance.as_ref(),
@@ -2407,7 +2407,7 @@ impl DrawingSettings {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
         ui.separator();
-        draw_roughness_preview(ui, &self.draft.roughness, i18n);
+        draw_roughness_preview(ui, &self.draft, dark_paper, i18n);
     }
 
     fn show_hole_table_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -4373,42 +4373,89 @@ fn placeholder_template() -> StandardTemplate {
     }
 }
 
-fn draw_roughness_preview(ui: &mut egui::Ui, style: &mcadr_drawing::sheet::RoughnessStyle, i18n: &I18n) {
-    use egui::{Color32, Pos2, Stroke};
+fn draw_roughness_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_paper: bool, i18n: &I18n) {
+    use mcadr_drawing::pdf::Geometry;
+    use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessEntry, RoughnessMount, RoughnessParameter, RoughnessShape, layout_roughness};
     ui.label(i18n.t("drawing-settings-roughness-sample", "Roughness sign sample"));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(260.0, 70.0), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let ink = ui.visuals().text_color();
-    let base = Pos2::new(rect.left() + 20.0, rect.bottom() - 18.0);
-    let h = (style.text_height_factor * 18.0).clamp(10.0, 28.0) as f32;
-    let ratio = style.height_ratio.clamp(1.5, 3.0) as f32;
-    let big = h * ratio;
-    let short_x = h / 3.0_f32.sqrt();
-    let long_x = big / 3.0_f32.sqrt();
-    let apex = egui::pos2(base.x, base.y);
-    let c = egui::pos2(apex.x - short_x, apex.y - h);
-    let b = egui::pos2(apex.x + long_x, apex.y - big);
-    let stroke = Stroke::new(1.6, ink);
-    painter.line_segment([apex, c], stroke);
-    painter.line_segment([apex, b], stroke);
-    if style.show_ra_prefix {
-        painter.text(
-            Pos2::new(b.x + style.shelf_padding_mm as f32 * 4.0 + 8.0, b.y - 4.0),
-            egui::Align2::LEFT_BOTTOM,
-            "Ra 6,3",
-            egui::FontId::proportional(h),
-            ink,
-        );
+    let style = draft.roughness;
+    let text_style = mcadr_drawing::font::TextStyle {
+        font: draft.text.font.clone(),
+        slant: draft.text.slant,
+        bold: draft.text.bold,
+        height_mm: draft.text.height_mm,
+        width_factor: draft.text.width_factor,
+        min_width_factor: Some(draft.text.min_width_factor),
+        ..crate::fonts::drawing_style(draft.text.height_mm)
+    };
+    let Some(face) = crate::fonts::store().and_then(|fonts| fonts.resolve_style(&text_style).ok()) else {
+        ui.weak(i18n.t("drawing-settings-no-face", "Preview unavailable for this font."));
+        return;
+    };
+    let sample = RoughnessDesignation {
+        shape: RoughnessShape::General,
+        entries: vec![RoughnessEntry { parameter: RoughnessParameter::Ra, show_prefix: None, value: "6,3".into(), upper: None }],
+        ..Default::default()
+    };
+    let sign_width = draft.resolved_layer(style.sign_element).width_mm;
+    let laid = layout_roughness(&sample, style, draft.dimensions, [0.0, 0.0], RoughnessMount::Standalone, sign_width, &text_style, face, 1.0);
+    if !(laid.bbox.w.is_finite() && laid.bbox.h.is_finite()) || laid.bbox.w <= 0.0 || laid.bbox.h <= 0.0 {
+        return;
     }
-    let margin = (style.overall_margin_mm as f32 * 2.0).clamp(10.0, 20.0);
-    let corner = Pos2::new(rect.right() - margin, rect.top() + margin);
-    painter.rect_stroke(
-        egui::Rect::from_min_size(corner, egui::vec2(34.0, 18.0)),
-        0.0,
-        Stroke::new(1.0, Color32::from_gray(140)),
-        egui::StrokeKind::Outside,
-    );
-    let _ = i18n;
+    let pad_mm = 1.5_f64;
+    let avail_w = (ui.available_width().clamp(140.0, 360.0) - 4.0) as f64;
+    let max_h = 120.0_f64;
+    let scale = (avail_w / (laid.bbox.w + 2.0 * pad_mm)).min(max_h / (laid.bbox.h + 2.0 * pad_mm)).min(6.0);
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let size = egui::vec2(((laid.bbox.w + 2.0 * pad_mm) * scale) as f32, ((laid.bbox.h + 2.0 * pad_mm) * scale) as f32);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    if dark_paper {
+        painter.rect_filled(rect, 0.0, crate::drawing::DARK_PAPER_FILL);
+    }
+    let point =
+        |[x, y]: [f64; 2]| rect.left_bottom() + egui::vec2(((x - laid.bbox.x + pad_mm) * scale) as f32, -((y - laid.bbox.y + pad_mm) * scale) as f32);
+    let layer_color = |element: DrawingElement| {
+        let layer = draft.resolved_layer(element);
+        let color = if dark_paper {
+            crate::drawing::adapt_color_for_dark_paper(layer.color)
+        } else {
+            let [r, g, b] = layer.color;
+            egui::Color32::from_rgb(r, g, b)
+        };
+        (color, layer.width_mm)
+    };
+    for stroke in &laid.strokes {
+        let (color, width_mm) = layer_color(stroke.element);
+        let pen = egui::Stroke::new((width_mm as f32 * scale as f32).max(0.6), color);
+        match stroke.geometry {
+            Geometry::Line { from, to } if from == to && stroke.round_caps => {
+                painter.circle_filled(point(from), (stroke.width_mm as f32 * 0.5 * scale as f32).max(1.0), color);
+            }
+            Geometry::Line { from, to } => {
+                painter.line_segment([point(from), point(to)], pen);
+            }
+            Geometry::Triangle { points } => {
+                painter.add(egui::Shape::convex_polygon(points.map(point).to_vec(), color, egui::Stroke::NONE));
+            }
+            Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                let steps = ((sweep_rad.abs() * radius_mm * scale).ceil() as usize).clamp(8, 96);
+                let pts: Vec<_> = (0..=steps)
+                    .map(|i| {
+                        let angle = start_rad + sweep_rad * (i as f64 / steps as f64);
+                        point([center[0] + radius_mm * libm::cos(angle), center[1] + radius_mm * libm::sin(angle)])
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(pts, pen));
+            }
+        }
+    }
+    for text in &laid.texts {
+        let (color, _) = layer_color(text.element);
+        let size = (text.style.height_mm * scale).max(8.0) as f32;
+        painter.text(point(text.anchor), egui::Align2::LEFT_BOTTOM, &text.text, egui::FontId::new(size, egui::FontFamily::Proportional), color);
+    }
 }
 
 fn valid_strokes(strokes: Strokes) -> bool {
@@ -5561,6 +5608,7 @@ mod tests {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
         }
         assert!(texts.iter().any(|text| text == "Roughness sign sample"), "sample preview label missing: {texts:?}");
+        assert!(texts.iter().any(|text| text == "Ra6,3"), "sample preview sign text must be visible: {texts:?}");
         state.as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
         let texts = render(&mut state);
         for label in [

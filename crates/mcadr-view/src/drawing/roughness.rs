@@ -5,7 +5,7 @@ use mcadr_drawing::leader::LeaderShelfSide;
 use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessDirection, RoughnessEntry, RoughnessParameter, RoughnessShape};
 use mcadr_drawing::sheet::{HoleTableMode, SheetRect};
 use mcadr_model::drawing::dimensions::{
-    Anchor, DimensionView, DrawingAnnotation, OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment,
+    Anchor, AnchorKind, DimensionView, DrawingAnnotation, OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment,
 };
 
 use mcadr_model::drawing::DrawingPage;
@@ -52,12 +52,12 @@ pub(crate) fn designation_summary(designation: &RoughnessDesignation, style: mca
     if parts.is_empty() { format!("{:?}", designation.shape) } else { parts.join(" ") }
 }
 
-fn view_at(page: &DrawingPage, paper: [f64; 2]) -> Option<DimensionView> {
+fn view_at(page: &DrawingPage, paper: [f64; 2], tolerance: f64) -> Option<DimensionView> {
     let mut best: Option<(f64, DimensionView)> = None;
     for view in &page.views {
         let key = view.key();
         let Some([x, y, w, h]) = page.view_contour_rect(key) else { continue };
-        if paper[0] >= x && paper[0] <= x + w && paper[1] >= y && paper[1] <= y + h {
+        if paper[0] >= x - tolerance && paper[0] <= x + w + tolerance && paper[1] >= y - tolerance && paper[1] <= y + h + tolerance {
             let area = w * h;
             if best.as_ref().is_none_or(|(best_area, _)| area < *best_area) {
                 best = Some((area, key));
@@ -67,23 +67,77 @@ fn view_at(page: &DrawingPage, paper: [f64; 2]) -> Option<DimensionView> {
     best.map(|(_, key)| key).or_else(|| page.views.first().map(|view| view.key()))
 }
 
-fn nearest_contour(page: &DrawingPage, view: DimensionView, paper: [f64; 2], scale: f32) -> Option<RoughnessAttachment> {
+fn point_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, [f64; 2]) {
+    let (vx, vy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = vx * vx + vy * vy;
+    let t = if len2 > 0.0 { (((point[0] - a[0]) * vx + (point[1] - a[1]) * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let nearest = [a[0] + vx * t, a[1] + vy * t];
+    (libm::hypot(point[0] - nearest[0], point[1] - nearest[1]), nearest)
+}
+
+fn nearest_hole(page: &DrawingPage, view: DimensionView, paper: [f64; 2], tolerance: f64) -> Option<(String, [f64; 2])> {
+    let geometry = page.dimension_views.get(&view)?;
+    let mut best: Option<(f64, String, [f64; 2])> = None;
+    for (id, center, radius) in geometry.hole_circles() {
+        let center_paper = geometry.paper_point(center);
+        let edge_paper = geometry.paper_point([center[0] + radius, center[1]]);
+        let radius_paper = libm::hypot(edge_paper[0] - center_paper[0], edge_paper[1] - center_paper[1]);
+        if !(radius_paper.is_finite() && radius_paper > 0.0) {
+            continue;
+        }
+        let distance = libm::hypot(paper[0] - center_paper[0], paper[1] - center_paper[1]);
+        if distance <= radius_paper + 0.5 * tolerance && best.as_ref().is_none_or(|(best_r, ..)| radius_paper < *best_r) {
+            best = Some((radius_paper, format!("{id:?}"), center_paper));
+        }
+    }
+    let (radius_paper, id, center_paper) = best?;
+    let frame = page.sheet.frame;
+    let offset_x = radius_paper + 10.0;
+    let frame_right = frame.x + frame.w;
+    let frame_top = frame.y + frame.h;
+    let placement_x =
+        if center_paper[0] + offset_x + 28.0 <= frame_right { center_paper[0] + offset_x } else { center_paper[0] - radius_paper - 10.0 };
+    let placement_y = (center_paper[1] + 9.0).clamp(frame.y + 6.0, frame_top - 6.0);
+    Some((id, [placement_x, placement_y]))
+}
+
+struct PickedRoughness {
+    attachment: RoughnessAttachment,
+    placement: Option<[f64; 2]>,
+}
+
+fn nearest_contour(page: &DrawingPage, view: DimensionView, paper: [f64; 2], scale: f32) -> Option<PickedRoughness> {
     let geometry = page.dimension_views.get(&view)?;
     let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
-    let mut best: Option<(f64, Anchor)> = None;
+    // Clicking a hole surface always moves the sign onto a leader shelf.
+    if let Some((id, placement)) = nearest_hole(page, view, paper, tolerance) {
+        return Some(PickedRoughness { attachment: RoughnessAttachment::Hole { id }, placement: Some(placement) });
+    }
+    let mut best_anchor: Option<(f64, Anchor)> = None;
     for direction in [LinearDirection::Horizontal, LinearDirection::Vertical] {
         for (id, kind, points) in geometry.targets(direction) {
             let point = points[0];
             let distance = libm::hypot(point[0] - paper[0], point[1] - paper[1]);
-            if best.as_ref().is_none_or(|(current, _)| distance < *current) {
-                best = Some((distance, Anchor { id: format!("{id:?}"), kind }));
+            if best_anchor.as_ref().is_none_or(|(current, _)| distance < *current) {
+                best_anchor = Some((distance, Anchor { id: format!("{id:?}"), kind }));
             }
         }
     }
-    if let Some((distance, anchor)) = best
-        && distance <= tolerance
-    {
-        return Some(RoughnessAttachment::Contour { anchor, all_around: false });
+    let mut best_edge: Option<(f64, Anchor)> = None;
+    for (id, [a, b]) in geometry.straight_targets() {
+        let (distance, _) = point_segment_distance(paper, a, b);
+        if distance <= tolerance && best_edge.as_ref().is_none_or(|(current, _)| distance < *current) {
+            best_edge = Some((distance, Anchor { id: format!("{id:?}"), kind: AnchorKind::Edge }));
+        }
+    }
+    let anchor = match (best_anchor.filter(|(distance, _)| *distance <= tolerance), best_edge) {
+        (Some((da, a)), Some((db, b))) => Some(if da <= db { a } else { b }),
+        (Some((_, a)), None) => Some(a),
+        (None, Some((_, b))) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(anchor) = anchor {
+        return Some(PickedRoughness { attachment: RoughnessAttachment::Contour { anchor, all_around: false }, placement: None });
     }
     if let Some([x, y, w, h]) = page.view_contour_rect(view)
         && paper[0] >= x
@@ -92,7 +146,7 @@ fn nearest_contour(page: &DrawingPage, view: DimensionView, paper: [f64; 2], sca
         && paper[1] <= y + h
         && let Some(face_id) = geometry.any_visible_face()
     {
-        return Some(RoughnessAttachment::Surface { face_id, point: paper, all_around: false });
+        return Some(PickedRoughness { attachment: RoughnessAttachment::Surface { face_id, point: paper, all_around: false }, placement: None });
     }
     None
 }
@@ -152,10 +206,11 @@ impl RoughnessTool {
 
     /// Process a click on the sheet; returns an annotation to place when complete.
     pub(crate) fn click(&mut self, page: &DrawingPage, paper: [f64; 2], scale: f32) -> Option<RoughnessAnnotation> {
+        let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
         match self.mode {
             RoughnessAttachmentMode::Area => {
                 if self.area_points.is_empty() {
-                    let view = view_at(page, paper)?;
+                    let view = view_at(page, paper, tolerance)?;
                     let geometry = page.dimension_views.get(&view)?;
                     self.area_face = geometry.any_visible_face();
                     self.area_view = Some(view);
@@ -167,8 +222,9 @@ impl RoughnessTool {
                 None
             }
             RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround => {
-                let view = view_at(page, paper)?;
-                let mut attachment = nearest_contour(page, view, paper, scale)?;
+                let view = view_at(page, paper, tolerance)?;
+                let picked = nearest_contour(page, view, paper, scale)?;
+                let mut attachment = picked.attachment;
                 let all_around = self.mode == RoughnessAttachmentMode::AllAround;
                 if all_around {
                     match &mut attachment {
@@ -177,17 +233,23 @@ impl RoughnessTool {
                     }
                 }
                 let mut designation = self.designation.clone();
-                if all_around {
-                    designation.all_around = true;
-                }
-                let placement = match &attachment {
+                designation.all_around = all_around;
+                let placement = picked.placement.unwrap_or(match &attachment {
                     RoughnessAttachment::Surface { point, .. } => *point,
                     _ => paper,
-                };
-                Some(RoughnessAnnotation { view, attachment, designation, placement, leader: self.leader, shelf_side: self.shelf_side })
+                });
+                let force_leader = matches!(attachment, RoughnessAttachment::Hole { .. });
+                Some(RoughnessAnnotation {
+                    view,
+                    attachment,
+                    designation,
+                    placement,
+                    leader: self.leader || force_leader,
+                    shelf_side: if force_leader { LeaderShelfSide::Auto } else { self.shelf_side },
+                })
             }
             RoughnessAttachmentMode::DimensionLine => {
-                let view = view_at(page, paper)?;
+                let view = view_at(page, paper, tolerance)?;
                 let annotation = nearest_dimension(page, paper)?;
                 let mut designation = self.designation.clone();
                 designation.all_around = false;
@@ -201,7 +263,7 @@ impl RoughnessTool {
                 })
             }
             RoughnessAttachmentMode::Standalone => {
-                let view = view_at(page, paper)?;
+                let view = view_at(page, paper, tolerance)?;
                 let mut designation = self.designation.clone();
                 designation.all_around = false;
                 Some(RoughnessAnnotation {
@@ -681,6 +743,30 @@ mod tests {
         let contour = tool.click(&page, contour_point, 4.0).expect("contour annotation");
         assert!(matches!(contour.attachment, RoughnessAttachment::Contour { .. }));
         assert!(!contour.designation.all_around);
+
+        // A click in the middle of the top contour edge works even away from its anchors.
+        let (_, [a, b]) = geometry
+            .straight_targets()
+            .filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9)
+            .max_by(|(_, [a, _]), (_, [b, _])| a[1].total_cmp(&b[1]))
+            .expect("horizontal straight edge");
+        let top_mid = [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
+        let top = tool.click(&page, top_mid, 4.0).expect("top edge contour annotation");
+        assert!(matches!(top.attachment, RoughnessAttachment::Contour { .. }));
+
+        // A click on a hole circle forces a leader shelf pointing at the hole edge.
+        let (hole_view, hole_geometry) =
+            page.dimension_views.iter().find(|(_, geometry)| !geometry.hole_circles().is_empty()).expect("a view with holes");
+        let (hole_id, hole_center, hole_radius) = hole_geometry.hole_circles().into_iter().next().expect("hole circle");
+        let hole_center_paper = hole_geometry.paper_point(hole_center);
+        let hole_edge_paper = hole_geometry.paper_point([hole_center[0] + hole_radius, hole_center[1]]);
+        let hole_radius_paper = libm::hypot(hole_edge_paper[0] - hole_center_paper[0], hole_edge_paper[1] - hole_center_paper[1]);
+        let view_rect = page.view_contour_rect(*hole_view).expect("hole view contour");
+        assert!(hole_center_paper[0] >= view_rect[0] && hole_center_paper[0] <= view_rect[0] + view_rect[2]);
+        let hole = tool.click(&page, hole_center_paper, 4.0).expect("hole annotation");
+        assert_eq!(hole.attachment, RoughnessAttachment::Hole { id: format!("{hole_id:?}") });
+        assert!(hole.leader, "a hole sign is moved onto a leader shelf");
+        assert!(libm::hypot(hole.placement[0] - hole_center_paper[0], hole.placement[1] - hole_center_paper[1]) > hole_radius_paper);
 
         tool.mode = RoughnessAttachmentMode::AllAround;
         let around = tool.click(&page, contour_point, 4.0).expect("all-around annotation");

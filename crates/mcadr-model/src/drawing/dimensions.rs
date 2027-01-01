@@ -378,6 +378,9 @@ pub enum RoughnessAttachment {
     },
     /// The dimension line of another annotation on the same sheet (by annotation index).
     DimensionLine { annotation: usize },
+    /// A hole circle; the sign is drawn on a leader shelf pointing at the hole edge
+    /// (GOST 2.309: roughness of a hole surface goes on the leader shelf).
+    Hole { id: String },
     /// A delimited area of a face; the sign refers to the area between its boundaries.
     Area {
         face_id: String,
@@ -3573,23 +3576,41 @@ impl DimensionGeometry {
             return None;
         }
         let mut designation = roughness.designation.clone();
-        let (support, boundary) = match &roughness.attachment {
+        let (support, boundary, force_leader) = match &roughness.attachment {
             RoughnessAttachment::Contour { anchor, all_around } => {
                 let point = self.leader_target_point(&LeaderTarget::Contour { anchor: anchor.clone() }, roughness.placement)?;
                 designation.all_around |= *all_around;
-                (Some(point), Vec::new())
+                (Some(point), Vec::new(), false)
             }
             RoughnessAttachment::Surface { face_id, point, all_around } => {
                 let point = self.leader_target_point(&LeaderTarget::Surface { face_id: face_id.clone(), point: *point }, roughness.placement)?;
                 designation.all_around |= *all_around;
-                (Some(point), Vec::new())
+                (Some(point), Vec::new(), false)
             }
             RoughnessAttachment::DimensionLine { .. } => {
                 let point = dimension_point?;
                 if !point.iter().all(|value| value.is_finite()) {
                     return None;
                 }
-                (Some(point), Vec::new())
+                (Some(point), Vec::new(), false)
+            }
+            RoughnessAttachment::Hole { id } => {
+                let hole_id = TopoId::parse(id)?;
+                if !self.data.hole_circles.contains(&hole_id) {
+                    return None;
+                }
+                let circle = self.data.projected_circles.get(&hole_id)?;
+                let center = self.transform.paper(circle.center.into());
+                let radius_mm = circle.radius / self.transform.scale;
+                if !radius_mm.is_finite() || radius_mm <= 0.0 {
+                    return None;
+                }
+                let dx = roughness.placement[0] - center[0];
+                let dy = roughness.placement[1] - center[1];
+                let len = libm::hypot(dx, dy);
+                let (ux, uy) = if len > 0.0 && len.is_finite() { (dx / len, dy / len) } else { (1.0, 0.0) };
+                let point = [center[0] + ux * radius_mm, center[1] + uy * radius_mm];
+                (Some(point), Vec::new(), true)
             }
             RoughnessAttachment::Area { face_id, boundary, point } => {
                 if boundary.len() < 2 || boundary.iter().flatten().any(|value| !value.is_finite()) {
@@ -3603,11 +3624,11 @@ impl DimensionGeometry {
                     Some(_) => return None,
                     None => mcadr_drawing::roughness::nearest_point_on_polyline(boundary, roughness.placement)?,
                 };
-                (Some(tip), boundary.clone())
+                (Some(tip), boundary.clone(), false)
             }
-            RoughnessAttachment::Standalone => (None, Vec::new()),
+            RoughnessAttachment::Standalone => (None, Vec::new(), false),
         };
-        let mount = match (support, roughness.leader) {
+        let mount = match (support, roughness.leader || force_leader) {
             (Some(tip), true) => RoughnessMount::Leader { tip, shelf_side: roughness.shelf_side },
             (Some(apex), false) => RoughnessMount::Direct { apex },
             (None, _) => RoughnessMount::Standalone,
@@ -4831,6 +4852,9 @@ pub(super) fn analyze_part_break_impact(
                 }
                 RoughnessAttachment::Surface { face_id, .. } | RoughnessAttachment::Area { face_id, .. } => {
                     TopoId::parse(face_id).is_some_and(|id| unbroken.faces.contains(&id) && !clipped.faces.contains(&id))
+                }
+                RoughnessAttachment::Hole { id } => {
+                    TopoId::parse(id).is_some_and(|id| unbroken.projected_circles.contains_key(&id) && !clipped.projected_circles.contains_key(&id))
                 }
                 RoughnessAttachment::DimensionLine { .. } | RoughnessAttachment::Standalone => false,
             },

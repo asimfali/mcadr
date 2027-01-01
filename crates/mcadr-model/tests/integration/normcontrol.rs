@@ -1273,3 +1273,77 @@ fn roughness_acceptance_sheet_renders_and_is_deterministic_on_thread_counts() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn roughness_placement_shifts_overlapping_dimension_away() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let rect = p.view_contour_rect(view).unwrap();
+    let geometry = &p.dimension_views[&view];
+    let targets: Vec<_> = geometry.targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+    let (first, second) = targets
+        .iter()
+        .enumerate()
+        .find_map(|(i, (id_a, kind_a, points_a))| {
+            targets
+                .iter()
+                .skip(i + 1)
+                .find_map(|(id_b, kind_b, points_b)| ((points_a[0][0] - points_b[0][0]).abs() > 10.0).then_some(((*id_a, *kind_a), (*id_b, *kind_b))))
+        })
+        .expect("two distinct anchors");
+    let anchor = |(id, kind): (mcadr_brep::TopoId, mcadr_model::drawing::dimensions::AnchorKind)| json!({"id": format!("{id:?}"), "kind": serde_json::to_value(kind).unwrap()});
+    let top_y = targets.iter().map(|(_, _, points)| points[0][1]).fold(f64::NEG_INFINITY, f64::max);
+    let dim_x = rect[0] + rect[2] * 0.5;
+    let top_anchor = targets
+        .iter()
+        .filter(|(_, _, points)| (points[0][1] - top_y).abs() < 1e-9)
+        .min_by(|a, b| (a.2[0][0] - dim_x).abs().total_cmp(&(b.2[0][0] - dim_x).abs()))
+        .expect("top contour anchor");
+    let dim_placement = [dim_x, top_y + 4.0];
+    let dim = json!({
+        "view": view,
+        "anchors": [anchor(first), anchor(second)],
+        "direction": "horizontal",
+        "placement": dim_placement
+    });
+    run(&mut s, "add_drawing_dimension", json!({"sheet": "drawing", "dimension": dim}));
+    let before = page(&s).annotations()[0].placement();
+    let roughness = json!({
+        "view": view,
+        "attachment": {
+            "kind": "contour",
+            "anchor": {"id": format!("{:?}", top_anchor.0), "kind": serde_json::to_value(top_anchor.1).unwrap()}
+        },
+        "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "6,3"}]},
+        "placement": top_anchor.2[0]
+    });
+    run(&mut s, "add_roughness", json!({"sheet": "drawing", "roughness": roughness}));
+    let p = page(&s);
+    assert_eq!(p.roughness_marks.len(), 1, "roughness sign is placed on the top contour");
+    let after = p.annotations()[0].placement();
+    assert_ne!(after, before, "the dimension above the top surface is moved out of the way: {before:?} -> {after:?}");
+    let mark = p.roughness_marks[0].rect;
+    let mark_rect = [mark[0], mark[1], mark[2], mark[3]];
+    for (index, label) in &p.dimension_labels {
+        if matches!(p.annotations().get(*index), Some(mcadr_model::drawing::dimensions::DrawingAnnotation::Roughness(_))) {
+            continue;
+        }
+        let label_rect = [label.anchor[0], label.anchor[1], label.width_mm, label.height_mm];
+        assert!(
+            !(mark_rect[0] < label_rect[0] + label_rect[2]
+                && label_rect[0] < mark_rect[0] + mark_rect[2]
+                && mark_rect[1] < label_rect[1] + label_rect[3]
+                && label_rect[1] < mark_rect[1] + mark_rect[3]),
+            "roughness mark must not overlap dimension label {index}"
+        );
+    }
+    let issues = roughness_issues(&mut s, "drawing");
+    assert!(
+        !issues.iter().any(|issue| matches!(
+            issue,
+            NormcontrolIssue::RoughnessCollision { annotation: 1, target: mcadr_model::drawing::automation::RoughnessCollisionTarget::Dimension(_) }
+        )),
+        "{issues:?}"
+    );
+}

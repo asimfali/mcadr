@@ -14615,6 +14615,63 @@ mod tests {
     }
 
     #[test]
+    fn roughness_tool_places_on_top_edge_in_canvas() {
+        use mcadr_model::drawing::dimensions::AnchorKind;
+        let (dir, path) = make_sheet_flange_drawing("roughness-tool-canvas", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let sheet = drawing.pages()[0].name.clone();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let (top_point, dim, dim_y) = {
+            let page = &drawing.pages()[0];
+            let view = page.views[0].key();
+            let geometry = &page.dimension_views[&view];
+            let mut edges: Vec<_> = geometry.straight_targets().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9).map(|(_, [a, b])| [a, b]).collect();
+            edges.sort_by(|a, b| a[0][1].total_cmp(&b[0][1]));
+            let top = *edges.last().expect("top horizontal edge");
+            let point = [f64::midpoint(top[0][0], top[1][0]), top[0][1]];
+            let targets: Vec<_> = geometry.targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+            let (first, second) = targets
+                .iter()
+                .enumerate()
+                .find_map(|(i, (id_a, kind_a, points_a))| {
+                    targets.iter().skip(i + 1).find_map(|(id_b, kind_b, points_b)| {
+                        ((points_a[0][0] - points_b[0][0]).abs() > 10.0).then_some(((*id_a, *kind_a), (*id_b, *kind_b)))
+                    })
+                })
+                .expect("two distinct anchors");
+            let anchor = |(id, kind): (mcadr_brep::TopoId, AnchorKind)| serde_json::json!({"id": format!("{id:?}"), "kind": kind});
+            let y = point[1] + 4.0;
+            let dim: DrawingAnnotation = serde_json::from_value(serde_json::json!({
+                "view": view,
+                "anchors": [anchor(first), anchor(second)],
+                "direction": "horizontal",
+                "placement": [point[0], y]
+            }))
+            .unwrap();
+            (point, dim, y)
+        };
+        drawing.add_dimension(&sheet, dim).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen_pos = drawing.view.canvas.screen(screen, [top_point[0] + drawing.pages()[0].sheet.origin_x_mm, top_point[1]]);
+        drawing.view.roughness_tool = Some(roughness::RoughnessTool::new(sheet));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(screen_pos));
+        wait_for_preview(&mut drawing);
+        let page = &drawing.pages()[0];
+        assert_eq!(page.annotations().len(), 2, "a click on the top edge places a roughness sign");
+        assert!(matches!(page.annotations()[1], DrawingAnnotation::Roughness(_)));
+        assert_eq!(page.roughness_marks.len(), 1, "the placed sign is laid out on the sheet");
+        let mark = &page.roughness_marks[0];
+        assert!((mark.apex[1] - top_point[1]).abs() < 1.0, "apex touches the top contour: {:?} vs {top_point:?}", mark.apex);
+        let moved = page.annotations()[0].placement();
+        assert!(moved[1] > dim_y + 0.5, "dimension in the way is shifted away: {:?} -> {moved:?}", [top_point[0], dim_y]);
+        let _ = dir;
+    }
+
+    #[test]
     fn roughness_d520_select_drag_double_click_delete_undo_and_tree() {
         let (dir, path) = make_sheet_flange_drawing("roughness-ui", false);
         let ctx = egui::Context::default();

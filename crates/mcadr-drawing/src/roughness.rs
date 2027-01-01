@@ -429,9 +429,9 @@ fn push_text(element: DrawingElement, text: &str, anchor: [f64; 2], base: &TextS
 
 /// Lay out one roughness designation on a sheet.
 ///
-/// `placement` is the shelf anchor for [`RoughnessMount::Leader`] / [`RoughnessMount::Standalone`]
-/// and the fallback point for direct mounts. `scale` multiplies the sign/text (overall roughness
-/// uses the style's 1.5× factor).
+/// `placement` is the shelf anchor for [`RoughnessMount::Leader`] and the apex for
+/// [`RoughnessMount::Direct`] / [`RoughnessMount::Standalone`]. `scale` multiplies the sign/text
+/// (overall roughness uses the style's 1.5× factor).
 #[allow(clippy::too_many_arguments)]
 pub fn layout_roughness(
     designation: &RoughnessDesignation,
@@ -476,22 +476,26 @@ pub fn layout_roughness(
     let has_content = !above_lines.is_empty() || !below_lines.is_empty() || dir_size > 0.0;
     let min_shelf = if style.min_shelf_length_mm.is_finite() { style.min_shelf_length_mm.max(0.0) } else { 0.0 };
 
-    let (apex, shelf_left, shelf_right, shelf_y, text_left, glyph_x, shelf_drawn);
+    let overrun = 0.5 * m.h;
+    let shelf_mode = matches!(mount, RoughnessMount::Leader { .. } | RoughnessMount::Standalone);
+    let has_bottom_shelf = shelf_mode;
+    let (apex, shelf_left, shelf_right, shelf_y, bottom_y, text_left, glyph_x, top_bar_drawn);
+    let block_width = m.padding + content_width + m.padding;
     match mount {
         RoughnessMount::Direct { apex: support } => {
             apex = support;
-            let shelf_start = apex[0] + lx;
-            let block_width = m.padding + content_width + m.padding;
-            let shelf_len = if has_content { block_width.max(min_shelf) } else { 0.0 };
-            shelf_left = shelf_start;
-            shelf_right = shelf_start + shelf_len;
+            let top_start = apex[0] + lx;
+            let width = if has_content || paren { block_width.max(min_shelf) } else { 0.0 };
+            shelf_left = top_start;
+            shelf_right = top_start + width;
             shelf_y = apex[1] + m.big_h;
-            glyph_x = shelf_left + m.padding;
+            bottom_y = apex[1];
+            glyph_x = top_start + m.padding;
             text_left = glyph_x + dir_size + dir_gap;
-            shelf_drawn = has_content && shelf_len > 0.0;
+            top_bar_drawn = has_content || paren;
         }
         RoughnessMount::Leader { tip, shelf_side } => {
-            let total = (lx + m.padding + content_width + m.padding + paren_width).max(min_shelf);
+            let total = (overrun + lx + block_width.max(min_shelf)).max(overrun + lx + block_width);
             let dir = match shelf_side {
                 LeaderShelfSide::Left => -1.0,
                 LeaderShelfSide::Right => 1.0,
@@ -507,22 +511,28 @@ pub fn layout_roughness(
             shelf_left = left;
             shelf_right = right;
             shelf_y = placement[1];
-            apex = [shelf_left, shelf_y];
-            glyph_x = shelf_left + lx + m.padding;
+            bottom_y = placement[1];
+            apex = [shelf_left + overrun, shelf_y];
+            let top_start = apex[0] + lx;
+            glyph_x = top_start + m.padding;
             text_left = glyph_x + dir_size + dir_gap;
-            shelf_drawn = true;
+            top_bar_drawn = true;
         }
         RoughnessMount::Standalone => {
-            let total = (lx + m.padding + content_width + m.padding + paren_width).max(min_shelf);
+            let total = (overrun + lx + block_width.max(min_shelf)).max(overrun + lx + block_width);
             shelf_left = placement[0];
             shelf_right = placement[0] + total;
             shelf_y = placement[1];
-            apex = [shelf_left, shelf_y];
-            glyph_x = shelf_left + lx + m.padding;
+            bottom_y = placement[1];
+            apex = [shelf_left + overrun, shelf_y];
+            let top_start = apex[0] + lx;
+            glyph_x = top_start + m.padding;
             text_left = glyph_x + dir_size + dir_gap;
-            shelf_drawn = true;
+            top_bar_drawn = true;
         }
     }
+    let top_start = apex[0] + lx;
+    let shelf_top_y = apex[1] + m.big_h;
 
     let mut strokes = Vec::new();
     if let RoughnessMount::Leader { tip, .. } = mount {
@@ -551,29 +561,32 @@ pub fn layout_roughness(
             strokes.push(line_stroke(DrawingElement::DimensionLine, knee, end, width_mm));
         }
     }
-    let shelf = shelf_drawn.then_some([[shelf_left, shelf_y], [shelf_right, shelf_y]]);
-    if shelf_drawn && shelf_right > shelf_left {
+    // The leader / standalone shelf under the designation.
+    let shelf = has_bottom_shelf.then_some([[shelf_left, shelf_y], [shelf_right, shelf_y]]);
+    if has_bottom_shelf && shelf_right > shelf_left {
         strokes.push(line_stroke(style.sign_element, [shelf_left, shelf_y], [shelf_right, shelf_y], width_mm));
+    }
+    // GOST 2.309: the sign's own horizontal shelf (the top bar of the check mark) runs
+    // rightwards from the top of the long leg, above the text.
+    let top_bar = top_bar_drawn.then_some([[top_start, shelf_top_y], [shelf_right, shelf_top_y]]);
+    if top_bar_drawn && shelf_right > top_start {
+        strokes.push(line_stroke(style.sign_element, [top_start, shelf_top_y], [shelf_right, shelf_top_y], width_mm));
     }
     sign_strokes(designation, style, apex, &m, width_mm, &mut strokes);
 
-    let first_above_baseline = shelf_y + m.gap;
+    let first_above_baseline = shelf_top_y - m.gap - m.text_h;
     if dir_size > 0.0 {
         for [from, to] in direction_glyph_segments(designation.direction, [glyph_x, first_above_baseline], dir_size) {
             strokes.push(line_stroke(style.sign_element, from, to, width_mm));
         }
     }
     let mut texts = Vec::new();
-    let mut anchors = vec![[0.0, 0.0]; above_lines.len()];
     let mut baseline = first_above_baseline;
-    for index in (0..above_lines.len()).rev() {
-        anchors[index] = [text_left, baseline];
-        baseline += spacing;
+    for line in &above_lines {
+        push_text(style.text_element, line, [text_left, baseline], text_style, m.text_h, face, &mut texts);
+        baseline -= spacing;
     }
-    for (line, anchor) in above_lines.iter().zip(anchors) {
-        push_text(style.text_element, line, anchor, text_style, m.text_h, face, &mut texts);
-    }
-    let mut below_baseline = shelf_y - m.gap - m.text_h;
+    let mut below_baseline = bottom_y - m.gap - m.text_h;
     for line in &below_lines {
         push_text(style.text_element, line, [text_left, below_baseline], text_style, m.text_h, face, &mut texts);
         below_baseline -= spacing;
@@ -584,7 +597,7 @@ pub fn layout_roughness(
         push_text(style.text_element, ")", [shelf_right + 0.1 * m.text_h, first_above_baseline], text_style, m.text_h, face, &mut texts);
     }
     let bbox = layout_bbox(&strokes, &texts, apex);
-    RoughnessLayout { strokes, texts, bbox, shelf, apex, placement }
+    RoughnessLayout { strokes, texts, bbox, shelf: shelf.or(top_bar), apex, placement }
 }
 
 /// Shift a laid-out designation by a sheet-space delta.
@@ -642,7 +655,8 @@ pub fn layout_roughness_centered(
     text_style: &TextStyle,
     face: &FontFace,
 ) -> RoughnessLayout {
-    let probe = layout_roughness(designation, style, dim_style, [0.0, 0.0], RoughnessMount::Standalone, width_mm, text_style, face, 1.0);
+    let probe =
+        layout_roughness(designation, style, dim_style, [0.0, 0.0], RoughnessMount::Direct { apex: [0.0, 0.0] }, width_mm, text_style, face, 1.0);
     let pad = 0.5;
     let avail_w = (rect.w - 2.0 * pad).max(0.1);
     let avail_h = (rect.h - 2.0 * pad).max(0.1);
@@ -655,7 +669,8 @@ pub fn layout_roughness_centered(
     }
     // Keep the table sign readable but within the cell.
     let scale = scale.clamp(0.15, 0.9);
-    let laid = layout_roughness(designation, style, dim_style, [0.0, 0.0], RoughnessMount::Standalone, width_mm, text_style, face, scale);
+    let laid =
+        layout_roughness(designation, style, dim_style, [0.0, 0.0], RoughnessMount::Direct { apex: [0.0, 0.0] }, width_mm, text_style, face, scale);
     let dx = rect.x + rect.w * 0.5 - (laid.bbox.x + laid.bbox.w * 0.5);
     let dy = rect.y + rect.h * 0.5 - (laid.bbox.y + laid.bbox.h * 0.5);
     translate_roughness(laid, [dx, dy])
@@ -936,6 +951,59 @@ mod tests {
             assert_eq!(segments, direction_glyph_segments(direction, [10.0, 20.0], 3.5));
         }
         assert!(direction_glyph_segments(RoughnessDirection::None, [0.0, 0.0], 3.5).is_empty());
+    }
+
+    #[test]
+    fn sign_shelf_is_above_parameter_text_and_leader_shelf_is_below() {
+        let (_store, face) = face();
+        let style = RoughnessStyle::default();
+        let text_style = TextStyle::gost(3.5);
+        let d = designation(RoughnessShape::General, "6,3");
+        let direct = layout_roughness(
+            &d,
+            style,
+            DimensionStyle::default(),
+            [0.0, 0.0],
+            RoughnessMount::Direct { apex: [0.0, 0.0] },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
+        let text = &direct.texts[0];
+        let text_top = text.anchor[1] + text.style.height_mm;
+        let shelf = direct.shelf.expect("sign shelf");
+        assert!((shelf[0][1] - shelf[1][1]).abs() < 1e-12, "sign shelf is horizontal");
+        assert!(shelf[0][1] > text_top, "GOST 2.309: the sign shelf is above the parameter text: shelf y={}, text top={text_top}", shelf[0][1]);
+        assert!(shelf[1][0] > shelf[0][0], "shelf runs right from the long leg");
+        // The top bar starts at the top of the long leg.
+        let lx = (3.5 * style.height_ratio) / 3.0_f64.sqrt();
+        assert!((shelf[0][0] - lx).abs() < 1e-12);
+
+        let leader = layout_roughness(
+            &d,
+            style,
+            DimensionStyle::default(),
+            [80.0, 60.0],
+            RoughnessMount::Leader { tip: [50.0, 30.0], shelf_side: LeaderShelfSide::Right },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
+        let bottom = leader.shelf.expect("leader shelf");
+        assert!((bottom[0][1] - 60.0).abs() < 1e-12 && (bottom[1][1] - 60.0).abs() < 1e-12);
+        let leader_text = &leader.texts[0];
+        assert!(leader_text.anchor[1] > 60.0, "text sits above the leader shelf");
+        assert!(leader_text.anchor[1] + leader_text.style.height_mm < 60.0 + 2.0 * 3.5, "text stays under the sign top bar");
+        let top_bars: Vec<_> = lines(&leader).into_iter().filter(|[a, b]| (a[1] - b[1]).abs() < 1e-12 && a[1] > 60.0 + 3.5).collect();
+        assert!(!top_bars.is_empty(), "leader roughness keeps the sign top bar above the text");
+
+        let standalone =
+            layout_roughness(&d, style, DimensionStyle::default(), [10.0, 20.0], RoughnessMount::Standalone, 0.35, &text_style, &face, 1.0);
+        let belt = standalone.shelf.expect("standalone shelf");
+        assert!((belt[0][1] - 20.0).abs() < 1e-12 && belt[1][0] > belt[0][0]);
+        assert!(standalone.texts[0].anchor[1] > 20.0);
     }
 
     #[test]

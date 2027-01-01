@@ -1399,7 +1399,7 @@ impl DrawingPage {
                 rough_style,
                 geometry.style,
                 [0.0, 0.0],
-                RoughnessMount::Standalone,
+                RoughnessMount::Direct { apex: [0.0, 0.0] },
                 geometry.roughness_sign_width_mm,
                 geometry.text_style(),
                 face,
@@ -1414,8 +1414,8 @@ impl DrawingPage {
                     exception,
                     rough_style,
                     geometry.style,
-                    [bbox.x + bbox.w + gap, bbox.y],
-                    RoughnessMount::Standalone,
+                    [bbox.x + bbox.w + gap, main.apex[1]],
+                    RoughnessMount::Direct { apex: [bbox.x + bbox.w + gap, main.apex[1]] },
                     geometry.roughness_sign_width_mm,
                     geometry.text_style(),
                     face,
@@ -7416,6 +7416,54 @@ impl ProjectionPreview {
             (center, arc.radius / transform.scale, arc.start, arc.sweep)
         })
     }
+}
+
+/// Sheet annotations (dimensions) whose geometry intersects the roughness mark rectangle.
+pub(crate) fn roughness_conflicting_dimensions(page: &DrawingPage, rect: [f64; 4], skip: usize) -> Vec<usize> {
+    let overlaps = |a: [f64; 4], b: [f64; 4]| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+    let mut conflicts = BTreeSet::new();
+    for (&index, label) in &page.dimension_labels {
+        if index == skip {
+            continue;
+        }
+        let label_rect = [label.anchor[0], label.anchor[1], label.width_mm, label.height_mm];
+        if overlaps(rect, label_rect) {
+            conflicts.insert(index);
+        }
+    }
+    let sheet_rect = SheetRect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] };
+    for hit in page.dimension_hits() {
+        let index = hit.annotation;
+        if index == skip {
+            continue;
+        }
+        let Some(annotation) = page.annotations().get(index) else { continue };
+        if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+            continue;
+        }
+        let mut collide = false;
+        for text_index in hit.texts() {
+            if let Some(text) = page.sheet.texts.get(text_index) {
+                let text_rect = [text.anchor[0], text.anchor[1], text.width_mm, text.style.height_mm];
+                if overlaps(rect, text_rect) {
+                    collide = true;
+                    break;
+                }
+            }
+        }
+        if !collide
+            && page
+                .strokes
+                .get(hit.strokes.clone())
+                .is_some_and(|strokes| strokes.iter().any(|stroke| mcadr_drawing::dimension::stroke_intersects_rect(*stroke, sheet_rect)))
+        {
+            collide = true;
+        }
+        if collide {
+            conflicts.insert(index);
+        }
+    }
+    conflicts.into_iter().collect()
 }
 
 fn layout_bbox_public(strokes: &[Stroke<'_>], texts: &[PlacedText], fallback: [f64; 2]) -> SheetRect {
