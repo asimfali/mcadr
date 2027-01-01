@@ -41,6 +41,7 @@ enum DrawingSettingsSection {
     AutomationBends,
     AutomationFlat,
     AutomationLeaders,
+    AutomationNormcontrol,
     TechReq,
     Tables,
     Pdf,
@@ -69,6 +70,7 @@ const AUTOMATION_SECTIONS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::AutomationBends,
     DrawingSettingsSection::AutomationFlat,
     DrawingSettingsSection::AutomationLeaders,
+    DrawingSettingsSection::AutomationNormcontrol,
 ];
 
 const AUTOMATION_VIEWS_FIELDS: &[&str] = &[
@@ -96,9 +98,9 @@ const AUTOMATION_BENDS_FIELDS: &[&str] = &[
     "mark_bend_angles_controlled",
 ];
 
-const AUTOMATION_LEADERS_FIELDS: &[&str] = &[
-    "leader_auto_ending_by_target",
-    "leader_avoid_obstacles",
+const AUTOMATION_LEADERS_FIELDS: &[&str] = &["leader_auto_ending_by_target", "leader_avoid_obstacles"];
+
+const AUTOMATION_NORMCONTROL_FIELDS: &[&str] = &[
     "leader_check_intersections",
     "tt_check_reference_sync",
     "tt_check_all_reference_mode",
@@ -150,6 +152,7 @@ impl DrawingSettingsSection {
             Self::AutomationBends => i18n.t("drawing-settings-sec-auto-bends", "Bends").to_owned(),
             Self::AutomationFlat => i18n.t("drawing-settings-sec-auto-flat", "Flat pattern").to_owned(),
             Self::AutomationLeaders => i18n.t("drawing-settings-sec-auto-leaders", "Leaders & notes").to_owned(),
+            Self::AutomationNormcontrol => i18n.t("drawing-settings-sec-auto-normcontrol", "Norm control").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
             Self::Tables => i18n.t("drawing-settings-sec-tables", "Tables").to_owned(),
             Self::Pdf => i18n.t("drawing-settings-sec-pdf", "PDF output").to_owned(),
@@ -551,6 +554,9 @@ impl DrawingSettings {
                 DrawingSettingsSection::AutomationBends => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationBends),
                 DrawingSettingsSection::AutomationFlat => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationFlat),
                 DrawingSettingsSection::AutomationLeaders => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationLeaders),
+                DrawingSettingsSection::AutomationNormcontrol => {
+                    state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationNormcontrol)
+                }
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
                 DrawingSettingsSection::Tables => state.show_tables_section(ui, i18n),
                 DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
@@ -773,6 +779,10 @@ impl DrawingSettings {
             DrawingSettingsSection::AutomationLeaders => {
                 let obj = json!(d.automation);
                 AUTOMATION_LEADERS_FIELDS.iter().filter(|&&k| obj.get(k).is_some_and(|v| prov.is_overridden(&["automation", k], v))).count()
+            }
+            DrawingSettingsSection::AutomationNormcontrol => {
+                let obj = json!(d.automation);
+                AUTOMATION_NORMCONTROL_FIELDS.iter().filter(|&&k| obj.get(k).is_some_and(|v| prov.is_overridden(&["automation", k], v))).count()
             }
             DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
             DrawingSettingsSection::Tables => {
@@ -2998,7 +3008,7 @@ impl DrawingSettings {
         }
 
         if section == DrawingSettingsSection::AutomationLeaders {
-            ui.strong(i18n.t("drawing-settings-auto-grp-leaders", "Leaders, notes & norm control"));
+            ui.strong(i18n.t("drawing-settings-auto-grp-leaders", "Leaders and notes"));
             show_param_grid("drawing-auto-leaders-grid", ui, i18n, |ui| {
                 grid.row(
                     ui,
@@ -3018,6 +3028,12 @@ impl DrawingSettings {
                         ui.checkbox(v, "");
                     },
                 );
+            });
+        }
+
+        if section == DrawingSettingsSection::AutomationNormcontrol {
+            ui.strong(i18n.t("drawing-settings-auto-grp-normcontrol", "Norm control checks"));
+            show_param_grid("drawing-auto-normcontrol-grid", ui, i18n, |ui| {
                 grid.row(
                     ui,
                     "leader_check_intersections",
@@ -4595,6 +4611,7 @@ mod tests {
             DrawingSettingsSection::AutomationBends,
             DrawingSettingsSection::AutomationFlat,
             DrawingSettingsSection::AutomationLeaders,
+            DrawingSettingsSection::AutomationNormcontrol,
             DrawingSettingsSection::TechReq,
             DrawingSettingsSection::Tables,
             DrawingSettingsSection::Pdf,
@@ -4611,6 +4628,7 @@ mod tests {
         render(DrawingSettingsSection::AutomationBends, true);
         render(DrawingSettingsSection::AutomationFlat, true);
         render(DrawingSettingsSection::AutomationLeaders, true);
+        render(DrawingSettingsSection::AutomationNormcontrol, true);
         render(DrawingSettingsSection::Tables, true);
         render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();
@@ -4746,7 +4764,7 @@ mod tests {
         assert!(automation_defaults.bend_check_angle_match_end_view);
         assert!(automation_defaults.bend_check_callout_collisions);
         for key in ["bend_check_table_sync", "bend_check_angle_match_end_view", "bend_check_callout_collisions"] {
-            assert!(AUTOMATION_LEADERS_FIELDS.contains(&key), "AUTOMATION_LEADERS_FIELDS missing `{key}`");
+            assert!(AUTOMATION_NORMCONTROL_FIELDS.contains(&key), "AUTOMATION_NORMCONTROL_FIELDS missing `{key}`");
         }
 
         settings.draft.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Text;
@@ -4767,7 +4785,7 @@ mod tests {
             assert_eq!(settings.field_origin(path, value), Some(ValueOrigin::Overridden), "path {path:?}");
         }
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 3);
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 3);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationNormcontrol), 3);
 
         let parent_template = settings.provenance.as_ref().unwrap().base_template().unwrap().clone();
         let provenance = settings.provenance.clone().unwrap();
@@ -4918,7 +4936,7 @@ mod tests {
         let texts = render(&mut state);
         assert!(texts.iter().any(|text| text == "Bend callout sample: 1 (вверх); 60° turn → 60° in table"), "text preview missing: {texts:?}");
 
-        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationLeaders;
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
         let texts = render(&mut state);
         for label in [
             "Check bend numbers, ЛС (N) against the bend table",
@@ -4999,7 +5017,7 @@ mod tests {
         assert!(automation_defaults.hole_check_duplicate_dims);
         assert!(automation_defaults.hole_check_callout_collisions);
         for key in ["hole_check_table_sync", "hole_check_duplicate_dims", "hole_check_callout_collisions"] {
-            assert!(AUTOMATION_LEADERS_FIELDS.contains(&key), "AUTOMATION_LEADERS_FIELDS missing `{key}`");
+            assert!(AUTOMATION_NORMCONTROL_FIELDS.contains(&key), "AUTOMATION_NORMCONTROL_FIELDS missing `{key}`");
         }
         assert!(APPEARANCE_BEFORE_VIEWS.contains(&DrawingSettingsSection::HoleTable));
 
@@ -5025,7 +5043,7 @@ mod tests {
             assert_eq!(settings.field_origin(path, value), Some(ValueOrigin::Overridden), "path {path:?}");
         }
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::HoleTable), 5);
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 3);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationNormcontrol), 3);
 
         let parent_template = settings.provenance.as_ref().unwrap().base_template().unwrap().clone();
         let provenance = settings.provenance.clone().unwrap();
@@ -5198,7 +5216,7 @@ mod tests {
             "summary symbol preview missing: {texts:?}"
         );
 
-        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationLeaders;
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
         let texts = render(&mut state);
         for label in ["Check hole designations and hole table sync", "Check duplicate hole dimensions", "Check hole designation collisions"] {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");

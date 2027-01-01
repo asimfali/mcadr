@@ -1593,6 +1593,7 @@ drawing-settings-sec-automation = Автоматизация чертежа
 drawing-settings-sec-auto-views = Виды и плотность
 drawing-settings-sec-auto-bends = Гибы
 drawing-settings-sec-auto-flat = Развёртка
+drawing-settings-sec-auto-normcontrol = Нормоконтроль
 drawing-settings-automation-error = Проверьте диапазоны автоматизации чертежа: мин. размер оси 1–200 мм, радиус 0,1–500 мм, ярусы 1–10, вырез разрыва 1–500 мм, отступ 0,5–50 мм, суффиксы до 8 символов.
 drawing-settings-auto-grp-symmetry = Оси симметрии
 drawing-settings-auto-sym-enable = Автоматические оси симметрии
@@ -2295,7 +2296,8 @@ drawing-settings-leader-surface-ending = Окончание на поверхн�
 drawing-settings-leader-below-gap = Зазор под полкой для текста, мм
 drawing-settings-leader-line-spacing = Межстрочный интервал (> 1)
 drawing-settings-leader-position-scale = Масштаб номера позиции (>= 1)
-drawing-settings-auto-grp-leaders = Выноски, надписи и нормоконтроль
+drawing-settings-auto-grp-leaders = Выноски и надписи
+drawing-settings-auto-grp-normcontrol = Проверки нормоконтроля
 drawing-settings-auto-leader-target-ending = Выбирать окончание по опоре (контур / поверхность)
 drawing-settings-auto-leader-avoid = Обходить препятствия и соседние элементы
 drawing-settings-auto-leader-intersections = Проверять пересечения выносок
