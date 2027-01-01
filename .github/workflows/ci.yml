@@ -45,18 +45,48 @@ jobs:
           hash=$("$python" .github/scripts/cargo-profile-hash.py)
           test -n "$hash"
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@v2
+      # Cache target and Cargo home together, with a new key for every main commit and a rolling
+      # restore prefix. Swatinem's lock-based key never refreshed the workspace artifacts after
+      # the first save, so every main commit recompiled unchanged crates.
+      - name: Restore target and Cargo cache
+        id: target-cache
+        uses: actions/cache/restore@v4
         with:
-          # Key on the [profile.*] sections only: rust-cache hashes dependencies from Cargo.lock,
-          # and the profile changes their build flags; the workspace version must not bust the cache.
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-v1-${{ steps.cargo-profile.outputs.hash }}-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-v1-${{ steps.cargo-profile.outputs.hash }}-${{ hashFiles('rust-toolchain.toml') }}-
+      # Seed the first cache from the previous rust-cache (same key/paths as before the switch).
+      # It only runs when the rolling cache above misses; afterwards the rolling cache replaces it.
+      - name: Seed cache from previous rust-cache
+        if: steps.target-cache.outputs.cache-matched-key == ''
+        uses: Swatinem/rust-cache@v2
+        with:
           key: v3-${{ steps.cargo-profile.outputs.hash }}
-          # Saving target/ costs ~34 s on Windows and ~8 s on Linux per PR run; main saves it.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
           cache-workspace-crates: true
       - run: scripts/check.sh
         shell: bash
         env:
           CHECK_STAGE: lint
+      - name: Save target and Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-v1-${{ steps.cargo-profile.outputs.hash }}-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
 
   check:
     # Windows proves cross-platform determinism: the pinned hashes must match Linux bit for bit.
@@ -83,15 +113,28 @@ jobs:
           hash=$("$python" .github/scripts/cargo-profile-hash.py)
           test -n "$hash"
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@v2
+      # Rolling target + Cargo cache (see lint). The key is based on the profile hash and
+      # toolchain, never on the workspace version; save only on main.
+      - name: Restore target and Cargo cache
+        id: target-cache
+        uses: actions/cache/restore@v4
         with:
-          # rust-cache keys on the dependencies only; a profile change (opt-level of the
-          # dependencies) then restored a "full match" built with other flags, and every
-          # dependency was rebuilt on every run without the cache ever being refreshed.
-          # Key on [profile.*] only, not on the workspace version.
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-v1-${{ steps.cargo-profile.outputs.hash }}-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-v1-${{ steps.cargo-profile.outputs.hash }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Seed cache from previous rust-cache
+        if: steps.target-cache.outputs.cache-matched-key == ''
+        uses: Swatinem/rust-cache@v2
+        with:
           key: v3-${{ steps.cargo-profile.outputs.hash }}
-          # Saving target/ costs ~34 s on Windows and ~8 s on Linux per PR run; main saves it.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
           cache-workspace-crates: true
       # Apply this after the cache restore to reuse the existing third-party dependency cache.
       - name: Use opt-level 1 for mcadr-ops on Windows
@@ -106,27 +149,53 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/mcadr-test-rustc.exe
-          key: ${{ runner.os }}-test-rustc-${{ hashFiles('.github/scripts/windows-test-rustc.rs') }}
+          key: ${{ runner.os }}-test-rustc-${{ hashFiles('.github/scripts/test-rustc.rs') }}
       - name: Use opt-level 0 for kernel test targets on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $wrapper = Join-Path $env:RUNNER_TEMP "mcadr-test-rustc.exe"
           if (-not (Test-Path $wrapper)) {
-            rustc .github/scripts/windows-test-rustc.rs -o $wrapper
+            rustc .github/scripts/test-rustc.rs -o $wrapper
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           "RUSTC_WRAPPER=$wrapper" >> $env:GITHUB_ENV
-      # OpenCASCADE reads the STEP the reference models give back (D130), on Linux. The wheel is
-      # ~150 MB: the pip download cache keeps it off every run.
-      - if: runner.os == 'Linux'
+      - name: Use opt-level 0 for kernel test targets on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          wrapper="$RUNNER_TEMP/mcadr-test-rustc"
+          rustc .github/scripts/test-rustc.rs -o "$wrapper"
+          echo "RUSTC_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+      # OpenCASCADE reads the STEP the reference models give back (D130), on Linux. Cache the
+      # installed --user tree instead of reinstalling the ~150 MB wheel on every run.
+      - name: Cache OpenCASCADE Python packages
+        if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: pip-cadquery-ocp-${{ hashFiles('.github/workflows/ci.yml') }}
-      - if: runner.os == 'Linux'
-        run: pip install --user cadquery-ocp
+          path: |
+            ~/.local/lib/python*
+            ~/.local/bin
+          key: Linux-ocp-user-v1
+      - name: Install OpenCASCADE for STEP read-back
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if python3 -c "import OCP" 2>/dev/null; then exit 0; fi
+          pip install --user --disable-pip-version-check --no-compile cadquery-ocp
       - run: scripts/check.sh
         shell: bash
         env:
           CHECK_STAGE: test
+      - name: Save target and Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-v1-${{ steps.cargo-profile.outputs.hash }}-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
