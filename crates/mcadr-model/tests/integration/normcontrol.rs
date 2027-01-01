@@ -808,3 +808,37 @@ fn muting_normcontrol_issues_is_undoable_and_persistent_in_metadata() {
 fn run_error(s: &mut Session, cmd: &str, p: Value) -> Option<String> {
     s.execute(cmd, &p).err()
 }
+
+#[test]
+fn duplicate_dimensions_with_different_edge_anchors_and_same_projected_span() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let anchors = all_horizontal_anchors(&s);
+    let mut spans: std::collections::BTreeMap<(i64, i64), Vec<(Value, Value)>> = std::collections::BTreeMap::new();
+    for (i, (a, pa)) in anchors.iter().enumerate() {
+        for (b, pb) in anchors.iter().skip(i + 1) {
+            let (x1, x2) = ((pa[0] * 1e6).round() as i64, (pb[0] * 1e6).round() as i64);
+            if x1 == x2 || a == b {
+                continue;
+            }
+            let key = if x1 < x2 { (x1, x2) } else { (x2, x1) };
+            spans.entry(key).or_default().push((a.clone(), b.clone()));
+        }
+    }
+    let pair = spans
+        .into_values()
+        .find_map(|pairs| {
+            let first = pairs.first()?.clone();
+            let second = pairs.iter().find(|other| *other != &first && other.0 != first.0 && other.1 != first.1).cloned()?;
+            Some((first, second))
+        })
+        .expect("two horizontal edge anchors with the same projected span");
+    linear_from_anchors(&mut s, view, &pair.0.0, &pair.0.1, [60.0, 150.0]);
+    linear_from_anchors(&mut s, view, &pair.1.0, &pair.1.1, [60.0, 170.0]);
+    let issues = issues_of(&check(&mut s));
+    assert!(
+        issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { first_annotation: 0, second_annotation: 1 })),
+        "{issues:?}"
+    );
+}

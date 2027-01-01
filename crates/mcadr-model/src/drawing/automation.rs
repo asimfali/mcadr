@@ -4310,29 +4310,56 @@ fn quantized_coordinate(value: f64) -> i64 {
     if scaled == 0.0 { 0 } else { scaled as i64 }
 }
 
-fn dimension_geometry_key(annotation: &DrawingAnnotation) -> Option<String> {
+fn dimension_geometry_keys(page: &DrawingPage, annotation: &DrawingAnnotation) -> Vec<String> {
     match annotation {
         DrawingAnnotation::Linear(dim) => {
             let mut anchors = [&dim.anchors[0], &dim.anchors[1]];
             anchors.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind))));
-            Some(format!("linear:{:?}:{}:{:?}:{}:{:?}", dim.direction, anchors[0].id, anchors[0].kind, anchors[1].id, anchors[1].kind))
+            let mut keys =
+                vec![format!("linear:{:?}:{}:{:?}:{}:{:?}", dim.direction, anchors[0].id, anchors[0].kind, anchors[1].id, anchors[1].kind)];
+            // Same projected span on the same view is a duplicate even when anchored to
+            // different parallel edges (e.g. overall width taken on top and bottom edges).
+            if let Some(geometry) = page.dimension_views.get(&dim.view)
+                && let (Some(a), Some(b)) = (geometry.anchor_point(&dim.anchors[0]), geometry.anchor_point(&dim.anchors[1]))
+            {
+                let span = match dim.direction {
+                    LinearDirection::Horizontal => {
+                        let mut xs = [quantized_coordinate(a[0]), quantized_coordinate(b[0])];
+                        xs.sort_unstable();
+                        format!("{}..{}", xs[0], xs[1])
+                    }
+                    LinearDirection::Vertical => {
+                        let mut ys = [quantized_coordinate(a[1]), quantized_coordinate(b[1])];
+                        ys.sort_unstable();
+                        format!("{}..{}", ys[0], ys[1])
+                    }
+                    LinearDirection::Aligned => {
+                        let mut points =
+                            [(quantized_coordinate(a[0]), quantized_coordinate(a[1])), (quantized_coordinate(b[0]), quantized_coordinate(b[1]))];
+                        points.sort_unstable();
+                        format!("{}:{}..{}:{}", points[0].0, points[0].1, points[1].0, points[1].1)
+                    }
+                };
+                keys.push(format!("linear_span:{:?}:{:?}:{span}", dim.view, dim.direction));
+            }
+            keys
         }
         DrawingAnnotation::Angular(dim) => {
             let mut edges = [dim.edges[0].as_str(), dim.edges[1].as_str()];
             edges.sort();
-            Some(format!("angular:{}|{}", edges[0], edges[1]))
+            vec![format!("angular:{}|{}", edges[0], edges[1])]
         }
-        DrawingAnnotation::ArcLength(dim) => Some(format!("arc_length:{}", dim.arc)),
-        DrawingAnnotation::Radius(dim) => Some(format!("radius:{}", dim.arc)),
-        DrawingAnnotation::Diameter(dim) => Some(format!("diameter:{}", dim.diameter_target)),
+        DrawingAnnotation::ArcLength(dim) => vec![format!("arc_length:{}", dim.arc)],
+        DrawingAnnotation::Radius(dim) => vec![format!("radius:{}", dim.arc)],
+        DrawingAnnotation::Diameter(dim) => vec![format!("diameter:{}", dim.diameter_target)],
         DrawingAnnotation::RectSection(dim) => {
             let mut edges = [dim.rect_edges[0].as_str(), dim.rect_edges[1].as_str()];
             edges.sort();
-            Some(format!("rect_section:{}|{}", edges[0], edges[1]))
+            vec![format!("rect_section:{}|{}", edges[0], edges[1])]
         }
-        DrawingAnnotation::Chamfer(dim) => Some(format!("chamfer:{}", dim.chamfer_edge)),
-        DrawingAnnotation::Slope(dim) => Some(format!("slope:{}", dim.slope_edge)),
-        DrawingAnnotation::Leader(_) => None,
+        DrawingAnnotation::Chamfer(dim) => vec![format!("chamfer:{}", dim.chamfer_edge)],
+        DrawingAnnotation::Slope(dim) => vec![format!("slope:{}", dim.slope_edge)],
+        DrawingAnnotation::Leader(_) => Vec::new(),
     }
 }
 
@@ -4345,19 +4372,23 @@ fn push_duplicate_dimension_issues(page: &DrawingPage, settings: &DrawingAutomat
         if annotation.reference().is_none() || annotation_reference(annotation, settings) {
             continue;
         }
-        if let Some(key) = dimension_geometry_key(annotation) {
+        for key in dimension_geometry_keys(page, annotation) {
             groups.entry(key).or_default().push(index);
         }
     }
+    let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     for indices in groups.values() {
-        if indices.len() < 2 {
-            continue;
-        }
         for (position, &first) in indices.iter().enumerate() {
             for &second in &indices[position + 1..] {
-                issues.push(NormcontrolIssue::DuplicateDimension { first_annotation: first, second_annotation: second });
+                let (first, second) = if first < second { (first, second) } else { (second, first) };
+                if first != second {
+                    pairs.insert((first, second));
+                }
             }
         }
+    }
+    for (first_annotation, second_annotation) in pairs {
+        issues.push(NormcontrolIssue::DuplicateDimension { first_annotation, second_annotation });
     }
 }
 
