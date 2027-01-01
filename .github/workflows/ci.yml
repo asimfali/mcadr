@@ -106,26 +106,40 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/mcadr-test-rustc.exe
-          key: ${{ runner.os }}-test-rustc-${{ hashFiles('.github/scripts/windows-test-rustc.rs') }}
+          key: ${{ runner.os }}-test-rustc-${{ hashFiles('.github/scripts/test-rustc.rs') }}
       - name: Use opt-level 0 for kernel test targets on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $wrapper = Join-Path $env:RUNNER_TEMP "mcadr-test-rustc.exe"
           if (-not (Test-Path $wrapper)) {
-            rustc .github/scripts/windows-test-rustc.rs -o $wrapper
+            rustc .github/scripts/test-rustc.rs -o $wrapper
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           "RUSTC_WRAPPER=$wrapper" >> $env:GITHUB_ENV
-      # OpenCASCADE reads the STEP the reference models give back (D130), on Linux. The wheel is
-      # ~150 MB: the pip download cache keeps it off every run.
-      - if: runner.os == 'Linux'
+      - name: Use opt-level 0 for kernel test targets on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          wrapper="$RUNNER_TEMP/mcadr-test-rustc"
+          rustc .github/scripts/test-rustc.rs -o "$wrapper"
+          echo "RUSTC_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+      # OpenCASCADE reads the STEP the reference models give back (D130), on Linux. Cache the
+      # installed --user tree instead of reinstalling the ~150 MB wheel on every run.
+      - name: Cache OpenCASCADE Python packages
+        if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: pip-cadquery-ocp-${{ hashFiles('.github/workflows/ci.yml') }}
-      - if: runner.os == 'Linux'
-        run: pip install --user cadquery-ocp
+          path: |
+            ~/.local/lib/python*
+            ~/.local/bin
+          key: Linux-ocp-user-v1
+      - name: Install OpenCASCADE for STEP read-back
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if python3 -c "import OCP" 2>/dev/null; then exit 0; fi
+          pip install --user --disable-pip-version-check --no-compile cadquery-ocp
       - run: scripts/check.sh
         shell: bash
         env:
