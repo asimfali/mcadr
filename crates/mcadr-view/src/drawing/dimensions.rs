@@ -1460,9 +1460,9 @@ impl DimensionTool {
                 | Step::PlaceRect { .. }
                 | Step::PlaceSlope { .. }
         );
-        let mut target_at = |view, target: Target, path: &[Pos2]| {
+        let mut target_at = |view, target: Target, path: &[Pos2], force_segment: Option<bool>| {
             let from = path[0];
-            let is_segment = target.is_segment();
+            let is_segment = force_segment.unwrap_or_else(|| target.is_segment());
             let is_selected = selected.contains(&Some(target));
             if is_selected && is_segment {
                 let width = if matches!(target, Target::Anchor(..)) { 2.0 } else { 3.0 };
@@ -1494,30 +1494,44 @@ impl DimensionTool {
                 Mode::Smart => {}
                 Mode::Linear(direction) => {
                     for (id, kind, positions) in geometry.targets(direction) {
-                        target_at(view, Target::Anchor(id, kind), &positions.map(&screen));
+                        target_at(view, Target::Anchor(id, kind), &positions.map(&screen), None);
                     }
                     for (id, positions) in geometry.edge_targets().chain(geometry.centerline_axis_targets()) {
-                        target_at(view, Target::Edge(id), &positions.map(&screen));
+                        target_at(view, Target::Edge(id), &positions.map(&screen), None);
+                    }
+                    // Clicking a hole/circle also selects its centre point.
+                    let center_ids: std::collections::BTreeSet<TopoId> =
+                        geometry.targets(direction).filter_map(|(id, kind, _)| (kind == AnchorKind::Center).then_some(id)).collect();
+                    for (id, shape) in geometry.curve_targets() {
+                        if !center_ids.contains(&id) {
+                            continue;
+                        }
+                        if let Geometry::Arc { center, radius_mm, start_rad, sweep_rad } = shape
+                            && sweep_rad == std::f64::consts::TAU
+                        {
+                            let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
+                            target_at(view, Target::Anchor(id, AnchorKind::Center), &path, Some(true));
+                        }
                     }
                 }
                 Mode::Angular => {
                     for (id, positions) in geometry.angular_targets() {
-                        target_at(view, Target::Edge(id), &positions.map(&screen));
+                        target_at(view, Target::Edge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::Slope(_) => {
                     for (id, positions) in geometry.slope_targets() {
-                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
+                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::Chamfer => {
                     for (id, positions) in geometry.chamfer_targets(self.omitted) {
-                        target_at(view, Target::Edge(id), &positions.map(&screen));
+                        target_at(view, Target::Edge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::RectSection => {
                     for (id, positions) in geometry.straight_targets() {
-                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
+                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::ArcLength | Mode::Radius(_) | Mode::SharedRadius => {
@@ -1527,10 +1541,10 @@ impl DimensionTool {
                             continue;
                         }
                         match arc {
-                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)]),
+                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)], None),
                             Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
                                 let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
-                                target_at(view, target, &path);
+                                target_at(view, target, &path, None);
                             }
                             Geometry::Triangle { .. } => {}
                         }
@@ -1543,10 +1557,10 @@ impl DimensionTool {
                             continue;
                         }
                         match shape {
-                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)]),
+                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)], None),
                             Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
                                 let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
-                                target_at(view, target, &path);
+                                target_at(view, target, &path, None);
                             }
                             Geometry::Triangle { .. } => {}
                         }
@@ -4239,6 +4253,71 @@ mod tests {
             let placement = [first_point[0].min(second_point[0]), first_point[1].max(second_point[1]) + 12.0];
             let confirmed = tool.on_page(page, ui.painter(), screen, Some((screen(placement), placement)), true);
             assert!(confirmed.is_some_and(|placement| placement.confirmed));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn linear_dimension_can_pick_hole_centres_by_clicking_their_circles() {
+        let graph = mcadr_model::parse(include_str!("../../../../examples/hole_table_demo.json")).unwrap();
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let (_view, geometry) = page
+            .dimension_views
+            .iter()
+            .find_map(|(&view, geometry)| {
+                let mut circles: Vec<_> = geometry
+                    .curve_targets()
+                    .filter_map(|(id, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU => Some((id, center, radius_mm)),
+                        _ => None,
+                    })
+                    .collect();
+                circles.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.1[1].total_cmp(&b.1[1])));
+                let (a, b) = (circles.first()?, circles.last()?);
+                (a.0 != b.0 && ((a.1[0] - b.1[0]).abs() > 1.0 || (a.1[1] - b.1[1]).abs() > 1.0)).then_some((view, geometry))
+            })
+            .expect("view with two distinct circles");
+        let circles: Vec<_> = geometry
+            .curve_targets()
+            .filter_map(|(id, shape)| match shape {
+                Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU => Some((id, center, radius_mm)),
+                _ => None,
+            })
+            .collect();
+        let mut sorted = circles.clone();
+        sorted.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.1[1].total_cmp(&b.1[1])));
+        let (first, second) = (&sorted[0], sorted.last().unwrap());
+        let edge_point = |(_, center, radius): &(TopoId, [f64; 2], f64)| [center[0] + radius * 0.5, center[1] + radius * 0.75];
+        let first_point = edge_point(first);
+        let second_point = edge_point(second);
+        let mut tool = DimensionTool::new(Mode::Linear(LinearDirection::Aligned));
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(tool.on_page(page, ui.painter(), screen, Some((screen(first_point), first_point)), true).is_none());
+            match &tool.step {
+                Step::Second { first: Target::Anchor(id, AnchorKind::Center), .. } => assert_eq!(*id, first.0),
+                _ => panic!("expected first hole centre point"),
+            }
+            let placed = tool
+                .on_page(page, ui.painter(), screen, Some((screen(second_point), second_point)), true)
+                .expect("second hole centre produces a preview");
+            let DrawingAnnotation::Linear(dimension) = &placed.dimension else { panic!("expected linear dimension") };
+            assert_eq!(dimension.direction, LinearDirection::Aligned);
+            assert_eq!(dimension.anchors.each_ref().map(|anchor| anchor.kind), [AnchorKind::Center; 2]);
+            assert_eq!(dimension.anchors[0].id, format!("{:?}", first.0));
+            assert_eq!(dimension.anchors[1].id, format!("{:?}", second.0));
+            let placement = [f64::midpoint(first.1[0], second.1[0]) + 15.0, f64::midpoint(first.1[1], second.1[1]) + 15.0];
+            let confirmed = tool
+                .on_page(page, ui.painter(), screen, Some((screen(placement), placement)), true)
+                .expect("placement of centre-to-centre dimension");
+            assert!(confirmed.confirmed);
+            let DrawingAnnotation::Linear(dimension) = &confirmed.dimension else { panic!("expected linear dimension") };
+            assert!(geometry.resolve(dimension).is_some());
+            assert_eq!(dimension.anchors.each_ref().map(|anchor| anchor.kind), [AnchorKind::Center; 2]);
         });
         output.textures_delta.clear();
     }

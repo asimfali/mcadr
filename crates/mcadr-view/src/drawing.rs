@@ -227,14 +227,25 @@ struct DimensionDrag {
     delta: [f64; 2],
     along: Option<[f64; 2]>,
     initial_offset: Option<f64>,
+    shift: bool,
 }
 
 impl DimensionDrag {
     fn candidate(&self) -> DrawingAnnotation {
         let mut candidate = self.original.clone();
+        let displacement = if self.shift || self.along.is_none() {
+            self.delta
+        } else {
+            let along = self.along.unwrap_or([1.0, 0.0]);
+            let normal = [-along[1], along[0]];
+            let amount = self.delta[0] * normal[0] + self.delta[1] * normal[1];
+            [normal[0] * amount, normal[1] * amount]
+        };
         let [x, y] = candidate.placement();
-        candidate.set_placement([x + self.delta[0], y + self.delta[1]]);
-        if let Some(along) = self.along {
+        candidate.set_placement([x + displacement[0], y + displacement[1]]);
+        if self.shift
+            && let Some(along) = self.along
+        {
             let initial = self.initial_offset.unwrap_or(0.0);
             let shift = self.delta[0] * along[0] + self.delta[1] * along[1];
             candidate.set_label_offset(Some(initial + shift));
@@ -6274,6 +6285,7 @@ impl Preview {
                             delta: [0.0, 0.0],
                             along: frame.map(|(_, along)| along),
                             initial_offset,
+                            shift,
                         });
                         view.move_drag = None;
                         view.flat_drag = None;
@@ -6762,6 +6774,7 @@ impl Preview {
                 let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
                 if let (Some(local), Some(drag)) = (local, &mut view.dimension_drag) {
                     drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                    drag.shift = shift;
                 }
             }
         }
@@ -6771,10 +6784,13 @@ impl Preview {
             if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                drag.shift = shift;
             }
             if drag.delta != [0.0, 0.0] {
                 let candidate = drag.candidate();
-                if let Some(page) = self.pages.get(drag.page)
+                let changed = candidate.placement() != drag.original.placement() || candidate.label_offset() != drag.original.label_offset();
+                if changed
+                    && let Some(page) = self.pages.get(drag.page)
                     && let Some(overlay) = page.preview_replacement(drag.annotation, &candidate, &self.fonts)
                     && overlay.can_place(page)
                 {
@@ -9541,6 +9557,8 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
         let button =
             |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let shift_button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT };
         let mut view = DrawingView::default();
         let frame = |view: &mut DrawingView, events: Vec<egui::Event>| -> Option<(DrawingAnnotation, DrawingAnnotation)> {
             let mut action = None;
@@ -9574,21 +9592,48 @@ mod tests {
         assert!(frame(&mut view, vec![egui::Event::PointerMoved(end), button(end, false)]).is_none());
         assert!(view.dimension_drag.is_none(), "the selection drag must not move the dimension");
 
+        // Plain drag is constrained to the normal of the dimension line and keeps the number
+        // centred: horizontal movement along the dimension line does nothing.
         assert!(frame(&mut view, vec![egui::Event::PointerMoved(start), button(start, true)]).is_none());
         assert!(view.dimension_drag.is_none(), "press alone does not start a drag");
         assert!(frame(&mut view, vec![egui::Event::PointerMoved(end)]).is_none());
         assert!(view.dimension_drag.is_some(), "dragging an already selected dimension number starts a drag");
+        let along_candidate = view.dimension_drag.as_ref().expect("dimension drag active").candidate();
+        assert_eq!(along_candidate.placement(), original.placement(), "plain drag ignores movement along the line");
+        assert_eq!(along_candidate.label_offset(), original.label_offset(), "plain drag keeps the number centre");
+        let normal_px = Vec2::new(0.0, 14.0);
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(end + normal_px)]).is_none());
+        let candidate = view.dimension_drag.as_ref().expect("dimension drag active").candidate();
+        assert!((candidate.placement()[0] - original.placement()[0]).abs() < 1e-3, "normal drag keeps x");
+        assert!(candidate.placement()[1] != original.placement()[1], "normal drag moves the line");
+        assert_eq!(candidate.label_offset(), original.label_offset(), "normal drag keeps number centred");
+        let overlay = page.preview_replacement(hit.annotation, &candidate, &preview.fonts).expect("replacement preview");
+        assert!(overlay.can_place(page), "replacement preview blocked: {:?}", overlay.blocked);
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(start), button(start, false)]).is_none());
+
+        // Shift+drag keeps the previous free 2D movement, including moving the number along the line.
+        assert!(
+            frame(
+                &mut view,
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), egui::Event::PointerMoved(start), shift_button(start, true),],
+            )
+            .is_none()
+        );
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(end)]).is_none());
+        assert!(view.dimension_drag.is_some(), "shift-dragging an already selected dimension starts a drag");
         let candidate = view.dimension_drag.as_ref().expect("dimension drag active").candidate();
         let overlay = page.preview_replacement(hit.annotation, &candidate, &preview.fonts).expect("replacement preview");
         assert!(overlay.can_place(page), "replacement preview blocked: {:?}", overlay.blocked);
-        let (previous, changed) = frame(&mut view, vec![egui::Event::PointerMoved(end), button(end, false)]).expect("release emits MoveDimension");
+        let (previous, changed) =
+            frame(&mut view, vec![egui::Event::PointerMoved(end), shift_button(end, false)]).expect("release emits MoveDimension");
         assert_eq!(previous.placement(), original.placement());
         let moved = changed.placement();
         assert!((moved[0] - original.placement()[0] - shift_mm).abs() < 1e-2, "moved {moved:?}");
         assert!((moved[1] - original.placement()[1]).abs() < 1e-3, "moved {moved:?}");
-        let offset = changed.label_offset().expect("drag sets the label offset");
+        let offset = changed.label_offset().expect("shift drag sets the label offset");
         assert!((offset - initial_offset - shift_mm).abs() < 1e-2, "label offset {offset}, initial {initial_offset}");
         assert_eq!(changed.view(), original.view());
+        assert!(frame(&mut view, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]).is_none());
 
         let mut invalid_view = DrawingView::default();
         assert!(frame(&mut invalid_view, Vec::new()).is_none());

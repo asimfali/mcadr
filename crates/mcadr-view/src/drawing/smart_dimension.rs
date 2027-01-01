@@ -243,19 +243,32 @@ fn resolve_pair(
                 Vec::new()
             }
         }
-        (Target::Anchor(a_id, a_kind), Target::Anchor(b_id, b_kind)) => {
+        _ => {
+            let center_target = |target: Target| -> Option<Target> {
+                match target {
+                    Target::Anchor(..) => Some(target),
+                    Target::Diameter(id) | Target::Arc(id) if is_circle(geometry, id) => Some(Target::Anchor(id, AnchorKind::Center)),
+                    _ => None,
+                }
+            };
+            let (Some(first_target), Some(second_target)) = (center_target(first), center_target(second)) else {
+                return Vec::new();
+            };
+            let (Target::Anchor(a_id, a_kind), Target::Anchor(b_id, b_kind)) = (first_target, second_target) else {
+                return Vec::new();
+            };
             let (Some(first), Some(second)) = (anchor_point(geometry, a_id, a_kind), anchor_point(geometry, b_id, b_kind)) else {
                 return Vec::new();
             };
+            if first == second {
+                return Vec::new();
+            }
             vec![DimensionCandidate {
                 view,
                 mode: Mode::Linear(linear_direction(first, second, cursor, rules)),
-                targets: vec![Target::Anchor(a_id, a_kind), Target::Anchor(b_id, b_kind)],
+                targets: vec![first_target, second_target],
             }]
         }
-        // A point and an edge would need a perpendicular point-line measurement that the
-        // existing linear resolve path does not represent; skip it instead of inventing anchors.
-        _ => Vec::new(),
     }
 }
 
@@ -1557,5 +1570,47 @@ mod tests {
                 assert!(projection <= knee_projection + 1e-6, "diameter line must not continue past the shelf knee: {point:?} > {knee:?}");
             }
         }
+    }
+
+    #[test]
+    fn smart_pair_of_hole_circles_measures_centre_distance_with_cursor_direction() {
+        let graph = mcadr_model::parse(include_str!("../../../../examples/hole_table_demo.json")).unwrap();
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = fonts();
+        let pages = mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let (view, geometry, a, b) = page
+            .dimension_views
+            .iter()
+            .find_map(|(&view, geometry)| {
+                let mut circles: Vec<_> = geometry
+                    .curve_targets()
+                    .filter_map(|(id, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU => Some((id, center, radius_mm)),
+                        _ => None,
+                    })
+                    .collect();
+                circles.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.1[1].total_cmp(&b.1[1])));
+                let first = *circles.first()?;
+                let second = *circles.last()?;
+                (first.0 != second.0 && ((first.1[0] - second.1[0]).abs() > 1.0) && ((first.1[1] - second.1[1]).abs() > 1.0))
+                    .then_some((view, geometry, first, second))
+            })
+            .expect("two points with different x and y");
+        let _ = geometry;
+        let rules = rules_for_page(page, Some(view));
+        let picks = [(view, Target::Diameter(a.0)), (view, Target::Diameter(b.0))];
+        let mid = [f64::midpoint(a.1[0], b.1[0]), f64::midpoint(a.1[1], b.1[1])];
+        let d = [b.1[0] - a.1[0], b.1[1] - a.1[1]];
+        let len = libm::hypot(d[0], d[1]);
+        let dir = [d[0] / len, d[1] / len];
+        let aligned = resolve_candidates(page, &picks, [mid[0] + dir[0] * 80.0, mid[1] + dir[1] * 80.0], &rules);
+        assert_eq!(aligned.len(), 1);
+        assert_eq!(aligned[0].mode, Mode::Linear(LinearDirection::Aligned));
+        assert_eq!(aligned[0].targets, vec![Target::Anchor(a.0, AnchorKind::Center), Target::Anchor(b.0, AnchorKind::Center)]);
+        let horizontal = resolve_candidates(page, &picks, [mid[0], mid[1] + 80.0], &rules);
+        assert_eq!(horizontal[0].mode, Mode::Linear(LinearDirection::Horizontal));
+        let vertical = resolve_candidates(page, &picks, [mid[0] + 80.0, mid[1]], &rules);
+        assert_eq!(vertical[0].mode, Mode::Linear(LinearDirection::Vertical));
     }
 }
