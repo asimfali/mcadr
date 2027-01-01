@@ -9,7 +9,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, Ix, Surface, TopoId};
-use mcadr_drawing::dimension::{DimensionQualifier, LinearDirection, RadiusStyle, SpherePrefix, SurfaceLink, stroke_intersects_rect};
+use mcadr_drawing::dimension::{
+    DimensionQualifier, LinearDirection, NumberPlacement, RadiusStyle, SpherePrefix, SurfaceLink, stroke_intersects_rect,
+};
 use mcadr_drawing::hatch::nominal_text_masks;
 use mcadr_drawing::leader::{LeaderObstacles, segments_intersect_exact};
 use mcadr_drawing::pdf::Geometry;
@@ -1648,6 +1650,7 @@ pub fn synthesize_flat_dimensions(
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -1678,6 +1681,7 @@ pub fn synthesize_flat_dimensions(
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -1873,6 +1877,7 @@ pub fn synthesize_flat_dimensions(
             reference: true,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -2735,6 +2740,7 @@ fn build_flange_dimension(
         reference,
         no_removal: false,
         label_offset: None,
+        number_placement: NumberPlacement::Auto,
         note,
         note_below: None,
         role: Default::default(),
@@ -3191,6 +3197,7 @@ fn build_thickness_dimension(
             reference,
             no_removal: true,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: note.clone(),
             note_below: None,
             role: Default::default(),
@@ -3269,6 +3276,7 @@ fn build_thickness_dimension(
         reference,
         no_removal: true,
         label_offset: None,
+        number_placement: NumberPlacement::Auto,
         note,
         note_below: None,
         role: Default::default(),
@@ -3378,6 +3386,7 @@ fn build_overall_dimension(
         reference,
         no_removal: false,
         label_offset: None,
+        number_placement: NumberPlacement::Auto,
         note,
         note_below: None,
         role: Default::default(),
@@ -6047,6 +6056,7 @@ mod tests {
                 reference,
                 no_removal: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
                 note: None,
                 note_below: None,
                 role: Default::default(),

@@ -414,7 +414,7 @@ fn shape_center(shape: Geometry) -> Option<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcadr_drawing::dimension::RadiusStyle;
+    use mcadr_drawing::dimension::{NumberPlacement, RadiusStyle};
     use mcadr_drawing::font::FontStore;
     use mcadr_drawing::sheet::DimensionStyle;
     use mcadr_model::drawing::dimensions::{
@@ -858,6 +858,7 @@ mod tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -874,6 +875,7 @@ mod tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -914,6 +916,7 @@ mod tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -945,6 +948,7 @@ mod tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -1031,6 +1035,7 @@ mod tests {
                 reference: false,
                 no_removal: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
                 note: None,
                 note_below: None,
                 role: Default::default(),
@@ -1074,6 +1079,7 @@ mod tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),
@@ -1094,6 +1100,7 @@ mod tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),

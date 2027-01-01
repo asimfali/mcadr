@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use mcadr_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, TopoId};
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ChamferCallout, DiameterLine, DiameterStyle, DimensionEnd, DimensionLabelStyle, DimensionLayout, DimensionLine,
-    DimensionQualifier, DimensionRole, LinearDimension, LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine,
-    SlopeFormat, SlopeLine, SpherePrefix, SurfaceLink, angle_text,
+    DimensionQualifier, DimensionRole, LinearDimension, LinearDirection, LinearMark, NumberPlacement, RadiusLine, RadiusStyle, RectSectionLine,
+    SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, SurfaceLink, angle_text,
 };
 use mcadr_drawing::font::{FontFace, TextStyle};
 use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderShelfSide, LeaderTip};
@@ -94,6 +94,9 @@ pub struct DrawingDimension {
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_offset: Option<f64>,
+    /// Preferred stage of the number placement chain; auto keeps the GOST priority.
+    #[serde(default, skip_serializing_if = "NumberPlacement::is_auto")]
+    pub number_placement: NumberPlacement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,6 +470,19 @@ impl DrawingAnnotation {
             Self::Linear(dimension) => dimension.label_offset = offset,
             Self::Diameter(dimension) => dimension.label_offset = offset,
             _ => {}
+        }
+    }
+
+    pub fn number_placement(&self) -> Option<NumberPlacement> {
+        match self {
+            Self::Linear(dimension) => Some(dimension.number_placement),
+            _ => None,
+        }
+    }
+
+    pub fn set_number_placement(&mut self, placement: NumberPlacement) {
+        if let Self::Linear(dimension) = self {
+            dimension.number_placement = placement;
         }
     }
 
@@ -3043,6 +3059,7 @@ impl DimensionGeometry {
                         role: dimension.role,
                         qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
+                        number_placement: NumberPlacement::Auto,
                     }));
                 }
                 None
@@ -3080,6 +3097,7 @@ impl DimensionGeometry {
                         role: dimension.role,
                         qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
+                        number_placement: NumberPlacement::Auto,
                     }));
                 }
                 let cyl = self.data.cylinders.get(&id)?;
@@ -3106,6 +3124,7 @@ impl DimensionGeometry {
                     role: dimension.role,
                     qualifier: dimension.qualifier,
                     label_offset: dimension.label_offset,
+                    number_placement: NumberPlacement::Auto,
                 }))
             }
             DiameterStyle::Broken => {
@@ -3962,6 +3981,7 @@ impl DimensionGeometry {
             role: dimension.role,
             qualifier: dimension.qualifier,
             label_offset: dimension.label_offset,
+            number_placement: dimension.number_placement,
         })
     }
 
@@ -4018,6 +4038,7 @@ impl DimensionGeometry {
             role: dimension.role,
             qualifier: dimension.qualifier,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
         })
     }
 
@@ -4793,6 +4814,7 @@ mod hole_pattern_tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
             role: Default::default(),

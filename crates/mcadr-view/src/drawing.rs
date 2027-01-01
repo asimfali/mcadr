@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use mcadr_brep::TopoId;
+use mcadr_drawing::dimension::NumberPlacement;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
 use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
@@ -228,11 +229,13 @@ struct DimensionDrag {
     along: Option<[f64; 2]>,
     initial_offset: Option<f64>,
     shift: bool,
+    number_placement: NumberPlacement,
 }
 
 impl DimensionDrag {
     fn candidate(&self) -> DrawingAnnotation {
         let mut candidate = self.original.clone();
+        candidate.set_number_placement(self.number_placement);
         let displacement = if self.shift || self.along.is_none() {
             self.delta
         } else {
@@ -5833,6 +5836,13 @@ impl Preview {
         if view.dimension_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.dimension_drag = None;
             ui.ctx().request_repaint();
+        } else if view.dimension_drag.as_ref().is_some_and(|drag| drag.original.number_placement().is_some())
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+            && let Some(drag) = view.dimension_drag.as_mut()
+        {
+            drag.number_placement = drag.number_placement.next();
+            ui.ctx().request_repaint();
         }
         if view.table_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.table_drag = None;
@@ -6277,6 +6287,7 @@ impl Preview {
                             let centre = [text.anchor[0] + cos * text.width_mm / 2.0, text.anchor[1] + sin * text.width_mm / 2.0];
                             Some((centre[0] - mid[0]) * along[0] + (centre[1] - mid[1]) * along[1])
                         });
+                        let number_placement = original.number_placement().unwrap_or_default();
                         view.dimension_drag = Some(DimensionDrag {
                             page: index,
                             annotation: hit.annotation,
@@ -6286,6 +6297,7 @@ impl Preview {
                             along: frame.map(|(_, along)| along),
                             initial_offset,
                             shift,
+                            number_placement,
                         });
                         view.move_drag = None;
                         view.flat_drag = None;
@@ -6788,7 +6800,9 @@ impl Preview {
             }
             if drag.delta != [0.0, 0.0] {
                 let candidate = drag.candidate();
-                let changed = candidate.placement() != drag.original.placement() || candidate.label_offset() != drag.original.label_offset();
+                let changed = candidate.placement() != drag.original.placement()
+                    || candidate.label_offset() != drag.original.label_offset()
+                    || candidate.number_placement() != drag.original.number_placement();
                 if changed
                     && let Some(page) = self.pages.get(drag.page)
                     && let Some(overlay) = page.preview_replacement(drag.annotation, &candidate, &self.fonts)
@@ -10363,6 +10377,99 @@ mod tests {
             (page.name.clone(), dim)
         };
         drawing.add_dimension(&sheet_name, dim).unwrap();
+    }
+
+    #[test]
+    fn dragging_selected_diameter_shelf_extends_leader_outside_part() {
+        use mcadr_drawing::dimension::{DiameterStyle, SpherePrefix};
+        use mcadr_model::drawing::dimensions::DiameterDimension;
+        let dir = std::env::temp_dir().join(format!("mcadr-diameter-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/revolve.json");
+        std::fs::copy(source, dir.join("bushing.json")).unwrap();
+        let path = dir.join("sheet.drawing.json");
+        let drawing = serde_json::json!({
+            "format": "mcadr-drawing/1",
+            "source": "bushing.json",
+            "sheets": [{
+                "name": "sheet", "op": "drawing_sheet", "inputs": ["bushing"],
+                "standard": "ESKD", "format": "A4"
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let (sheet_name, dim) = {
+            let page = &drawing.pages()[0];
+            let (view_key, id, center, radius) = page
+                .dimension_views
+                .iter()
+                .find_map(|(&view, geometry)| {
+                    geometry.curve_targets().find_map(|(id, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU && radius_mm > 2.0 => {
+                            Some((view, id, center, radius_mm))
+                        }
+                        _ => None,
+                    })
+                })
+                .expect("circle");
+            let placement = [center[0] + radius + 12.0, center[1] + 6.0];
+            let dim = DrawingAnnotation::Diameter(DiameterDimension {
+                view: view_key,
+                diameter_target: format!("{id:?}"),
+                fraction: 0.0,
+                placement,
+                diameter_style: DiameterStyle::Inside,
+                sphere: SpherePrefix::None,
+                hole_group: None,
+                label_offset: None,
+                note: None,
+                note_below: None,
+                reference: false,
+                role: Default::default(),
+                qualifier: Default::default(),
+            });
+            (page.name.clone(), dim)
+        };
+        drawing.add_dimension(&sheet_name, dim).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let (start, before, label_before) = {
+            let page = &drawing.pages()[0];
+            let mark = page.dimension_label(0).expect("dimension label").clone();
+            let pos = drawing.view.canvas.screen(screen, [mark.center[0] + page.sheet.origin_x_mm, mark.center[1]]);
+            (pos, page.annotations()[0].placement(), mark.center)
+        };
+        let target = start + Vec2::new(45.0, 0.0);
+        for _ in 0..2 {
+            run_drawing_events(
+                &mut drawing,
+                &ctx,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                ],
+            );
+            run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(target)]);
+            run_drawing_events(
+                &mut drawing,
+                &ctx,
+                screen,
+                vec![egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            );
+            wait_for_preview(&mut drawing);
+        }
+        let page = &drawing.pages()[0];
+        let after = page.annotations()[0].placement();
+        assert!(after[0] > before[0] + 0.5, "shelf must follow the dragged number: {before:?} -> {after:?}");
+        let label_after = page.dimension_label(0).expect("dimension label after drag").center;
+        assert!(label_after[0] > label_before[0] + 0.5, "label must move with the extended leader: {label_before:?} -> {label_after:?}");
+        let _ = dir;
     }
 
     #[test]

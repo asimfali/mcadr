@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle};
+use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, NumberPlacement, RadiusStyle};
 use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, GOST_HEIGHTS_MM, Slant};
 use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
@@ -4001,6 +4001,7 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_pape
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };

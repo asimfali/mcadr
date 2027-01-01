@@ -120,6 +120,36 @@ pub enum LinearDirection {
     Aligned,
 }
 
+/// Preferred stage of the dimension-number placement chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberPlacement {
+    /// Pick the first valid stage: on line, beyond line, shelf, leader.
+    #[default]
+    Auto,
+    /// Continue the dimension line past its end and put the number along it.
+    Continuation,
+    /// Put the number on a horizontal shelf at the end of the dimension line.
+    Shelf,
+    /// Put the number on a horizontal shelf reached by a 45-degree leader.
+    Leader,
+}
+
+impl NumberPlacement {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Continuation,
+            Self::Continuation => Self::Shelf,
+            Self::Shelf => Self::Leader,
+            Self::Leader => Self::Auto,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LinearMark {
     Ordinate,
@@ -143,6 +173,7 @@ pub struct LinearDimension {
     pub qualifier: DimensionQualifier,
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     pub label_offset: Option<f64>,
+    pub number_placement: NumberPlacement,
 }
 
 /// A selected sector between two straight edges, in sheet millimetres and radians.
@@ -384,6 +415,7 @@ pub struct DimensionLine {
     qualifier: DimensionQualifier,
     ordinate_origin: Option<usize>,
     label_offset: Option<f64>,
+    number_placement: NumberPlacement,
 }
 
 impl LinearDimension {
@@ -438,6 +470,7 @@ impl LinearDimension {
             qualifier: self.qualifier,
             ordinate_origin: (self.mark == LinearMark::Ordinate).then_some(usize::from(reversed)),
             label_offset: self.label_offset,
+            number_placement: self.number_placement,
         })
     }
 }
@@ -526,6 +559,7 @@ impl DimensionLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
     }
 
@@ -615,7 +649,7 @@ impl DimensionLine {
         strokes: &mut Vec<Stroke<'static>>,
         labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
-        let Self { anchors, tips, along, span, nominal_mm, reference, qualifier, label_offset, .. } = *self;
+        let Self { anchors, tips, along, span, nominal_mm, reference, qualifier, label_offset, number_placement, .. } = *self;
         let normal = [-along[1], along[0]];
         let offset = |[x, y]: [f64; 2], along_mm: f64, normal_mm: f64| {
             [x + along_mm * along[0] + normal_mm * normal[0], y + along_mm * along[1] + normal_mm * normal[1]]
@@ -743,15 +777,32 @@ impl DimensionLine {
         };
         // GOST 2.307-2011: a number that does not fit between the arrows of a short dimension
         // goes onto a horizontal shelf attached to the continuation of an extension line.
-        let radial_shelf = outside.then(|| RadialShelf {
-            sides: [
-                Some(RadialSide { start: extension_ends[0], ray: extension_rays[0] }),
-                Some(RadialSide { start: extension_ends[1], ray: extension_rays[1] }),
-            ],
-            run: 0.0,
-            step: radial_shelf_step(style, text_style),
-            horizontal: 1.0,
-        });
+        // An inclined dimension can also continue along its line and bend into a horizontal
+        // shelf: the preferred side follows label_offset, and the shelf reaches that position.
+        let slanted = along[0] != 0.0 && along[1] != 0.0;
+        let radial_shelf = if outside {
+            Some(RadialShelf {
+                sides: [
+                    Some(RadialSide { start: extension_ends[0], ray: extension_rays[0] }),
+                    Some(RadialSide { start: extension_ends[1], ray: extension_rays[1] }),
+                ],
+                run: 0.0,
+                step: radial_shelf_step(style, text_style),
+                horizontal: 1.0,
+            })
+        } else if slanted && !needs_shelf {
+            let left = RadialSide { start: tips[0], ray: [-along[0], -along[1]] };
+            let right = RadialSide { start: tips[1], ray: along };
+            let sides = match label_offset.filter(|offset| offset.is_finite()) {
+                Some(offset) if offset < 0.0 => [Some(left), None],
+                Some(_) => [Some(right), None],
+                None => [Some(right), Some(left)],
+            };
+            let overshoot = label_offset.filter(|offset| offset.is_finite()).map_or(0.0, |offset| (offset.abs() - span * 0.5).max(0.0));
+            Some(RadialShelf { sides, run: overshoot, step: radial_shelf_step(style, text_style), horizontal: 1.0 })
+        } else {
+            None
+        };
         let number = DimensionNumber {
             rules: style.number_rules(gap, side_gap),
             label: PlacedText {
@@ -775,6 +826,7 @@ impl DimensionLine {
             continuation: None,
             radial_shelf,
             preferred_offset: label_offset,
+            number_placement,
         };
         DimensionLayout { number, extension_lines, arrows }
     }
@@ -979,6 +1031,7 @@ impl AngularLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
     }
 
@@ -1032,6 +1085,7 @@ impl AngularLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
     }
 
@@ -1265,6 +1319,7 @@ impl RadiusLine {
                     horizontal: shelf_side,
                 }),
                 preferred_offset: None,
+                number_placement: NumberPlacement::Auto,
             };
             return DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] };
         }
@@ -1381,6 +1436,7 @@ impl RadiusLine {
                 horizontal: shelf_side,
             }),
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         };
         DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
     }
@@ -1497,6 +1553,7 @@ impl SharedRadiusLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
         .with_leaders(leaders);
         DimensionLayout { number, extension_lines: 0, arrows }
@@ -1624,6 +1681,7 @@ impl SlopeLine {
                 continuation: None,
                 radial_shelf: None,
                 preferred_offset: None,
+                number_placement: NumberPlacement::Auto,
             };
             return Some(DimensionLayout { number, extension_lines: 0, arrows: Vec::new() });
         }
@@ -1795,6 +1853,7 @@ fn leader_shelf(
         continuation: None,
         radial_shelf: None,
         preferred_offset: None,
+        number_placement: NumberPlacement::Auto,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines: 0, arrows: Vec::new() }
@@ -1953,6 +2012,7 @@ fn layout_holes_outside(
         continuation: None,
         radial_shelf: None,
         preferred_offset: None,
+        number_placement: NumberPlacement::Auto,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines, arrows }
@@ -2263,9 +2323,11 @@ impl DiameterLine {
                 };
                 let radial_step = radial_shelf_step(style, text_style);
                 let (preferred, alternate) = if side > 0.0 { (pos_side, neg_side) } else { (neg_side, pos_side) };
+                let shelf_start = libm::hypot(pos_side.start[0] - center[0], pos_side.start[1] - center[1]);
+                let shelf_run = (advance.abs() - shelf_start).max(style.first_offset());
                 let radial_shelf = RadialShelf {
                     sides: [Some(preferred), Some(alternate)],
-                    run: style.first_offset(),
+                    run: shelf_run,
                     step: radial_step,
                     horizontal: if delta[0] == 0.0 { 1.0 } else { delta[0].signum() },
                 };
@@ -2292,6 +2354,7 @@ impl DiameterLine {
                     continuation,
                     radial_shelf: Some(radial_shelf),
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
+                    number_placement: NumberPlacement::Auto,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows }
             }
@@ -2352,9 +2415,11 @@ impl DiameterLine {
                 };
                 let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg) || lateral.abs() > text_style.height_mm;
                 let radial_step = radial_shelf_step(style, text_style);
+                let shelf_start = libm::hypot(radial_start[0] - center[0], radial_start[1] - center[1]);
+                let shelf_run = (advance.abs() - shelf_start).max(style.first_offset());
                 let radial_shelf = RadialShelf {
                     sides: [Some(RadialSide { start: radial_start, ray: direction }), None],
-                    run: style.first_offset(),
+                    run: shelf_run,
                     step: radial_step,
                     horizontal: if delta[0] == 0.0 { 1.0 } else { delta[0].signum() },
                 };
@@ -2381,6 +2446,7 @@ impl DiameterLine {
                     continuation: Some(continuation),
                     radial_shelf: Some(radial_shelf),
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
+                    number_placement: NumberPlacement::Auto,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -2426,6 +2492,7 @@ impl DiameterLine {
                     continuation: None,
                     radial_shelf: None,
                     preferred_offset: None,
+                    number_placement: NumberPlacement::Auto,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -2550,6 +2617,7 @@ impl DimensionArc {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         };
         DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
@@ -2734,6 +2802,7 @@ pub struct DimensionNumber {
     continuation: Option<LineContinue>,
     radial_shelf: Option<RadialShelf>,
     preferred_offset: Option<f64>,
+    number_placement: NumberPlacement,
 }
 
 impl DimensionNumber {
@@ -2779,7 +2848,16 @@ impl DimensionNumber {
             continuation,
             radial_shelf,
             preferred_offset,
+            number_placement,
         } = self;
+        let slanted_linear_shelf = number_placement.is_auto()
+            && radial_shelf.is_some()
+            && outside_continue.is_some()
+            && continuation.is_none()
+            && along[0] != 0.0
+            && along[1] != 0.0;
+        let radial_is_linear = outside_continue.is_some();
+        let attempt_stage = |allowed: &[NumberPlacement]| allowed.contains(&number_placement);
         let gap = rules.gap;
         let side_gap = rules.side_gap;
         let mut mask = SheetClearance::for_text_padded(&label, face, side_gap / 2.0, gap / 2.0)?;
@@ -2850,7 +2928,7 @@ impl DimensionNumber {
         let room = (span - (label.width_mm + 2.0 * side_gap)) / 2.0;
         let preferred_inside = preferred_offset.filter(|&offset| offset.is_finite() && offset.abs() <= room);
         let inside_allowed = preferred_offset.is_none_or(|_| preferred_inside.is_some());
-        if span >= label.width_mm && !needs_shelf && inside_allowed {
+        if attempt_stage(&[NumberPlacement::Auto]) && span >= label.width_mm && !needs_shelf && inside_allowed {
             let limit = if movement == NumberMovement::Slide { room.min(diameter) } else { 0.0 };
             let preferred = (label.width_mm / 2.0 + side_gap).min(room.max(0.0).min(diameter)) * stagger_side;
             let stagger = (preferred != 0.0).then_some(preferred);
@@ -2889,7 +2967,9 @@ impl DimensionNumber {
         }
         // Rule: inside the dimension line first, then its continuation past either end (best
         // free side), then a shelf.
-        if !line_shelf
+        let continuation_allowed = attempt_stage(&[NumberPlacement::Auto, NumberPlacement::Continuation]) && !slanted_linear_shelf;
+        if continuation_allowed
+            && !line_shelf
             && let Some(preferred) = preferred_offset.filter(|offset| offset.is_finite())
             && let Some(cont) = &outside_continue
         {
@@ -2927,7 +3007,10 @@ impl DimensionNumber {
                 }
             }
         }
-        if !line_shelf && let Some(cont) = &outside_continue {
+        if continuation_allowed
+            && !line_shelf
+            && let Some(cont) = &outside_continue
+        {
             let mut best: Option<PlacementCandidate> = None;
             for side in [1usize, 0usize] {
                 if !cont.ends_arrow[side] {
@@ -2959,7 +3042,10 @@ impl DimensionNumber {
                 return Some(commit(label, best, annotations, masks));
             }
         }
-        if !needs_shelf && let Some(cont) = continuation {
+        if continuation_allowed
+            && !needs_shelf
+            && let Some(cont) = continuation
+        {
             let mut best: Option<PlacementCandidate> = None;
             for side in cont.sides.into_iter().flatten() {
                 let side_normal = [-side.along[1], side.along[0]];
@@ -2995,7 +3081,9 @@ impl DimensionNumber {
         let left_over = rules.leaders.shelf_overrun_left(label.style.height_mm);
         let right_over = rules.leaders.shelf_overrun_right(label.style.height_mm);
         let shelf_length = (left_over + label.width_mm + right_over).max(rules.leaders.min_shelf_length_mm);
-        if let Some(radial) = radial_shelf {
+        if attempt_stage(&[NumberPlacement::Auto, NumberPlacement::Continuation, NumberPlacement::Shelf])
+            && let Some(radial) = radial_shelf
+        {
             for avoid_crossing in [true, false] {
                 for level in 0..=3 {
                     let mut best: Option<PlacementCandidate> = None;
@@ -3047,7 +3135,9 @@ impl DimensionNumber {
                     }
                 }
             }
-            return None;
+            if !radial_is_linear {
+                return None;
+            }
         }
         let tangent = (span / 4.0).min(side_gap);
         let outward_levels = [1.0, 2.0, 3.0];
@@ -3989,6 +4079,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4019,6 +4110,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: true,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4033,6 +4125,7 @@ mod tests {
             mark: LinearMark::Ordinate,
             reference: true,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4265,6 +4358,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4294,6 +4388,91 @@ mod tests {
     }
 
     #[test]
+    fn slanted_linear_number_chain_uses_cursor_shelf_and_explicit_stages() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let base = LinearDimension {
+            anchors: [[0.0, 0.0], [40.0, 30.0]],
+            direction: LinearDirection::Aligned,
+            placement: [0.0, 10.0],
+            nominal_mm: 50.0,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: Some(32.0),
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
+        let line = base.line().unwrap();
+        let tip = line.tips[1];
+        let along = line.along;
+        let mut strokes = Vec::new();
+        let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.style.angle_deg, 0.0, "slanted continuation must become a horizontal shelf");
+        let added = &strokes[own_end..];
+        let Geometry::Line { from, to: knee } = added[0].geometry else { panic!("expected slanted leader to the shelf") };
+        assert!((from[0] - tip[0]).abs() < 1e-9 && (from[1] - tip[1]).abs() < 1e-9, "leader starts at the end tip: {from:?}");
+        let expected_knee = [tip[0] + along[0] * 7.0, tip[1] + along[1] * 7.0];
+        assert!((knee[0] - expected_knee[0]).abs() < 1e-9 && (knee[1] - expected_knee[1]).abs() < 1e-9, "knee follows label offset: {knee:?}");
+        let Geometry::Line { from: shelf_from, to: shelf_to } = added[1].geometry else { panic!("expected horizontal shelf") };
+        assert_eq!(shelf_from, knee);
+        assert!((shelf_from[1] - shelf_to[1]).abs() < 1e-9);
+
+        let continuation = LinearDimension { number_placement: NumberPlacement::Continuation, ..base };
+        let line = continuation.line().unwrap();
+        let mut strokes = Vec::new();
+        let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert!((label.style.angle_deg - libm::atan2(along[1], along[0]).to_degrees()).abs() < 1e-9, "explicit continuation stays along the line");
+        assert_eq!(strokes.len(), own_end + 1, "explicit continuation adds only the straight continuation");
+
+        let leader = LinearDimension { number_placement: NumberPlacement::Leader, ..base };
+        let line = leader.line().unwrap();
+        let mut strokes = Vec::new();
+        let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.style.angle_deg, 0.0);
+        let Geometry::Line { from, to } = strokes[own_end].geometry else { panic!("expected a 45-degree leader") };
+        let angle = libm::atan2((to[1] - from[1]).abs(), (to[0] - from[0]).abs()).to_degrees();
+        assert!((angle - DimensionStyle::default().leader_angle_deg).abs() < 1e-9, "leader angle {angle}");
+    }
+
+    #[test]
+    fn diameter_shelf_leader_follows_dragged_placement() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let line = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 4.0,
+            direction: [1.0, 0.0],
+            placement: [30.0, 6.0],
+            nominal_mm: 8.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
+        let mut strokes = Vec::new();
+        let layout = line.layout(SpherePrefix::None, DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.style.angle_deg, 0.0);
+        let Geometry::Line { from, to: knee } = strokes[own_end].geometry else { panic!("expected radial shelf leader") };
+        assert_eq!(from, [4.0, 0.0], "leader starts at the hole wall");
+        assert!((knee[0] - 30.0).abs() < 1e-9 && knee[1].abs() < 1e-9, "leader reaches the dragged placement: {knee:?}");
+        let Geometry::Line { from: shelf_from, to: shelf_to } = strokes[own_end + 1].geometry else { panic!("expected horizontal shelf") };
+        assert_eq!(shelf_from, knee);
+        assert!((shelf_from[1] - shelf_to[1]).abs() < 1e-9);
+    }
+
+    #[test]
     fn standard_rules_drive_dimension_geometry_text_and_shelf() {
         let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
         let text = TextStyle::gost_regular(3.5);
@@ -4317,6 +4496,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4351,6 +4531,7 @@ mod tests {
                 mark: LinearMark::Plain,
                 reference: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
                 role: Default::default(),
                 qualifier: Default::default(),
             });
@@ -4375,6 +4556,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         });
@@ -4405,6 +4587,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         });
@@ -4428,6 +4611,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         });
@@ -4444,6 +4628,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         });
@@ -4462,6 +4647,7 @@ mod tests {
                 mark: LinearMark::Plain,
                 reference: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
                 role: Default::default(),
                 qualifier: Default::default(),
             });
@@ -4827,6 +5013,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4859,6 +5046,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4897,6 +5085,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -4948,6 +5137,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5074,6 +5264,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         });
@@ -5090,6 +5281,7 @@ mod tests {
             mark: LinearMark::Square,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5145,6 +5337,7 @@ mod tests {
                 mark: LinearMark::Plain,
                 reference: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
                 role: Default::default(),
                 qualifier: Default::default(),
             };
@@ -5164,6 +5357,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5255,6 +5449,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         });
@@ -5283,6 +5478,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         });
@@ -5402,6 +5598,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5414,6 +5611,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: Some(6.0),
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5437,6 +5635,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: Some(12.0),
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5469,6 +5668,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5534,6 +5734,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5649,6 +5850,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5757,6 +5959,7 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
         };
@@ -5790,6 +5993,7 @@ mod tests {
             role: DimensionRole::Overall,
             qualifier: DimensionQualifier::Approximate,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
         };
         let line = linear.line().unwrap();
         assert_eq!(
