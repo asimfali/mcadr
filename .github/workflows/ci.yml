@@ -76,7 +76,7 @@ jobs:
         env:
           CHECK_STAGE: lint
       - name: Save target and Cargo cache
-        if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/optimize-linux-test-builds') && steps.target-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -188,7 +188,7 @@ jobs:
         env:
           CHECK_STAGE: test
       - name: Save target and Cargo cache
-        if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/optimize-linux-test-builds') && steps.target-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
