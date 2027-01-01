@@ -34,15 +34,17 @@ if [[ $stage == lint ]]; then
 fi
 cargo test --workspace
 
-# The test profile the tests just built (the kernel at opt-level 2): a release build of its
-# own was a third compilation of the workspace, the longest step on Windows CI. Building the
-# CLI with that same profile reuses its libraries, and Rust keeps IEEE float semantics at
-# every opt level, so the hashes are the release ones.
+# The tests just built the CLI binary for apps/mcadr-cli/tests/cli.rs; reuse it instead of
+# compiling a separate release or dev binary. Rust keeps IEEE float semantics at every opt
+# level, so the hashes are the release ones.
 mcadr_bin=""
 if [[ -d apps/mcadr-cli && -d tests/models ]]; then
-    cargo build --profile test --workspace
     mcadr_bin="${CARGO_TARGET_DIR:-target}/debug/mcadr"
     [[ -f $mcadr_bin ]] || mcadr_bin="$mcadr_bin.exe"
+    if [[ ! -f $mcadr_bin ]]; then
+        echo "check: cargo test did not build $mcadr_bin" >&2
+        exit 1
+    fi
 fi
 
 # STEP read back by OpenCASCADE (D130): valid solids, the validation properties met. Needs Python
