@@ -87,7 +87,7 @@ pub(super) fn resolve_candidates(
 fn discover_view(view: DimensionView, geometry: &DimensionGeometry, rules: &SmartDimensionRules, out: &mut Vec<SmartTarget>) {
     let chamfer_ids: Vec<TopoId> = geometry.chamfer_targets(rules.chamfer_omitted).map(|(id, _)| id).collect();
     let mut edge_segments = Vec::new();
-    for (id, segment) in geometry.edge_targets() {
+    for (id, segment) in geometry.edge_targets().chain(geometry.centerline_axis_targets()) {
         edge_segments.push(segment);
         let roles = TargetRoles {
             straight: true,
@@ -260,7 +260,7 @@ fn resolve_pair(
 }
 
 fn first_edge_segment(geometry: &DimensionGeometry, id: TopoId) -> Option<[[f64; 2]; 2]> {
-    geometry.edge_targets().find_map(|(edge, segment)| (edge == id).then_some(segment))
+    geometry.edge_targets().chain(geometry.centerline_axis_targets()).find_map(|(edge, segment)| (edge == id).then_some(segment))
 }
 
 fn point_targets(geometry: &DimensionGeometry) -> std::collections::BTreeMap<(TopoId, AnchorKind), [f64; 2]> {

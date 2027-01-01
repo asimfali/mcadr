@@ -842,3 +842,79 @@ fn duplicate_dimensions_with_different_edge_anchors_and_same_projected_span() {
         "{issues:?}"
     );
 }
+
+#[test]
+fn centerline_axes_are_valid_dimension_supports_and_normcontrol_links_them() {
+    use mcadr_model::drawing::dimensions::AnchorKind;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hole_table_demo.json");
+    let mut s = Session::default();
+    run(&mut s, "open", json!({"path": path.display().to_string()}));
+    let pages = s.drawing_pages().unwrap().0;
+    let page = pages.iter().find(|page| page.name == "coordinate").expect("coordinate sheet");
+    let sheet = page.name.clone();
+    let (view, axes) = page
+        .dimension_views
+        .iter()
+        .find_map(|(&view, geometry)| {
+            let mut verticals: Vec<_> =
+                geometry.centerline_axis_targets().filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() > 5.0).collect();
+            verticals.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+            (verticals.len() >= 3).then_some((view, verticals))
+        })
+        .expect("top view with at least three vertical axes");
+    // Use three distinct axes.
+    let mut chosen: Vec<_> = axes.iter().filter(|(_, [a, _])| a[0].is_finite()).collect();
+    chosen.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+    let distinct: Vec<_> = chosen.into_iter().fold(Vec::new(), |mut out: Vec<&(mcadr_brep::TopoId, [[f64; 2]; 2])>, axis| {
+        if out.last().is_none_or(|last| (last.1[0][0] - axis.1[0][0]).abs() > 1e-6) {
+            out.push(axis);
+        }
+        out
+    });
+    assert!(distinct.len() >= 3, "need three distinct vertical centerline axes");
+    let axis_anchor =
+        |axis: &(mcadr_brep::TopoId, [[f64; 2]; 2])| json!({"id": format!("{:?}", axis.0), "kind": serde_json::to_value(AnchorKind::Edge).unwrap()});
+    let add_axis_dimension = |s: &mut Session, a: &(mcadr_brep::TopoId, [[f64; 2]; 2]), b: &(mcadr_brep::TopoId, [[f64; 2]; 2])| {
+        run(
+            s,
+            "add_drawing_dimension",
+            json!({
+                "sheet": sheet,
+                "dimension": {
+                    "view": view,
+                    "anchors": [axis_anchor(a), axis_anchor(b)],
+                    "direction": "horizontal",
+                    "placement": [150.0, 150.0]
+                }
+            }),
+        );
+    };
+    add_axis_dimension(&mut s, distinct[0], distinct[1]);
+    add_axis_dimension(&mut s, distinct[1], distinct[2]);
+    add_axis_dimension(&mut s, distinct[0], distinct[2]);
+    for index in 0..3 {
+        run(&mut s, "set_dimension_semantics", json!({"sheet": sheet, "index": index, "reference": false}));
+    }
+    let report = run(&mut s, "check_drawing_normcontrol", json!({"sheet": sheet}));
+    let issues = issues_of(&report);
+    assert!(
+        issues.iter().any(|issue| matches!(
+            issue,
+            NormcontrolIssue::ClosedDimensionChain { view: issue_view, direction: mcadr_drawing::dimension::LinearDirection::Horizontal, annotations }
+                if *issue_view == view && annotations == &vec![0, 1, 2]
+        )),
+        "{issues:?}"
+    );
+    // Repeating the same axis dimension is detected as a duplicate unless it is reference.
+    add_axis_dimension(&mut s, distinct[0], distinct[1]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": sheet, "index": 3, "reference": false}));
+    let issues = issues_of(&run(&mut s, "check_drawing_normcontrol", json!({"sheet": sheet})));
+    assert!(
+        issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { first_annotation: 0, second_annotation: 3 })),
+        "{issues:?}"
+    );
+    run(&mut s, "set_dimension_semantics", json!({"sheet": sheet, "index": 0, "reference": true}));
+    let issues = issues_of(&run(&mut s, "check_drawing_normcontrol", json!({"sheet": sheet})));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { .. })), "{issues:?}");
+}

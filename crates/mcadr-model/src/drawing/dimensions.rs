@@ -1219,17 +1219,20 @@ impl HolePatterns {
         for face_holes in candidates.chunk_by(|a, b| a.face == b.face) {
             let face = face_holes[0].face;
             let scale = face_holes.iter().map(|h| h.point[0].abs().max(h.point[1].abs()).max(h.radius)).fold(0., f64::max);
+            let groups = radius_groups(face_holes);
             let mut all = Vec::new();
-            for (base_radius, group) in radius_groups(face_holes) {
-                all.extend(grid_candidates(&group, base_radius));
-                all.extend(linear_candidates(&group, base_radius));
+            for (base_radius, group) in &groups {
+                all.extend(grid_candidates(group, *base_radius));
+                all.extend(linear_candidates(group, *base_radius));
             }
             let dominated: BTreeSet<TopoId> = all
                 .iter()
                 .filter(|cand| cand.kind == HoleGroupKind::Grid && cand.member_ids.len() > 8)
                 .flat_map(|cand| cand.member_ids.iter().copied())
                 .collect();
-            all.extend(circular_candidates(face_holes, &contours, scale, &dominated));
+            for (_, group) in &groups {
+                all.extend(circular_candidates(group, &contours, scale, &dominated));
+            }
             let mut unique: BTreeMap<(u8, Vec<TopoId>), Candidate> = BTreeMap::new();
             for cand in all {
                 unique.entry((candidate_rank(cand.kind), cand.member_ids.clone())).or_insert(cand);
@@ -1336,6 +1339,8 @@ pub(super) struct ProjectionTargets {
     arcs: BTreeMap<TopoId, ProjectedArc>,
     circles: Vec<(Vec2, f64)>,
     hole_patterns: HolePatterns,
+    /// Selectable centerline axes (hole rows/columns and view symmetry axes).
+    centerline_axes: BTreeMap<TopoId, ProjectedStraightEdge>,
     projected_circles: BTreeMap<TopoId, ProjectedCircle>,
     /// Circle IDs that bound a hole (rather than an outer contour or a boss).
     hole_circles: BTreeSet<TopoId>,
@@ -1369,6 +1374,13 @@ impl ProjectionTargets {
             let visible = clip_list(&arc.visible);
             if !visible.is_empty() {
                 arcs.insert(id, ProjectedArc { center: arc.center, radius: arc.radius, start: arc.start, sweep: arc.sweep, visible });
+            }
+        }
+        let mut centerline_axes = BTreeMap::new();
+        for (&id, edge) in &self.centerline_axes {
+            let visible = clip_list(&edge.visible);
+            if !visible.is_empty() {
+                centerline_axes.insert(id, ProjectedStraightEdge { endpoints: edge.endpoints, visible });
             }
         }
         let mut projected_circles = BTreeMap::new();
@@ -1412,6 +1424,7 @@ impl ProjectionTargets {
             arcs,
             circles,
             hole_patterns: HolePatterns::default(),
+            centerline_axes,
             projected_circles,
             hole_circles,
             cylinders,
@@ -1446,6 +1459,13 @@ impl ProjectionTargets {
             let visible = clip_list(&arc.visible);
             if !visible.is_empty() {
                 arcs.insert(id, ProjectedArc { center: arc.center, radius: arc.radius, start: arc.start, sweep: arc.sweep, visible });
+            }
+        }
+        let mut centerline_axes = BTreeMap::new();
+        for (&id, edge) in &self.centerline_axes {
+            let visible = clip_list(&edge.visible);
+            if !visible.is_empty() {
+                centerline_axes.insert(id, ProjectedStraightEdge { endpoints: edge.endpoints, visible });
             }
         }
         let mut projected_circles = BTreeMap::new();
@@ -1497,6 +1517,7 @@ impl ProjectionTargets {
             arcs,
             circles,
             hole_patterns: if keep_inside { HolePatterns::default() } else { self.hole_patterns.clone() },
+            centerline_axes,
             projected_circles,
             hole_circles,
             cylinders,
@@ -1513,6 +1534,9 @@ impl ProjectionTargets {
         let inner = section.clipped_to_polygon(poly, true);
         for (id, edge) in inner.straight_edges {
             out.straight_edges.entry(id).and_modify(|e| e.visible.extend_from_slice(&edge.visible)).or_insert(edge);
+        }
+        for (id, edge) in inner.centerline_axes {
+            out.centerline_axes.entry(id).and_modify(|e| e.visible.extend_from_slice(&edge.visible)).or_insert(edge);
         }
         for (id, arc) in inner.arcs {
             out.arcs.entry(id).and_modify(|a| a.visible.extend_from_slice(&arc.visible)).or_insert(arc);
@@ -1597,10 +1621,17 @@ impl ProjectionTargets {
                 straight_edges.insert(id, ProjectedStraightEdge { endpoints: edge.endpoints, visible });
             }
         }
+        let mut centerline_axes = BTreeMap::new();
+        for (&id, edge) in &self.centerline_axes {
+            let visible: Vec<[Vec2; 2]> = edge.visible.iter().flat_map(|&s| clip_seg(s)).collect();
+            if !visible.is_empty() {
+                centerline_axes.insert(id, ProjectedStraightEdge { endpoints: edge.endpoints, visible });
+            }
+        }
         let mut targets = BTreeMap::new();
         for (&(id, kind), &pts) in &self.targets {
             if kind == AnchorKind::Edge {
-                if straight_edges.contains_key(&id) {
+                if straight_edges.contains_key(&id) || centerline_axes.contains_key(&id) {
                     targets.insert((id, kind), pts);
                 }
             } else if !is_hidden_pt(pts[0]) && !is_hidden_pt(pts[1]) {
@@ -1653,6 +1684,7 @@ impl ProjectionTargets {
             arcs,
             circles,
             hole_patterns: self.hole_patterns.clone(),
+            centerline_axes,
             projected_circles,
             hole_circles,
             cylinders,
@@ -1676,6 +1708,7 @@ impl ProjectionTargets {
         let mut bytes = std::mem::size_of::<Self>() + 128;
         bytes += self.targets.len() * (std::mem::size_of::<(TopoId, AnchorKind)>() + std::mem::size_of::<[[f64; 2]; 2]>() + 32);
         bytes += self.straight_edges.values().map(|edge| edge_bytes(edge) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes += self.centerline_axes.values().map(|edge| edge_bytes(edge) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
         bytes += self.arcs.values().map(|arc| arc_bytes(arc) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
         bytes += self.circles.len() * std::mem::size_of::<(Vec2, f64)>();
         bytes += self.projected_circles.values().map(|circle| circle_bytes(circle) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
@@ -1948,6 +1981,7 @@ impl DimensionGeometry {
                     &circles,
                     &arc_list,
                 ),
+                centerline_axes: BTreeMap::new(),
                 circles,
                 projected_circles,
                 hole_circles,
@@ -1972,7 +2006,75 @@ impl DimensionGeometry {
         }
     }
 
-    pub(super) fn projection_targets(projection: &mut OrthographicProjection) -> std::sync::Arc<ProjectionTargets> {
+    fn centerline_axis_id(tag: &str, face: Option<TopoId>, orientation: usize, fixed: f64) -> TopoId {
+        TopoId::derive(tag).id(face.unwrap_or(TopoId(0))).index(orientation as u64).index(coordinate_key(fixed)).finish()
+    }
+
+    fn build_centerline_axes(
+        projection: &OrthographicProjection,
+        symmetry: Option<(super::SymmetryAxes, Vec2, Vec2)>,
+    ) -> BTreeMap<TopoId, ProjectedStraightEdge> {
+        let mut out = BTreeMap::new();
+        let symmetry_axes = symmetry.map(|(axes, _, _)| axes).unwrap_or_default();
+        let tolerance = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0);
+        let mut rows: BTreeMap<(TopoId, u64), Vec<(f64, f64)>> = BTreeMap::new();
+        let mut columns: BTreeMap<(TopoId, u64), Vec<(f64, f64)>> = BTreeMap::new();
+        for (&circle_id, &face) in &projection.hole_faces {
+            let Some(circle) = projection.projected_circles.get(&circle_id) else { continue };
+            rows.entry((face, coordinate_key(circle.center.y))).or_default().push((circle.center.x, circle.radius));
+            columns.entry((face, coordinate_key(circle.center.x))).or_default().push((circle.center.y, circle.radius));
+        }
+        for ((face, y_key), items) in rows {
+            let y = f64::from_bits(y_key);
+            if symmetry_axes.horizontal_y.is_some_and(|hy| tolerance(hy, y)) {
+                continue;
+            }
+            let left = items.iter().map(|&(x, r)| x - r).fold(f64::INFINITY, f64::min);
+            let right = items.iter().map(|&(x, r)| x + r).fold(f64::NEG_INFINITY, f64::max);
+            if !(left.is_finite() && right.is_finite() && left < right) {
+                continue;
+            }
+            let endpoints = [Vec2::new(left, y), Vec2::new(right, y)];
+            let id = Self::centerline_axis_id("drawing.centerline.axis", Some(face), 0, y);
+            out.insert(id, ProjectedStraightEdge { endpoints, visible: vec![endpoints] });
+        }
+        for ((face, x_key), items) in columns {
+            let x = f64::from_bits(x_key);
+            if symmetry_axes.vertical_x.is_some_and(|vx| tolerance(vx, x)) {
+                continue;
+            }
+            let bottom = items.iter().map(|&(y, r)| y - r).fold(f64::INFINITY, f64::min);
+            let top = items.iter().map(|&(y, r)| y + r).fold(f64::NEG_INFINITY, f64::max);
+            if !(bottom.is_finite() && top.is_finite() && bottom < top) {
+                continue;
+            }
+            let endpoints = [Vec2::new(x, bottom), Vec2::new(x, top)];
+            let id = Self::centerline_axis_id("drawing.centerline.axis", Some(face), 1, x);
+            out.insert(id, ProjectedStraightEdge { endpoints, visible: vec![endpoints] });
+        }
+        if let Some((axes, minimum, maximum)) = symmetry {
+            if let Some(x) = axes.vertical_x
+                && minimum.y < maximum.y
+            {
+                let endpoints = [Vec2::new(x, minimum.y), Vec2::new(x, maximum.y)];
+                let id = Self::centerline_axis_id("drawing.symmetry.axis", None, 1, x);
+                out.insert(id, ProjectedStraightEdge { endpoints, visible: vec![endpoints] });
+            }
+            if let Some(y) = axes.horizontal_y
+                && minimum.x < maximum.x
+            {
+                let endpoints = [Vec2::new(minimum.x, y), Vec2::new(maximum.x, y)];
+                let id = Self::centerline_axis_id("drawing.symmetry.axis", None, 0, y);
+                out.insert(id, ProjectedStraightEdge { endpoints, visible: vec![endpoints] });
+            }
+        }
+        out
+    }
+
+    pub(super) fn projection_targets(
+        projection: &mut OrthographicProjection,
+        symmetry: Option<(super::SymmetryAxes, Vec2, Vec2)>,
+    ) -> std::sync::Arc<ProjectionTargets> {
         let mut straight_edges = std::mem::take(&mut projection.straight_edges);
         straight_edges.extend(std::mem::take(&mut projection.outline_edges));
         let line_ends: BTreeSet<[u64; 2]> =
@@ -2031,6 +2133,10 @@ impl DimensionGeometry {
         for (&id, axis) in &hole_patterns.axes {
             add_line(id, axis.endpoints);
         }
+        let centerline_axes = Self::build_centerline_axes(projection, symmetry);
+        for (&id, axis) in &centerline_axes {
+            targets.entry((id, AnchorKind::Edge)).or_insert([axis.endpoints[0].into(), axis.endpoints[1].into()]);
+        }
         for (&id, circle) in &projection.projected_circles {
             targets.entry((id, AnchorKind::Center)).or_insert([circle.center.into(); 2]);
             let cardinals = [
@@ -2049,6 +2155,7 @@ impl DimensionGeometry {
             arcs: std::mem::take(&mut projection.arcs),
             circles: projection.circles.clone(),
             hole_patterns,
+            centerline_axes,
             projected_circles: std::mem::take(&mut projection.projected_circles),
             hole_circles,
             cylinders: std::mem::take(&mut projection.cylinders),
@@ -3264,8 +3371,12 @@ impl DimensionGeometry {
         self.straight_targets().chain(self.edge_segments(&self.data.hole_patterns.axes))
     }
 
+    pub fn centerline_axis_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
+        self.edge_segments(&self.data.centerline_axes)
+    }
+
     pub fn angular_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
-        self.edge_targets()
+        self.straight_targets().chain(self.edge_segments(&self.data.hole_patterns.axes))
     }
 
     /// Curves selectable by a radius or arc-length tool: visible arcs and full circles.

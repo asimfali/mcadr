@@ -1496,7 +1496,7 @@ impl DimensionTool {
                     for (id, kind, positions) in geometry.targets(direction) {
                         target_at(view, Target::Anchor(id, kind), &positions.map(&screen));
                     }
-                    for (id, positions) in geometry.edge_targets() {
+                    for (id, positions) in geometry.edge_targets().chain(geometry.centerline_axis_targets()) {
                         target_at(view, Target::Edge(id), &positions.map(&screen));
                     }
                 }
@@ -4202,5 +4202,44 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn places_dimension_between_selectable_centerline_axes() {
+        let graph = mcadr_model::parse(include_str!("../../../../examples/hole_table_demo.json")).unwrap();
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let view = DimensionView::Top;
+        let geometry = page.dimension_views.get(&view).unwrap();
+        let mut verticals: Vec<(TopoId, [[f64; 2]; 2])> =
+            geometry.centerline_axis_targets().filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() > 20.0).collect();
+        verticals.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+        let first = verticals.first().expect("vertical centerline axis").1;
+        let second = verticals.last().expect("vertical centerline axis").1;
+        let midpoint = |[a, b]: [[f64; 2]; 2]| [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
+        let (first_point, second_point) = (midpoint(first), midpoint(second));
+        assert!((first_point[0] - second_point[0]).abs() > 1.0);
+        let mut tool = DimensionTool::new(Mode::Linear(LinearDirection::Horizontal));
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(tool.on_page(page, ui.painter(), screen, Some((screen(first_point), first_point)), false).is_none());
+            assert!(matches!(tool.step, Step::First));
+            assert!(tool.on_page(page, ui.painter(), screen, Some((screen(first_point), first_point)), true).is_none());
+            assert!(matches!(tool.step, Step::Second { .. }));
+            let placed = tool
+                .on_page(page, ui.painter(), screen, Some((screen(second_point), second_point)), true)
+                .expect("pair of centerline axes gives a dimension");
+            assert!(!placed.confirmed);
+            let DrawingAnnotation::Linear(dimension) = &placed.dimension else { panic!("expected linear dimension") };
+            assert_eq!(dimension.anchors.each_ref().map(|anchor| anchor.kind), [AnchorKind::Edge; 2]);
+            assert!(geometry.resolve(dimension).is_some());
+            let placement = [first_point[0].min(second_point[0]), first_point[1].max(second_point[1]) + 12.0];
+            let confirmed = tool.on_page(page, ui.painter(), screen, Some((screen(placement), placement)), true);
+            assert!(confirmed.is_some_and(|placement| placement.confirmed));
+        });
+        output.textures_delta.clear();
     }
 }

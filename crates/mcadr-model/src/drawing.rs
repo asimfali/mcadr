@@ -3973,8 +3973,14 @@ impl ProjectionGeometry {
         let sym_arcs: Vec<(Vec2, f64, f64, f64)> = projection.contour_arcs.iter().map(|a| (a.center, a.radius, a.start, a.sweep)).collect();
         let sym_bounds = (Vec2::new(minimum[0], minimum[1]), Vec2::new(minimum[0] + size[0], minimum[1] + size[1]));
         let symmetry = detect_symmetry_axes(sym_bounds, &sym_lines, &sym_arcs, &projection.circles, &[]);
-        let targets =
-            if with_targets { DimensionGeometry::projection_targets(&mut projection) } else { Arc::new(dimensions::ProjectionTargets::default()) };
+        let targets = if with_targets {
+            DimensionGeometry::projection_targets(
+                &mut projection,
+                Some((symmetry, Vec2::new(minimum[0], minimum[1]), Vec2::new(minimum[0] + size[0], minimum[1] + size[1]))),
+            )
+        } else {
+            Arc::new(dimensions::ProjectionTargets::default())
+        };
         Self {
             direction,
             frame,
@@ -7484,7 +7490,7 @@ fn layout_body(
                     .collect();
                 // Add hole centerlines from the cut projection inside the local section boundary.
                 let hole_faces = ps.projection.hole_faces.clone();
-                let section_targets = DimensionGeometry::projection_targets(&mut ps.projection);
+                let section_targets = DimensionGeometry::projection_targets(&mut ps.projection, None);
                 let section_geom = DimensionGeometry::orthographic(Arc::clone(&section_targets), transform.clone(), template, style.clone());
                 let sec_holes = section_geom.hole_centers(&hole_faces);
                 let symmetry = page.dimensions.symmetry_axes.get(&view).copied().unwrap_or_default();
@@ -8511,7 +8517,7 @@ fn layout_body(
             ));
         }
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
-        let sec_targets = DimensionGeometry::projection_targets(&mut ps.projection);
+        let sec_targets = DimensionGeometry::projection_targets(&mut ps.projection, None);
         page.dimension_views.insert(view, DimensionGeometry::orthographic(sec_targets, transform.clone(), template, style.clone()));
         view_transforms.insert(view, transform);
 
@@ -15354,7 +15360,10 @@ mod tests {
                 model["features"][4]["sketch"]["circles"]["c1"]["diameter"] = json!(6);
                 let mixed = page(&model);
                 assert_eq!(mixed.dimension_views[&view].rings().count(), 1);
-                assert_eq!(mixed.unresolved_dimensions, vec![label.placement]);
+                let mixed_labels: Vec<&str> = mixed.sheet.texts.iter().map(|text| text.text.as_str()).collect();
+                assert!(mixed_labels.contains(&"3 отв. ⌀4"), "{mixed_labels:?}");
+                assert!(!mixed.unresolved_dimensions.contains(&label.placement), "the equal-diameter group label stays attached");
+                assert_eq!(mixed.unresolved_dimensions.len(), 2, "pitch diameter and angle referenced the old group ids");
                 model["features"][4]["sketch"]["points"]["p1"] = json!([-11, 12]);
                 model["features"][4]["sketch"]["points"]["p2"] = json!([-9, -13]);
                 model["features"][4]["sketch"]["points"]["p3"] = json!([10, -15]);
@@ -23103,5 +23112,38 @@ mod tests {
             assert_eq!(strokes_len_n, strokes_len_1, "hole callout strokes differ at {threads} threads");
             assert_eq!(callouts_n, callouts_1);
         }
+    }
+
+    #[test]
+    fn unequal_diameter_holes_do_not_form_a_pitch_circle_centerline() {
+        let fonts = repo_fonts();
+        let graph = crate::parse(include_str!("../../../examples/hole_table_demo.json")).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+        let page = &pages[0];
+        let view = DimensionView::Top;
+        let geometry = &page.dimension_views[&view];
+        assert_eq!(geometry.rings().count(), 0, "holes of different diameters must not become a circular row");
+        assert!(
+            !page.strokes.iter().any(|stroke| stroke.element == DrawingElement::Centerline && matches!(stroke.geometry, Geometry::Arc { .. })),
+            "unequal holes must not draw a pitch-circle centerline arc"
+        );
+        // Equal-diameter holes aligned horizontally stay linked by a centerline axis.
+        let left = geometry.transform.paper([48.0, 90.0]);
+        let right = geometry.transform.paper([92.0, 90.0]);
+        let linked = geometry
+            .centerline_axis_targets()
+            .any(|(_, [a, b])| (a[1] - left[1]).abs() < 1e-6 && (b[1] - right[1]).abs() < 1e-6 && a[0] <= left[0] + 1e-6 && b[0] >= right[0] - 1e-6);
+        assert!(linked, "equal holes on one axis must have a selectable linked centerline");
+        // The isolated larger hole keeps its own centre mark and the view symmetry axis is selectable too.
+        let isolated = geometry.transform.paper([70.0, 111.0]);
+        let own_mark = geometry
+            .centerline_axis_targets()
+            .any(|(_, [a, b])| (a[1] - isolated[1]).abs() < 1e-6 && (b[1] - isolated[1]).abs() < 1e-6 && a[0] < isolated[0] && b[0] > isolated[0]);
+        let symmetry = geometry
+            .centerline_axis_targets()
+            .any(|(_, [a, b])| (a[0] - isolated[0]).abs() < 1e-6 && (b[0] - isolated[0]).abs() < 1e-6 && a[1] != b[1]);
+        assert!(own_mark, "isolated hole must have its own horizontal centre mark");
+        assert!(symmetry, "view vertical symmetry axis must be selectable");
     }
 }
