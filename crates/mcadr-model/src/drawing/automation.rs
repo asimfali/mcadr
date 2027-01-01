@@ -9,13 +9,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, Ix, Surface, TopoId};
-use mcadr_drawing::dimension::{LinearDirection, RadiusStyle, SpherePrefix, stroke_intersects_rect};
+use mcadr_drawing::dimension::{DimensionQualifier, LinearDirection, RadiusStyle, SpherePrefix, stroke_intersects_rect};
 use mcadr_drawing::hatch::nominal_text_masks;
 use mcadr_drawing::leader::{LeaderObstacles, segments_intersect_exact};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::{
     BendAngleDimMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, DrawingAutomationSettings, DrawingElement, FlatViewOrientation,
-    HoleSummarySymbol, HoleTableMode, SheetRect, StandardTemplate,
+    HoleSummarySymbol, HoleTableMode, ReferenceDimStyle, SheetRect, StandardTemplate,
 };
 use mcadr_math::{Vec2, Vec3};
 use mcadr_ops::{Flat, FlatPiece};
@@ -1637,6 +1637,8 @@ pub fn synthesize_flat_dimensions(
             label_offset: None,
             note: None,
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x, y: placement[1] - pad_h, w: w.max(20.0), h: pad_h * 2.4 });
@@ -1664,6 +1666,8 @@ pub fn synthesize_flat_dimensions(
             label_offset: None,
             note: None,
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x: placement[0] - pad_h, y, w: pad_h * 2.4, h: h.max(20.0) });
@@ -1856,6 +1860,8 @@ pub fn synthesize_flat_dimensions(
             label_offset: None,
             note: None,
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(bbox);
@@ -2715,6 +2721,8 @@ fn build_flange_dimension(
         label_offset: None,
         note,
         note_below: None,
+        role: Default::default(),
+        qualifier: Default::default(),
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -2783,6 +2791,8 @@ fn build_angle_dimension(
                     reference,
                     note: note.clone(),
                     note_below: None,
+                    role: Default::default(),
+                    qualifier: Default::default(),
                 };
                 let Some(resolved) = geom.resolve_angle(&dim) else { continue };
                 if (resolved.sweep_rad - expected).abs().to_degrees() > 0.6 {
@@ -2873,6 +2883,8 @@ fn build_angle_dimension(
                             reference,
                             note: note.clone(),
                             note_below: None,
+                            role: Default::default(),
+                            qualifier: Default::default(),
                         };
                         let Some(line) = geom.resolve_angle(&dim) else { continue };
                         if (line.sweep_rad.to_degrees() - bend.angle_deg).abs() > 0.6 {
@@ -2954,6 +2966,9 @@ fn build_radius_dimension(
                 sphere: SpherePrefix::None,
                 note: note.clone(),
                 note_below: None,
+                reference: false,
+                role: Default::default(),
+                qualifier: Default::default(),
             };
             if geom.resolve_radius(&dim).is_none() {
                 continue;
@@ -3161,6 +3176,8 @@ fn build_thickness_dimension(
             label_offset: None,
             note: note.clone(),
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             *side_tiers.entry((view, exit.chosen_side)).or_insert(0) += 1;
@@ -3236,6 +3253,8 @@ fn build_thickness_dimension(
         label_offset: None,
         note,
         note_below: None,
+        role: Default::default(),
+        qualifier: Default::default(),
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -3342,6 +3361,8 @@ fn build_overall_dimension(
         label_offset: None,
         note,
         note_below: None,
+        role: Default::default(),
+        qualifier: Default::default(),
     };
     let resolved = geom.resolve(&dim)?;
     if (resolved.nominal_mm - item.nominal).abs() > 0.35 {
@@ -3488,6 +3509,22 @@ pub enum NormcontrolIssue {
     HoleCalloutCollision { key: String, target: HoleCollisionTarget },
     /// Two hole callouts overlap each other.
     HoleCalloutOverlap { first: String, second: String },
+    /// All-reference sheet mode is on but TT lacks the plain «Размеры для справок» note.
+    MissingAllReferenceNote,
+    /// All-reference sheet mode is on but a star note or a manual star on a dimension remains.
+    AllReferenceModeHasStar,
+    /// Every dimension on the sheet is marked reference but the sheet is not in all-reference mode.
+    AllDimensionsMarkedReference,
+    /// A tool-controlled dimension requires its TT note.
+    MissingToolControlledNote,
+    /// TT has a tool-controlled note but no sheet dimension carries that qualifier.
+    DanglingToolControlledNote,
+    /// A fitting-allowance dimension requires its TT note.
+    MissingFittingAllowanceNote,
+    /// TT has a fitting-allowance note but no sheet dimension carries that qualifier.
+    DanglingFittingAllowanceNote,
+    /// A reference or approximate dimension carries limiting deviations (GOST 2.307-2011, 4.13, 4.14а).
+    ReferenceOrApproxHasTolerance { annotation: usize },
 }
 
 /// Deterministic norm-control report for one drawing sheet.
@@ -3567,17 +3604,126 @@ fn note_matches_suffix(note: &str, suffix: &str) -> bool {
     !note.is_empty() && !suffix.is_empty() && (note == suffix || note.starts_with(suffix) || note.ends_with(suffix))
 }
 
+fn normalize_note_text(text: &str) -> String {
+    text.trim().trim_end_matches('.').split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().replace('ё', "е")
+}
+
+fn strip_note_marks(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '=')).trim()
+}
+
+fn marked_note(mark: &str, note: &str) -> String {
+    let mark = mark.trim();
+    let note = note.trim();
+    if mark.is_empty() || note.starts_with(mark) { note.to_owned() } else { format!("{mark} {note}") }
+}
+
+fn managed_reference_note_bodies(style: &ReferenceDimStyle) -> BTreeSet<String> {
+    let defaults = ReferenceDimStyle::default();
+    let mut bodies = BTreeSet::new();
+    for candidate in [style, &defaults] {
+        for note in [candidate.reference_note_single.as_str(), candidate.reference_note_plural.as_str(), candidate.all_reference_note.as_str()] {
+            bodies.insert(normalize_note_text(note));
+            bodies.insert(normalize_note_text(strip_note_marks(note)));
+        }
+        for (mark, note) in [
+            (candidate.tool_controlled_mark.as_str(), candidate.tool_controlled_note.as_str()),
+            (candidate.fitting_allowance_mark.as_str(), candidate.fitting_allowance_note.as_str()),
+        ] {
+            let marked = marked_note(mark, note);
+            for body in [marked.as_str(), note] {
+                bodies.insert(normalize_note_text(body));
+                bodies.insert(normalize_note_text(strip_note_marks(body)));
+            }
+        }
+    }
+    bodies.insert(normalize_note_text("* Размеры для справок."));
+    bodies.insert("размеры для справок".into());
+    bodies.remove("");
+    bodies
+}
+
+fn annotation_reference(annotation: &DrawingAnnotation, settings: &DrawingAutomationSettings) -> bool {
+    if annotation.reference() == Some(true) {
+        return true;
+    }
+    let ref_suffix = if settings.reference_suffix.trim().is_empty() { "*" } else { settings.reference_suffix.trim() };
+    let ctrl_suffix = if settings.controlled_suffix.trim().is_empty() { "**" } else { settings.controlled_suffix.trim() };
+    let note = annotation.note().unwrap_or("");
+    !note_matches_suffix(note, ctrl_suffix) && note_matches_suffix(note, ref_suffix)
+}
+
+fn note_has_tolerance(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.contains(&'±') {
+        return true;
+    }
+    for (i, &ch) in chars.iter().enumerate() {
+        let next = chars.get(i + 1).copied();
+        if matches!(ch, '+' | '-') && next.is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        if ch.is_ascii_alphabetic() && next.is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministically synchronizes GOST reference/tool/fitting notes in technical requirements,
+/// preserving user-written items. Returns the new requirement lines.
+pub fn sync_reference_technical_requirements(page: &DrawingPage, template: &StandardTemplate) -> Vec<String> {
+    let style = &template.reference_dim;
+    let settings = &template.automation;
+    let managed = managed_reference_note_bodies(style);
+    let mut lines: Vec<String> = page
+        .technical_requirements
+        .iter()
+        .filter(|line| !managed.contains(&normalize_note_text(strip_note_marks(line))))
+        .filter(|line| !managed.contains(&normalize_note_text(line)))
+        .cloned()
+        .collect();
+    let reference_count = page.annotations().iter().filter(|annotation| annotation_reference(annotation, settings)).count();
+    let mut tool_count = 0usize;
+    let mut fitting_count = 0usize;
+    for annotation in page.annotations() {
+        match annotation.qualifier() {
+            Some(DimensionQualifier::ToolControlled) => tool_count += 1,
+            Some(DimensionQualifier::FittingAllowance) => fitting_count += 1,
+            _ => {}
+        }
+    }
+    if page.all_dimensions_reference {
+        if !style.all_reference_note.trim().is_empty() {
+            lines.push(style.all_reference_note.trim().to_owned());
+        }
+    } else if reference_count > 0 {
+        let note = if reference_count == 1 { &style.reference_note_single } else { &style.reference_note_plural };
+        if !note.trim().is_empty() {
+            lines.push(note.trim().to_owned());
+        }
+    }
+    if tool_count > 0 && !style.tool_controlled_note.trim().is_empty() {
+        lines.push(marked_note(&style.tool_controlled_mark, &style.tool_controlled_note));
+    }
+    if fitting_count > 0 && !style.fitting_allowance_note.trim().is_empty() {
+        lines.push(marked_note(&style.fitting_allowance_mark, &style.fitting_allowance_note));
+    }
+    lines
+}
+
+fn tt_mentions_note(lines: &[String], note: &str) -> bool {
+    let target = normalize_note_text(strip_note_marks(note));
+    !target.is_empty() && lines.iter().any(|line| normalize_note_text(strip_note_marks(line)).contains(&target))
+}
+
 fn sheet_mark_flags(page: &DrawingPage, settings: &DrawingAutomationSettings) -> (bool, bool) {
     let ref_suffix = if settings.reference_suffix.trim().is_empty() { "*" } else { settings.reference_suffix.trim() };
     let ctrl_suffix = if settings.controlled_suffix.trim().is_empty() { "**" } else { settings.controlled_suffix.trim() };
     let mut has_reference = false;
     let mut has_controlled = false;
     for annotation in page.annotations() {
-        let explicit_reference = match annotation {
-            DrawingAnnotation::Linear(dimension) => dimension.reference,
-            DrawingAnnotation::Angular(dimension) => dimension.reference,
-            _ => false,
-        };
+        let explicit_reference = annotation.reference() == Some(true);
         let note = annotation.note().unwrap_or("");
         let controlled = note_matches_suffix(note, ctrl_suffix);
         let reference = !controlled && note_matches_suffix(note, ref_suffix);
@@ -3587,17 +3733,20 @@ fn sheet_mark_flags(page: &DrawingPage, settings: &DrawingAutomationSettings) ->
     (has_reference, has_controlled)
 }
 
-fn tt_note_flags(lines: &[String], settings: &DrawingAutomationSettings) -> (bool, bool, bool) {
+fn tt_note_flags(lines: &[String], settings: &DrawingAutomationSettings, style: &ReferenceDimStyle) -> (bool, bool, bool) {
     let ref_suffix = if settings.reference_suffix.trim().is_empty() { "*" } else { settings.reference_suffix.trim() };
     let ctrl_suffix = if settings.controlled_suffix.trim().is_empty() { "**" } else { settings.controlled_suffix.trim() };
     let mut reference_mark = false;
     let mut controlled_mark = false;
     let mut controlled_phrase = false;
+    let special_notes = [normalize_note_text(&style.tool_controlled_note), normalize_note_text(&style.fitting_allowance_note)];
     for line in lines {
         let body = strip_tt_item_number(line);
         let lower = body.to_lowercase();
+        let normalized = normalize_note_text(strip_note_marks(body));
+        let is_special = special_notes.iter().any(|note| !note.is_empty() && normalized.contains(note));
         let is_controlled_mark = !ctrl_suffix.is_empty() && body.starts_with(ctrl_suffix);
-        let is_reference_mark = !is_controlled_mark && !ref_suffix.is_empty() && body.starts_with(ref_suffix);
+        let is_reference_mark = !is_controlled_mark && !is_special && !ref_suffix.is_empty() && body.starts_with(ref_suffix);
         controlled_mark |= is_controlled_mark;
         reference_mark |= is_reference_mark;
         controlled_phrase |= lower.contains("обеспечиваем") || lower.contains("контрольн");
@@ -4094,20 +4243,87 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
     lines: &[String],
 ) -> NormcontrolReport {
     let mut issues = Vec::new();
+    let ref_style = &page.reference_dim;
+    let ref_suffix = if settings.reference_suffix.trim().is_empty() { "*" } else { settings.reference_suffix.trim() };
+    let (has_reference, has_controlled) = sheet_mark_flags(page, settings);
+    let (reference_mark, controlled_mark, controlled_phrase) = tt_note_flags(lines, settings, ref_style);
     if settings.tt_check_reference_sync {
-        let (has_reference, has_controlled) = sheet_mark_flags(page, settings);
-        let (reference_mark, controlled_mark, controlled_phrase) = tt_note_flags(lines, settings);
-        if has_reference && !reference_mark {
-            issues.push(NormcontrolIssue::MissingReferenceNote);
-        }
-        if reference_mark && !has_reference {
-            issues.push(NormcontrolIssue::DanglingReferenceNote);
+        if !page.all_dimensions_reference {
+            if has_reference && !reference_mark {
+                issues.push(NormcontrolIssue::MissingReferenceNote);
+            }
+            if reference_mark && !has_reference {
+                issues.push(NormcontrolIssue::DanglingReferenceNote);
+            }
         }
         if has_controlled && !(controlled_mark || controlled_phrase) {
             issues.push(NormcontrolIssue::MissingControlledNote);
         }
         if controlled_mark && !has_controlled {
             issues.push(NormcontrolIssue::DanglingControlledNote);
+        }
+    }
+    if settings.tt_check_all_reference_mode {
+        let dimension_count = page.annotations().iter().filter(|annotation| annotation.reference().is_some()).count();
+        let reference_count = page.annotations().iter().filter(|annotation| annotation_reference(annotation, settings)).count();
+        if page.all_dimensions_reference {
+            let all_note = normalize_note_text(&ref_style.all_reference_note);
+            let has_all_note = !all_note.is_empty() && lines.iter().any(|line| normalize_note_text(strip_tt_item_number(line)) == all_note);
+            if !has_all_note {
+                issues.push(NormcontrolIssue::MissingAllReferenceNote);
+            }
+            let single_body = normalize_note_text(strip_note_marks(&ref_style.reference_note_single));
+            let plural_body = normalize_note_text(strip_note_marks(&ref_style.reference_note_plural));
+            let star_note = lines.iter().any(|line| {
+                let body = strip_tt_item_number(line);
+                let normalized = normalize_note_text(strip_note_marks(body));
+                !ref_suffix.is_empty()
+                    && body.trim_start().starts_with(ref_suffix)
+                    && (normalized.contains("справок") || normalized == single_body || normalized == plural_body)
+            });
+            let ctrl_suffix = if settings.controlled_suffix.trim().is_empty() { "**" } else { settings.controlled_suffix.trim() };
+            let manual_star = page.annotations().iter().any(|annotation| {
+                [annotation.note(), annotation.note_below()].into_iter().flatten().any(|note| {
+                    let note = note.trim_start();
+                    !ref_suffix.is_empty() && note.starts_with(ref_suffix) && !note.starts_with(ctrl_suffix)
+                })
+            });
+            if star_note || manual_star {
+                issues.push(NormcontrolIssue::AllReferenceModeHasStar);
+            }
+        } else if dimension_count > 0 && reference_count == dimension_count {
+            issues.push(NormcontrolIssue::AllDimensionsMarkedReference);
+        }
+    }
+    if settings.tt_check_tool_and_fitting_notes {
+        let tool_count = page.annotations().iter().filter(|annotation| annotation.qualifier() == Some(DimensionQualifier::ToolControlled)).count();
+        let fitting_count =
+            page.annotations().iter().filter(|annotation| annotation.qualifier() == Some(DimensionQualifier::FittingAllowance)).count();
+        let has_tool_note = tt_mentions_note(lines, &ref_style.tool_controlled_note);
+        let has_fitting_note = tt_mentions_note(lines, &ref_style.fitting_allowance_note);
+        if tool_count > 0 && !has_tool_note {
+            issues.push(NormcontrolIssue::MissingToolControlledNote);
+        }
+        if tool_count == 0 && has_tool_note {
+            issues.push(NormcontrolIssue::DanglingToolControlledNote);
+        }
+        if fitting_count > 0 && !has_fitting_note {
+            issues.push(NormcontrolIssue::MissingFittingAllowanceNote);
+        }
+        if fitting_count == 0 && has_fitting_note {
+            issues.push(NormcontrolIssue::DanglingFittingAllowanceNote);
+        }
+    }
+    if settings.dim_check_approx_no_tolerance {
+        for (index, annotation) in page.annotations().iter().enumerate() {
+            let sensitive = annotation.reference() == Some(true) || annotation.qualifier() == Some(DimensionQualifier::Approximate);
+            if !sensitive {
+                continue;
+            }
+            let text = [annotation.note().unwrap_or(""), annotation.note_below().unwrap_or("")].join(" ");
+            if note_has_tolerance(&text) {
+                issues.push(NormcontrolIssue::ReferenceOrApproxHasTolerance { annotation: index });
+            }
         }
     }
     if settings.tt_check_letter_links {
@@ -4833,6 +5049,8 @@ mod tests {
             reference: false,
             note: None,
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
         }));
         page.dimension_labels.insert(
             index,
@@ -5298,6 +5516,8 @@ mod tests {
                 label_offset: None,
                 note: None,
                 note_below: None,
+                role: Default::default(),
+                qualifier: Default::default(),
             })
         };
         let mut linear_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));

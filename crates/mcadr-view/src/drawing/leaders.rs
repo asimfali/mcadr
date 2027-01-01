@@ -1,5 +1,6 @@
 //! Interactive leader/note tool and technical requirement editors (ESKD 4.4).
 
+use mcadr_drawing::dimension::{DimensionQualifier, DimensionRole};
 use mcadr_drawing::leader::{LeaderKind, LeaderShelfSide};
 use mcadr_drawing::sheet::LeaderEnding;
 use mcadr_model::drawing::DrawingPage;
@@ -113,8 +114,17 @@ pub(crate) enum TwoRowOutcome {
 }
 
 pub(crate) enum TwoRowMini<'a> {
-    Leader { kind: &'a mut LeaderKind, shelf_side: &'a mut LeaderShelfSide, ending: &'a mut Option<LeaderEnding> },
-    Dimension { reference: Option<&'a mut bool> },
+    Leader {
+        kind: &'a mut LeaderKind,
+        shelf_side: &'a mut LeaderShelfSide,
+        ending: &'a mut Option<LeaderEnding>,
+    },
+    Dimension {
+        reference: Option<&'a mut bool>,
+        role: Option<&'a mut DimensionRole>,
+        qualifier: Option<&'a mut DimensionQualifier>,
+        all_reference: bool,
+    },
 }
 
 /// Shared two-row inline editor used for leaders, dimensions and new leader creation.
@@ -421,10 +431,58 @@ impl TwoRowInlineEditor {
                                     ui.selectable_value(*ending, Some(LeaderEnding::None), lang.t("drawing-settings-leader-ending-none", "None"));
                                 });
                             }
-                            TwoRowMini::Dimension { reference } => {
+                            TwoRowMini::Dimension { reference, role, qualifier, all_reference } => {
                                 if let Some(reference) = reference {
-                                    ui.checkbox(reference, lang.t("drawing-inline-reference", "Reference (*)"))
-                                        .on_hover_text(lang.t("add-reference-hint", "Measured, constrains nothing"));
+                                    let response = ui.checkbox(reference, lang.t("drawing-inline-reference", "Reference (*)"));
+                                    if *all_reference {
+                                        response.on_hover_text(lang.t(
+                                            "drawing-inline-reference-all-mode",
+                                            "All-reference sheet mode is on: the * mark is not drawn on the number.",
+                                        ));
+                                    } else {
+                                        response.on_hover_text(lang.t("add-reference-hint", "Measured, constrains nothing"));
+                                    }
+                                }
+                                if let Some(role) = role {
+                                    ui.label(lang.t("drawing-inline-role", "Role"));
+                                    let selected = match *role {
+                                        DimensionRole::Working => lang.t("drawing-role-working", "Working"),
+                                        DimensionRole::Overall => lang.t("drawing-role-overall", "Overall"),
+                                        DimensionRole::Mounting => lang.t("drawing-role-mounting", "Mounting"),
+                                        DimensionRole::Mating => lang.t("drawing-role-mating", "Mating"),
+                                    };
+                                    egui::ComboBox::from_id_salt("two-row-dimension-role").width(110.0).selected_text(selected).show_ui(ui, |ui| {
+                                        for (value, label) in [
+                                            (DimensionRole::Working, lang.t("drawing-role-working", "Working")),
+                                            (DimensionRole::Overall, lang.t("drawing-role-overall", "Overall")),
+                                            (DimensionRole::Mounting, lang.t("drawing-role-mounting", "Mounting")),
+                                            (DimensionRole::Mating, lang.t("drawing-role-mating", "Mating")),
+                                        ] {
+                                            ui.selectable_value(&mut **role, value, label);
+                                        }
+                                    });
+                                }
+                                if let Some(qualifier) = qualifier {
+                                    ui.label(lang.t("drawing-inline-qualifier", "Qualifier"));
+                                    let selected = match *qualifier {
+                                        DimensionQualifier::None => lang.t("drawing-qualifier-none", "Normal"),
+                                        DimensionQualifier::Approximate => lang.t("drawing-qualifier-approximate", "Machining zone (≈)"),
+                                        DimensionQualifier::ToolControlled => lang.t("drawing-qualifier-tool", "Tool-controlled"),
+                                        DimensionQualifier::FittingAllowance => lang.t("drawing-qualifier-fitting", "Fitting allowance"),
+                                    };
+                                    egui::ComboBox::from_id_salt("two-row-dimension-qualifier").width(160.0).selected_text(selected).show_ui(
+                                        ui,
+                                        |ui| {
+                                            for (value, label) in [
+                                                (DimensionQualifier::None, lang.t("drawing-qualifier-none", "Normal")),
+                                                (DimensionQualifier::Approximate, lang.t("drawing-qualifier-approximate", "Machining zone (≈)")),
+                                                (DimensionQualifier::ToolControlled, lang.t("drawing-qualifier-tool", "Tool-controlled")),
+                                                (DimensionQualifier::FittingAllowance, lang.t("drawing-qualifier-fitting", "Fitting allowance")),
+                                            ] {
+                                                ui.selectable_value(&mut **qualifier, value, label);
+                                            }
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -482,6 +540,8 @@ pub(crate) enum RequirementsOutcome {
     Continue,
     Commit(Vec<String>),
     Cancel,
+    SetAllReference(bool),
+    SyncReference,
 }
 
 impl Default for TwoRowInlineEditor {
@@ -680,6 +740,9 @@ pub(crate) struct DimensionEditor {
     anchor_mm: [f64; 2],
     nominal: String,
     reference: Option<bool>,
+    role: Option<DimensionRole>,
+    qualifier: Option<DimensionQualifier>,
+    all_reference: bool,
     inline: TwoRowInlineEditor,
 }
 
@@ -690,8 +753,11 @@ impl DimensionEditor {
                 [mark.center[0] + page.sheet.origin_x_mm, mark.center[1]]
             });
         let reference = original.reference();
+        let role = original.role();
+        let qualifier = original.qualifier();
+        let all_reference = page.all_dimensions_reference;
         let inline = TwoRowInlineEditor::new(original.note().unwrap_or("").to_owned(), original.note_below().unwrap_or("").to_owned());
-        Self { page_index, original, anchor_mm, nominal, reference, inline }
+        Self { page_index, original, anchor_mm, nominal, reference, role, qualifier, all_reference, inline }
     }
 
     pub(crate) fn updated(&self) -> DrawingAnnotation {
@@ -702,13 +768,24 @@ impl DimensionEditor {
         if let Some(reference) = self.reference {
             updated.set_reference(reference);
         }
+        if let Some(role) = self.role {
+            updated.set_role(role);
+        }
+        if let Some(qualifier) = self.qualifier {
+            updated.set_qualifier(qualifier);
+        }
         updated
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, viewport: Rect, canvas: &Canvas, lang: &I18n) -> DimensionEditorOutcome {
         let anchor = canvas.screen(viewport, self.anchor_mm);
         let hints = (lang.t("drawing-inline-note-top", "Dimension note"), lang.t("drawing-inline-note-bottom", "Text below the dimension line"));
-        let mut mini = TwoRowMini::Dimension { reference: self.reference.as_mut() };
+        let mut mini = TwoRowMini::Dimension {
+            reference: self.reference.as_mut(),
+            role: self.role.as_mut(),
+            qualifier: self.qualifier.as_mut(),
+            all_reference: self.all_reference,
+        };
         match self.inline.show(ui, viewport, anchor, TwoRowAnchorSide::Center, Some(&self.nominal), hints, lang, &mut mini) {
             TwoRowOutcome::Continue => DimensionEditorOutcome::Continue,
             TwoRowOutcome::Commit => DimensionEditorOutcome::Commit(self.updated()),
@@ -867,6 +944,32 @@ fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
         NormcontrolIssue::HoleCalloutOverlap { first, second } => {
             lang.f("drawing-tr-issue-hole-overlap", "Hole designations { $first } and { $second } overlap.", &[("first", first), ("second", second)])
         }
+        NormcontrolIssue::MissingAllReferenceNote => {
+            lang.t("drawing-tr-issue-missing-all-ref", "All-reference mode is on, but TT lacks «Размеры для справок».").to_owned()
+        }
+        NormcontrolIssue::AllReferenceModeHasStar => {
+            lang.t("drawing-tr-issue-all-ref-star", "All-reference mode is on, but a star «*» remains in TT or on a dimension.").to_owned()
+        }
+        NormcontrolIssue::AllDimensionsMarkedReference => {
+            lang.t("drawing-tr-issue-all-ref-mode", "Every dimension on the sheet is reference; switch on all-reference mode instead.").to_owned()
+        }
+        NormcontrolIssue::MissingToolControlledNote => {
+            lang.t("drawing-tr-issue-missing-tool-note", "A tool-controlled dimension requires its TT note.").to_owned()
+        }
+        NormcontrolIssue::DanglingToolControlledNote => {
+            lang.t("drawing-tr-issue-dangling-tool-note", "TT has a tool-controlled note, but no dimension is tool-controlled.").to_owned()
+        }
+        NormcontrolIssue::MissingFittingAllowanceNote => {
+            lang.t("drawing-tr-issue-missing-fitting-note", "A fitting-allowance dimension requires its TT note.").to_owned()
+        }
+        NormcontrolIssue::DanglingFittingAllowanceNote => {
+            lang.t("drawing-tr-issue-dangling-fitting-note", "TT has a fitting-allowance note, but no dimension has that qualifier.").to_owned()
+        }
+        NormcontrolIssue::ReferenceOrApproxHasTolerance { annotation } => lang.f(
+            "drawing-tr-issue-ref-tolerance",
+            "Reference or approximate dimension { $index } must not carry limiting deviations.",
+            &[("index", &(annotation + 1).to_string())],
+        ),
     }
 }
 
@@ -881,6 +984,8 @@ pub(crate) struct RequirementsEditor {
     needs_fit: bool,
     just_opened: bool,
     popup_open_prev: bool,
+    all_reference_toggle: Option<bool>,
+    sync_requested: bool,
 }
 
 impl RequirementsEditor {
@@ -896,6 +1001,8 @@ impl RequirementsEditor {
             needs_fit: true,
             just_opened: true,
             popup_open_prev: false,
+            all_reference_toggle: None,
+            sync_requested: false,
         };
         if let Some(viewport) = viewport.filter(|viewport| viewport.is_positive()) {
             editor.fit(canvas, viewport);
@@ -1004,6 +1111,13 @@ impl RequirementsEditor {
         if toolbar_cancel {
             cancel = true;
         }
+        if let Some(enabled) = self.all_reference_toggle.take() {
+            return RequirementsOutcome::SetAllReference(enabled);
+        }
+        if self.sync_requested {
+            self.sync_requested = false;
+            return RequirementsOutcome::SyncReference;
+        }
         if !commit && !cancel {
             self.show_area_editor(ui, area_rect, canvas, lang);
         }
@@ -1080,6 +1194,8 @@ impl RequirementsEditor {
         let mut insert_symbol: Option<&'static str> = None;
         let mut commit = false;
         let mut cancel = false;
+        let mut all_reference_toggle = None;
+        let mut sync_reference = false;
         let area_resp =
             egui::Area::new(egui::Id::new("tt-inline-toolbar")).order(egui::Order::Foreground).fixed_pos(viewport.min).show(ui.ctx(), |ui| {
                 let frame = egui::Frame::NONE
@@ -1113,6 +1229,15 @@ impl RequirementsEditor {
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
+                        let mut all_reference = page.all_dimensions_reference;
+                        if ui.checkbox(&mut all_reference, lang.t("drawing-all-reference-mode", "All dimensions reference")).changed() {
+                            all_reference_toggle = Some(all_reference);
+                        }
+                        if ui.button(lang.t("drawing-sync-reference-tt", "Sync GOST notes in TT")).clicked() {
+                            sync_reference = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
                         ui.strong(normcontrol_label);
                         if issue_lines.is_empty() {
                             ui.weak(ok_text);
@@ -1129,6 +1254,12 @@ impl RequirementsEditor {
         }
         if let Some(symbol) = insert_symbol {
             self.insert_symbol(ui.ctx(), symbol);
+        }
+        if let Some(enabled) = all_reference_toggle {
+            self.all_reference_toggle = Some(enabled);
+        }
+        if sync_reference {
+            self.sync_requested = true;
         }
         (area_resp.response.rect, commit, cancel)
     }
@@ -1225,5 +1356,35 @@ mod tests {
         assert_eq!(updated.kind, LeaderKind::Note);
         assert_eq!(updated.shelf_side, LeaderShelfSide::Right);
         assert!(updated.tips.iter().all(|tip| tip.ending.is_none()));
+    }
+
+    #[test]
+    fn dimension_inline_editor_exposes_semantics_for_all_eight_dimension_types() {
+        let page = flange_page();
+        let samples = [
+            json!({"anchors":[{"id":"a","kind":"start"},{"id":"b","kind":"end"}],"direction":"horizontal","placement":[10.0, 20.0]}),
+            json!({"edges":["e1","e2"],"placement":[10.0, 20.0]}),
+            json!({"arc":"a","placement":[10.0, 20.0]}),
+            json!({"arc":"a","fraction":0.5,"placement":[10.0, 20.0]}),
+            json!({"diameter_target":"d","fraction":0.5,"placement":[10.0, 20.0]}),
+            json!({"rect_edges":["e1","e2"],"fraction":0.5,"placement":[10.0, 20.0]}),
+            json!({"chamfer_edge":"c","placement":[10.0, 20.0]}),
+            json!({"slope_edge":"s","format":"ratio","fraction":0.5,"placement":[10.0, 20.0]}),
+        ];
+        for sample in samples {
+            let original: DrawingAnnotation = serde_json::from_value(sample).unwrap();
+            assert!(original.reference().is_some(), "all eight dimension types expose reference");
+            assert!(original.role().is_some());
+            assert!(original.qualifier().is_some());
+            let mut editor = DimensionEditor::open(&page, 0, 0, original.clone(), "25".into());
+            assert_eq!(editor.reference, Some(false));
+            editor.reference = Some(true);
+            editor.role = Some(DimensionRole::Mounting);
+            editor.qualifier = Some(DimensionQualifier::Approximate);
+            let updated = editor.updated();
+            assert_eq!(updated.reference(), Some(true));
+            assert_eq!(updated.role(), Some(DimensionRole::Mounting));
+            assert_eq!(updated.qualifier(), Some(DimensionQualifier::Approximate));
+        }
     }
 }

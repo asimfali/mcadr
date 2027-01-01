@@ -1120,6 +1120,8 @@ pub(crate) enum DrawingAction<'a> {
     AddLeader(&'a DrawingPage, LeaderAnnotation),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     SetTechnicalRequirements(&'a DrawingPage, Vec<String>),
+    SetAllDimensionsReference(&'a DrawingPage, bool),
+    SyncReferenceTechnicalRequirements(&'a DrawingPage),
     SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
     MoveFlat { sheet_index: usize, origin: [f64; 2] },
     EditPartBreak { page_index: usize, view: DimensionView, axis: BreakAxis, start: f64, end: f64 },
@@ -1720,6 +1722,24 @@ fn annotation_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &
             continue;
         }
         let kind = dimensions::annotation_label(lang, &annotation);
+        let mut marks: Vec<String> = Vec::new();
+        if annotation.reference() == Some(true) && !page.is_some_and(|p| p.all_dimensions_reference) {
+            marks.push("*".into());
+        }
+        match annotation.role() {
+            Some(mcadr_drawing::dimension::DimensionRole::Overall) => marks.push(lang.t("drawing-tree-mark-overall", "Габ.").into()),
+            Some(mcadr_drawing::dimension::DimensionRole::Mounting) => marks.push(lang.t("drawing-tree-mark-mounting", "Уст.").into()),
+            Some(mcadr_drawing::dimension::DimensionRole::Mating) => marks.push(lang.t("drawing-tree-mark-mating", "Прис.").into()),
+            _ => {}
+        }
+        match annotation.qualifier() {
+            Some(mcadr_drawing::dimension::DimensionQualifier::Approximate) => marks.push("≈".into()),
+            Some(mcadr_drawing::dimension::DimensionQualifier::ToolControlled) => marks.push(lang.t("drawing-tree-mark-tool", "Инстр.").into()),
+            Some(mcadr_drawing::dimension::DimensionQualifier::FittingAllowance) => marks.push(lang.t("drawing-tree-mark-fitting", "Приг.").into()),
+            _ => {}
+        }
+        let marks = if marks.is_empty() { String::new() } else { format!(" [{}]", marks.join(" ")) };
+        let kind = format!("{kind}{marks}");
         let label = if let Some(mark) = page.and_then(|p| p.dimension_label(index)) {
             format!("{}: {kind} {} ({view})", index + 1, mark.text)
         } else if let Some(note) = annotation.note() {
@@ -3798,6 +3818,9 @@ impl Standalone {
         let mut show_hidden_hole_callouts = false;
         let mut start_leader = false;
         let mut open_requirements = false;
+        let all_reference_mode = page_index.and_then(|index| self.pages().get(index)).is_some_and(|page| page.all_dimensions_reference);
+        let mut toggle_all_reference = None;
+        let mut sync_reference = false;
 
         ui.group(|ui| {
             ui.strong(lang.t("drawing-tables-group", "Tables"));
@@ -3846,6 +3869,17 @@ impl Standalone {
                 .clicked()
                 {
                     open_requirements = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let mut all_ref = all_reference_mode;
+                let all_label = lang.t("drawing-all-reference-mode", "All dimensions reference");
+                if ui.checkbox(&mut all_ref, all_label).changed() {
+                    toggle_all_reference = Some(all_ref);
+                }
+                let sync_label = lang.t("drawing-sync-reference-tt", "Sync GOST notes in TT");
+                if ui.button(sync_label).clicked() {
+                    sync_reference = true;
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -3900,6 +3934,12 @@ impl Standalone {
             }
         });
 
+        if let Some(enabled) = toggle_all_reference {
+            self.set_all_dimensions_reference(&page_name, enabled).ok();
+        }
+        if sync_reference {
+            self.sync_reference_technical_requirements(&page_name).ok();
+        }
         if let Some(show) = toggle_bend_table {
             self.set_sheet_bend_table(selected, Some(show), ui.ctx().clone(), sources());
         }
@@ -4196,6 +4236,25 @@ impl Standalone {
     pub(crate) fn set_technical_requirements(&mut self, sheet_name: &str, lines: Vec<String>) -> Result<(), String> {
         let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
         self.session_edit(|session| session.set_technical_requirements(index, lines))
+    }
+
+    pub(crate) fn set_all_dimensions_reference(&mut self, sheet_name: &str, enabled: bool) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_all_dimensions_reference(index, enabled))
+    }
+
+    pub(crate) fn sync_reference_technical_requirements(&mut self, sheet_name: &str) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| {
+            let sheet = session.doc().sheets().get(index).ok_or("missing drawing sheet")?;
+            let name = sheet.get("name").and_then(Value::as_str).ok_or("missing sheet name")?.to_owned();
+            let template = session.doc().sheet_standard(index)?;
+            let mut preview = DrawingPreview::default();
+            let rendered = preview.render_with(session.doc(), &|_| None)?;
+            let page = rendered.pages.iter().find(|page| page.name == name).ok_or("missing drawing page")?;
+            let lines = mcadr_model::drawing::automation::sync_reference_technical_requirements(page, &template);
+            session.set_technical_requirements(index, lines)
+        })
     }
 
     pub(crate) fn remove_annotation(&mut self, sheet_name: &str, annotation: &DrawingAnnotation) -> Result<(), String> {
@@ -5332,6 +5391,16 @@ impl Standalone {
                 } else if let Some(DrawingAction::SetTechnicalRequirements(page, lines)) = action {
                     let name = page.name.clone();
                     if let Err(error) = self.set_technical_requirements(&name, lines) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SetAllDimensionsReference(page, enabled)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_all_dimensions_reference(&name, enabled) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SyncReferenceTechnicalRequirements(page)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.sync_reference_technical_requirements(&name) {
                         self.error = Some(error);
                     }
                 } else if let Some(DrawingAction::SetBendTableOrigin { sheet_index, origin }) = action {
@@ -7753,6 +7822,18 @@ impl Preview {
                     if let Some((center, scale)) = editor.prev_canvas() {
                         view.canvas.restore(center, scale);
                     }
+                }
+                leaders::RequirementsOutcome::SetAllReference(enabled) => {
+                    if let Some((center, scale)) = editor.prev_canvas() {
+                        view.canvas.restore(center, scale);
+                    }
+                    pick = Some(DrawingAction::SetAllDimensionsReference(page, enabled));
+                }
+                leaders::RequirementsOutcome::SyncReference => {
+                    if let Some((center, scale)) = editor.prev_canvas() {
+                        view.canvas.restore(center, scale);
+                    }
+                    pick = Some(DrawingAction::SyncReferenceTechnicalRequirements(page));
                 }
             }
         }
@@ -13340,5 +13421,58 @@ mod tests {
             "tree Reset clears manual placement"
         );
         let _ = dir;
+    }
+
+    #[test]
+    fn dimension_tree_labels_show_reference_role_and_qualifier_marks() {
+        let lang = crate::i18n::I18n::of("ru");
+        let metadata = serde_json::json!({"drawing.dimensions": [
+            {
+                "anchors": [{"id": "a", "kind": "start"}, {"id": "b", "kind": "end"}],
+                "direction": "horizontal",
+                "placement": [10.0, 20.0],
+                "reference": true,
+                "role": "overall",
+                "qualifier": "approximate"
+            }
+        ]});
+        let (rows, leaders) = annotation_rows(Some(&metadata), None, &lang);
+        assert!(leaders.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].label.contains("*"), "{}", rows[0].label);
+        assert!(rows[0].label.contains("Габ."), "{}", rows[0].label);
+        assert!(rows[0].label.contains("≈"), "{}", rows[0].label);
+    }
+
+    #[test]
+    fn standalone_all_reference_mode_and_sync_are_undoable() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[1].all_dimensions_reference);
+        drawing.set_all_dimensions_reference("compare", true).unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].all_dimensions_reference);
+        drawing.sync_reference_technical_requirements("compare").unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].technical_requirements.iter().any(|line| line == "Размеры для справок"));
+        assert!(!drawing.pages()[1].technical_requirements.iter().any(|line| line.trim_start().starts_with('*')));
+        drawing.undo().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[1].technical_requirements.iter().any(|line| line == "Размеры для справок"));
+        drawing.undo().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[1].all_dimensions_reference);
+        drawing.redo().unwrap();
+        drawing.redo().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].all_dimensions_reference);
+        assert!(drawing.pages()[1].technical_requirements.iter().any(|line| line == "Размеры для справок"));
     }
 }

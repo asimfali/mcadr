@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, TopoId};
 use mcadr_drawing::dimension::{
-    AngularLine, ArcLengthLine, ChamferCallout, DiameterLine, DiameterStyle, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension,
-    LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, angle_text,
+    AngularLine, ArcLengthLine, ChamferCallout, DiameterLine, DiameterStyle, DimensionEnd, DimensionLabelStyle, DimensionLayout, DimensionLine,
+    DimensionQualifier, DimensionRole, LinearDimension, LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine,
+    SlopeFormat, SlopeLine, SpherePrefix, angle_text,
 };
 use mcadr_drawing::font::{FontFace, TextStyle};
 use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderShelfSide, LeaderTip};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 use mcadr_drawing::sheet::{
-    DimensionStyle, DrawingAutomationSettings, DrawingElement, LeaderEnding, LeaderStyle, ResolvedLayer, SmartDimensionRules, StandardTemplate,
+    DimensionStyle, DrawingAutomationSettings, DrawingElement, LeaderEnding, LeaderStyle, ReferenceDimStyle, ResolvedLayer, SmartDimensionRules,
+    StandardTemplate,
 };
 use mcadr_math::{Vec2, orient2d_det, parallel2d};
 use mcadr_ops::{Flat, FlatPiece};
@@ -21,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 pub const METADATA_KEY: &str = "drawing.dimensions";
 pub const TECHNICAL_REQUIREMENTS_KEY: &str = "drawing.technical_requirements";
+pub const ALL_DIMENSIONS_REFERENCE_KEY: &str = "drawing.all_dimensions_reference";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +83,10 @@ pub struct DrawingDimension {
     /// Reference size of a closed chain (GOST 2.307-2011, 4.13); marked automatically.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     /// Sheet-thickness dimension with GOST 2.309 "no material removal" symbols on both extension lines.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_removal: bool,
@@ -104,6 +111,10 @@ pub struct AngularDimension {
     pub from_zero: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +128,12 @@ pub struct ArcLengthDimension {
     pub view: DimensionView,
     pub arc: String,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +162,12 @@ pub struct RadiusDimension {
     pub shared_arcs: Vec<RadiusAnchor>,
     #[serde(default, skip_serializing_if = "SpherePrefix::is_none")]
     pub sphere: SpherePrefix,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +188,12 @@ pub struct DiameterDimension {
     pub sphere: SpherePrefix,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hole_group: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_offset: Option<f64>,
@@ -182,6 +211,12 @@ pub struct RectSectionDimension {
     pub rect_edges: [String; 2],
     pub fraction: f64,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +232,12 @@ pub struct ChamferDimension {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub omitted: bool,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +257,12 @@ pub struct SlopeDimension {
     pub direct: bool,
     pub fraction: f64,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
+    #[serde(default, skip_serializing_if = "DimensionRole::is_working")]
+    pub role: DimensionRole,
+    #[serde(default, skip_serializing_if = "DimensionQualifier::is_none")]
+    pub qualifier: DimensionQualifier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,7 +372,69 @@ impl DrawingAnnotation {
         match self {
             Self::Linear(dimension) => dimension.reference = reference,
             Self::Angular(dimension) => dimension.reference = reference,
-            _ => {}
+            Self::ArcLength(dimension) => dimension.reference = reference,
+            Self::Radius(dimension) => dimension.reference = reference,
+            Self::Diameter(dimension) => dimension.reference = reference,
+            Self::RectSection(dimension) => dimension.reference = reference,
+            Self::Chamfer(dimension) => dimension.reference = reference,
+            Self::Slope(dimension) => dimension.reference = reference,
+            Self::Leader(_) => {}
+        }
+    }
+
+    pub fn role(&self) -> Option<DimensionRole> {
+        match self {
+            Self::Linear(dimension) => Some(dimension.role),
+            Self::Angular(dimension) => Some(dimension.role),
+            Self::ArcLength(dimension) => Some(dimension.role),
+            Self::Radius(dimension) => Some(dimension.role),
+            Self::Diameter(dimension) => Some(dimension.role),
+            Self::RectSection(dimension) => Some(dimension.role),
+            Self::Chamfer(dimension) => Some(dimension.role),
+            Self::Slope(dimension) => Some(dimension.role),
+            Self::Leader(_) => None,
+        }
+    }
+
+    pub fn set_role(&mut self, role: DimensionRole) {
+        match self {
+            Self::Linear(dimension) => dimension.role = role,
+            Self::Angular(dimension) => dimension.role = role,
+            Self::ArcLength(dimension) => dimension.role = role,
+            Self::Radius(dimension) => dimension.role = role,
+            Self::Diameter(dimension) => dimension.role = role,
+            Self::RectSection(dimension) => dimension.role = role,
+            Self::Chamfer(dimension) => dimension.role = role,
+            Self::Slope(dimension) => dimension.role = role,
+            Self::Leader(_) => {}
+        }
+    }
+
+    pub fn qualifier(&self) -> Option<DimensionQualifier> {
+        match self {
+            Self::Linear(dimension) => Some(dimension.qualifier),
+            Self::Angular(dimension) => Some(dimension.qualifier),
+            Self::ArcLength(dimension) => Some(dimension.qualifier),
+            Self::Radius(dimension) => Some(dimension.qualifier),
+            Self::Diameter(dimension) => Some(dimension.qualifier),
+            Self::RectSection(dimension) => Some(dimension.qualifier),
+            Self::Chamfer(dimension) => Some(dimension.qualifier),
+            Self::Slope(dimension) => Some(dimension.qualifier),
+            Self::Leader(_) => None,
+        }
+    }
+
+    pub fn set_qualifier(&mut self, qualifier: DimensionQualifier) {
+        match self {
+            Self::Linear(dimension) => dimension.qualifier = qualifier,
+            Self::Angular(dimension) => dimension.qualifier = qualifier,
+            Self::ArcLength(dimension) => dimension.qualifier = qualifier,
+            Self::Radius(dimension) => dimension.qualifier = qualifier,
+            Self::Diameter(dimension) => dimension.qualifier = qualifier,
+            Self::RectSection(dimension) => dimension.qualifier = qualifier,
+            Self::Chamfer(dimension) => dimension.qualifier = qualifier,
+            Self::Slope(dimension) => dimension.qualifier = qualifier,
+            Self::Leader(_) => {}
         }
     }
 
@@ -425,7 +534,13 @@ impl DrawingAnnotation {
         match self {
             Self::Linear(dimension) => Some(dimension.reference),
             Self::Angular(dimension) => Some(dimension.reference),
-            _ => None,
+            Self::ArcLength(dimension) => Some(dimension.reference),
+            Self::Radius(dimension) => Some(dimension.reference),
+            Self::Diameter(dimension) => Some(dimension.reference),
+            Self::RectSection(dimension) => Some(dimension.reference),
+            Self::Chamfer(dimension) => Some(dimension.reference),
+            Self::Slope(dimension) => Some(dimension.reference),
+            Self::Leader(_) => None,
         }
     }
 }
@@ -1631,6 +1746,7 @@ pub struct DimensionGeometry {
     pub(super) smart: SmartDimensionRules,
     pub(super) leaders: LeaderStyle,
     pub(super) automation: DrawingAutomationSettings,
+    pub(super) reference_dim: ReferenceDimStyle,
     dim_line: ResolvedLayer,
     arrow: ResolvedLayer,
     ext_line: ResolvedLayer,
@@ -1639,6 +1755,10 @@ pub struct DimensionGeometry {
 }
 
 impl DimensionGeometry {
+    pub(super) fn label_style(&self, all_dimensions_reference: bool) -> DimensionLabelStyle {
+        self.reference_dim.label_style(&self.automation.reference_suffix, all_dimensions_reference)
+    }
+
     pub(super) fn flat(flat: &Flat, transform: super::ViewTransform, template: &StandardTemplate, text_style: TextStyle) -> Self {
         let mut targets = BTreeMap::new();
         let mut corners = BTreeMap::new();
@@ -1827,6 +1947,7 @@ impl DimensionGeometry {
             smart: template.smart_dimensions,
             leaders: template.leaders,
             automation: template.automation.clone(),
+            reference_dim: template.reference_dim.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -1992,6 +2113,7 @@ impl DimensionGeometry {
             smart: template.smart_dimensions,
             leaders: template.leaders,
             automation: template.automation.clone(),
+            reference_dim: template.reference_dim.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -2049,6 +2171,7 @@ impl DimensionGeometry {
             smart: template.smart_dimensions,
             leaders: template.leaders,
             automation: template.automation.clone(),
+            reference_dim: template.reference_dim.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -2066,6 +2189,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             automation: self.automation.clone(),
+            reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -2083,6 +2207,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             automation: self.automation.clone(),
+            reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -2100,6 +2225,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             automation: self.automation.clone(),
+            reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -2117,6 +2243,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             automation: self.automation.clone(),
+            reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
             arrow: self.arrow,
             ext_line: self.ext_line,
@@ -2237,6 +2364,7 @@ impl DimensionGeometry {
         Some((k, ring.step))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_lines(
         &self,
         pitch: Option<(usize, f64)>,
@@ -2245,18 +2373,20 @@ impl DimensionGeometry {
         ends: [DimensionEnd; 2],
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
         let layout = if let Some((count, step)) = pitch {
             let prefix = format!("{count}×{}=", self.style.format_length(step));
-            line.layout_with_prefix_and_note(&prefix, note, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_prefix_and_note_styled(&prefix, note, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         } else {
-            line.layout_with_note(note, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_note_styled(note, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_angle(
         &self,
         pitch: Option<(usize, f64)>,
@@ -2264,27 +2394,30 @@ impl DimensionGeometry {
         line: &AngularLine,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
         let layout = if let Some((count, step)) = pitch {
             let prefix = format!("{count}×{}=", angle_text(step));
-            line.layout_with_prefix_and_note(&prefix, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_prefix_and_note_styled(&prefix, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         } else {
-            line.layout_with_prefix_and_note("", note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_prefix_and_note_styled("", note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_arc_length(
         &self,
         line: &ArcLengthLine,
         note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
@@ -2334,7 +2467,18 @@ impl DimensionGeometry {
             }
             let concentric = self.data.arcs.values().any(|other| other.center == circle.center && other.radius != circle.radius)
                 || self.data.circles.iter().any(|&(c, r)| c == circle.center && r != circle.radius);
-            return Some(ArcLengthLine { center, radius_mm, source_radius_mm, start_rad: 0.0, sweep_rad: TAU, nominal_mm, concentric });
+            return Some(ArcLengthLine {
+                center,
+                radius_mm,
+                source_radius_mm,
+                start_rad: 0.0,
+                sweep_rad: TAU,
+                nominal_mm,
+                concentric,
+                reference: dimension.reference,
+                role: dimension.role,
+                qualifier: dimension.qualifier,
+            });
         }
         let arc = self.data.arcs.get(&id)?;
         let center = self.transform.paper(arc.center.into());
@@ -2347,31 +2491,47 @@ impl DimensionGeometry {
         }
         let concentric = self.data.arcs.values().any(|other| other.center == arc.center && other.radius != arc.radius)
             || self.data.circles.iter().any(|&(center, radius)| center == arc.center && radius != arc.radius);
-        Some(ArcLengthLine { center, radius_mm, source_radius_mm, start_rad: arc.start, sweep_rad: arc.sweep, nominal_mm, concentric })
+        Some(ArcLengthLine {
+            center,
+            radius_mm,
+            source_radius_mm,
+            start_rad: arc.start,
+            sweep_rad: arc.sweep,
+            nominal_mm,
+            concentric,
+            reference: dimension.reference,
+            role: dimension.role,
+            qualifier: dimension.qualifier,
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_radius(
         &self,
         line: &RadiusLine,
         note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_shared_radius(
         &self,
         line: &SharedRadiusLine,
         note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout_with_leaders_and_note(note, self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout =
+            line.layout_with_leaders_and_note_styled(note, self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
@@ -2385,17 +2545,29 @@ impl DimensionGeometry {
         note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
         let layout = if let Some(count) = holes {
-            line.layout_holes_with_leaders_and_note(count, note, self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_holes_with_leaders_and_note_styled(
+                count,
+                note,
+                self.style,
+                self.leaders,
+                self.dim_line.width_mm,
+                &self.text_style,
+                face,
+                strokes,
+                labels,
+            )
         } else {
-            line.layout_with_note(sphere, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+            line.layout_with_note_styled(sphere, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_slope(
         &self,
         line: &SlopeLine,
@@ -2403,35 +2575,40 @@ impl DimensionGeometry {
         note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> Option<DimensionLayout> {
         let start = strokes.len();
-        let layout = line.layout_with_note(format, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)?;
+        let layout = line.layout_with_note_styled(format, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)?;
         self.apply_dimension_layers(&mut strokes[start..]);
         Some(layout)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_chamfer(
         &self,
         line: &ChamferCallout,
         note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_rect_section(
         &self,
         line: &RectSectionLine,
         note: Option<&str>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout_with_note(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
@@ -2514,7 +2691,14 @@ impl DimensionGeometry {
             };
             tips.push(tip);
         }
-        Some(SharedRadiusLine { tips, placement: dimension.placement, nominal_mm: expected_radius? })
+        Some(SharedRadiusLine {
+            tips,
+            placement: dimension.placement,
+            nominal_mm: expected_radius?,
+            reference: dimension.reference,
+            role: dimension.role,
+            qualifier: dimension.qualifier,
+        })
     }
 
     pub(super) fn resolve_radius(&self, dimension: &RadiusDimension) -> Option<RadiusLine> {
@@ -2544,6 +2728,9 @@ impl DimensionGeometry {
                 line_style: dimension.line_style,
                 corner: None,
                 sphere: dimension.sphere,
+                reference: dimension.reference,
+                role: dimension.role,
+                qualifier: dimension.qualifier,
             });
         }
         let arc = self.data.arcs.get(&id)?;
@@ -2571,6 +2758,9 @@ impl DimensionGeometry {
             line_style: dimension.line_style,
             corner: self.data.small_fillet_corners.get(&id).map(|&p| self.transform.paper(p.into())),
             sphere: dimension.sphere,
+            reference: dimension.reference,
+            role: dimension.role,
+            qualifier: dimension.qualifier,
         })
     }
 
@@ -2699,6 +2889,9 @@ impl DimensionGeometry {
                         direction: [cos, sin],
                         placement: dimension.placement,
                         nominal_mm: circle.radius * 2.0,
+                        reference: dimension.reference,
+                        role: dimension.role,
+                        qualifier: dimension.qualifier,
                     });
                 }
                 if dimension.diameter_style == DiameterStyle::Holes
@@ -2723,7 +2916,9 @@ impl DimensionGeometry {
                         placement: dimension.placement,
                         nominal_mm: cyl.radius * 2.0,
                         mark: LinearMark::Plain,
-                        reference: false,
+                        reference: dimension.reference,
+                        role: dimension.role,
+                        qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
                     }));
                 }
@@ -2758,7 +2953,9 @@ impl DimensionGeometry {
                         placement: dimension.placement,
                         nominal_mm: r * 2.0,
                         mark: LinearMark::Plain,
-                        reference: false,
+                        reference: dimension.reference,
+                        role: dimension.role,
+                        qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
                     }));
                 }
@@ -2782,7 +2979,9 @@ impl DimensionGeometry {
                     placement: dimension.placement,
                     nominal_mm: cyl.radius * 2.0,
                     mark: LinearMark::Plain,
-                    reference: false,
+                    reference: dimension.reference,
+                    role: dimension.role,
+                    qualifier: dimension.qualifier,
                     label_offset: dimension.label_offset,
                 }))
             }
@@ -2799,6 +2998,9 @@ impl DimensionGeometry {
                         direction: [cos, sin],
                         placement: dimension.placement,
                         nominal_mm: circle.radius * 2.0,
+                        reference: dimension.reference,
+                        role: dimension.role,
+                        qualifier: dimension.qualifier,
                     });
                 }
                 if let Some(arc) = self.data.arcs.get(&id) {
@@ -2821,6 +3023,9 @@ impl DimensionGeometry {
                         direction: [cos, sin],
                         placement: dimension.placement,
                         nominal_mm: arc.radius * 2.0,
+                        reference: dimension.reference,
+                        role: dimension.role,
+                        qualifier: dimension.qualifier,
                     });
                 }
                 let cyl = self.data.cylinders.get(&id)?;
@@ -2841,6 +3046,9 @@ impl DimensionGeometry {
                     direction: [normal.x * sign, normal.y * sign],
                     placement: dimension.placement,
                     nominal_mm: cyl.radius * 2.0,
+                    reference: dimension.reference,
+                    role: dimension.role,
+                    qualifier: dimension.qualifier,
                 })
             }
             DiameterStyle::Stepped => {
@@ -2868,6 +3076,9 @@ impl DimensionGeometry {
                     normal: [normal.x * sign, normal.y * sign],
                     placement: dimension.placement,
                     nominal_mm: cyl.radius * 2.0,
+                    reference: dimension.reference,
+                    role: dimension.role,
+                    qualifier: dimension.qualifier,
                 })
             }
         }
@@ -3147,6 +3358,8 @@ impl DimensionGeometry {
                 extensions_from: [0.0; 2],
                 from_zero: true,
                 reference: dimension.reference,
+                role: dimension.role,
+                qualifier: dimension.qualifier,
             });
         }
         let rays = angular_rays(&edges);
@@ -3158,7 +3371,17 @@ impl DimensionGeometry {
             return None;
         }
         let extensions_from = [start, end].map(|ray| self.extension_source(edges[rays[ray].1], rays[ray].0, center, radius_mm));
-        Some(AngularLine { center: origin, radius_mm, start_rad, sweep_rad, extensions_from, from_zero: false, reference: dimension.reference })
+        Some(AngularLine {
+            center: origin,
+            radius_mm,
+            start_rad,
+            sweep_rad,
+            extensions_from,
+            from_zero: false,
+            reference: dimension.reference,
+            role: dimension.role,
+            qualifier: dimension.qualifier,
+        })
     }
 
     /// Deterministic standard placements for a smart dimension confirmed by Enter/Space.
@@ -3609,6 +3832,8 @@ impl DimensionGeometry {
                 LinearMark::Plain
             },
             reference: dimension.reference,
+            role: dimension.role,
+            qualifier: dimension.qualifier,
             label_offset: dimension.label_offset,
         })
     }
@@ -3656,7 +3881,17 @@ impl DimensionGeometry {
         }
         let distance = |i: usize| (placement[i] - (anchors[0][i] + anchors[1][i]) * 0.5).abs();
         let direction = if distance(1) >= distance(0) { LinearDirection::Horizontal } else { LinearDirection::Vertical };
-        Some(LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Chamfer45, reference: false, label_offset: None })
+        Some(LinearDimension {
+            anchors,
+            placement,
+            direction,
+            nominal_mm,
+            mark: LinearMark::Chamfer45,
+            reference: dimension.reference,
+            role: dimension.role,
+            qualifier: dimension.qualifier,
+            label_offset: None,
+        })
     }
 
     fn incline(&self, id: TopoId) -> Option<([Vec2; 2], f64)> {
@@ -3730,6 +3965,9 @@ impl DimensionGeometry {
             gradient: gradient.abs(),
             rises_right: gradient > 0.0,
             baseline,
+            reference: d.reference,
+            role: d.role,
+            qualifier: d.qualifier,
         })
     }
 
@@ -3782,7 +4020,15 @@ impl DimensionGeometry {
         let [(first, first_side_mm), (_, second_side_mm)] = self.rect_edges_resolved(&dimension.rect_edges)?;
         let [a, b] = first.visible.first().copied().unwrap_or(first.endpoints);
         let tip = Vec2::new(a.x + (b.x - a.x) * dimension.fraction, a.y + (b.y - a.y) * dimension.fraction);
-        Some(RectSectionLine { tip: self.transform.paper(tip.into()), placement: dimension.placement, first_side_mm, second_side_mm })
+        Some(RectSectionLine {
+            tip: self.transform.paper(tip.into()),
+            placement: dimension.placement,
+            first_side_mm,
+            second_side_mm,
+            reference: dimension.reference,
+            role: dimension.role,
+            qualifier: dimension.qualifier,
+        })
     }
 
     pub(super) fn corner_guides(&self, dimension: &DrawingDimension) -> [Option<[[f64; 2]; 2]>; 2] {
@@ -4422,6 +4668,8 @@ mod hole_pattern_tests {
             label_offset: None,
             note: None,
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
         assert!(resolved.nominal_mm > 0.0);

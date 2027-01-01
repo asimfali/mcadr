@@ -634,3 +634,31 @@ fn auto_dimension_bends_is_listed_and_adds_dimensions() {
     let after = feature(&after_model, "drawing")["metadata"]["drawing.dimensions"].as_array().map_or(0, Vec::len);
     assert!(after > before, "auto_dimension_bends must add dimensions (before={before}, after={after})");
 }
+
+#[test]
+fn reference_dimension_commands_and_drawing_edits_are_exposed() {
+    let mut s = Server::default();
+    let commands = tool(&mut s, "list_commands", json!({})).1;
+    let listed = commands["commands"].as_array().unwrap();
+    for name in ["set_dimension_semantics", "set_all_dimensions_reference", "sync_reference_technical_requirements"] {
+        assert!(listed.iter().any(|command| command["name"] == name), "missing command `{name}`");
+    }
+    let drawing_command = listed.iter().find(|command| command["name"] == "drawing").unwrap();
+    for op in ["set_dimension_semantics", "set_all_dimensions_reference", "sync_reference_technical_requirements"] {
+        assert!(drawing_command["params"].to_string().contains(op), "drawing schema missing `{op}`");
+        assert!(drawing_command["description"].as_str().unwrap().contains(op), "drawing description missing `{op}`");
+    }
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/drawing-flange.json");
+    let (err, _) = tool(&mut s, "execute", json!({"command": "open", "params": {"path": fixture}}));
+    assert!(!err, "open fixture: {err}");
+    let (err, _) =
+        tool(&mut s, "execute", json!({"command": "set_all_dimensions_reference", "params": {"sheet": "drawing", "all_dimensions_reference": true}}));
+    assert!(!err, "set all dimensions reference: {err}");
+    let inspected = tool(&mut s, "inspect_model", json!({})).1;
+    assert_eq!(feature(&inspected, "drawing")["metadata"]["drawing.all_dimensions_reference"], json!(true));
+    let (err, _) = tool(&mut s, "execute", json!({"command": "sync_reference_technical_requirements", "params": {"sheet": "drawing"}}));
+    assert!(!err, "sync reference notes: {err}");
+    let (err, _) = tool(&mut s, "execute", json!({"command": "undo", "params": {}}));
+    assert!(!err, "undo sync: {err}");
+}

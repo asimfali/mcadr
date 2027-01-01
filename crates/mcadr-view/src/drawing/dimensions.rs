@@ -1,6 +1,6 @@
 use egui::Pos2;
 use mcadr_brep::TopoId;
-use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle, SlopeFormat, SpherePrefix};
+use mcadr_drawing::dimension::{DiameterStyle, DimensionQualifier, DimensionRole, LinearDirection, RadiusStyle, SlopeFormat, SpherePrefix};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::SmartDimensionRules;
 use mcadr_model::drawing::DrawingPage;
@@ -200,6 +200,8 @@ pub(super) struct DimensionTool {
     mode: Mode,
     repair_view: Option<DimensionView>,
     reference: bool,
+    role: DimensionRole,
+    qualifier: DimensionQualifier,
     series: Series,
     ordinate_placement: Option<[f64; 2]>,
     step: Step,
@@ -217,6 +219,8 @@ impl DimensionTool {
             mode,
             repair_view: None,
             reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
             series: Series::Single,
             ordinate_placement: None,
             step: Step::First,
@@ -232,6 +236,9 @@ impl DimensionTool {
     fn repair(dimension: &DrawingAnnotation) -> Self {
         let mut tool = Self::new(Mode::of(dimension));
         tool.repair_view = Some(dimension.view());
+        tool.reference = dimension.reference().unwrap_or(false);
+        tool.role = dimension.role().unwrap_or_default();
+        tool.qualifier = dimension.qualifier().unwrap_or_default();
         match dimension {
             DrawingAnnotation::Linear(d) => {
                 tool.square = d.square;
@@ -661,6 +668,42 @@ impl DrawingView {
 
     fn dimension_parameters(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
         if let Some(tool) = &mut self.dimension {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut tool.reference, i18n.t("drawing-inline-reference", "Reference (*)"))
+                    .on_hover_text(i18n.t("add-reference-hint", "Measured, constrains nothing"));
+                ui.label(i18n.t("drawing-inline-role", "Role"));
+                let role_label = |value: DimensionRole| match value {
+                    DimensionRole::Working => i18n.t("drawing-role-working", "Working"),
+                    DimensionRole::Overall => i18n.t("drawing-role-overall", "Overall"),
+                    DimensionRole::Mounting => i18n.t("drawing-role-mounting", "Mounting"),
+                    DimensionRole::Mating => i18n.t("drawing-role-mating", "Mating"),
+                };
+                egui::ComboBox::from_id_salt("dimension-tool-role").width(110.0).selected_text(role_label(tool.role)).show_ui(ui, |ui| {
+                    for value in [DimensionRole::Working, DimensionRole::Overall, DimensionRole::Mounting, DimensionRole::Mating] {
+                        ui.selectable_value(&mut tool.role, value, role_label(value));
+                    }
+                });
+                ui.label(i18n.t("drawing-inline-qualifier", "Qualifier"));
+                let qualifier_label = |value: DimensionQualifier| match value {
+                    DimensionQualifier::None => i18n.t("drawing-qualifier-none", "Normal"),
+                    DimensionQualifier::Approximate => i18n.t("drawing-qualifier-approximate", "Machining zone (≈)"),
+                    DimensionQualifier::ToolControlled => i18n.t("drawing-qualifier-tool", "Tool-controlled"),
+                    DimensionQualifier::FittingAllowance => i18n.t("drawing-qualifier-fitting", "Fitting allowance"),
+                };
+                egui::ComboBox::from_id_salt("dimension-tool-qualifier").width(160.0).selected_text(qualifier_label(tool.qualifier)).show_ui(
+                    ui,
+                    |ui| {
+                        for value in [
+                            DimensionQualifier::None,
+                            DimensionQualifier::Approximate,
+                            DimensionQualifier::ToolControlled,
+                            DimensionQualifier::FittingAllowance,
+                        ] {
+                            ui.selectable_value(&mut tool.qualifier, value, qualifier_label(value));
+                        }
+                    },
+                );
+            });
             if tool.mode == Mode::Smart {
                 if let Some(candidate) = tool.smart.candidates.get(tool.smart.selected) {
                     ui.horizontal_wrapped(|ui| {
@@ -1032,9 +1075,12 @@ impl DimensionTool {
         page.dimension_views.get(&view).map(|geometry| geometry.smart_dimension_rules().keep_active_after_placement).unwrap_or(true)
     }
 
-    fn for_candidate(candidate: &DimensionCandidate, rules: &SmartDimensionRules) -> Self {
+    fn for_candidate(&self, candidate: &DimensionCandidate, rules: &SmartDimensionRules) -> Self {
         let mut tool = Self::new(candidate.mode);
         tool.omitted = rules.chamfer_omitted;
+        tool.reference = self.reference;
+        tool.role = self.role;
+        tool.qualifier = self.qualifier;
         tool
     }
 
@@ -1049,6 +1095,9 @@ impl DimensionTool {
             sphere: self.sphere,
             note: None,
             note_below: None,
+            reference: self.reference,
+            role: self.role,
+            qualifier: self.qualifier,
         })
     }
 
@@ -1072,6 +1121,9 @@ impl DimensionTool {
             label_offset: None,
             note: None,
             note_below: None,
+            reference: self.reference,
+            role: self.role,
+            qualifier: self.qualifier,
         })
     }
 
@@ -1167,6 +1219,8 @@ impl DimensionTool {
             square: self.square && !from_zero,
             from_zero,
             reference: self.reference,
+            role: self.role,
+            qualifier: self.qualifier,
             no_removal: false,
             label_offset: None,
             note: None,
@@ -1188,6 +1242,8 @@ impl DimensionTool {
                     square: self.square && !from_zero,
                     from_zero,
                     reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     no_removal: false,
                     label_offset: None,
                     note: None,
@@ -1203,6 +1259,8 @@ impl DimensionTool {
                     placement,
                     from_zero,
                     reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 }))
@@ -1212,12 +1270,22 @@ impl DimensionTool {
                 omitted: self.omitted,
                 chamfer_edge: format!("{id:?}"),
                 placement,
+                reference: self.reference,
+                role: self.role,
+                qualifier: self.qualifier,
                 note: None,
                 note_below: None,
             })),
-            (Mode::ArcLength, Target::Arc(id), None) => {
-                Some(DrawingAnnotation::ArcLength(ArcLengthDimension { view, arc: format!("{id:?}"), placement, note: None, note_below: None }))
-            }
+            (Mode::ArcLength, Target::Arc(id), None) => Some(DrawingAnnotation::ArcLength(ArcLengthDimension {
+                view,
+                arc: format!("{id:?}"),
+                placement,
+                reference: self.reference,
+                role: self.role,
+                qualifier: self.qualifier,
+                note: None,
+                note_below: None,
+            })),
             _ => None,
         }
     }
@@ -1243,7 +1311,7 @@ impl DimensionTool {
         placement: [f64; 2],
         confirmed: bool,
     ) -> Option<Placement> {
-        let executor = Self::for_candidate(candidate, rules);
+        let executor = self.for_candidate(candidate, rules);
         let dimension = executor.preview_dimension(page, candidate, self.smart.anchor_cursor, placement)?;
         Some(Placement { dimension, confirmed, standard_placement: false })
     }
@@ -1678,6 +1746,9 @@ impl DimensionTool {
                     line_style: RadiusStyle::Short,
                     shared_arcs: vec![RadiusAnchor { arc: format!("{:?}", second.0), fraction: second.1 }],
                     sphere: SpherePrefix::None,
+                    reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 });
@@ -1698,6 +1769,9 @@ impl DimensionTool {
                     fraction: *fraction,
                     placement,
                     format,
+                    reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 });
@@ -1709,6 +1783,9 @@ impl DimensionTool {
                     rect_edges: edges.map(|id| format!("{id:?}")),
                     fraction: *fraction,
                     placement,
+                    reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 });
@@ -3029,6 +3106,8 @@ mod tests {
             label_offset: None,
             note: None,
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
 

@@ -2700,6 +2700,57 @@ impl DrawingSession {
         })
     }
 
+    /// Set reference flag, role and qualifier of a dimension annotation on standalone sheet `index`.
+    pub fn set_dimension_semantics(
+        &mut self,
+        sheet_index: usize,
+        annotation_index: usize,
+        reference: Option<bool>,
+        role: Option<mcadr_drawing::dimension::DimensionRole>,
+        qualifier: Option<mcadr_drawing::dimension::DimensionQualifier>,
+    ) -> Result<(), String> {
+        use super::dimensions::METADATA_KEY;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata = sheet.get_mut("metadata").and_then(Value::as_object_mut).ok_or("sheet metadata is missing")?;
+            let annotations = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing annotations are missing")?;
+            let entry =
+                annotations.get_mut(annotation_index).ok_or_else(|| format!("drawing annotation index {annotation_index} is out of range"))?;
+            let mut annotation: super::dimensions::DrawingAnnotation =
+                serde_json::from_value(entry.clone()).map_err(|e| format!("invalid drawing annotation: {e}"))?;
+            if matches!(annotation, super::dimensions::DrawingAnnotation::Leader(_)) {
+                return Err("leaders have no dimension semantics".into());
+            }
+            if let Some(reference) = reference {
+                annotation.set_reference(reference);
+            }
+            if let Some(role) = role {
+                annotation.set_role(role);
+            }
+            if let Some(qualifier) = qualifier {
+                annotation.set_qualifier(qualifier);
+            }
+            *entry = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Switch all-reference sheet mode on standalone sheet `index`.
+    pub fn set_all_dimensions_reference(&mut self, sheet_index: usize, enabled: bool) -> Result<(), String> {
+        use super::dimensions::ALL_DIMENSIONS_REFERENCE_KEY;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                sheet.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            if enabled {
+                metadata.insert(ALL_DIMENSIONS_REFERENCE_KEY.into(), Value::Bool(true));
+            } else {
+                metadata.remove(ALL_DIMENSIONS_REFERENCE_KEY);
+            }
+            Ok(())
+        })
+    }
+
     /// Remove one annotation from standalone drawing sheet `index` as one undoable edit.
     pub fn remove_annotation(&mut self, index: usize, annotation: &super::dimensions::DrawingAnnotation) -> Result<(), String> {
         use super::dimensions::METADATA_KEY;

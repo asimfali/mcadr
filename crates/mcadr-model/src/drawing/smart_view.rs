@@ -374,6 +374,8 @@ mod tests {
             view_frames: BTreeMap::new(),
             unresolved_dimensions: Vec::new(),
             technical_requirements: Vec::new(),
+            all_dimensions_reference: false,
+            reference_dim: Default::default(),
             tech_req_rects: Vec::new(),
             title_block_rect: None,
             title_block_template: None,

@@ -18361,6 +18361,14 @@ impl Viewer {
                 let params = json!({"sheet": page.name, "lines": lines});
                 self.send(Request::Command("set_technical_requirements", params));
             }
+            Some(crate::drawing::DrawingAction::SetAllDimensionsReference(page, enabled)) => {
+                let params = json!({"sheet": page.name, "all_dimensions_reference": enabled});
+                self.send(Request::Command("set_all_dimensions_reference", params));
+            }
+            Some(crate::drawing::DrawingAction::SyncReferenceTechnicalRequirements(page)) => {
+                let params = json!({"sheet": page.name});
+                self.send(Request::Command("sync_reference_technical_requirements", params));
+            }
             Some(crate::drawing::DrawingAction::EditTitleBlock(edit)) => {
                 self.send(Request::EditTitleBlock(edit));
             }

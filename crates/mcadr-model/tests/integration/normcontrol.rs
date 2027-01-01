@@ -120,8 +120,10 @@ fn normcontrol_syncs_reference_and_controlled_marks_with_tt() {
     // Partial references require a `*` note.
     add_dimension(&mut s, true, None);
     let report = check(&mut s);
-    assert_eq!(issue_kinds(&report), ["missing_reference_note"]);
+    assert_eq!(issue_kinds(&report), ["missing_reference_note", "all_dimensions_marked_reference"]);
     set_tt(&mut s, &["* Размеры для справок."]);
+    assert_eq!(issue_kinds(&check(&mut s)), ["all_dimensions_marked_reference"]);
+    add_dimension(&mut s, false, None);
     assert_eq!(check(&mut s)["issues"], json!([]));
 
     // A `*` note without reference dimensions is dangling.
@@ -144,6 +146,7 @@ fn normcontrol_syncs_reference_and_controlled_marks_with_tt() {
     // Both checks can be disabled by the automation rule.
     let mut s = single_view_plate();
     add_dimension(&mut s, true, None);
+    add_dimension(&mut s, false, None);
     set_tt(&mut s, &["** Размеры, обеспечиваемые инструментом."]);
     set_automation_flag(&mut s, "tt_check_reference_sync", false);
     assert_eq!(check(&mut s)["issues"], json!([]));
@@ -487,4 +490,102 @@ fn legacy_dimension_json_without_note_below_deserializes() {
     assert_eq!(dimension.note_below, None);
     let annotation = mcadr_model::drawing::dimensions::DrawingAnnotation::Linear(dimension);
     assert_eq!(annotation.note_below(), None);
+}
+
+#[test]
+fn reference_dimension_sync_and_all_reference_mode_commands() {
+    use mcadr_model::drawing::dimensions::{ALL_DIMENSIONS_REFERENCE_KEY, DrawingAnnotation};
+
+    let mut s = single_view_plate();
+    set_tt(&mut s, &["Острые кромки притупить."]);
+    add_dimension(&mut s, true, None);
+    add_dimension(&mut s, false, None);
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Острые кромки притупить.".to_owned(), "* Размер для справок".to_owned()]);
+
+    // Two references use the plural note.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 1, "reference": true}));
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Острые кромки притупить.".to_owned(), "* Размеры для справок".to_owned()]);
+
+    // All-reference mode replaces the star note with the plain note and suppresses stars in rendering.
+    run(&mut s, "set_all_dimensions_reference", json!({"sheet": "drawing", "all_dimensions_reference": true}));
+    let sheet = s.graph().nodes()[s.graph().find("drawing").unwrap() as usize].metadata.clone();
+    assert_eq!(sheet[ALL_DIMENSIONS_REFERENCE_KEY], json!(true));
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Острые кромки притупить.".to_owned(), "Размеры для справок".to_owned()]);
+    let p = page(&s);
+    assert!(p.all_dimensions_reference);
+    let texts: Vec<&str> = p.sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).map(|t| t.text.as_str()).collect();
+    assert!(!texts.is_empty());
+    assert!(texts.iter().all(|text| !text.trim_end().ends_with('*')), "all-reference mode must not draw stars: {texts:?}");
+    assert!(p.sheet.texts.iter().any(|t| t.text.contains("Размеры для справок")));
+
+    let report = check(&mut s);
+    assert_eq!(report["issues"], json!([]), "{report}");
+
+    // A star note or manually written star in all-reference mode is flagged.
+    set_tt(&mut s, &["Размеры для справок.", "* Размеры для справок."]);
+    let report = check(&mut s);
+    assert!(issue_kinds(&report).contains(&"all_reference_mode_has_star"), "{report}");
+    set_tt(&mut s, &["* Размеры для справок."]);
+    let report = check(&mut s);
+    let kinds = issue_kinds(&report);
+    assert!(kinds.contains(&"missing_all_reference_note"), "{report}");
+    assert!(kinds.contains(&"all_reference_mode_has_star"), "{report}");
+
+    // Leaving all-reference mode keeps explicit references visible again.
+    run(&mut s, "set_all_dimensions_reference", json!({"sheet": "drawing", "all_dimensions_reference": false}));
+    let sheet = s.graph().nodes()[s.graph().find("drawing").unwrap() as usize].metadata.clone();
+    assert!(!sheet.contains_key(ALL_DIMENSIONS_REFERENCE_KEY));
+    let p = page(&s);
+    assert!(!p.all_dimensions_reference);
+    let annotation: DrawingAnnotation = p.annotations()[0].clone();
+    assert_eq!(annotation.reference(), Some(true));
+}
+
+#[test]
+fn special_qualifier_notes_sync_and_normcontrol() {
+    let mut s = single_view_plate();
+    add_dimension(&mut s, false, None);
+    set_tt(&mut s, &["Пользовательский пункт."]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "role": "overall", "qualifier": "tool_controlled"}));
+    let p = page(&s);
+    let annotation = &p.annotations()[0];
+    assert_eq!(annotation.role(), Some(mcadr_drawing::dimension::DimensionRole::Overall));
+    assert_eq!(annotation.qualifier(), Some(mcadr_drawing::dimension::DimensionQualifier::ToolControlled));
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    let lines = page(&s).technical_requirements;
+    assert_eq!(lines, vec!["Пользовательский пункт.".to_owned(), "* Размер обеспечивается инструментом".to_owned()]);
+    assert_eq!(check(&mut s)["issues"], json!([]));
+
+    // Missing and dangling tool-controlled notes.
+    set_tt(&mut s, &["Пользовательский пункт."]);
+    let report = check(&mut s);
+    assert_eq!(issue_kinds(&report), vec!["missing_tool_controlled_note"]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "qualifier": "fitting_allowance"}));
+    let report = check(&mut s);
+    assert_eq!(issue_kinds(&report), vec!["missing_fitting_allowance_note"]);
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Пользовательский пункт.".to_owned(), "* Размер с припуском на пригонку".to_owned()]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "qualifier": "none"}));
+    set_tt(&mut s, &["* Размер с припуском на пригонку".to_owned().as_str()]);
+    let report = check(&mut s);
+    assert!(issue_kinds(&report).contains(&"dangling_fitting_allowance_note"), "{report}");
+
+    // Approximate dimensions and reference dimensions must not carry tolerances.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "qualifier": "approximate", "reference": true}));
+    set_tt(&mut s, &["* Размер для справок"]);
+    // Attach tolerance through update_drawing_dimension (note edit).
+    let previous = page(&s).annotations()[0].clone();
+    let updated = previous.with_note(Some("±0,1".into()));
+    run(&mut s, "update_drawing_dimension", json!({"sheet": "drawing", "previous": previous, "dimension": updated}));
+    let report = check(&mut s);
+    assert!(
+        report["issues"].as_array().unwrap().iter().any(|issue| issue["kind"] == "reference_or_approx_has_tolerance" && issue["annotation"] == 0),
+        "{report}"
+    );
+    set_automation_flag(&mut s, "dim_check_approx_no_tolerance", false);
+    let report = check(&mut s);
+    assert!(!issue_kinds(&report).contains(&"reference_or_approx_has_tolerance"), "{report}");
 }

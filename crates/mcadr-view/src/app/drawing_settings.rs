@@ -29,6 +29,7 @@ enum DrawingSettingsSection {
     Layers,
     Fonts,
     Dimensions,
+    ReferenceDims,
     SmartDimensions,
     Leaders,
     HoleTable,
@@ -51,6 +52,7 @@ const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Layers,
     DrawingSettingsSection::Fonts,
     DrawingSettingsSection::Dimensions,
+    DrawingSettingsSection::ReferenceDims,
     DrawingSettingsSection::SmartDimensions,
     DrawingSettingsSection::Leaders,
     DrawingSettingsSection::HoleTable,
@@ -99,6 +101,9 @@ const AUTOMATION_LEADERS_FIELDS: &[&str] = &[
     "leader_avoid_obstacles",
     "leader_check_intersections",
     "tt_check_reference_sync",
+    "tt_check_all_reference_mode",
+    "tt_check_tool_and_fitting_notes",
+    "dim_check_approx_no_tolerance",
     "tt_check_letter_links",
     "bend_check_table_sync",
     "bend_check_angle_match_end_view",
@@ -128,6 +133,7 @@ impl DrawingSettingsSection {
             Self::Layers => i18n.t("drawing-settings-sec-layers", "Layers & assignments").to_owned(),
             Self::Fonts => i18n.t("drawing-settings-sec-fonts", "Fonts").to_owned(),
             Self::Dimensions => i18n.t("drawing-settings-sec-dimensions", "Dimensions").to_owned(),
+            Self::ReferenceDims => i18n.t("drawing-settings-sec-reference-dims", "Reference and special dimensions (GOST 2.307)").to_owned(),
             Self::SmartDimensions => i18n.t("drawing-settings-sec-smart-dimensions", "Smart dimension").to_owned(),
             Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
             Self::HoleTable => i18n.t("drawing-settings-sec-hole-table", "Hole table").to_owned(),
@@ -528,6 +534,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n, screen_colors, white_sheet_in_dark, dark_paper),
                 DrawingSettingsSection::Fonts => state.show_fonts_section(ui, i18n),
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n, dark_paper),
+                DrawingSettingsSection::ReferenceDims => state.show_reference_dims_section(ui, i18n),
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::HoleTable => state.show_hole_table_section(ui, i18n),
@@ -738,6 +745,7 @@ impl DrawingSettings {
             .filter(|v| *v)
             .count(),
             DrawingSettingsSection::Dimensions => changed_fields("dimensions", json!(d.dimensions)),
+            DrawingSettingsSection::ReferenceDims => changed_fields("reference_dim", json!(d.reference_dim)),
             DrawingSettingsSection::SmartDimensions => changed_fields("smart_dimensions", json!(d.smart_dimensions)),
             DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
             DrawingSettingsSection::HoleTable => changed_fields("hole_table", json!(d.hole_table)),
@@ -1659,6 +1667,138 @@ impl DrawingSettings {
         {
             draw_dimension_preview(ui, &self.draft, dark_paper, i18n);
         }
+    }
+
+    fn show_reference_dims_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "reference_dim",
+            draft: &mut self.draft.reference_dim,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.reference_dim.clone()),
+            shown: false,
+        };
+        show_param_grid("drawing-reference-dims-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "reference_note_single",
+                i18n.t("drawing-settings-ref-note-single", "Single reference note"),
+                |r| &mut r.reference_note_single,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "reference_note_plural",
+                i18n.t("drawing-settings-ref-note-plural", "Plural reference note"),
+                |r| &mut r.reference_note_plural,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "all_reference_note",
+                i18n.t("drawing-settings-ref-note-all", "All-reference note"),
+                |r| &mut r.all_reference_note,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "approx_symbol",
+                i18n.t("drawing-settings-ref-approx-symbol", "Approximate symbol"),
+                |r| &mut r.approx_symbol,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(60.0));
+                },
+            );
+            grid.row(
+                ui,
+                "tool_controlled_mark",
+                i18n.t("drawing-settings-ref-tool-mark", "Tool-controlled mark"),
+                |r| &mut r.tool_controlled_mark,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(60.0));
+                },
+            );
+            grid.row(
+                ui,
+                "tool_controlled_note",
+                i18n.t("drawing-settings-ref-tool-note", "Tool-controlled note"),
+                |r| &mut r.tool_controlled_note,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "fitting_allowance_mark",
+                i18n.t("drawing-settings-ref-fitting-mark", "Fitting allowance mark"),
+                |r| &mut r.fitting_allowance_mark,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(60.0));
+                },
+            );
+            grid.row(
+                ui,
+                "fitting_allowance_note",
+                i18n.t("drawing-settings-ref-fitting-note", "Fitting allowance note"),
+                |r| &mut r.fitting_allowance_note,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        let reference_suffix = self.draft.automation.reference_suffix.clone();
+        let style = self.draft.reference_dim.label_style(&reference_suffix, false);
+        let style_all = self.draft.reference_dim.label_style(&reference_suffix, true);
+        let example_ref =
+            mcadr_drawing::dimension::dimension_label_text("", "120".into(), true, mcadr_drawing::dimension::DimensionQualifier::None, None, &style);
+        let example_approx = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "25".into(),
+            false,
+            mcadr_drawing::dimension::DimensionQualifier::Approximate,
+            None,
+            &style,
+        );
+        let example_tool = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "25".into(),
+            false,
+            mcadr_drawing::dimension::DimensionQualifier::ToolControlled,
+            None,
+            &style,
+        );
+        let example_fit = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "25".into(),
+            false,
+            mcadr_drawing::dimension::DimensionQualifier::FittingAllowance,
+            None,
+            &style,
+        );
+        let all_ref = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "120".into(),
+            true,
+            mcadr_drawing::dimension::DimensionQualifier::None,
+            None,
+            &style_all,
+        );
+        ui.label(format!(
+            "{}: {example_ref}, {example_approx}, {example_tool}, {example_fit} · {}: {all_ref} — {}",
+            i18n.t("drawing-settings-preview", "Preview"),
+            i18n.t("drawing-settings-ref-all-mode", "All reference"),
+            self.draft.reference_dim.all_reference_note,
+        ));
     }
 
     fn show_smart_dimensions_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -2893,6 +3033,33 @@ impl DrawingSettings {
                 );
                 grid.row(
                     ui,
+                    "tt_check_all_reference_mode",
+                    i18n.t("drawing-settings-auto-tt-all-reference", "Check all-reference sheet mode"),
+                    |a| &mut a.tt_check_all_reference_mode,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "tt_check_tool_and_fitting_notes",
+                    i18n.t("drawing-settings-auto-tt-tool-fitting", "Check tool-controlled and fitting-allowance notes"),
+                    |a| &mut a.tt_check_tool_and_fitting_notes,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_approx_no_tolerance",
+                    i18n.t("drawing-settings-auto-approx-tolerance", "Flag tolerances on reference or approximate dimensions"),
+                    |a| &mut a.dim_check_approx_no_tolerance,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
                     "tt_check_letter_links",
                     i18n.t("drawing-settings-auto-tt-letters", "Check letter links from technical requirements"),
                     |a| &mut a.tt_check_letter_links,
@@ -3771,7 +3938,17 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_pape
     let mut labels = Vec::new();
     let stagger = dims.spacing_mm <= dims.stagger_gap(h);
     let mut add = |anchors, placement, direction, nominal_mm, side, ends: [DimensionEnd; 2]| {
-        let sample = LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Plain, reference: false, label_offset: None };
+        let sample = LinearDimension {
+            anchors,
+            placement,
+            direction,
+            nominal_mm,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: None,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let Some(line) = sample.line() else { return };
         let start = strokes.len();
         let mut layout = line.layout(ends, dims, width_mm, &style, face, &mut strokes);
@@ -3915,6 +4092,7 @@ fn placeholder_template() -> StandardTemplate {
         section_mark: SectionMarkStyle::default(),
         part_break: PartBreakSettings::default(),
         automation: DrawingAutomationSettings::default(),
+        reference_dim: mcadr_drawing::sheet::ReferenceDimStyle::default(),
         smart_view: mcadr_drawing::SmartViewSettings::default(),
         table_pagination: Default::default(),
         pdf: PdfSettings::default(),

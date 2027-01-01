@@ -211,6 +211,24 @@ pub enum DrawingEdit {
     ShowAllHoleCallouts {
         index: usize,
     },
+    SetDimensionSemantics {
+        index: usize,
+        #[serde(alias = "annotation_index")]
+        annotation: usize,
+        #[serde(default)]
+        reference: Option<bool>,
+        #[serde(default)]
+        role: Option<mcadr_drawing::dimension::DimensionRole>,
+        #[serde(default)]
+        qualifier: Option<mcadr_drawing::dimension::DimensionQualifier>,
+    },
+    SetAllDimensionsReference {
+        index: usize,
+        all_dimensions_reference: bool,
+    },
+    SyncReferenceTechnicalRequirements {
+        index: usize,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -346,6 +364,28 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             }
             DrawingEdit::ShowAllHoleCallouts { index } => {
                 session.show_all_hole_callouts(*index)?;
+            }
+            DrawingEdit::SetDimensionSemantics { index, annotation, reference, role, qualifier } => {
+                session.set_dimension_semantics(*index, *annotation, *reference, *role, *qualifier)?;
+            }
+            DrawingEdit::SetAllDimensionsReference { index, all_dimensions_reference } => {
+                session.set_all_dimensions_reference(*index, *all_dimensions_reference)?;
+            }
+            DrawingEdit::SyncReferenceTechnicalRequirements { index } => {
+                let sheet_name = session
+                    .doc()
+                    .sheets()
+                    .get(*index)
+                    .ok_or("unknown drawing sheet")?
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("missing sheet name")?
+                    .to_owned();
+                let template = session.doc().sheet_standard(*index)?;
+                let rendered = preview.render(session.doc())?;
+                let page = rendered.pages.iter().find(|page| page.name == sheet_name).ok_or("missing drawing page")?;
+                let lines = super::automation::sync_reference_technical_requirements(page, &template);
+                session.set_technical_requirements(*index, lines)?;
             }
         }
     }
