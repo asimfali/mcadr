@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use mcadr_brep::TopoId;
+use mcadr_drawing::dimension::NumberPlacement;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
-use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
+use mcadr_model::drawing::dimensions::{CurveRotation, DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use mcadr_model::drawing::{
     BEND_LS_CALLOUT_KEY, BreakAxis, CropSide, DimensionOverlay, DrawingPage, HoleTableConfig, LocalSection, PartBreak, PlacedBendCallout,
     PlacedHoleCallout, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
@@ -70,6 +71,79 @@ fn auto_layout_sheet_button(ui: &mut egui::Ui, lang: &crate::i18n::I18n) -> bool
         clicked
     })
     .inner
+}
+
+/// Result of a click in the non-intrusive norm-control panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NormcontrolUiAction {
+    SelectAnnotation(usize),
+    Mute { key: String },
+    ClearMuted,
+}
+
+fn normcontrol_issue_annotations(issue: &mcadr_model::drawing::automation::NormcontrolIssue) -> Vec<usize> {
+    use mcadr_model::drawing::automation::{BendCollisionTarget, HoleCollisionTarget, NormcontrolIssue};
+    match issue {
+        NormcontrolIssue::DuplicateDimension { first_annotation, second_annotation } => {
+            vec![*first_annotation, *second_annotation]
+        }
+        NormcontrolIssue::ClosedDimensionChain { annotations, .. } => annotations.clone(),
+        NormcontrolIssue::MachinedUnmachinedMultipleLinks { annotations, .. } => annotations.clone(),
+        NormcontrolIssue::ReferenceOrApproxHasTolerance { annotation } => vec![*annotation],
+        NormcontrolIssue::HoleDuplicateDimension { annotation, .. } => vec![*annotation],
+        NormcontrolIssue::BendCalloutCollision { target: BendCollisionTarget::Dimension(index), .. } => vec![*index],
+        NormcontrolIssue::HoleCalloutCollision { target: HoleCollisionTarget::Dimension(index), .. } => vec![*index],
+        _ => Vec::new(),
+    }
+}
+
+/// Compact norm-control indicator and expandable issue list on a sheet panel.
+pub(crate) fn normcontrol_panel(
+    ui: &mut egui::Ui,
+    lang: &crate::i18n::I18n,
+    page: &DrawingPage,
+    selected_annotation: Option<usize>,
+) -> Option<NormcontrolUiAction> {
+    if page.automation_settings().normcontrol_hint_mode == mcadr_drawing::sheet::NormcontrolHintMode::Quiet {
+        return None;
+    }
+    let report = mcadr_model::drawing::automation::analyze_leaders_and_tt_normcontrol(page, &page.automation_settings());
+    let mut action = None;
+    ui.group(|ui| {
+        let ok_text = lang.t("drawing-normcontrol-ok", "Нормоконтроль: ОК");
+        let title = if report.issues.is_empty() {
+            ok_text.to_owned()
+        } else {
+            lang.f("drawing-normcontrol-count", "Нормоконтроль: { $count }", &[("count", &report.issues.len().to_string())])
+        };
+        egui::CollapsingHeader::new(title).id_salt("drawing-normcontrol-panel").default_open(true).show(ui, |ui| {
+            for issue in &report.issues {
+                let text = leaders::normcontrol_issue_text(lang, issue);
+                let annotations = normcontrol_issue_annotations(issue);
+                ui.horizontal_wrapped(|ui| {
+                    let selected = annotations.iter().any(|index| selected_annotation == Some(*index));
+                    let label = if annotations.is_empty() { ui.label(text) } else { ui.selectable_label(selected, text) };
+                    if label.clicked()
+                        && let Some(index) = annotations.first().copied()
+                    {
+                        action = Some(NormcontrolUiAction::SelectAnnotation(index));
+                    }
+                    let hide = lang.t("drawing-normcontrol-hide", "Скрыть");
+                    if ui.small_button(hide).clicked() {
+                        action = Some(NormcontrolUiAction::Mute { key: issue.stable_key() });
+                    }
+                });
+            }
+            let hidden = report.muted.len().max(page.muted_normcontrol_issues.len());
+            if hidden > 0 {
+                let label = lang.f("drawing-normcontrol-show-hidden", "Показать скрытые ({ $count })", &[("count", &hidden.to_string())]);
+                if ui.button(label).clicked() {
+                    action = Some(NormcontrolUiAction::ClearMuted);
+                }
+            }
+        });
+    });
+    action
 }
 
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
@@ -154,14 +228,50 @@ struct DimensionDrag {
     delta: [f64; 2],
     along: Option<[f64; 2]>,
     initial_offset: Option<f64>,
+    shift: bool,
+    number_placement: NumberPlacement,
+    rotation: Option<CurveRotation>,
+    rotation_angle: f64,
+    rotation_last_angle: Option<f64>,
 }
 
 impl DimensionDrag {
+    fn update_rotation(&mut self, local: [f64; 2], shift: bool) {
+        self.shift = shift;
+        let Some(rotation) = self.rotation else { return };
+        let angle = libm::atan2(local[1] - rotation.center[1], local[0] - rotation.center[0]);
+        if let Some(previous) = self.rotation_last_angle {
+            let delta = (angle - previous + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            if shift {
+                self.rotation_angle += delta;
+            }
+        }
+        self.rotation_last_angle = Some(angle);
+    }
+
     fn candidate(&self) -> DrawingAnnotation {
+        if self.shift
+            && let Some(rotation) = self.rotation
+            && self.rotation_angle != 0.0
+            && let Some(rotated) = rotation.rotate(&self.original, self.rotation_angle)
+        {
+            return rotated;
+        }
         let mut candidate = self.original.clone();
+        candidate.set_number_placement(self.number_placement);
+        let displacement = if self.shift || self.along.is_none() {
+            self.delta
+        } else {
+            let along = self.along.unwrap_or([1.0, 0.0]);
+            let normal = [-along[1], along[0]];
+            let amount = self.delta[0] * normal[0] + self.delta[1] * normal[1];
+            [normal[0] * amount, normal[1] * amount]
+        };
         let [x, y] = candidate.placement();
-        candidate.set_placement([x + self.delta[0], y + self.delta[1]]);
-        if let Some(along) = self.along {
+        candidate.set_placement([x + displacement[0], y + displacement[1]]);
+        if self.shift
+            && let Some(along) = self.along
+        {
             let initial = self.initial_offset.unwrap_or(0.0);
             let shift = self.delta[0] * along[0] + self.delta[1] * along[1];
             candidate.set_label_offset(Some(initial + shift));
@@ -970,6 +1080,20 @@ impl DrawingView {
         self.selected_dimension
     }
 
+    pub(crate) fn selected_dimension_annotation(&self) -> Option<(usize, usize)> {
+        self.selected_dimension
+    }
+
+    pub(crate) fn select_dimension_annotation(&mut self, page_index: usize, annotation_index: usize) {
+        self.selected_dimension = Some((page_index, annotation_index));
+        self.selected_leader = None;
+        self.selected_view = None;
+        self.selected_bend_callout = None;
+        self.selected_hole_callout = None;
+        self.selected_requirements = None;
+        self.selected_table = None;
+    }
+
     /// The leader picked from the tree or canvas: its page and annotation index.
     #[cfg(test)]
     pub(crate) fn selected_leader(&self) -> Option<(usize, usize)> {
@@ -1120,6 +1244,8 @@ pub(crate) enum DrawingAction<'a> {
     AddLeader(&'a DrawingPage, LeaderAnnotation),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     SetTechnicalRequirements(&'a DrawingPage, Vec<String>),
+    SetAllDimensionsReference(&'a DrawingPage, bool),
+    SyncReferenceTechnicalRequirements(&'a DrawingPage),
     SetBendTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
     MoveFlat { sheet_index: usize, origin: [f64; 2] },
     EditPartBreak { page_index: usize, view: DimensionView, axis: BreakAxis, start: f64, end: f64 },
@@ -1720,6 +1846,27 @@ fn annotation_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &
             continue;
         }
         let kind = dimensions::annotation_label(lang, &annotation);
+        let mut marks: Vec<String> = Vec::new();
+        if annotation.reference() == Some(true) && !page.is_some_and(|p| p.all_dimensions_reference) {
+            marks.push("*".into());
+        }
+        match annotation.role() {
+            Some(mcadr_drawing::dimension::DimensionRole::Overall) => marks.push(lang.t("drawing-tree-mark-overall", "Габ.").into()),
+            Some(mcadr_drawing::dimension::DimensionRole::Mounting) => marks.push(lang.t("drawing-tree-mark-mounting", "Уст.").into()),
+            Some(mcadr_drawing::dimension::DimensionRole::Mating) => marks.push(lang.t("drawing-tree-mark-mating", "Прис.").into()),
+            _ => {}
+        }
+        match annotation.qualifier() {
+            Some(mcadr_drawing::dimension::DimensionQualifier::Approximate) => marks.push("≈".into()),
+            Some(mcadr_drawing::dimension::DimensionQualifier::ToolControlled) => marks.push(lang.t("drawing-tree-mark-tool", "Инстр.").into()),
+            Some(mcadr_drawing::dimension::DimensionQualifier::FittingAllowance) => marks.push(lang.t("drawing-tree-mark-fitting", "Приг.").into()),
+            _ => {}
+        }
+        if annotation.surface_link() == Some(mcadr_drawing::dimension::SurfaceLink::MachinedToUnmachined) {
+            marks.push(lang.t("drawing-tree-mark-4-15", "п.4.15").into());
+        }
+        let marks = if marks.is_empty() { String::new() } else { format!(" [{}]", marks.join(" ")) };
+        let kind = format!("{kind}{marks}");
         let label = if let Some(mark) = page.and_then(|p| p.dimension_label(index)) {
             format!("{}: {kind} {} ({view})", index + 1, mark.text)
         } else if let Some(note) = annotation.note() {
@@ -3798,6 +3945,10 @@ impl Standalone {
         let mut show_hidden_hole_callouts = false;
         let mut start_leader = false;
         let mut open_requirements = false;
+        let all_reference_mode = page_index.and_then(|index| self.pages().get(index)).is_some_and(|page| page.all_dimensions_reference);
+        let mut toggle_all_reference = None;
+        let mut sync_reference = false;
+        let mut normcontrol_action: Option<NormcontrolUiAction> = None;
 
         ui.group(|ui| {
             ui.strong(lang.t("drawing-tables-group", "Tables"));
@@ -3846,6 +3997,17 @@ impl Standalone {
                 .clicked()
                 {
                     open_requirements = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let mut all_ref = all_reference_mode;
+                let all_label = lang.t("drawing-all-reference-mode", "All dimensions reference");
+                if ui.checkbox(&mut all_ref, all_label).changed() {
+                    toggle_all_reference = Some(all_ref);
+                }
+                let sync_label = lang.t("drawing-sync-reference-tt", "Sync GOST notes in TT");
+                if ui.button(sync_label).clicked() {
+                    sync_reference = true;
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -3900,6 +4062,31 @@ impl Standalone {
             }
         });
 
+        if let Some(page) = page_index.and_then(|index| self.pages().get(index)) {
+            let selected_annotation = self.view.selected_dimension.filter(|(page, _)| Some(*page) == page_index).map(|(_, index)| index);
+            normcontrol_action = normcontrol_panel(ui, lang, page, selected_annotation);
+        }
+        if let Some(action) = normcontrol_action {
+            match action {
+                NormcontrolUiAction::SelectAnnotation(annotation) => {
+                    if let Some(page_index) = page_index {
+                        self.view.select_dimension_annotation(page_index, annotation);
+                    }
+                }
+                NormcontrolUiAction::Mute { key } => {
+                    self.mute_normcontrol_issue(&page_name, &key, true).ok();
+                }
+                NormcontrolUiAction::ClearMuted => {
+                    self.clear_muted_normcontrol_issues(&page_name).ok();
+                }
+            }
+        }
+        if let Some(enabled) = toggle_all_reference {
+            self.set_all_dimensions_reference(&page_name, enabled).ok();
+        }
+        if sync_reference {
+            self.sync_reference_technical_requirements(&page_name).ok();
+        }
         if let Some(show) = toggle_bend_table {
             self.set_sheet_bend_table(selected, Some(show), ui.ctx().clone(), sources());
         }
@@ -4198,6 +4385,35 @@ impl Standalone {
         self.session_edit(|session| session.set_technical_requirements(index, lines))
     }
 
+    pub(crate) fn set_all_dimensions_reference(&mut self, sheet_name: &str, enabled: bool) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_all_dimensions_reference(index, enabled))
+    }
+
+    pub(crate) fn mute_normcontrol_issue(&mut self, sheet_name: &str, key: &str, muted: bool) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.mute_normcontrol_issue(index, key, muted))
+    }
+
+    pub(crate) fn clear_muted_normcontrol_issues(&mut self, sheet_name: &str) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.clear_muted_normcontrol_issues(index))
+    }
+
+    pub(crate) fn sync_reference_technical_requirements(&mut self, sheet_name: &str) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| {
+            let sheet = session.doc().sheets().get(index).ok_or("missing drawing sheet")?;
+            let name = sheet.get("name").and_then(Value::as_str).ok_or("missing sheet name")?.to_owned();
+            let template = session.doc().sheet_standard(index)?;
+            let mut preview = DrawingPreview::default();
+            let rendered = preview.render_with(session.doc(), &|_| None)?;
+            let page = rendered.pages.iter().find(|page| page.name == name).ok_or("missing drawing page")?;
+            let lines = mcadr_model::drawing::automation::sync_reference_technical_requirements(page, &template);
+            session.set_technical_requirements(index, lines)
+        })
+    }
+
     pub(crate) fn remove_annotation(&mut self, sheet_name: &str, annotation: &DrawingAnnotation) -> Result<(), String> {
         let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
         self.session_edit(|session| session.remove_annotation(index, annotation))
@@ -4215,9 +4431,12 @@ impl Standalone {
         }
     }
 
-    fn add_dimension(&mut self, name: &str, dimension: DrawingAnnotation) -> Result<(), String> {
+    fn add_dimension(&mut self, name: &str, mut dimension: DrawingAnnotation) -> Result<(), String> {
         let key = dimension.view();
         let page = self.pages().iter().position(|p| p.name == name && p.dimension_views.contains_key(&key)).ok_or("missing drawing view")?;
+        if self.pages()[page].annotation_closes_chain(&dimension) {
+            dimension.set_reference(true);
+        }
         let sheet = self.session_edit(|session| {
             session.edit(|doc| {
                 let (index, sheet) = doc
@@ -5334,6 +5553,16 @@ impl Standalone {
                     if let Err(error) = self.set_technical_requirements(&name, lines) {
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::SetAllDimensionsReference(page, enabled)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_all_dimensions_reference(&name, enabled) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SyncReferenceTechnicalRequirements(page)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.sync_reference_technical_requirements(&name) {
+                        self.error = Some(error);
+                    }
                 } else if let Some(DrawingAction::SetBendTableOrigin { sheet_index, origin }) = action {
                     let sheet = self.sheet_index_for_page(sheet_index).unwrap_or(sheet_index);
                     self.set_sheet_bend_table_origin(sheet, origin, ui.ctx().clone(), sources());
@@ -5632,6 +5861,13 @@ impl Preview {
         }
         if view.dimension_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.dimension_drag = None;
+            ui.ctx().request_repaint();
+        } else if view.dimension_drag.as_ref().is_some_and(|drag| drag.original.number_placement().is_some())
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+            && let Some(drag) = view.dimension_drag.as_mut()
+        {
+            drag.number_placement = drag.number_placement.next();
             ui.ctx().request_repaint();
         }
         if view.table_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -6077,6 +6313,9 @@ impl Preview {
                             let centre = [text.anchor[0] + cos * text.width_mm / 2.0, text.anchor[1] + sin * text.width_mm / 2.0];
                             Some((centre[0] - mid[0]) * along[0] + (centre[1] - mid[1]) * along[1])
                         });
+                        let number_placement = original.number_placement().unwrap_or_default();
+                        let rotation = page.dimension_views.get(&original.view()).and_then(|geometry| geometry.curve_rotation(&original));
+                        let rotation_last_angle = rotation.map(|rotation| libm::atan2(local[1] - rotation.center[1], local[0] - rotation.center[0]));
                         view.dimension_drag = Some(DimensionDrag {
                             page: index,
                             annotation: hit.annotation,
@@ -6085,6 +6324,11 @@ impl Preview {
                             delta: [0.0, 0.0],
                             along: frame.map(|(_, along)| along),
                             initial_offset,
+                            shift,
+                            number_placement,
+                            rotation,
+                            rotation_angle: 0.0,
+                            rotation_last_angle,
                         });
                         view.move_drag = None;
                         view.flat_drag = None;
@@ -6573,6 +6817,7 @@ impl Preview {
                 let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
                 if let (Some(local), Some(drag)) = (local, &mut view.dimension_drag) {
                     drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                    drag.update_rotation(local, shift);
                 }
             }
         }
@@ -6582,10 +6827,16 @@ impl Preview {
             if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                drag.update_rotation(local, shift);
             }
             if drag.delta != [0.0, 0.0] {
                 let candidate = drag.candidate();
-                if let Some(page) = self.pages.get(drag.page)
+                let changed = candidate.placement() != drag.original.placement()
+                    || candidate.label_offset() != drag.original.label_offset()
+                    || candidate.number_placement() != drag.original.number_placement()
+                    || candidate.curve_fraction() != drag.original.curve_fraction();
+                if changed
+                    && let Some(page) = self.pages.get(drag.page)
                     && let Some(overlay) = page.preview_replacement(drag.annotation, &candidate, &self.fonts)
                     && overlay.can_place(page)
                 {
@@ -7753,6 +8004,18 @@ impl Preview {
                     if let Some((center, scale)) = editor.prev_canvas() {
                         view.canvas.restore(center, scale);
                     }
+                }
+                leaders::RequirementsOutcome::SetAllReference(enabled) => {
+                    if let Some((center, scale)) = editor.prev_canvas() {
+                        view.canvas.restore(center, scale);
+                    }
+                    pick = Some(DrawingAction::SetAllDimensionsReference(page, enabled));
+                }
+                leaders::RequirementsOutcome::SyncReference => {
+                    if let Some((center, scale)) = editor.prev_canvas() {
+                        view.canvas.restore(center, scale);
+                    }
+                    pick = Some(DrawingAction::SyncReferenceTechnicalRequirements(page));
                 }
             }
         }
@@ -9340,6 +9603,8 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
         let button =
             |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let shift_button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT };
         let mut view = DrawingView::default();
         let frame = |view: &mut DrawingView, events: Vec<egui::Event>| -> Option<(DrawingAnnotation, DrawingAnnotation)> {
             let mut action = None;
@@ -9373,21 +9638,48 @@ mod tests {
         assert!(frame(&mut view, vec![egui::Event::PointerMoved(end), button(end, false)]).is_none());
         assert!(view.dimension_drag.is_none(), "the selection drag must not move the dimension");
 
+        // Plain drag is constrained to the normal of the dimension line and keeps the number
+        // centred: horizontal movement along the dimension line does nothing.
         assert!(frame(&mut view, vec![egui::Event::PointerMoved(start), button(start, true)]).is_none());
         assert!(view.dimension_drag.is_none(), "press alone does not start a drag");
         assert!(frame(&mut view, vec![egui::Event::PointerMoved(end)]).is_none());
         assert!(view.dimension_drag.is_some(), "dragging an already selected dimension number starts a drag");
+        let along_candidate = view.dimension_drag.as_ref().expect("dimension drag active").candidate();
+        assert_eq!(along_candidate.placement(), original.placement(), "plain drag ignores movement along the line");
+        assert_eq!(along_candidate.label_offset(), original.label_offset(), "plain drag keeps the number centre");
+        let normal_px = Vec2::new(0.0, 14.0);
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(end + normal_px)]).is_none());
+        let candidate = view.dimension_drag.as_ref().expect("dimension drag active").candidate();
+        assert!((candidate.placement()[0] - original.placement()[0]).abs() < 1e-3, "normal drag keeps x");
+        assert!(candidate.placement()[1] != original.placement()[1], "normal drag moves the line");
+        assert_eq!(candidate.label_offset(), original.label_offset(), "normal drag keeps number centred");
+        let overlay = page.preview_replacement(hit.annotation, &candidate, &preview.fonts).expect("replacement preview");
+        assert!(overlay.can_place(page), "replacement preview blocked: {:?}", overlay.blocked);
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(start), button(start, false)]).is_none());
+
+        // Shift+drag keeps the previous free 2D movement, including moving the number along the line.
+        assert!(
+            frame(
+                &mut view,
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), egui::Event::PointerMoved(start), shift_button(start, true),],
+            )
+            .is_none()
+        );
+        assert!(frame(&mut view, vec![egui::Event::PointerMoved(end)]).is_none());
+        assert!(view.dimension_drag.is_some(), "shift-dragging an already selected dimension starts a drag");
         let candidate = view.dimension_drag.as_ref().expect("dimension drag active").candidate();
         let overlay = page.preview_replacement(hit.annotation, &candidate, &preview.fonts).expect("replacement preview");
         assert!(overlay.can_place(page), "replacement preview blocked: {:?}", overlay.blocked);
-        let (previous, changed) = frame(&mut view, vec![egui::Event::PointerMoved(end), button(end, false)]).expect("release emits MoveDimension");
+        let (previous, changed) =
+            frame(&mut view, vec![egui::Event::PointerMoved(end), shift_button(end, false)]).expect("release emits MoveDimension");
         assert_eq!(previous.placement(), original.placement());
         let moved = changed.placement();
         assert!((moved[0] - original.placement()[0] - shift_mm).abs() < 1e-2, "moved {moved:?}");
         assert!((moved[1] - original.placement()[1]).abs() < 1e-3, "moved {moved:?}");
-        let offset = changed.label_offset().expect("drag sets the label offset");
+        let offset = changed.label_offset().expect("shift drag sets the label offset");
         assert!((offset - initial_offset - shift_mm).abs() < 1e-2, "label offset {offset}, initial {initial_offset}");
         assert_eq!(changed.view(), original.view());
+        assert!(frame(&mut view, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]).is_none());
 
         let mut invalid_view = DrawingView::default();
         assert!(frame(&mut invalid_view, Vec::new()).is_none());
@@ -9435,6 +9727,65 @@ mod tests {
         run_show(&mut drawing, &ctx);
         wait_for_preview(&mut drawing);
         assert!(drawing.pages()[1].unresolved_dimensions.is_empty());
+    }
+
+    #[test]
+    fn adding_a_closing_chain_dimension_persists_its_reference_star() {
+        use mcadr_drawing::dimension::LinearDirection;
+        use mcadr_model::drawing::dimensions::AnchorKind;
+        let (dir, path) = make_sheet_flange_drawing("closing-chain-reference", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let (sheet_name, dims) = {
+            let page = &drawing.pages()[0];
+            let view_key = page.views[0].key();
+            let geometry = &page.dimension_views[&view_key];
+            let mut targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+            targets.sort_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0]));
+            let mut endpoints: Vec<(TopoId, AnchorKind, [[f64; 2]; 2])> = Vec::new();
+            for target in targets {
+                if endpoints.last().is_none_or(|last| (last.2[0][0] - target.2[0][0]).abs() > 1.0) {
+                    endpoints.push(target);
+                }
+            }
+            assert!(endpoints.len() >= 3, "expected three distinct x anchors");
+            let a = endpoints[0];
+            let b = endpoints[endpoints.len() / 2];
+            let c = *endpoints.last().unwrap();
+            let y = endpoints.iter().flat_map(|target| target.2.iter()).map(|point| point[1]).fold(f64::INFINITY, f64::min) - 18.0;
+            let make = |first: &(TopoId, AnchorKind, [[f64; 2]; 2]), second: &(TopoId, AnchorKind, [[f64; 2]; 2])| {
+                let placement = [f64::midpoint(first.2[0][0], second.2[0][0]), y];
+                serde_json::from_value(serde_json::json!({
+                    "view": view_key,
+                    "direction": "horizontal",
+                    "placement": placement,
+                    "anchors": [
+                        { "id": format!("{:?}", first.0), "kind": first.1 },
+                        { "id": format!("{:?}", second.0), "kind": second.1 }
+                    ]
+                }))
+                .unwrap()
+            };
+            (page.name.clone(), [make(&a, &b), make(&b, &c), make(&a, &c)])
+        };
+        for dim in dims {
+            drawing.add_dimension(&sheet_name, dim).unwrap();
+            drawing.start_render(ctx.clone(), OpenModels::default());
+            wait_for_preview(&mut drawing);
+        }
+        let page = &drawing.pages()[0];
+        assert_eq!(page.annotations().len(), 3);
+        assert_eq!(page.annotations()[2].reference(), Some(true), "closing member must be stored as reference");
+        let stored = drawing.doc().unwrap().sheets()[0]["metadata"][METADATA_KEY].as_array().unwrap();
+        let last: DrawingAnnotation = serde_json::from_value(stored[2].clone()).unwrap();
+        assert_eq!(last.reference(), Some(true));
+        assert!(
+            page.sheet.texts.iter().any(|text| text.element == DrawingElement::DimensionText && text.text.ends_with('*')),
+            "reference star must stay visible after placement: {:?}",
+            page.sheet.texts.iter().filter(|text| text.element == DrawingElement::DimensionText).map(|text| text.text.as_str()).collect::<Vec<_>>()
+        );
+        let _ = dir;
     }
 
     #[test]
@@ -10117,6 +10468,138 @@ mod tests {
             (page.name.clone(), dim)
         };
         drawing.add_dimension(&sheet_name, dim).unwrap();
+    }
+
+    #[test]
+    fn dragging_selected_diameter_shelf_extends_leader_outside_part() {
+        use mcadr_drawing::dimension::{DiameterStyle, SpherePrefix};
+        use mcadr_model::drawing::dimensions::DiameterDimension;
+        let dir = std::env::temp_dir().join(format!("mcadr-diameter-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/revolve.json");
+        std::fs::copy(source, dir.join("bushing.json")).unwrap();
+        let path = dir.join("sheet.drawing.json");
+        let drawing = serde_json::json!({
+            "format": "mcadr-drawing/1",
+            "source": "bushing.json",
+            "sheets": [{
+                "name": "sheet", "op": "drawing_sheet", "inputs": ["bushing"],
+                "standard": "ESKD", "format": "A4"
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let (sheet_name, dim, circle_center) = {
+            let page = &drawing.pages()[0];
+            let (view_key, id, center, radius) = page
+                .dimension_views
+                .iter()
+                .find_map(|(&view, geometry)| {
+                    geometry.curve_targets().find_map(|(id, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU && radius_mm > 2.0 => {
+                            Some((view, id, center, radius_mm))
+                        }
+                        _ => None,
+                    })
+                })
+                .expect("circle");
+            let placement = [center[0] + radius + 12.0, center[1] + 6.0];
+            let dim = DrawingAnnotation::Diameter(DiameterDimension {
+                view: view_key,
+                diameter_target: format!("{id:?}"),
+                fraction: 0.0,
+                placement,
+                diameter_style: DiameterStyle::Inside,
+                sphere: SpherePrefix::None,
+                hole_group: None,
+                label_offset: None,
+                note: None,
+                note_below: None,
+                reference: false,
+                role: Default::default(),
+                qualifier: Default::default(),
+            });
+            (page.name.clone(), dim, center)
+        };
+        drawing.add_dimension(&sheet_name, dim).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let (start, before, label_before) = {
+            let page = &drawing.pages()[0];
+            let mark = page.dimension_label(0).expect("dimension label").clone();
+            let pos = drawing.view.canvas.screen(screen, [mark.center[0] + page.sheet.origin_x_mm, mark.center[1]]);
+            (pos, page.annotations()[0].placement(), mark.center)
+        };
+        let target = start + Vec2::new(45.0, 0.0);
+        for _ in 0..2 {
+            run_drawing_events(
+                &mut drawing,
+                &ctx,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                ],
+            );
+            run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(target)]);
+            run_drawing_events(
+                &mut drawing,
+                &ctx,
+                screen,
+                vec![egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            );
+            wait_for_preview(&mut drawing);
+        }
+        let (after, label_after, fraction_before) = {
+            let page = &drawing.pages()[0];
+            (
+                page.annotations()[0].placement(),
+                page.dimension_label(0).expect("dimension label after drag").center,
+                page.annotations()[0].curve_fraction().expect("diameter fraction"),
+            )
+        };
+        assert!(after[0] > before[0] + 0.5, "shelf must follow the dragged number: {before:?} -> {after:?}");
+        assert!(label_after[0] > label_before[0] + 0.5, "label must move with the extended leader: {label_before:?} -> {label_after:?}");
+
+        // Shift+drag rotates the selected diameter around the hole; the leader and number follow.
+        let (rotate_start, rotate_target, placement_before_rotate) = {
+            let page = &drawing.pages()[0];
+            let screen_point = |point: [f64; 2]| drawing.view.canvas.screen(screen, [point[0] + page.sheet.origin_x_mm, point[1]]);
+            let dx = label_after[0] - circle_center[0];
+            let dy = label_after[1] - circle_center[1];
+            let rotated = [circle_center[0] - dy, circle_center[1] + dx];
+            (screen_point(label_after), screen_point(rotated), page.annotations()[0].placement())
+        };
+        let rotated_events = |pressed: bool, pos: Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), egui::Event::PointerMoved(rotate_start), rotated_events(true, rotate_start)],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(rotate_target)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![rotated_events(false, rotate_target)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        wait_for_preview(&mut drawing);
+        let page = &drawing.pages()[0];
+        let fraction_after = page.annotations()[0].curve_fraction().expect("rotated diameter fraction");
+        assert!((fraction_after - fraction_before - 0.25).abs() < 0.03, "rotated fraction {fraction_before} -> {fraction_after}");
+        let placement_after = page.annotations()[0].placement();
+        let angle_before = libm::atan2(placement_before_rotate[1] - circle_center[1], placement_before_rotate[0] - circle_center[0]);
+        let angle_after = libm::atan2(placement_after[1] - circle_center[1], placement_after[0] - circle_center[0]);
+        let turn = (angle_after - angle_before + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        assert!((turn - std::f64::consts::FRAC_PI_2).abs() < 0.08, "placement must rotate with the arrow: {turn}");
+        let _ = dir;
     }
 
     #[test]
@@ -13340,5 +13823,151 @@ mod tests {
             "tree Reset clears manual placement"
         );
         let _ = dir;
+    }
+
+    #[test]
+    fn dimension_tree_labels_show_reference_role_and_qualifier_marks() {
+        let lang = crate::i18n::I18n::of("ru");
+        let metadata = serde_json::json!({"drawing.dimensions": [
+            {
+                "anchors": [{"id": "a", "kind": "start"}, {"id": "b", "kind": "end"}],
+                "direction": "horizontal",
+                "placement": [10.0, 20.0],
+                "reference": true,
+                "role": "overall",
+                "qualifier": "approximate",
+                "surface_link": "machined_to_unmachined"
+            }
+        ]});
+        let (rows, leaders) = annotation_rows(Some(&metadata), None, &lang);
+        assert!(leaders.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].label.contains("*"), "{}", rows[0].label);
+        assert!(rows[0].label.contains("Габ."), "{}", rows[0].label);
+        assert!(rows[0].label.contains("≈"), "{}", rows[0].label);
+        assert!(rows[0].label.contains("п.4.15"), "{}", rows[0].label);
+    }
+
+    #[test]
+    fn standalone_all_reference_mode_and_sync_are_undoable() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[1].all_dimensions_reference);
+        drawing.set_all_dimensions_reference("compare", true).unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].all_dimensions_reference);
+        drawing.sync_reference_technical_requirements("compare").unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].technical_requirements.iter().any(|line| line == "Размеры для справок"));
+        assert!(!drawing.pages()[1].technical_requirements.iter().any(|line| line.trim_start().starts_with('*')));
+        drawing.undo().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[1].technical_requirements.iter().any(|line| line == "Размеры для справок"));
+        drawing.undo().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[1].all_dimensions_reference);
+        drawing.redo().unwrap();
+        drawing.redo().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].all_dimensions_reference);
+        assert!(drawing.pages()[1].technical_requirements.iter().any(|line| line == "Размеры для справок"));
+    }
+
+    #[test]
+    fn normcontrol_panel_lists_selects_and_mutes_issues() {
+        use egui_kittest::kittest::Queryable;
+        use mcadr_model::Session;
+
+        let mut session = Session::default();
+        session
+            .execute(
+                "add",
+                &serde_json::json!({
+                    "name": "plate", "op": "prism",
+                    "polygon": [[0, 0], [100, 0], [100, 50], [0, 50]], "z0": 0, "z1": 5
+                }),
+            )
+            .unwrap();
+        session
+            .execute(
+                "add",
+                &serde_json::json!({
+                    "name": "drawing", "op": "drawing_sheet", "inputs": ["plate"],
+                    "standard": "ESKD", "format": "A3", "orientation": "landscape"
+                }),
+            )
+            .unwrap();
+        let (dimension, view) = {
+            let pages = session.drawing_pages().unwrap().0;
+            let page = &pages[0];
+            let view = page.views[0].key();
+            let targets: Vec<_> = page.dimension_views[&view].targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+            let (id_a, kind_a, points_a) = targets.iter().min_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+            let (id_b, kind_b, points_b) = targets.iter().max_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+            let placement = [f64::midpoint(points_a[0][0], points_b[0][0]), points_a[0][1].min(points_b[0][1]) - 18.0];
+            (
+                serde_json::json!({
+                    "view": view,
+                    "direction": "horizontal",
+                    "placement": placement,
+                    "anchors": [
+                        {"id": format!("{id_a:?}"), "kind": kind_a},
+                        {"id": format!("{id_b:?}"), "kind": kind_b}
+                    ]
+                }),
+                view,
+            )
+        };
+        let _ = view;
+        for _ in 0..2 {
+            session.execute("add_drawing_dimension", &serde_json::json!({"sheet": "drawing", "dimension": dimension})).unwrap();
+        }
+        let page = session.drawing_pages().unwrap().0.remove(0);
+        let report = mcadr_model::drawing::automation::analyze_leaders_and_tt_normcontrol(&page, &page.automation_settings());
+        assert_eq!(report.issues.len(), 1, "{report:?}");
+        let key = report.issues[0].stable_key();
+        let lang = crate::i18n::I18n::of("ru");
+        struct PanelState {
+            page: DrawingPage,
+            selected: Option<usize>,
+            action: Option<NormcontrolUiAction>,
+            last_action: Option<NormcontrolUiAction>,
+        }
+        let state = PanelState { page, selected: None, action: None, last_action: None };
+        let mut h = egui_kittest::Harness::builder().with_size([520.0, 600.0]).build_ui_state(
+            move |ui, state: &mut PanelState| {
+                let action = normcontrol_panel(ui, &lang, &state.page, state.selected);
+                if action.is_some() {
+                    state.last_action = action.clone();
+                }
+                state.action = action;
+            },
+            state,
+        );
+        h.run();
+        assert!(h.query_by_label_contains("Нормоконтроль: 1").is_some(), "summary indicator missing");
+        h.state_mut().last_action = None;
+        h.get_by_label_contains("дублируют").click();
+        h.run();
+        assert_eq!(h.state().last_action, Some(NormcontrolUiAction::SelectAnnotation(0)));
+        h.state_mut().last_action = None;
+        h.get_by_label("Скрыть").click();
+        h.run();
+        assert_eq!(h.state().last_action, Some(NormcontrolUiAction::Mute { key: key.clone() }));
+        h.state_mut().page.muted_normcontrol_issues.insert(key);
+        h.run();
+        assert!(h.query_by_label("Нормоконтроль: ОК").is_some(), "all issues muted should show OK");
+        assert!(h.query_by_label("Показать скрытые (1)").is_some(), "hidden issue count missing");
+        h.state_mut().last_action = None;
+        h.get_by_label("Показать скрытые (1)").click();
+        h.run();
+        assert_eq!(h.state().last_action, Some(NormcontrolUiAction::ClearMuted));
     }
 }

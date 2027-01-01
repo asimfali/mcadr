@@ -7,13 +7,147 @@ use crate::font::{FontFace, TextStyle};
 use crate::pdf::{Geometry, Stroke};
 use crate::sheet::{Align, ChainTightEnd, DimensionArrow, DimensionStyle, DrawingElement, LeaderEnding, LeaderStyle, PlacedText, SheetRect};
 
+/// Role of a dimension on the drawing (GOST 2.307-2011, 4.11–4.15).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionRole {
+    #[default]
+    Working,
+    Overall,
+    Mounting,
+    Mating,
+}
+
+impl DimensionRole {
+    pub fn is_working(&self) -> bool {
+        *self == Self::Working
+    }
+}
+
+/// Special qualifier drawn next to a dimension number (GOST 2.307-2011, 4.14–4.15).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionQualifier {
+    #[default]
+    None,
+    ToolControlled,
+    Approximate,
+    FittingAllowance,
+}
+
+impl DimensionQualifier {
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
+/// Surface-finish relation between the two supports of a linear dimension
+/// (GOST 2.307-2011, clause 4.15: machined vs unmachined).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceLink {
+    #[default]
+    Unspecified,
+    MachinedToMachined,
+    UnmachinedToUnmachined,
+    MachinedToUnmachined,
+}
+
+impl SurfaceLink {
+    pub fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
+/// Configurable marks and note suppression used while rendering dimension labels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DimensionLabelStyle {
+    pub approx_symbol: String,
+    pub reference_suffix: String,
+    pub tool_controlled_mark: String,
+    pub fitting_allowance_mark: String,
+    pub all_dimensions_reference: bool,
+}
+
+impl Default for DimensionLabelStyle {
+    fn default() -> Self {
+        Self {
+            approx_symbol: "≈".into(),
+            reference_suffix: "*".into(),
+            tool_controlled_mark: "*".into(),
+            fitting_allowance_mark: "*".into(),
+            all_dimensions_reference: false,
+        }
+    }
+}
+
+/// Builds a dimension number with GOST qualifier prefix and reference/tool/fitting suffix.
+pub fn dimension_label_text(
+    prefix: &str,
+    core: String,
+    reference: bool,
+    qualifier: DimensionQualifier,
+    note: Option<&str>,
+    labels: &DimensionLabelStyle,
+) -> String {
+    let approx = if qualifier == DimensionQualifier::Approximate { labels.approx_symbol.trim() } else { "" };
+    let mut text = format!("{approx}{prefix}{core}");
+    let note_body = note.map(str::trim).unwrap_or("");
+    let mut marks: Vec<&str> = Vec::new();
+    if reference && !labels.all_dimensions_reference {
+        marks.push(labels.reference_suffix.trim());
+    }
+    if qualifier == DimensionQualifier::ToolControlled {
+        marks.push(labels.tool_controlled_mark.trim());
+    }
+    if qualifier == DimensionQualifier::FittingAllowance {
+        marks.push(labels.fitting_allowance_mark.trim());
+    }
+    for mark in marks {
+        if !mark.is_empty() && !note_body.starts_with(mark) && !text.ends_with(mark) {
+            text.push_str(mark);
+        }
+    }
+    append_note(text, note)
+}
+
 /// Direction of measurement on the sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LinearDirection {
     Horizontal,
     Vertical,
     Aligned,
+}
+
+/// Preferred stage of the dimension-number placement chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberPlacement {
+    /// Pick the first valid stage: on line, beyond line, shelf, leader.
+    #[default]
+    Auto,
+    /// Continue the dimension line past its end and put the number along it.
+    Continuation,
+    /// Put the number on a horizontal shelf at the end of the dimension line.
+    Shelf,
+    /// Put the number on a horizontal shelf reached by a 45-degree leader.
+    Leader,
+}
+
+impl NumberPlacement {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Continuation,
+            Self::Continuation => Self::Shelf,
+            Self::Shelf => Self::Leader,
+            Self::Leader => Self::Auto,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,8 +169,11 @@ pub struct LinearDimension {
     pub mark: LinearMark,
     /// Reference size of a closed chain: the number carries a `*` (GOST 2.307-2011, 4.13, 4.4а).
     pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     pub label_offset: Option<f64>,
+    pub number_placement: NumberPlacement,
 }
 
 /// A selected sector between two straight edges, in sheet millimetres and radians.
@@ -50,6 +187,8 @@ pub struct AngularLine {
     /// `start_rad` is the zero ray and `sweep_rad` runs from it to the measured ray.
     pub from_zero: bool,
     pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
 }
 
 /// An arc length measured in the model, with both radii expressed on the sheet.
@@ -61,6 +200,9 @@ pub struct ArcLengthLine {
     pub sweep_rad: f64,
     pub nominal_mm: f64,
     pub concentric: bool,
+    pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
 }
 
 /// How the radius line terminates on the side opposite its arrow.
@@ -114,6 +256,9 @@ pub struct RadiusLine {
     /// Conventional sharp intersection for fillets with radius <= 1 mm (GOST 2.307-2011, fig. 47).
     pub corner: Option<[f64; 2]>,
     pub sphere: SpherePrefix,
+    pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
 }
 
 /// Rectangular cross-section callout on a leader shelf (GOST 2.307-2011, cl. 5.58, fig. 79).
@@ -122,6 +267,9 @@ pub struct RectSectionLine {
     pub placement: [f64; 2],
     pub first_side_mm: f64,
     pub second_side_mm: f64,
+    pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
 }
 
 /// Equal radii sharing a single horizontal shelf (GOST 2.307-2011, fig. 48).
@@ -129,6 +277,9 @@ pub struct SharedRadiusLine {
     pub tips: Vec<[f64; 2]>,
     pub placement: [f64; 2],
     pub nominal_mm: f64,
+    pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
 }
 
 /// Variant of diameter dimensioning (GOST 2.307-2011, cl. 5.18a, 5.25, 5.38, 5.51).
@@ -152,10 +303,36 @@ impl DiameterStyle {
 
 /// A diameter resolved on the sheet, with an exact model nominal.
 pub enum DiameterLine {
-    Inside { center: [f64; 2], radius_mm: f64, direction: [f64; 2], placement: [f64; 2], nominal_mm: f64 },
+    Inside {
+        center: [f64; 2],
+        radius_mm: f64,
+        direction: [f64; 2],
+        placement: [f64; 2],
+        nominal_mm: f64,
+        reference: bool,
+        role: DimensionRole,
+        qualifier: DimensionQualifier,
+    },
     Outside(LinearDimension),
-    Broken { center: [f64; 2], radius_mm: f64, direction: [f64; 2], placement: [f64; 2], nominal_mm: f64 },
-    Stepped { tip: [f64; 2], normal: [f64; 2], placement: [f64; 2], nominal_mm: f64 },
+    Broken {
+        center: [f64; 2],
+        radius_mm: f64,
+        direction: [f64; 2],
+        placement: [f64; 2],
+        nominal_mm: f64,
+        reference: bool,
+        role: DimensionRole,
+        qualifier: DimensionQualifier,
+    },
+    Stepped {
+        tip: [f64; 2],
+        normal: [f64; 2],
+        placement: [f64; 2],
+        nominal_mm: f64,
+        reference: bool,
+        role: DimensionRole,
+        qualifier: DimensionQualifier,
+    },
 }
 
 pub fn extension_overrun_mm(text_height_mm: f64) -> f64 {
@@ -235,8 +412,10 @@ pub struct DimensionLine {
     nominal_mm: f64,
     mark: LinearMark,
     reference: bool,
+    qualifier: DimensionQualifier,
     ordinate_origin: Option<usize>,
     label_offset: Option<f64>,
+    number_placement: NumberPlacement,
 }
 
 impl LinearDimension {
@@ -288,8 +467,10 @@ impl LinearDimension {
             nominal_mm: self.nominal_mm,
             mark: self.mark,
             reference: self.reference,
+            qualifier: self.qualifier,
             ordinate_origin: (self.mark == LinearMark::Ordinate).then_some(usize::from(reversed)),
             label_offset: self.label_offset,
+            number_placement: self.number_placement,
         })
     }
 }
@@ -310,6 +491,18 @@ impl DimensionLine {
         self.ordinate_number_with_note(end, value, None, style, text_style, face)
     }
 
+    pub fn ordinate_number_styled(
+        &self,
+        end: usize,
+        value: f64,
+        style: DimensionStyle,
+        text_style: &TextStyle,
+        face: &FontFace,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionNumber {
+        self.ordinate_number_with_note_styled(end, value, None, style, text_style, face, labels)
+    }
+
     pub fn ordinate_number_with_note(
         &self,
         end: usize,
@@ -319,8 +512,21 @@ impl DimensionLine {
         text_style: &TextStyle,
         face: &FontFace,
     ) -> DimensionNumber {
-        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
-        let text = append_note(format!("{}{star}", style.format_length(value)), note);
+        self.ordinate_number_with_note_styled(end, value, note, style, text_style, face, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ordinate_number_with_note_styled(
+        &self,
+        end: usize,
+        value: f64,
+        note: Option<&str>,
+        style: DimensionStyle,
+        text_style: &TextStyle,
+        face: &FontFace,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionNumber {
+        let text = dimension_label_text("", style.format_length(value), self.reference, self.qualifier, note, labels);
         let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let mut anchor = self.tips[end];
         let axis = usize::from(self.along[0] != 0.0);
@@ -353,6 +559,7 @@ impl DimensionLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
     }
 
@@ -385,6 +592,22 @@ impl DimensionLine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note_styled(
+        &self,
+        note: Option<&str>,
+        ends: [DimensionEnd; 2],
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let prefix = if self.mark == LinearMark::Square { "□" } else { "" };
+        self.layout_with_prefix_and_note_styled(prefix, note, ends, style, width_mm, text_style, face, strokes, labels)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn layout_with_prefix(
         &self,
         prefix: &str,
@@ -410,7 +633,23 @@ impl DimensionLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let Self { anchors, tips, along, span, nominal_mm, label_offset, .. } = *self;
+        self.layout_with_prefix_and_note_styled(prefix, note, ends, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_prefix_and_note_styled(
+        &self,
+        prefix: &str,
+        note: Option<&str>,
+        ends: [DimensionEnd; 2],
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let Self { anchors, tips, along, span, nominal_mm, reference, qualifier, label_offset, number_placement, .. } = *self;
         let normal = [-along[1], along[0]];
         let offset = |[x, y]: [f64; 2], along_mm: f64, normal_mm: f64| {
             [x + along_mm * along[0] + normal_mm * normal[0], y + along_mm * along[1] + normal_mm * normal[1]]
@@ -504,16 +743,14 @@ impl DimensionLine {
         }
 
         if let Some(origin) = self.ordinate_origin {
-            let number = self.ordinate_number_with_note(1 - origin, nominal_mm, note, style, text_style, face);
+            let number = self.ordinate_number_with_note_styled(1 - origin, nominal_mm, note, style, text_style, face, labels);
             return DimensionLayout { number, extension_lines, arrows };
         }
-        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
         let text = if self.mark == LinearMark::Chamfer45 {
-            format!("{}{star}", chamfer_text(style, nominal_mm))
+            dimension_label_text("", chamfer_text(style, nominal_mm), reference, qualifier, note, labels)
         } else {
-            format!("{prefix}{}{star}", style.format_length(nominal_mm))
+            dimension_label_text(prefix, style.format_length(nominal_mm), reference, qualifier, note, labels)
         };
-        let text = append_note(text, note);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
@@ -540,15 +777,32 @@ impl DimensionLine {
         };
         // GOST 2.307-2011: a number that does not fit between the arrows of a short dimension
         // goes onto a horizontal shelf attached to the continuation of an extension line.
-        let radial_shelf = outside.then(|| RadialShelf {
-            sides: [
-                Some(RadialSide { start: extension_ends[0], ray: extension_rays[0] }),
-                Some(RadialSide { start: extension_ends[1], ray: extension_rays[1] }),
-            ],
-            run: 0.0,
-            step: radial_shelf_step(style, text_style),
-            horizontal: 1.0,
-        });
+        // An inclined dimension can also continue along its line and bend into a horizontal
+        // shelf: the preferred side follows label_offset, and the shelf reaches that position.
+        let slanted = along[0] != 0.0 && along[1] != 0.0;
+        let radial_shelf = if outside {
+            Some(RadialShelf {
+                sides: [
+                    Some(RadialSide { start: extension_ends[0], ray: extension_rays[0] }),
+                    Some(RadialSide { start: extension_ends[1], ray: extension_rays[1] }),
+                ],
+                run: 0.0,
+                step: radial_shelf_step(style, text_style),
+                horizontal: 1.0,
+            })
+        } else if slanted && !needs_shelf {
+            let left = RadialSide { start: tips[0], ray: [-along[0], -along[1]] };
+            let right = RadialSide { start: tips[1], ray: along };
+            let sides = match label_offset.filter(|offset| offset.is_finite()) {
+                Some(offset) if offset < 0.0 => [Some(left), None],
+                Some(_) => [Some(right), None],
+                None => [Some(right), Some(left)],
+            };
+            let overshoot = label_offset.filter(|offset| offset.is_finite()).map_or(0.0, |offset| (offset.abs() - span * 0.5).max(0.0));
+            Some(RadialShelf { sides, run: overshoot, step: radial_shelf_step(style, text_style), horizontal: 1.0 })
+        } else {
+            None
+        };
         let number = DimensionNumber {
             rules: style.number_rules(gap, side_gap),
             label: PlacedText {
@@ -572,6 +826,7 @@ impl DimensionLine {
             continuation: None,
             radial_shelf,
             preferred_offset: label_offset,
+            number_placement,
         };
         DimensionLayout { number, extension_lines, arrows }
     }
@@ -685,8 +940,23 @@ impl AngularLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_prefix_and_note_styled(prefix, note, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_prefix_and_note_styled(
+        &self,
+        prefix: &str,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
         if self.from_zero {
-            return self.layout_from_zero(prefix, note, style, width_mm, text_style, face, strokes);
+            return self.layout_from_zero(prefix, note, style, width_mm, text_style, face, strokes, labels);
         }
         let Self { center, radius_mm, start_rad, sweep_rad, extensions_from, .. } = *self;
         let point = |angle, radius| circular_point(center, angle, radius);
@@ -702,8 +972,7 @@ impl AngularLine {
             }
         }
         let arc = DimensionArc { center, radius_mm, start_rad, sweep_rad };
-        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
-        let text = append_note(format!("{prefix}{}{star}", angle_text(sweep_rad)), note);
+        let text = dimension_label_text(prefix, angle_text(sweep_rad), self.reference, self.qualifier, note, labels);
         arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text, extension_lines, arc_side: None }, [true, true])
     }
 
@@ -762,6 +1031,7 @@ impl AngularLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
     }
 
@@ -815,6 +1085,7 @@ impl AngularLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
     }
 
@@ -830,6 +1101,7 @@ impl AngularLine {
         text_style: &TextStyle,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let Self { center, radius_mm, start_rad, sweep_rad, extensions_from, .. } = *self;
         let point = |angle, radius| circular_point(center, angle, radius);
@@ -853,8 +1125,7 @@ impl AngularLine {
         let arrows = if sweep_rad >= 0.0 { [false, true] } else { [true, false] };
         let mut layout =
             arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text: String::new(), extension_lines, arc_side: None }, arrows);
-        let star = if self.reference && !note.is_some_and(|n| n.trim_start().starts_with('*')) { "*" } else { "" };
-        let text = append_note(format!("{prefix}{}{star}", angle_text(sweep.abs())), note);
+        let text = dimension_label_text(prefix, angle_text(sweep.abs()), self.reference, self.qualifier, note, labels);
         let measured = start_rad + sweep_rad;
         let (sin, cos) = libm::sincos(measured);
         let direction_deg = measured.rem_euclid(std::f64::consts::TAU).to_degrees();
@@ -893,7 +1164,21 @@ impl ArcLengthLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let Self { center, radius_mm, source_radius_mm, start_rad, sweep_rad, nominal_mm, concentric } = *self;
+        self.layout_with_note_styled(note, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note_styled(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let Self { center, radius_mm, source_radius_mm, start_rad, sweep_rad, nominal_mm, concentric, .. } = *self;
         let point = |angle, radius| circular_point(center, angle, radius);
         let middle = start_rad + sweep_rad / 2.0;
         // Parallel extensions preserve the endpoint's distance from the bisector.
@@ -928,7 +1213,7 @@ impl ArcLengthLine {
             face,
             strokes,
             CircularNumber {
-                text: append_note(style.format_length(nominal_mm), note),
+                text: dimension_label_text("", style.format_length(nominal_mm), self.reference, self.qualifier, note, labels),
                 extension_lines: 2 + usize::from(disambiguate),
                 arc_side: Some((radius_mm - source_radius_mm).signum()),
             },
@@ -958,11 +1243,26 @@ impl RadiusLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let Self { center, radius_mm, direction, placement, nominal_mm, line_style, corner, sphere } = *self;
+        self.layout_with_note_styled(note, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note_styled(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let Self { center, radius_mm, direction, placement, nominal_mm, line_style, corner, sphere, .. } = *self;
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
         let arrow_length = style.arrow_length_mm;
-        let text = append_note(format!("{}R{}", sphere.as_str(), style.format_length(nominal_mm)), note);
+        let text =
+            dimension_label_text(&format!("{}R", sphere.as_str()), style.format_length(nominal_mm), self.reference, self.qualifier, note, labels);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         if let Some(tip) = corner {
             let delta = [placement[0] - tip[0], placement[1] - tip[1]];
@@ -1019,6 +1319,7 @@ impl RadiusLine {
                     horizontal: shelf_side,
                 }),
                 preferred_offset: None,
+                number_placement: NumberPlacement::Auto,
             };
             return DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] };
         }
@@ -1135,6 +1436,7 @@ impl RadiusLine {
                 horizontal: shelf_side,
             }),
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         };
         DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
     }
@@ -1175,12 +1477,27 @@ impl SharedRadiusLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_leaders_and_note_styled(note, style, leaders, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_leaders_and_note_styled(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        leaders: LeaderStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
         let gap = leaders.text_gap(text_style.height_mm);
         let left_over = leaders.shelf_overrun_left(text_style.height_mm);
         let right_over = leaders.shelf_overrun_right(text_style.height_mm);
         let side_gap = left_over.max(right_over);
         let dot_diameter = leaders.dot_diameter(style.arrow_width_mm);
-        let text = append_note(format!("R{}", style.format_length(self.nominal_mm)), note);
+        let text = dimension_label_text("R", style.format_length(self.nominal_mm), self.reference, self.qualifier, note, labels);
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
         let y = self.placement[1];
@@ -1236,6 +1553,7 @@ impl SharedRadiusLine {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         }
         .with_leaders(leaders);
         DimensionLayout { number, extension_lines: 0, arrows }
@@ -1260,6 +1578,9 @@ pub struct SlopeLine {
     pub rises_right: bool,
     /// Visible surface or cone axis in sheet coordinates, ordered from left to right.
     pub baseline: Option<[[f64; 2]; 2]>,
+    pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
 }
 
 impl SlopeLine {
@@ -1286,6 +1607,21 @@ impl SlopeLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> Option<DimensionLayout> {
+        self.layout_with_note_styled(format, note, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note_styled(
+        &self,
+        format: SlopeFormat,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> Option<DimensionLayout> {
         // The tip points towards the lower or narrower end of the profile.
         let symbol = match (format, self.rises_right) {
             (SlopeFormat::Taper, true) => '\u{e031}',
@@ -1307,7 +1643,7 @@ impl SlopeLine {
             SlopeFormat::PerMille => format!("{}‰", number(self.gradient * 1000.0)),
             SlopeFormat::Ratio | SlopeFormat::Taper => format!("1:{}", number(self.gradient.recip())),
         };
-        let text = append_note(format!("{symbol}{text}"), note);
+        let text = dimension_label_text(&symbol.to_string(), text, self.reference, self.qualifier, note, labels);
         if let Some([a, b]) = self.baseline {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let span = libm::hypot(dx, dy);
@@ -1345,6 +1681,7 @@ impl SlopeLine {
                 continuation: None,
                 radial_shelf: None,
                 preferred_offset: None,
+                number_placement: NumberPlacement::Auto,
             };
             return Some(DimensionLayout { number, extension_lines: 0, arrows: Vec::new() });
         }
@@ -1361,6 +1698,9 @@ pub struct ChamferCallout {
     pub tip: [f64; 2],
     pub placement: [f64; 2],
     pub leg_mm: f64,
+    pub reference: bool,
+    pub role: DimensionRole,
+    pub qualifier: DimensionQualifier,
 }
 
 impl ChamferCallout {
@@ -1384,7 +1724,22 @@ impl ChamferCallout {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        callout(self.tip, self.placement, append_note(chamfer_text(style, self.leg_mm), note), style, width_mm, text_style, face, strokes)
+        self.layout_with_note_styled(note, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note_styled(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let text = dimension_label_text("", chamfer_text(style, self.leg_mm), self.reference, self.qualifier, note, labels);
+        callout(self.tip, self.placement, text, style, width_mm, text_style, face, strokes)
     }
 }
 
@@ -1413,7 +1768,22 @@ impl RectSectionLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let text = append_note(format!("{}×{}", style.format_length(self.first_side_mm), style.format_length(self.second_side_mm)), note);
+        self.layout_with_note_styled(note, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note_styled(
+        &self,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let core = format!("{}×{}", style.format_length(self.first_side_mm), style.format_length(self.second_side_mm));
+        let text = dimension_label_text("", core, self.reference, self.qualifier, note, labels);
         callout(self.tip, self.placement, text, style, width_mm, text_style, face, strokes)
     }
 }
@@ -1483,6 +1853,7 @@ fn leader_shelf(
         continuation: None,
         radial_shelf: None,
         preferred_offset: None,
+        number_placement: NumberPlacement::Auto,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines: 0, arrows: Vec::new() }
@@ -1531,6 +1902,9 @@ fn layout_holes_outside(
     text_style: &TextStyle,
     face: &FontFace,
     strokes: &mut Vec<Stroke<'static>>,
+    reference: bool,
+    qualifier: DimensionQualifier,
+    labels: &DimensionLabelStyle,
 ) -> DimensionLayout {
     let DimensionLine { anchors, tips, along, span, nominal_mm, .. } = *line;
     let normal = [-along[1], along[0]];
@@ -1572,7 +1946,7 @@ fn layout_holes_outside(
         arrows.push(draw_arrow(strokes, tip, base, along, style, width_mm));
     }
 
-    let text = append_note(format!("{count} отв. ⌀{}", style.format_length(nominal_mm)), note);
+    let text = dimension_label_text(&format!("{count} отв. ⌀"), style.format_length(nominal_mm), reference, qualifier, note, labels);
     let gap = leaders.text_gap(text_style.height_mm);
     let left_over = leaders.shelf_overrun_left(text_style.height_mm);
     let right_over = leaders.shelf_overrun_right(text_style.height_mm);
@@ -1638,6 +2012,7 @@ fn layout_holes_outside(
         continuation: None,
         radial_shelf: None,
         preferred_offset: None,
+        number_placement: NumberPlacement::Auto,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines, arrows }
@@ -1720,13 +2095,63 @@ impl DiameterLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_holes_with_leaders_and_note_styled(
+            count,
+            note,
+            style,
+            leaders,
+            width_mm,
+            text_style,
+            face,
+            strokes,
+            &DimensionLabelStyle::default(),
+        )
+    }
+
+    fn semantics(&self) -> (bool, DimensionRole, DimensionQualifier) {
+        match *self {
+            Self::Outside(ref linear) => (linear.reference, linear.role, linear.qualifier),
+            Self::Inside { reference, role, qualifier, .. }
+            | Self::Broken { reference, role, qualifier, .. }
+            | Self::Stepped { reference, role, qualifier, .. } => (reference, role, qualifier),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_holes_with_leaders_and_note_styled(
+        &self,
+        count: u32,
+        note: Option<&str>,
+        style: DimensionStyle,
+        leaders: LeaderStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let (reference, _role, qualifier) = self.semantics();
         if let Self::Outside(ref linear) = *self
             && let Some(line) = linear.line()
         {
-            return layout_holes_outside(&line, linear.placement, count, note, style, leaders, width_mm, text_style, face, strokes);
+            return layout_holes_outside(
+                &line,
+                linear.placement,
+                count,
+                note,
+                style,
+                leaders,
+                width_mm,
+                text_style,
+                face,
+                strokes,
+                reference,
+                qualifier,
+                labels,
+            );
         }
-        if let Self::Inside { center, radius_mm, direction, placement, nominal_mm }
-        | Self::Broken { center, radius_mm, direction, placement, nominal_mm } = *self
+        if let Self::Inside { center, radius_mm, direction, placement, nominal_mm, .. }
+        | Self::Broken { center, radius_mm, direction, placement, nominal_mm, .. } = *self
         {
             let span = 2.0 * radius_mm;
             let outside_arrows = span < style.min_inside_span_mm();
@@ -1749,7 +2174,7 @@ impl DiameterLine {
             let start_distance = if outside_arrows { radius_mm + style.arrow_length_mm } else { radius_mm };
             let knee_distance = distance.max(start_distance + text_style.height_mm);
             let knee = std::array::from_fn(|i| center[i] + along[i] * knee_distance);
-            let text = append_note(format!("{count} отв. ⌀{}", style.format_length(nominal_mm)), note);
+            let text = dimension_label_text(&format!("{count} отв. ⌀"), style.format_length(nominal_mm), reference, qualifier, note, labels);
             let mut layout = leader_shelf(start, knee, text, style, leaders, width_mm, text_style, face, strokes);
             layout.arrows = arrows;
             return layout;
@@ -1759,7 +2184,7 @@ impl DiameterLine {
             Self::Stepped { tip, placement, nominal_mm, .. } => (tip, placement, nominal_mm),
             Self::Inside { .. } | Self::Broken { .. } => unreachable!(),
         };
-        let text = append_note(format!("{count} отв. ⌀{}", style.format_length(nominal_mm)), note);
+        let text = dimension_label_text(&format!("{count} отв. ⌀"), style.format_length(nominal_mm), reference, qualifier, note, labels);
         callout_with_leaders(tip, placement, text, style, leaders, width_mm, text_style, face, strokes)
     }
 
@@ -1786,21 +2211,55 @@ impl DiameterLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_with_note_styled(sphere, note, style, width_mm, text_style, face, strokes, &DimensionLabelStyle::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_with_note_styled(
+        &self,
+        sphere: SpherePrefix,
+        note: Option<&str>,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+        labels: &DimensionLabelStyle,
+    ) -> DimensionLayout {
+        let (reference, _role, qualifier) = self.semantics();
         let prefix = format!("{}⌀", sphere.as_str());
         match *self {
             Self::Outside(ref linear) => {
                 if let Some(line) = linear.line() {
-                    return line.layout_with_prefix_and_note(&prefix, note, [DimensionEnd::Arrow; 2], style, width_mm, text_style, face, strokes);
+                    return line.layout_with_prefix_and_note_styled(
+                        &prefix,
+                        note,
+                        [DimensionEnd::Arrow; 2],
+                        style,
+                        width_mm,
+                        text_style,
+                        face,
+                        strokes,
+                        labels,
+                    );
                 }
-                Self::Stepped { tip: linear.anchors[0], normal: [0.0, 1.0], placement: linear.placement, nominal_mm: linear.nominal_mm }
-                    .layout_with_note(sphere, note, style, width_mm, text_style, face, strokes)
+                Self::Stepped {
+                    tip: linear.anchors[0],
+                    normal: [0.0, 1.0],
+                    placement: linear.placement,
+                    nominal_mm: linear.nominal_mm,
+                    reference: linear.reference,
+                    role: linear.role,
+                    qualifier: linear.qualifier,
+                }
+                .layout_with_note_styled(sphere, note, style, width_mm, text_style, face, strokes, labels)
             }
-            Self::Inside { center, radius_mm, direction, placement, nominal_mm } => {
+            Self::Inside { center, radius_mm, direction, placement, nominal_mm, .. } => {
                 let gap = style.text_gap(text_style.height_mm);
                 let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
                 let tail_len = style.outside_arrow_tail();
-                let text = append_note(format!("{prefix}{}", style.format_length(nominal_mm)), note);
+                let text = dimension_label_text(&prefix, style.format_length(nominal_mm), reference, qualifier, note, labels);
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
                 let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
                 let readable = if direction[0] < 0.0 || (direction[0] == 0.0 && direction[1] < 0.0) { -1.0 } else { 1.0 };
@@ -1864,9 +2323,11 @@ impl DiameterLine {
                 };
                 let radial_step = radial_shelf_step(style, text_style);
                 let (preferred, alternate) = if side > 0.0 { (pos_side, neg_side) } else { (neg_side, pos_side) };
+                let shelf_start = libm::hypot(pos_side.start[0] - center[0], pos_side.start[1] - center[1]);
+                let shelf_run = (advance.abs() - shelf_start).max(style.first_offset());
                 let radial_shelf = RadialShelf {
                     sides: [Some(preferred), Some(alternate)],
-                    run: style.first_offset(),
+                    run: shelf_run,
                     step: radial_step,
                     horizontal: if delta[0] == 0.0 { 1.0 } else { delta[0].signum() },
                 };
@@ -1893,15 +2354,16 @@ impl DiameterLine {
                     continuation,
                     radial_shelf: Some(radial_shelf),
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
+                    number_placement: NumberPlacement::Auto,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows }
             }
-            Self::Broken { center, radius_mm, direction, placement, nominal_mm } => {
+            Self::Broken { center, radius_mm, direction, placement, nominal_mm, .. } => {
                 let gap = style.text_gap(text_style.height_mm);
                 let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
                 let tail_len = style.outside_arrow_tail();
-                let text = append_note(format!("{prefix}{}", style.format_length(nominal_mm)), note);
+                let text = dimension_label_text(&prefix, style.format_length(nominal_mm), reference, qualifier, note, labels);
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
                 let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
                 let tip = std::array::from_fn(|i| center[i] + direction[i] * radius_mm);
@@ -1953,9 +2415,11 @@ impl DiameterLine {
                 };
                 let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg) || lateral.abs() > text_style.height_mm;
                 let radial_step = radial_shelf_step(style, text_style);
+                let shelf_start = libm::hypot(radial_start[0] - center[0], radial_start[1] - center[1]);
+                let shelf_run = (advance.abs() - shelf_start).max(style.first_offset());
                 let radial_shelf = RadialShelf {
                     sides: [Some(RadialSide { start: radial_start, ray: direction }), None],
-                    run: style.first_offset(),
+                    run: shelf_run,
                     step: radial_step,
                     horizontal: if delta[0] == 0.0 { 1.0 } else { delta[0].signum() },
                 };
@@ -1982,14 +2446,15 @@ impl DiameterLine {
                     continuation: Some(continuation),
                     radial_shelf: Some(radial_shelf),
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
+                    number_placement: NumberPlacement::Auto,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
-            Self::Stepped { tip, normal, placement, nominal_mm } => {
+            Self::Stepped { tip, normal, placement, nominal_mm, .. } => {
                 let gap = style.text_gap(text_style.height_mm);
                 let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
-                let text = append_note(format!("{prefix}{}", style.format_length(nominal_mm)), note);
+                let text = dimension_label_text(&prefix, style.format_length(nominal_mm), reference, qualifier, note, labels);
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
                 let delta = [placement[0] - tip[0], placement[1] - tip[1]];
                 let advance = delta[0] * normal[0] + delta[1] * normal[1];
@@ -2027,6 +2492,7 @@ impl DiameterLine {
                     continuation: None,
                     radial_shelf: None,
                     preferred_offset: None,
+                    number_placement: NumberPlacement::Auto,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -2151,6 +2617,7 @@ impl DimensionArc {
             continuation: None,
             radial_shelf: None,
             preferred_offset: None,
+            number_placement: NumberPlacement::Auto,
         };
         DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
@@ -2335,6 +2802,7 @@ pub struct DimensionNumber {
     continuation: Option<LineContinue>,
     radial_shelf: Option<RadialShelf>,
     preferred_offset: Option<f64>,
+    number_placement: NumberPlacement,
 }
 
 impl DimensionNumber {
@@ -2380,7 +2848,16 @@ impl DimensionNumber {
             continuation,
             radial_shelf,
             preferred_offset,
+            number_placement,
         } = self;
+        let slanted_linear_shelf = number_placement.is_auto()
+            && radial_shelf.is_some()
+            && outside_continue.is_some()
+            && continuation.is_none()
+            && along[0] != 0.0
+            && along[1] != 0.0;
+        let radial_is_linear = outside_continue.is_some();
+        let attempt_stage = |allowed: &[NumberPlacement]| allowed.contains(&number_placement);
         let gap = rules.gap;
         let side_gap = rules.side_gap;
         let mut mask = SheetClearance::for_text_padded(&label, face, side_gap / 2.0, gap / 2.0)?;
@@ -2451,7 +2928,7 @@ impl DimensionNumber {
         let room = (span - (label.width_mm + 2.0 * side_gap)) / 2.0;
         let preferred_inside = preferred_offset.filter(|&offset| offset.is_finite() && offset.abs() <= room);
         let inside_allowed = preferred_offset.is_none_or(|_| preferred_inside.is_some());
-        if span >= label.width_mm && !needs_shelf && inside_allowed {
+        if attempt_stage(&[NumberPlacement::Auto]) && span >= label.width_mm && !needs_shelf && inside_allowed {
             let limit = if movement == NumberMovement::Slide { room.min(diameter) } else { 0.0 };
             let preferred = (label.width_mm / 2.0 + side_gap).min(room.max(0.0).min(diameter)) * stagger_side;
             let stagger = (preferred != 0.0).then_some(preferred);
@@ -2490,7 +2967,9 @@ impl DimensionNumber {
         }
         // Rule: inside the dimension line first, then its continuation past either end (best
         // free side), then a shelf.
-        if !line_shelf
+        let continuation_allowed = attempt_stage(&[NumberPlacement::Auto, NumberPlacement::Continuation]) && !slanted_linear_shelf;
+        if continuation_allowed
+            && !line_shelf
             && let Some(preferred) = preferred_offset.filter(|offset| offset.is_finite())
             && let Some(cont) = &outside_continue
         {
@@ -2528,7 +3007,10 @@ impl DimensionNumber {
                 }
             }
         }
-        if !line_shelf && let Some(cont) = &outside_continue {
+        if continuation_allowed
+            && !line_shelf
+            && let Some(cont) = &outside_continue
+        {
             let mut best: Option<PlacementCandidate> = None;
             for side in [1usize, 0usize] {
                 if !cont.ends_arrow[side] {
@@ -2560,7 +3042,10 @@ impl DimensionNumber {
                 return Some(commit(label, best, annotations, masks));
             }
         }
-        if !needs_shelf && let Some(cont) = continuation {
+        if continuation_allowed
+            && !needs_shelf
+            && let Some(cont) = continuation
+        {
             let mut best: Option<PlacementCandidate> = None;
             for side in cont.sides.into_iter().flatten() {
                 let side_normal = [-side.along[1], side.along[0]];
@@ -2596,7 +3081,9 @@ impl DimensionNumber {
         let left_over = rules.leaders.shelf_overrun_left(label.style.height_mm);
         let right_over = rules.leaders.shelf_overrun_right(label.style.height_mm);
         let shelf_length = (left_over + label.width_mm + right_over).max(rules.leaders.min_shelf_length_mm);
-        if let Some(radial) = radial_shelf {
+        if attempt_stage(&[NumberPlacement::Auto, NumberPlacement::Continuation, NumberPlacement::Shelf])
+            && let Some(radial) = radial_shelf
+        {
             for avoid_crossing in [true, false] {
                 for level in 0..=3 {
                     let mut best: Option<PlacementCandidate> = None;
@@ -2648,7 +3135,9 @@ impl DimensionNumber {
                     }
                 }
             }
-            return None;
+            if !radial_is_linear {
+                return None;
+            }
         }
         let tangent = (span / 4.0).min(side_gap);
         let outward_levels = [1.0, 2.0, 3.0];
@@ -3553,9 +4042,27 @@ mod tests {
                     if (from == far_base && to == tail) || (from == tail && to == far_base))));
             }
         };
-        let large = DiameterLine::Inside { center: [0.0; 2], radius_mm: 8.0, direction: [1.0, 0.0], placement: [20.0, 10.0], nominal_mm: 8.0 };
+        let large = DiameterLine::Inside {
+            center: [0.0; 2],
+            radius_mm: 8.0,
+            direction: [1.0, 0.0],
+            placement: [20.0, 10.0],
+            nominal_mm: 8.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         check(large, 5, "5 отв. ⌀8", [20.0, 10.0], false);
-        let small = DiameterLine::Inside { center: [0.0; 2], radius_mm: 2.0, direction: [-1.0, 0.0], placement: [20.0, -10.0], nominal_mm: 4.0 };
+        let small = DiameterLine::Inside {
+            center: [0.0; 2],
+            radius_mm: 2.0,
+            direction: [-1.0, 0.0],
+            placement: [20.0, -10.0],
+            nominal_mm: 4.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         check(small, 6, "6 отв. ⌀4", [20.0, -10.0], true);
     }
 
@@ -3572,6 +4079,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let (_, label) = layout(dimension);
         let leaders = LeaderStyle::default();
@@ -3600,6 +4110,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: true,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let (_, label) = layout(dimension);
         assert_eq!(label.text, "40*");
@@ -3612,6 +4125,9 @@ mod tests {
             mark: LinearMark::Ordinate,
             reference: true,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
         let text = TextStyle::gost_regular(3.5);
@@ -3626,6 +4142,8 @@ mod tests {
             extensions_from: [0.0; 2],
             from_zero: false,
             reference: true,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } = angular.layout(DimensionStyle::default(), 0.35, &text, face, &mut strokes);
@@ -3654,6 +4172,9 @@ mod tests {
                     line_style,
                     corner: None,
                     sphere: SpherePrefix::None,
+                    role: Default::default(),
+                    qualifier: Default::default(),
+                    reference: false,
                 };
                 let mut strokes = Vec::new();
                 let layout = line.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -3710,6 +4231,9 @@ mod tests {
             line_style: RadiusStyle::Short,
             corner: None,
             sphere: SpherePrefix::None,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
         };
         let mut strokes = Vec::new();
         let layout = line.layout_with_note(Some("**"), DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -3734,6 +4258,9 @@ mod tests {
             line_style: RadiusStyle::Jogged,
             corner: None,
             sphere: SpherePrefix::None,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
         };
         let mut strokes = Vec::new();
         let layout = line.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -3764,6 +4291,9 @@ mod tests {
             sweep_rad: FRAC_PI_2,
             nominal_mm: 20.0 * FRAC_PI_2,
             concentric: true,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
         };
         let mut strokes = Vec::new();
         let layout = line.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -3828,6 +4358,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -3855,6 +4388,91 @@ mod tests {
     }
 
     #[test]
+    fn slanted_linear_number_chain_uses_cursor_shelf_and_explicit_stages() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let base = LinearDimension {
+            anchors: [[0.0, 0.0], [40.0, 30.0]],
+            direction: LinearDirection::Aligned,
+            placement: [0.0, 10.0],
+            nominal_mm: 50.0,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: Some(32.0),
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
+        let line = base.line().unwrap();
+        let tip = line.tips[1];
+        let along = line.along;
+        let mut strokes = Vec::new();
+        let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.style.angle_deg, 0.0, "slanted continuation must become a horizontal shelf");
+        let added = &strokes[own_end..];
+        let Geometry::Line { from, to: knee } = added[0].geometry else { panic!("expected slanted leader to the shelf") };
+        assert!((from[0] - tip[0]).abs() < 1e-9 && (from[1] - tip[1]).abs() < 1e-9, "leader starts at the end tip: {from:?}");
+        let expected_knee = [tip[0] + along[0] * 7.0, tip[1] + along[1] * 7.0];
+        assert!((knee[0] - expected_knee[0]).abs() < 1e-9 && (knee[1] - expected_knee[1]).abs() < 1e-9, "knee follows label offset: {knee:?}");
+        let Geometry::Line { from: shelf_from, to: shelf_to } = added[1].geometry else { panic!("expected horizontal shelf") };
+        assert_eq!(shelf_from, knee);
+        assert!((shelf_from[1] - shelf_to[1]).abs() < 1e-9);
+
+        let continuation = LinearDimension { number_placement: NumberPlacement::Continuation, ..base };
+        let line = continuation.line().unwrap();
+        let mut strokes = Vec::new();
+        let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert!((label.style.angle_deg - libm::atan2(along[1], along[0]).to_degrees()).abs() < 1e-9, "explicit continuation stays along the line");
+        assert_eq!(strokes.len(), own_end + 1, "explicit continuation adds only the straight continuation");
+
+        let leader = LinearDimension { number_placement: NumberPlacement::Leader, ..base };
+        let line = leader.line().unwrap();
+        let mut strokes = Vec::new();
+        let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.style.angle_deg, 0.0);
+        let Geometry::Line { from, to } = strokes[own_end].geometry else { panic!("expected a 45-degree leader") };
+        let angle = libm::atan2((to[1] - from[1]).abs(), (to[0] - from[0]).abs()).to_degrees();
+        assert!((angle - DimensionStyle::default().leader_angle_deg).abs() < 1e-9, "leader angle {angle}");
+    }
+
+    #[test]
+    fn diameter_shelf_leader_follows_dragged_placement() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let line = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 4.0,
+            direction: [1.0, 0.0],
+            placement: [30.0, 6.0],
+            nominal_mm: 8.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
+        let mut strokes = Vec::new();
+        let layout = line.layout(SpherePrefix::None, DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let own_end = strokes.len();
+        let label = layout.number.place(face, 0.35, frame, &[], &[], 0..own_end, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.style.angle_deg, 0.0);
+        let Geometry::Line { from, to: knee } = strokes[own_end].geometry else { panic!("expected radial shelf leader") };
+        assert_eq!(from, [4.0, 0.0], "leader starts at the hole wall");
+        assert!((knee[0] - 30.0).abs() < 1e-9 && knee[1].abs() < 1e-9, "leader reaches the dragged placement: {knee:?}");
+        let Geometry::Line { from: shelf_from, to: shelf_to } = strokes[own_end + 1].geometry else { panic!("expected horizontal shelf") };
+        assert_eq!(shelf_from, knee);
+        assert!((shelf_from[1] - shelf_to[1]).abs() < 1e-9);
+    }
+
+    #[test]
     fn standard_rules_drive_dimension_geometry_text_and_shelf() {
         let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
         let text = TextStyle::gost_regular(3.5);
@@ -3878,6 +4496,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let line = dimension.line().unwrap();
         let mut strokes = Vec::new();
@@ -3910,6 +4531,9 @@ mod tests {
                 mark: LinearMark::Plain,
                 reference: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
+                role: Default::default(),
+                qualifier: Default::default(),
             });
             let bases: Vec<_> = strokes
                 .iter()
@@ -3932,6 +4556,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         });
         assert_eq!(label.text, "12,34");
         assert_eq!(label.style.angle_deg, 90.0);
@@ -3960,6 +4587,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         });
         assert_eq!(label.text, "1234,56");
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -3981,6 +4611,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         });
         assert_eq!(label.style.angle_deg, 0.0);
     }
@@ -3995,6 +4628,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         });
         assert_eq!(strokes.len(), 5);
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -4011,6 +4647,9 @@ mod tests {
                 mark: LinearMark::Plain,
                 reference: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
+                role: Default::default(),
+                qualifier: Default::default(),
             });
             assert_eq!(label.text, "40");
             assert_eq!(label.style.height_mm, 3.5);
@@ -4039,6 +4678,9 @@ mod tests {
             line_style: RadiusStyle::Short,
             corner: Some([20.0, 20.0]),
             sphere: SpherePrefix::None,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
         };
         let mut strokes = Vec::new();
         let layout = inclined.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4079,7 +4721,14 @@ mod tests {
         let frame = SheetRect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
 
         for (tips, label_name) in [([[20.0, 20.0], [50.0, 20.0]], "two-sided"), ([[15.0, 20.0], [20.0, 15.0]], "one-sided")] {
-            let shared = SharedRadiusLine { tips: tips.to_vec(), placement: [35.0, 35.0], nominal_mm: 5.0 };
+            let shared = SharedRadiusLine {
+                tips: tips.to_vec(),
+                placement: [35.0, 35.0],
+                nominal_mm: 5.0,
+                role: Default::default(),
+                qualifier: Default::default(),
+                reference: false,
+            };
             let mut strokes = Vec::new();
             let layout = shared.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
             assert_eq!(layout.arrows.len(), 2, "{label_name}");
@@ -4097,7 +4746,16 @@ mod tests {
         let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
 
         // GOST 2.307-2011 cl. 5.25: number inside circle is offset away from center.
-        let inside = DiameterLine::Inside { center: [0.0, 0.0], radius_mm: 20.0, direction: [1.0, 0.0], placement: [2.0, 0.0], nominal_mm: 40.0 };
+        let inside = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            direction: [1.0, 0.0],
+            placement: [2.0, 0.0],
+            nominal_mm: 40.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = inside.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let own_end = strokes.len();
@@ -4107,7 +4765,16 @@ mod tests {
         assert_eq!(strokes.len(), own_end, "inside number needs no leader or shelf");
 
         // Fig. 36 rotated variant: number along the radial continuation, no shelf.
-        let continued = DiameterLine::Inside { center: [0.0, 0.0], radius_mm: 20.0, direction: [1.0, 0.0], placement: [40.0, 0.0], nominal_mm: 40.0 };
+        let continued = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            direction: [1.0, 0.0],
+            placement: [40.0, 0.0],
+            nominal_mm: 40.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = continued.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let own_end = strokes.len();
@@ -4120,7 +4787,16 @@ mod tests {
         assert!(to[0] >= 40.0 && to[1] == 0.0, "continuation runs along the diameter to the cursor: {to:?}");
 
         // Small diameter (fig. 37): arrows placed outside pointing inward.
-        let small = DiameterLine::Inside { center: [0.0, 0.0], radius_mm: 2.0, direction: [1.0, 0.0], placement: [12.0, 0.0], nominal_mm: 4.0 };
+        let small = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 2.0,
+            direction: [1.0, 0.0],
+            placement: [12.0, 0.0],
+            nominal_mm: 4.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = small.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         assert_eq!(layout.arrows.len(), 2);
@@ -4143,7 +4819,16 @@ mod tests {
 
         // Inside: the central hole blocks the 5.25 number, so it goes to a shelf on the radius.
         let direction = [0.6, 0.8];
-        let inside = DiameterLine::Inside { center: [0.0, 0.0], radius_mm: 20.0, direction, placement: [0.0, 0.0], nominal_mm: 40.0 };
+        let inside = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            direction,
+            placement: [0.0, 0.0],
+            nominal_mm: 40.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = inside.layout(SpherePrefix::None, dimension_style, 0.25, &style, face, &mut strokes);
         let mut solid = Vec::new();
@@ -4170,7 +4855,16 @@ mod tests {
 
         // Broken: the same radial shelf rule, starting at the arrow tip along center -> arrow.
         let steep = [0.3, -libm::sqrt(1.0 - 0.09)];
-        let broken = DiameterLine::Broken { center: [0.0, 0.0], radius_mm: 20.0, direction: steep, placement: [0.0, 0.0], nominal_mm: 40.0 };
+        let broken = DiameterLine::Broken {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            direction: steep,
+            placement: [0.0, 0.0],
+            nominal_mm: 40.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = broken.layout(SpherePrefix::None, dimension_style, 0.25, &style, face, &mut strokes);
         let before = strokes.len();
@@ -4198,7 +4892,16 @@ mod tests {
         let x = 0.3;
         let direction = [x, -libm::sqrt(1.0 - x * x)];
         let radius_mm = 2.0;
-        let small = DiameterLine::Inside { center: [0.0, 0.0], radius_mm, direction, placement: [0.0, 0.0], nominal_mm: 4.0 };
+        let small = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm,
+            direction,
+            placement: [0.0, 0.0],
+            nominal_mm: 4.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = small.layout(SpherePrefix::None, dimension_style, 0.25, &style, face, &mut strokes);
         assert_eq!(layout.arrows.len(), 2);
@@ -4235,7 +4938,16 @@ mod tests {
         let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
 
         // GOST 2.307-2011 cl. 5.18a, fig. 22.
-        let broken = DiameterLine::Broken { center: [0.0, 0.0], radius_mm: 20.0, direction: [1.0, 0.0], placement: [10.0, 0.0], nominal_mm: 40.0 };
+        let broken = DiameterLine::Broken {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            direction: [1.0, 0.0],
+            placement: [10.0, 0.0],
+            nominal_mm: 40.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = broken.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         assert_eq!(layout.arrows.len(), 1);
@@ -4245,8 +4957,16 @@ mod tests {
         assert_eq!(label.text, "⌀40");
 
         let d = libm::sqrt(0.5);
-        let broken_diag =
-            DiameterLine::Broken { center: [0.0, 0.0], radius_mm: 20.5, direction: [d, -d], placement: [14.0, -14.0], nominal_mm: 82.0 };
+        let broken_diag = DiameterLine::Broken {
+            center: [0.0, 0.0],
+            radius_mm: 20.5,
+            direction: [d, -d],
+            placement: [14.0, -14.0],
+            nominal_mm: 82.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = broken_diag.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let mut solid = Vec::new();
@@ -4261,7 +4981,15 @@ mod tests {
         assert!((label.style.angle_deg + 45.0).abs() < 1e-6, "broken diag got {}", label.style.angle_deg);
 
         // GOST 2.307-2011 cl. 5.51, fig. 69.
-        let stepped = DiameterLine::Stepped { tip: [30.0, 20.0], normal: [0.0, 1.0], placement: [30.0, 45.0], nominal_mm: 72.0 };
+        let stepped = DiameterLine::Stepped {
+            tip: [30.0, 20.0],
+            normal: [0.0, 1.0],
+            placement: [30.0, 45.0],
+            nominal_mm: 72.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = stepped.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         assert_eq!(layout.arrows.len(), 1);
@@ -4285,6 +5013,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = vec![line_stroke([0.0, 12.0], [20.0, 12.0], 0.25)];
         let own_start = strokes.len();
@@ -4315,6 +5046,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let layout = dim.line().unwrap().layout_with_prefix(
             "2×10=",
@@ -4351,6 +5085,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let layout = dim.line().unwrap().layout_with_prefix(
             "2×10=",
@@ -4400,6 +5137,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let layout = dim.line().unwrap().layout_with_prefix(
             "2×10=",
@@ -4435,7 +5175,16 @@ mod tests {
         let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
         let mut strokes = Vec::new();
         let mut layout = |end, placement| {
-            let line = SlopeLine { tip: [0.0; 2], placement, gradient: 0.05, rises_right: true, baseline: Some([[0.0; 2], end]) };
+            let line = SlopeLine {
+                tip: [0.0; 2],
+                placement,
+                gradient: 0.05,
+                rises_right: true,
+                baseline: Some([[0.0; 2], end]),
+                role: Default::default(),
+                qualifier: Default::default(),
+                reference: false,
+            };
             line.layout(SlopeFormat::Ratio, DimensionStyle::default(), 0.25, &style, face, &mut strokes)
         };
         assert!(layout([2.0, 0.1], [1.0, 0.0]).is_none());
@@ -4459,7 +5208,16 @@ mod tests {
             [(SlopeFormat::Ratio, "1:20"), (SlopeFormat::Percent, "5%"), (SlopeFormat::PerMille, "50‰"), (SlopeFormat::Taper, "1:20")]
         {
             for rises_right in [false, true] {
-                let line = SlopeLine { tip: [0.0; 2], placement: [20.0; 2], gradient: 0.05, rises_right, baseline: None };
+                let line = SlopeLine {
+                    tip: [0.0; 2],
+                    placement: [20.0; 2],
+                    gradient: 0.05,
+                    rises_right,
+                    baseline: None,
+                    role: Default::default(),
+                    qualifier: Default::default(),
+                    reference: false,
+                };
                 let mut strokes = Vec::new();
                 let layout = line.layout(format, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
                 let layout = layout.unwrap();
@@ -4489,6 +5247,9 @@ mod tests {
             line_style: RadiusStyle::Short,
             corner: None,
             sphere: SpherePrefix::Symbol,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
         };
         let mut strokes = Vec::new();
         let layout = sphere_r.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4503,6 +5264,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         });
         let mut strokes = Vec::new();
         let layout = sphere_d.layout(SpherePrefix::Word, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4517,19 +5281,38 @@ mod tests {
             mark: LinearMark::Square,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = Vec::new();
         let layout = square.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let label = layout.number.place(face, 0.25, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
         assert_eq!(label.text, "□30");
 
-        let rect_ab = RectSectionLine { tip: [0.0, 0.0], placement: [20.0, 20.0], first_side_mm: 200.0, second_side_mm: 400.0 };
+        let rect_ab = RectSectionLine {
+            tip: [0.0, 0.0],
+            placement: [20.0, 20.0],
+            first_side_mm: 200.0,
+            second_side_mm: 400.0,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
+        };
         let mut strokes = Vec::new();
         let layout = rect_ab.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let label = layout.number.place(face, 0.25, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
         assert_eq!(label.text, "200×400");
 
-        let rect_ba = RectSectionLine { tip: [0.0, 0.0], placement: [20.0, 20.0], first_side_mm: 400.0, second_side_mm: 200.0 };
+        let rect_ba = RectSectionLine {
+            tip: [0.0, 0.0],
+            placement: [20.0, 20.0],
+            first_side_mm: 400.0,
+            second_side_mm: 200.0,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
+        };
         let mut strokes = Vec::new();
         let layout = rect_ba.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let label = layout.number.place(face, 0.25, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
@@ -4554,6 +5337,9 @@ mod tests {
                 mark: LinearMark::Plain,
                 reference: false,
                 label_offset: None,
+                number_placement: NumberPlacement::Auto,
+                role: Default::default(),
+                qualifier: Default::default(),
             };
             let mut strokes = Vec::new();
             let layout = dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
@@ -4571,6 +5357,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let style = DimensionStyle {
             extension_gap_mm: 1.0,
@@ -4596,7 +5385,14 @@ mod tests {
             dot_diameter_mm: Some(1.4),
             ..LeaderStyle::default()
         };
-        let shared = SharedRadiusLine { tips: vec![[0.0, 0.0]], placement: [15.0, 10.0], nominal_mm: 5.0 };
+        let shared = SharedRadiusLine {
+            tips: vec![[0.0, 0.0]],
+            placement: [15.0, 10.0],
+            nominal_mm: 5.0,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
+        };
         let mut strokes = Vec::new();
         let layout = shared.layout_with_leaders(DimensionStyle::default(), leaders, 0.25, &text_style, face, &mut strokes);
         assert!(strokes.iter().any(|s| s.element == DrawingElement::DimensionArrow && s.round_caps && s.width_mm == 1.4));
@@ -4608,7 +5404,16 @@ mod tests {
         assert!((layout.number.label.anchor[1] - 11.5).abs() < 1e-9);
 
         // Broken diameter honors explicit broken_past_center_mm.
-        let broken = DiameterLine::Broken { center: [0.0, 0.0], radius_mm: 20.0, direction: [1.0, 0.0], placement: [10.0, 0.0], nominal_mm: 40.0 };
+        let broken = DiameterLine::Broken {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            direction: [1.0, 0.0],
+            placement: [10.0, 0.0],
+            nominal_mm: 40.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let _ = broken.layout(
             SpherePrefix::None,
@@ -4644,6 +5449,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         });
         let mut strokes = Vec::new();
         let layout = vertical.layout_holes_with_leaders(8, style, leaders, 0.25, &text_style, face, &mut strokes);
@@ -4670,6 +5478,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         });
         let mut strokes = Vec::new();
         let layout = horizontal.layout_holes_with_leaders(8, style, leaders, 0.25, &text_style, face, &mut strokes);
@@ -4787,6 +5598,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let (_, centered) = layout(dimension);
         let shifted = LinearDimension {
@@ -4797,6 +5611,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: Some(6.0),
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let (_, moved) = layout(shifted);
         assert!((moved.anchor[0] - centered.anchor[0] - 6.0).abs() < 1e-9, "centered {:?}, moved {:?}", centered.anchor, moved.anchor);
@@ -4818,6 +5635,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: Some(12.0),
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -4848,6 +5668,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
 
         // (1) The number fits on the dimension line: no continuation or shelf is added.
@@ -4911,6 +5734,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -4945,6 +5771,9 @@ mod tests {
             line_style: RadiusStyle::Center,
             corner: None,
             sphere: SpherePrefix::None,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
         };
 
         // (1) Fits along the radial line inside the arc.
@@ -4982,7 +5811,16 @@ mod tests {
         let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
         let text_style = TextStyle::gost_regular(3.5);
         let face = fonts.resolve_style(&text_style).unwrap();
-        let dimension = DiameterLine::Inside { center: [0.0, 0.0], radius_mm: 10.0, direction: [1.0, 0.0], placement: [30.0, 0.0], nominal_mm: 20.0 };
+        let dimension = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 10.0,
+            direction: [1.0, 0.0],
+            placement: [30.0, 0.0],
+            nominal_mm: 20.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let layout = dimension.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
         let own_end = strokes.len();
@@ -5012,6 +5850,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -5047,6 +5888,9 @@ mod tests {
             line_style: RadiusStyle::Center,
             corner: None,
             sphere: SpherePrefix::None,
+            role: Default::default(),
+            qualifier: Default::default(),
+            reference: false,
         };
         let mut strokes = Vec::new();
         let layout = radius.layout(DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
@@ -5068,7 +5912,16 @@ mod tests {
         let text_style = TextStyle::gost_regular(3.5);
         let face = fonts.resolve_style(&text_style).unwrap();
         let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
-        let dim = DiameterLine::Broken { center: [0.0, 0.0], radius_mm: 40.0, direction: [1.0, 0.0], placement: [50.0, 0.0], nominal_mm: 80.0 };
+        let dim = DiameterLine::Broken {
+            center: [0.0, 0.0],
+            radius_mm: 40.0,
+            direction: [1.0, 0.0],
+            placement: [50.0, 0.0],
+            nominal_mm: 80.0,
+            reference: false,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let mut strokes = Vec::new();
         let style = DimensionStyle::default();
         let layout = dim.layout(SpherePrefix::None, style, 0.25, &text_style, face, &mut strokes);
@@ -5106,6 +5959,9 @@ mod tests {
             mark: LinearMark::Plain,
             reference: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -5115,5 +5971,216 @@ mod tests {
         assert_eq!(label.style.angle_deg, 0.0, "shaded-sector dimension must be horizontal on a shelf");
         let Geometry::Line { from, to } = strokes.last().unwrap().geometry else { panic!("expected horizontal shelf") };
         assert!((from[1] - to[1]).abs() < 1e-9, "shelf must be horizontal: {from:?}..{to:?}");
+    }
+
+    #[test]
+    fn qualifier_and_reference_marks_render_on_all_dimension_types() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let dim_style = DimensionStyle::default();
+        let marks = DimensionLabelStyle::default();
+        let label = |layout: DimensionLayout| layout.number.into_label().text;
+
+        let mut strokes = Vec::new();
+        let linear = LinearDimension {
+            anchors: [[0.0, 0.0], [25.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, 10.0],
+            nominal_mm: 25.0,
+            mark: LinearMark::Plain,
+            reference: false,
+            role: DimensionRole::Overall,
+            qualifier: DimensionQualifier::Approximate,
+            label_offset: None,
+            number_placement: NumberPlacement::Auto,
+        };
+        let line = linear.line().unwrap();
+        assert_eq!(
+            label(line.layout_with_note_styled(None, [DimensionEnd::Arrow; 2], dim_style, 0.35, &text_style, face, &mut strokes, &marks)),
+            "≈25"
+        );
+
+        let angular = AngularLine {
+            center: [0.0; 2],
+            radius_mm: 30.0,
+            start_rad: 0.0,
+            sweep_rad: std::f64::consts::FRAC_PI_4,
+            extensions_from: [0.0; 2],
+            from_zero: false,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::Approximate,
+        };
+        assert_eq!(label(angular.layout_with_prefix_and_note_styled("", None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈45°");
+
+        let arc = ArcLengthLine {
+            center: [0.0; 2],
+            radius_mm: 20.0,
+            source_radius_mm: 10.0,
+            start_rad: 0.0,
+            sweep_rad: 1.0,
+            nominal_mm: 25.0,
+            concentric: false,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::Approximate,
+        };
+        assert_eq!(label(arc.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈25");
+
+        let radius = RadiusLine {
+            center: [0.0; 2],
+            radius_mm: 10.0,
+            direction: [1.0, 0.0],
+            placement: [15.0, 5.0],
+            nominal_mm: 10.0,
+            line_style: RadiusStyle::Short,
+            corner: None,
+            sphere: SpherePrefix::None,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::Approximate,
+        };
+        assert_eq!(label(radius.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈R10");
+
+        let diameter = DiameterLine::Inside {
+            center: [0.0; 2],
+            radius_mm: 12.5,
+            direction: [1.0, 0.0],
+            placement: [20.0, 10.0],
+            nominal_mm: 25.0,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::Approximate,
+        };
+        assert_eq!(
+            label(diameter.layout_with_note_styled(SpherePrefix::None, None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)),
+            "≈⌀25"
+        );
+
+        let chamfer = ChamferCallout {
+            tip: [10.0, 10.0],
+            placement: [20.0, 20.0],
+            leg_mm: 2.0,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::Approximate,
+        };
+        assert_eq!(label(chamfer.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈2×45°");
+
+        let rect = RectSectionLine {
+            tip: [10.0, 10.0],
+            placement: [20.0, 20.0],
+            first_side_mm: 10.0,
+            second_side_mm: 20.0,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::Approximate,
+        };
+        assert_eq!(label(rect.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈10×20");
+
+        let slope = SlopeLine {
+            tip: [0.0, 0.0],
+            placement: [20.0, 10.0],
+            gradient: 0.05,
+            rises_right: true,
+            baseline: None,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::Approximate,
+        };
+        if let Some(layout) = slope.layout_with_note_styled(SlopeFormat::Ratio, None, dim_style, 0.35, &text_style, face, &mut strokes, &marks) {
+            let slope_text = label(layout);
+            assert!(slope_text.contains('≈') && slope_text.contains("1:20"), "slope approximate qualifier: {slope_text}");
+        }
+
+        let reference = LinearDimension { reference: true, qualifier: DimensionQualifier::None, ..linear };
+        assert_eq!(
+            label(reference.line().unwrap().layout_with_note_styled(
+                None,
+                [DimensionEnd::Arrow; 2],
+                dim_style,
+                0.35,
+                &text_style,
+                face,
+                &mut strokes,
+                &marks
+            )),
+            "25*"
+        );
+        let mut all_marks = marks.clone();
+        all_marks.all_dimensions_reference = true;
+        assert_eq!(
+            label(reference.line().unwrap().layout_with_note_styled(
+                None,
+                [DimensionEnd::Arrow; 2],
+                dim_style,
+                0.35,
+                &text_style,
+                face,
+                &mut strokes,
+                &all_marks
+            )),
+            "25"
+        );
+        let tool = LinearDimension { qualifier: DimensionQualifier::ToolControlled, ..linear };
+        assert_eq!(
+            label(tool.line().unwrap().layout_with_note_styled(
+                None,
+                [DimensionEnd::Arrow; 2],
+                dim_style,
+                0.35,
+                &text_style,
+                face,
+                &mut strokes,
+                &marks
+            )),
+            "25*"
+        );
+        let fitting = LinearDimension { qualifier: DimensionQualifier::FittingAllowance, ..linear };
+        assert_eq!(
+            label(fitting.line().unwrap().layout_with_note_styled(
+                None,
+                [DimensionEnd::Arrow; 2],
+                dim_style,
+                0.35,
+                &text_style,
+                face,
+                &mut strokes,
+                &marks
+            )),
+            "25*"
+        );
+        assert_eq!(
+            label(reference.line().unwrap().layout_with_note_styled(
+                Some("*"),
+                [DimensionEnd::Arrow; 2],
+                dim_style,
+                0.35,
+                &text_style,
+                face,
+                &mut strokes,
+                &marks
+            )),
+            "25*"
+        );
+    }
+
+    #[test]
+    fn surface_link_defaults_and_serde_names() {
+        assert_eq!(SurfaceLink::default(), SurfaceLink::Unspecified);
+        assert!(SurfaceLink::Unspecified.is_unspecified());
+        assert!(!SurfaceLink::MachinedToUnmachined.is_unspecified());
+        let links = [
+            (SurfaceLink::Unspecified, "\"unspecified\""),
+            (SurfaceLink::MachinedToMachined, "\"machined_to_machined\""),
+            (SurfaceLink::UnmachinedToUnmachined, "\"unmachined_to_unmachined\""),
+            (SurfaceLink::MachinedToUnmachined, "\"machined_to_unmachined\""),
+        ];
+        for (link, name) in links {
+            let encoded = serde_json::to_string(&link).unwrap();
+            assert_eq!(encoded, name);
+            assert_eq!(serde_json::from_str::<SurfaceLink>(&encoded).unwrap(), link);
+        }
     }
 }

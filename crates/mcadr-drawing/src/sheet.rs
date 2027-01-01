@@ -1363,6 +1363,79 @@ pub enum FlatViewOrientation {
     Model,
 }
 
+/// Notes and marks for reference, approximate, tool-controlled and fitting-allowance
+/// dimensions (GOST 2.307-2011, 4.11–4.15).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReferenceDimStyle {
+    /// Technical-requirement line for a single reference dimension.
+    pub reference_note_single: String,
+    /// Technical-requirement line for several reference dimensions.
+    pub reference_note_plural: String,
+    /// Technical-requirement line when every dimension on the sheet is reference.
+    pub all_reference_note: String,
+    /// Prefix before an approximate dimension number (GOST 2.307-2011, 4.14а).
+    pub approx_symbol: String,
+    /// Suffix mark for tool-controlled dimensions (GOST 2.307-2011, 4.14).
+    pub tool_controlled_mark: String,
+    /// Technical-requirement line for tool-controlled dimensions.
+    pub tool_controlled_note: String,
+    /// Suffix mark for fitting-allowance dimensions (GOST 2.307-2011, 4.14/4.15).
+    pub fitting_allowance_mark: String,
+    /// Technical-requirement line for fitting-allowance dimensions.
+    pub fitting_allowance_note: String,
+}
+
+impl Default for ReferenceDimStyle {
+    fn default() -> Self {
+        Self {
+            reference_note_single: "* Размер для справок".into(),
+            reference_note_plural: "* Размеры для справок".into(),
+            all_reference_note: "Размеры для справок".into(),
+            approx_symbol: "≈".into(),
+            tool_controlled_mark: "*".into(),
+            tool_controlled_note: "Размер обеспечивается инструментом".into(),
+            fitting_allowance_mark: "*".into(),
+            fitting_allowance_note: "Размер с припуском на пригонку".into(),
+        }
+    }
+}
+
+impl ReferenceDimStyle {
+    pub fn valid(&self) -> bool {
+        let valid = |s: &str, limit: usize| !s.contains(['\n', '\r']) && s.chars().count() <= limit;
+        valid(&self.reference_note_single, 160)
+            && valid(&self.reference_note_plural, 160)
+            && valid(&self.all_reference_note, 160)
+            && valid(&self.approx_symbol, 8)
+            && valid(&self.tool_controlled_mark, 8)
+            && valid(&self.tool_controlled_note, 160)
+            && valid(&self.fitting_allowance_mark, 8)
+            && valid(&self.fitting_allowance_note, 160)
+    }
+
+    /// Numeric marks used by the vector renderer for this sheet standard.
+    pub fn label_style(&self, reference_suffix: &str, all_dimensions_reference: bool) -> crate::dimension::DimensionLabelStyle {
+        crate::dimension::DimensionLabelStyle {
+            approx_symbol: self.approx_symbol.clone(),
+            reference_suffix: reference_suffix.trim().to_owned(),
+            tool_controlled_mark: self.tool_controlled_mark.clone(),
+            fitting_allowance_mark: self.fitting_allowance_mark.clone(),
+            all_dimensions_reference,
+        }
+    }
+}
+
+/// How non-intrusive norm-control hints are presented in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NormcontrolHintMode {
+    #[default]
+    BadgeAndPanel,
+    PanelOnly,
+    Quiet,
+}
+
 /// Declarative drawing automation rules for symmetry axes, view bend dimensioning,
 /// cross-view density/deduplication, and flat pattern auto-layout (D502).
 ///
@@ -1449,6 +1522,22 @@ pub struct DrawingAutomationSettings {
     pub hole_check_duplicate_dims: bool,
     /// Check hole callouts for collisions with other sheet objects (stage 3.3).
     pub hole_check_callout_collisions: bool,
+    /// Check all-reference sheet mode against the technical requirements (GOST 2.307-2011, 4.13).
+    pub tt_check_all_reference_mode: bool,
+    /// Check tool-controlled and fitting-allowance notes against dimensions (GOST 2.307-2011, 4.14/4.15).
+    pub tt_check_tool_and_fitting_notes: bool,
+    /// Flag tolerances on reference or approximate dimensions (GOST 2.307-2011, 4.13/4.14а).
+    pub dim_check_approx_no_tolerance: bool,
+    /// Flag duplicate non-reference dimensions (allowed repeated reference marks excluded).
+    pub dim_check_duplicates: bool,
+    /// Flag closed linear dimension chains without a reference link (GOST 2.307-2011, 4.13).
+    pub dim_check_closed_chains: bool,
+    /// Flag more than one non-reference machined/unmachined link per coordinate direction (GOST 2.307-2011, 4.15).
+    pub dim_check_machined_unmachined: bool,
+    /// Check explicit references from technical requirements to sheet dimensions.
+    pub tt_check_dimension_refs: bool,
+    /// How norm-control hints are shown on screen.
+    pub normcontrol_hint_mode: NormcontrolHintMode,
 }
 
 impl Default for DrawingAutomationSettings {
@@ -1491,6 +1580,14 @@ impl Default for DrawingAutomationSettings {
             hole_check_table_sync: true,
             hole_check_duplicate_dims: true,
             hole_check_callout_collisions: true,
+            tt_check_all_reference_mode: true,
+            tt_check_tool_and_fitting_notes: true,
+            dim_check_approx_no_tolerance: true,
+            dim_check_duplicates: true,
+            dim_check_closed_chains: true,
+            dim_check_machined_unmachined: true,
+            tt_check_dimension_refs: true,
+            normcontrol_hint_mode: NormcontrolHintMode::BadgeAndPanel,
         }
     }
 }
@@ -1927,6 +2024,8 @@ pub struct StandardTemplate {
     pub part_break: PartBreakSettings,
     #[serde(default)]
     pub automation: DrawingAutomationSettings,
+    #[serde(default, alias = "reference_dims", alias = "reference_dimensions")]
+    pub reference_dim: ReferenceDimStyle,
     #[serde(default)]
     pub smart_view: SmartViewSettings,
     #[serde(default)]
@@ -2004,6 +2103,9 @@ impl StandardTemplate {
             return Err(SheetError::InvalidTemplate(
                 "invalid drawing automation parameters: check ranges for symmetry, radius, tiers, break cut/clearance and suffixes".into(),
             ));
+        }
+        if !self.reference_dim.valid() {
+            return Err(SheetError::InvalidTemplate("invalid reference dimension notes or marks: check text lengths and line breaks".into()));
         }
         if !self.smart_view.valid() {
             return Err(SheetError::InvalidTemplate(
@@ -5273,5 +5375,50 @@ mod tests {
         let pdf_bytes = crate::pdf::export(&[crate::pdf::Page { sheet: &laid_a, strokes: &[] }], &fonts).unwrap();
         assert!(pdf_bytes.starts_with(b"%PDF-"));
         assert!(pdf_bytes.len() > 256);
+    }
+
+    #[test]
+    fn reference_dim_style_defaults_roundtrip_and_automation_checks_default_on() {
+        let style = ReferenceDimStyle::default();
+        assert_eq!(style.reference_note_single, "* Размер для справок");
+        assert_eq!(style.reference_note_plural, "* Размеры для справок");
+        assert_eq!(style.all_reference_note, "Размеры для справок");
+        assert_eq!(style.approx_symbol, "≈");
+        assert_eq!(style.tool_controlled_mark, "*");
+        assert_eq!(style.tool_controlled_note, "Размер обеспечивается инструментом");
+        assert_eq!(style.fitting_allowance_mark, "*");
+        assert_eq!(style.fitting_allowance_note, "Размер с припуском на пригонку");
+        assert_eq!(NormcontrolHintMode::default(), NormcontrolHintMode::BadgeAndPanel);
+        for mode in [NormcontrolHintMode::BadgeAndPanel, NormcontrolHintMode::PanelOnly, NormcontrolHintMode::Quiet] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<NormcontrolHintMode>(&json).unwrap(), mode);
+            assert!(json.starts_with('"'));
+        }
+        assert!(style.valid());
+        let encoded = serde_json::to_string(&style).unwrap();
+        assert_eq!(serde_json::from_str::<ReferenceDimStyle>(&encoded).unwrap(), style);
+
+        let automation = DrawingAutomationSettings::default();
+        assert!(automation.tt_check_all_reference_mode);
+        assert!(automation.tt_check_tool_and_fitting_notes);
+        assert!(automation.dim_check_approx_no_tolerance);
+        assert!(automation.dim_check_duplicates);
+        assert!(automation.dim_check_closed_chains);
+        assert!(automation.dim_check_machined_unmachined);
+        assert!(automation.tt_check_dimension_refs);
+        assert_eq!(automation.normcontrol_hint_mode, NormcontrolHintMode::BadgeAndPanel);
+        let legacy: DrawingAutomationSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, automation);
+        assert_eq!(serde_json::from_str::<ReferenceDimStyle>("{}").unwrap(), style);
+
+        let mut template = eskd_template();
+        template.reference_dim = style.clone();
+        let back = StandardTemplate::from_json(&serde_json::to_string(&template).unwrap()).unwrap();
+        assert_eq!(back.reference_dim, style);
+        template.reference_dim.approx_symbol = "~".into();
+        template.reference_dim.tool_controlled_mark = "tool".into();
+        assert!(template.reference_dim.valid());
+        template.reference_dim.approx_symbol = "1\n2".into();
+        assert!(!template.reference_dim.valid());
     }
 }

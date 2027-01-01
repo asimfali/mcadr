@@ -120,8 +120,10 @@ fn normcontrol_syncs_reference_and_controlled_marks_with_tt() {
     // Partial references require a `*` note.
     add_dimension(&mut s, true, None);
     let report = check(&mut s);
-    assert_eq!(issue_kinds(&report), ["missing_reference_note"]);
+    assert_eq!(issue_kinds(&report), ["missing_reference_note", "all_dimensions_marked_reference"]);
     set_tt(&mut s, &["* Размеры для справок."]);
+    assert_eq!(issue_kinds(&check(&mut s)), ["all_dimensions_marked_reference"]);
+    add_dimension(&mut s, false, None);
     assert_eq!(check(&mut s)["issues"], json!([]));
 
     // A `*` note without reference dimensions is dangling.
@@ -144,6 +146,7 @@ fn normcontrol_syncs_reference_and_controlled_marks_with_tt() {
     // Both checks can be disabled by the automation rule.
     let mut s = single_view_plate();
     add_dimension(&mut s, true, None);
+    add_dimension(&mut s, false, None);
     set_tt(&mut s, &["** Размеры, обеспечиваемые инструментом."]);
     set_automation_flag(&mut s, "tt_check_reference_sync", false);
     assert_eq!(check(&mut s)["issues"], json!([]));
@@ -487,4 +490,431 @@ fn legacy_dimension_json_without_note_below_deserializes() {
     assert_eq!(dimension.note_below, None);
     let annotation = mcadr_model::drawing::dimensions::DrawingAnnotation::Linear(dimension);
     assert_eq!(annotation.note_below(), None);
+}
+
+#[test]
+fn reference_dimension_sync_and_all_reference_mode_commands() {
+    use mcadr_model::drawing::dimensions::{ALL_DIMENSIONS_REFERENCE_KEY, DrawingAnnotation};
+
+    let mut s = single_view_plate();
+    set_tt(&mut s, &["Острые кромки притупить."]);
+    add_dimension(&mut s, true, None);
+    add_dimension(&mut s, false, None);
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Острые кромки притупить.".to_owned(), "* Размер для справок".to_owned()]);
+
+    // Two references use the plural note.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 1, "reference": true}));
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Острые кромки притупить.".to_owned(), "* Размеры для справок".to_owned()]);
+
+    // All-reference mode replaces the star note with the plain note and suppresses stars in rendering.
+    run(&mut s, "set_all_dimensions_reference", json!({"sheet": "drawing", "all_dimensions_reference": true}));
+    let sheet = s.graph().nodes()[s.graph().find("drawing").unwrap() as usize].metadata.clone();
+    assert_eq!(sheet[ALL_DIMENSIONS_REFERENCE_KEY], json!(true));
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Острые кромки притупить.".to_owned(), "Размеры для справок".to_owned()]);
+    let p = page(&s);
+    assert!(p.all_dimensions_reference);
+    let texts: Vec<&str> = p.sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).map(|t| t.text.as_str()).collect();
+    assert!(!texts.is_empty());
+    assert!(texts.iter().all(|text| !text.trim_end().ends_with('*')), "all-reference mode must not draw stars: {texts:?}");
+    assert!(p.sheet.texts.iter().any(|t| t.text.contains("Размеры для справок")));
+
+    let report = check(&mut s);
+    assert_eq!(report["issues"], json!([]), "{report}");
+
+    // A star note or manually written star in all-reference mode is flagged.
+    set_tt(&mut s, &["Размеры для справок.", "* Размеры для справок."]);
+    let report = check(&mut s);
+    assert!(issue_kinds(&report).contains(&"all_reference_mode_has_star"), "{report}");
+    set_tt(&mut s, &["* Размеры для справок."]);
+    let report = check(&mut s);
+    let kinds = issue_kinds(&report);
+    assert!(kinds.contains(&"missing_all_reference_note"), "{report}");
+    assert!(kinds.contains(&"all_reference_mode_has_star"), "{report}");
+
+    // Leaving all-reference mode keeps explicit references visible again.
+    run(&mut s, "set_all_dimensions_reference", json!({"sheet": "drawing", "all_dimensions_reference": false}));
+    let sheet = s.graph().nodes()[s.graph().find("drawing").unwrap() as usize].metadata.clone();
+    assert!(!sheet.contains_key(ALL_DIMENSIONS_REFERENCE_KEY));
+    let p = page(&s);
+    assert!(!p.all_dimensions_reference);
+    let annotation: DrawingAnnotation = p.annotations()[0].clone();
+    assert_eq!(annotation.reference(), Some(true));
+}
+
+#[test]
+fn special_qualifier_notes_sync_and_normcontrol() {
+    let mut s = single_view_plate();
+    add_dimension(&mut s, false, None);
+    set_tt(&mut s, &["Пользовательский пункт."]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "role": "overall", "qualifier": "tool_controlled"}));
+    let p = page(&s);
+    let annotation = &p.annotations()[0];
+    assert_eq!(annotation.role(), Some(mcadr_drawing::dimension::DimensionRole::Overall));
+    assert_eq!(annotation.qualifier(), Some(mcadr_drawing::dimension::DimensionQualifier::ToolControlled));
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    let lines = page(&s).technical_requirements;
+    assert_eq!(lines, vec!["Пользовательский пункт.".to_owned(), "* Размер обеспечивается инструментом".to_owned()]);
+    assert_eq!(check(&mut s)["issues"], json!([]));
+
+    // Missing and dangling tool-controlled notes.
+    set_tt(&mut s, &["Пользовательский пункт."]);
+    let report = check(&mut s);
+    assert_eq!(issue_kinds(&report), vec!["missing_tool_controlled_note"]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "qualifier": "fitting_allowance"}));
+    let report = check(&mut s);
+    assert_eq!(issue_kinds(&report), vec!["missing_fitting_allowance_note"]);
+    run(&mut s, "sync_reference_technical_requirements", json!({"sheet": "drawing"}));
+    assert_eq!(page(&s).technical_requirements, vec!["Пользовательский пункт.".to_owned(), "* Размер с припуском на пригонку".to_owned()]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "qualifier": "none"}));
+    set_tt(&mut s, &["* Размер с припуском на пригонку".to_owned().as_str()]);
+    let report = check(&mut s);
+    assert!(issue_kinds(&report).contains(&"dangling_fitting_allowance_note"), "{report}");
+
+    // Approximate dimensions and reference dimensions must not carry tolerances.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "qualifier": "approximate", "reference": true}));
+    set_tt(&mut s, &["* Размер для справок"]);
+    // Attach tolerance through update_drawing_dimension (note edit).
+    let previous = page(&s).annotations()[0].clone();
+    let updated = previous.with_note(Some("±0,1".into()));
+    run(&mut s, "update_drawing_dimension", json!({"sheet": "drawing", "previous": previous, "dimension": updated}));
+    let report = check(&mut s);
+    assert!(
+        report["issues"].as_array().unwrap().iter().any(|issue| issue["kind"] == "reference_or_approx_has_tolerance" && issue["annotation"] == 0),
+        "{report}"
+    );
+    set_automation_flag(&mut s, "dim_check_approx_no_tolerance", false);
+    let report = check(&mut s);
+    assert!(!issue_kinds(&report).contains(&"reference_or_approx_has_tolerance"), "{report}");
+}
+
+fn polygon_plate(points: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "add",
+        json!({
+            "name": "plate", "op": "prism", "polygon": points, "z0": 0, "z1": 5
+        }),
+    );
+    run(
+        &mut s,
+        "add",
+        json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["plate"],
+            "standard": "ESKD", "format": "A3", "orientation": "landscape"
+        }),
+    );
+    s
+}
+
+fn linear_from_anchors(s: &mut Session, view: DimensionView, a: &Value, b: &Value, placement: [f64; 2]) {
+    let dimension = json!({
+        "view": serde_json::to_value(view).unwrap(),
+        "anchors": [a, b],
+        "direction": "horizontal",
+        "placement": placement
+    });
+    run(s, "add_drawing_dimension", json!({"sheet": "drawing", "dimension": dimension}));
+}
+
+fn issues_of(report: &Value) -> Vec<NormcontrolIssue> {
+    serde_json::from_value(report["issues"].clone()).unwrap()
+}
+
+fn all_horizontal_anchors(s: &Session) -> Vec<(Value, [f64; 2])> {
+    let p = page(s);
+    let view = p.views[0].key();
+    p.dimension_views[&view].anchor_candidates().into_iter().map(|(anchor, point)| (serde_json::to_value(anchor).unwrap(), point)).collect()
+}
+
+#[test]
+fn duplicate_dimensions_and_reference_repetition() {
+    let mut s = single_view_plate();
+    add_dimension(&mut s, false, None);
+    add_dimension(&mut s, false, None);
+    let issues = issues_of(&check(&mut s));
+    assert!(
+        issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { first_annotation: 0, second_annotation: 1 })),
+        "{issues:?}"
+    );
+    // A reference repetition is allowed.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "reference": true}));
+    set_tt(&mut s, &["* Размер для справок"]);
+    let issues = issues_of(&check(&mut s));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { .. })), "{issues:?}");
+    assert!(issues.is_empty(), "{issues:?}");
+    // All-reference mode suppresses duplicate findings entirely.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "reference": false}));
+    run(&mut s, "set_all_dimensions_reference", json!({"sheet": "drawing", "all_dimensions_reference": true}));
+    set_tt(&mut s, &["Размеры для справок"]);
+    let issues = issues_of(&check(&mut s));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { .. })), "{issues:?}");
+}
+
+#[test]
+fn closed_chain_requires_a_reference_link() {
+    let mut s = polygon_plate(&[[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [100.0, 20.0], [100.0, 50.0], [0.0, 50.0]]);
+    let p = page(&s);
+    let view = p.views[0].key();
+    let anchors = all_horizontal_anchors(&s);
+    let find = |x: f64| anchors.iter().find(|(_, point)| (point[0] - x).abs() < 1e-6).unwrap().0.clone();
+    let (a, b, c) = (find(0.0), find(40.0), find(100.0));
+    linear_from_anchors(&mut s, view, &a, &b, [20.0, 170.0]);
+    linear_from_anchors(&mut s, view, &b, &c, [70.0, 180.0]);
+    linear_from_anchors(&mut s, view, &a, &c, [50.0, 190.0]);
+    // The closing dimension is automatically marked reference; clear it to form a plain closed chain.
+    for index in 0..3 {
+        run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": index, "reference": false}));
+    }
+    let issues = issues_of(&check(&mut s));
+    assert!(
+        issues.iter().any(|issue| matches!(
+            issue,
+            NormcontrolIssue::ClosedDimensionChain { direction: mcadr_drawing::dimension::LinearDirection::Horizontal, annotations, .. }
+                if annotations == &vec![0, 1, 2]
+        )),
+        "{issues:?}"
+    );
+    // One reference link opens the chain.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 1, "reference": true}));
+    set_tt(&mut s, &["* Размер для справок"]);
+    let issues = issues_of(&check(&mut s));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::ClosedDimensionChain { .. })), "{issues:?}");
+    assert!(issues.is_empty(), "{issues:?}");
+    // All-reference mode also disables the check.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 1, "reference": false}));
+    run(&mut s, "set_all_dimensions_reference", json!({"sheet": "drawing", "all_dimensions_reference": true}));
+    set_tt(&mut s, &["Размеры для справок"]);
+    let issues = issues_of(&check(&mut s));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::ClosedDimensionChain { .. })), "{issues:?}");
+}
+
+#[test]
+fn machined_unmachined_rule_limits_one_non_reference_link_per_direction() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let anchors = all_horizontal_anchors(&s);
+    let pairs: Vec<(Value, Value)> = anchors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (a, pa))| {
+            anchors.iter().skip(i + 1).find(|(b, pb)| (pa[0] - pb[0]).abs() > 1e-6 && a != b).map(|(b, _)| (a.clone(), b.clone()))
+        })
+        .collect();
+    let first = pairs[0].clone();
+    let second = pairs
+        .iter()
+        .find(|(a, b)| {
+            let used: Vec<&Value> = vec![&first.0, &first.1];
+            !used.contains(&a) || !used.contains(&b)
+        })
+        .unwrap()
+        .clone();
+    linear_from_anchors(&mut s, view, &first.0, &first.1, [80.0, 160.0]);
+    linear_from_anchors(&mut s, view, &second.0, &second.1, [120.0, 170.0]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 0, "surface_link": "machined_to_unmachined"}));
+    let issues = issues_of(&check(&mut s));
+    // One non-reference link is allowed.
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::MachinedUnmachinedMultipleLinks { .. })), "{issues:?}");
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 1, "surface_link": "machined_to_unmachined"}));
+    let issues = issues_of(&check(&mut s));
+    assert!(
+        issues.iter().any(|issue| matches!(
+            issue,
+            NormcontrolIssue::MachinedUnmachinedMultipleLinks { direction: mcadr_drawing::dimension::LinearDirection::Horizontal, annotations }
+                if annotations == &vec![0, 1]
+        )),
+        "{issues:?}"
+    );
+    // A reference second link is an allowed repetition.
+    run(&mut s, "set_dimension_semantics", json!({"sheet": "drawing", "index": 1, "reference": true}));
+    set_tt(&mut s, &["* Размер для справок"]);
+    let issues = issues_of(&check(&mut s));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::MachinedUnmachinedMultipleLinks { .. })), "{issues:?}");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn tt_dimension_references_match_sheet_labels_without_false_positives() {
+    let mut s = single_view_plate();
+    add_dimension(&mut s, false, None);
+    let p = page(&s);
+    let label = p.dimension_label(0).unwrap().text.clone();
+    let nominal = numeric_prefix(&label);
+    set_tt(&mut s, &[format!("Размер {nominal}").as_str()]);
+    let issues = issues_of(&check(&mut s));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DanglingTtDimensionRef { .. })), "{issues:?}");
+    set_tt(&mut s, &["Размер 12,5", "Размеры 10 и 20*", "размера 77", "CRC 99"]);
+    let issues = issues_of(&check(&mut s));
+    let dangling: Vec<&NormcontrolIssue> = issues.iter().filter(|issue| matches!(issue, NormcontrolIssue::DanglingTtDimensionRef { .. })).collect();
+    assert!(!dangling.is_empty(), "{issues:?}");
+    assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DanglingTtDimensionRef { value, .. } if value == "12,5")), "{issues:?}");
+    // Standard phrases and ГОСТ numbers must not become dangling references.
+    set_tt(&mut s, &["Размеры для справок.", "ГОСТ 2.307-2011", "1. Неуказанные радиусы 4 мм."]);
+    let issues = issues_of(&check(&mut s));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DanglingTtDimensionRef { .. })), "{issues:?}");
+    // A diameter/radius token is checked against the corresponding label kind.
+    set_tt(&mut s, &["Ø12"]);
+    let issues = issues_of(&check(&mut s));
+    assert!(issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DanglingTtDimensionRef { value, .. } if value == "Ø12")), "{issues:?}");
+}
+
+fn numeric_prefix(label: &str) -> String {
+    label.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.')).collect()
+}
+
+#[test]
+fn muting_normcontrol_issues_is_undoable_and_persistent_in_metadata() {
+    use mcadr_model::drawing::dimensions::MUTED_NORMCONTROL_ISSUES_KEY;
+
+    let mut s = single_view_plate();
+    add_dimension(&mut s, false, None);
+    add_dimension(&mut s, false, None);
+    let report = check(&mut s);
+    let issue: NormcontrolIssue = issues_of(&report).into_iter().find(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { .. })).unwrap();
+    let key = issue.stable_key();
+    assert_eq!(key, issue.clone().stable_key());
+    assert!(!key.is_empty());
+    run(&mut s, "mute_normcontrol_issue", json!({"sheet": "drawing", "key": key, "muted": true}));
+    let report = check(&mut s);
+    assert!(report["issues"].as_array().unwrap().iter().all(|issued| issued["kind"] != "duplicate_dimension"), "{report}");
+    assert!(report["muted"].as_array().unwrap().iter().any(|issued| issued["kind"] == "duplicate_dimension"), "{report}");
+    let metadata = s.graph().nodes()[s.graph().find("drawing").unwrap() as usize].metadata.clone();
+    assert!(metadata[MUTED_NORMCONTROL_ISSUES_KEY].as_array().unwrap().iter().any(|value| value == &json!(key)));
+    run(&mut s, "undo", json!({}));
+    let report = check(&mut s);
+    assert!(report["issues"].as_array().unwrap().iter().any(|issued| issued["kind"] == "duplicate_dimension"), "{report}");
+    assert!(report.get("muted").is_none(), "{report}");
+    let metadata = s.graph().nodes()[s.graph().find("drawing").unwrap() as usize].metadata.clone();
+    assert!(!metadata.contains_key(MUTED_NORMCONTROL_ISSUES_KEY));
+    run(&mut s, "redo", json!({}));
+    let report = check(&mut s);
+    assert!(report["issues"].as_array().unwrap().iter().all(|issued| issued["kind"] != "duplicate_dimension"), "{report}");
+    assert!(report["muted"].as_array().unwrap().iter().any(|issued| issued["kind"] == "duplicate_dimension"), "{report}");
+    run(&mut s, "clear_muted_normcontrol_issues", json!({"sheet": "drawing"}));
+    let report = check(&mut s);
+    assert!(report["issues"].as_array().unwrap().iter().any(|issued| issued["kind"] == "duplicate_dimension"), "{report}");
+    assert!(report.get("muted").is_none(), "{report}");
+    run(&mut s, "undo", json!({}));
+    let report = check(&mut s);
+    assert!(report["issues"].as_array().unwrap().iter().all(|issued| issued["kind"] != "duplicate_dimension"), "{report}");
+    assert!(run_error(&mut s, "mute_normcontrol_issue", json!({"sheet": "drawing", "key": "  ", "muted": true})).is_some());
+}
+
+fn run_error(s: &mut Session, cmd: &str, p: Value) -> Option<String> {
+    s.execute(cmd, &p).err()
+}
+
+#[test]
+fn duplicate_dimensions_with_different_edge_anchors_and_same_projected_span() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let anchors = all_horizontal_anchors(&s);
+    let mut spans: std::collections::BTreeMap<(i64, i64), Vec<(Value, Value)>> = std::collections::BTreeMap::new();
+    for (i, (a, pa)) in anchors.iter().enumerate() {
+        for (b, pb) in anchors.iter().skip(i + 1) {
+            let (x1, x2) = ((pa[0] * 1e6).round() as i64, (pb[0] * 1e6).round() as i64);
+            if x1 == x2 || a == b {
+                continue;
+            }
+            let key = if x1 < x2 { (x1, x2) } else { (x2, x1) };
+            spans.entry(key).or_default().push((a.clone(), b.clone()));
+        }
+    }
+    let pair = spans
+        .into_values()
+        .find_map(|pairs| {
+            let first = pairs.first()?.clone();
+            let second = pairs.iter().find(|other| *other != &first && other.0 != first.0 && other.1 != first.1).cloned()?;
+            Some((first, second))
+        })
+        .expect("two horizontal edge anchors with the same projected span");
+    linear_from_anchors(&mut s, view, &pair.0.0, &pair.0.1, [60.0, 150.0]);
+    linear_from_anchors(&mut s, view, &pair.1.0, &pair.1.1, [60.0, 170.0]);
+    let issues = issues_of(&check(&mut s));
+    assert!(
+        issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { first_annotation: 0, second_annotation: 1 })),
+        "{issues:?}"
+    );
+}
+
+#[test]
+fn centerline_axes_are_valid_dimension_supports_and_normcontrol_links_them() {
+    use mcadr_model::drawing::dimensions::AnchorKind;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hole_table_demo.json");
+    let mut s = Session::default();
+    run(&mut s, "open", json!({"path": path.display().to_string()}));
+    let pages = s.drawing_pages().unwrap().0;
+    let page = pages.iter().find(|page| page.name == "coordinate").expect("coordinate sheet");
+    let sheet = page.name.clone();
+    let (view, axes) = page
+        .dimension_views
+        .iter()
+        .find_map(|(&view, geometry)| {
+            let mut verticals: Vec<_> =
+                geometry.centerline_axis_targets().filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() > 5.0).collect();
+            verticals.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+            (verticals.len() >= 3).then_some((view, verticals))
+        })
+        .expect("top view with at least three vertical axes");
+    // Use three distinct axes.
+    let mut chosen: Vec<_> = axes.iter().filter(|(_, [a, _])| a[0].is_finite()).collect();
+    chosen.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+    let distinct: Vec<_> = chosen.into_iter().fold(Vec::new(), |mut out: Vec<&(mcadr_brep::TopoId, [[f64; 2]; 2])>, axis| {
+        if out.last().is_none_or(|last| (last.1[0][0] - axis.1[0][0]).abs() > 1e-6) {
+            out.push(axis);
+        }
+        out
+    });
+    assert!(distinct.len() >= 3, "need three distinct vertical centerline axes");
+    let axis_anchor =
+        |axis: &(mcadr_brep::TopoId, [[f64; 2]; 2])| json!({"id": format!("{:?}", axis.0), "kind": serde_json::to_value(AnchorKind::Edge).unwrap()});
+    let add_axis_dimension = |s: &mut Session, a: &(mcadr_brep::TopoId, [[f64; 2]; 2]), b: &(mcadr_brep::TopoId, [[f64; 2]; 2])| {
+        run(
+            s,
+            "add_drawing_dimension",
+            json!({
+                "sheet": sheet,
+                "dimension": {
+                    "view": view,
+                    "anchors": [axis_anchor(a), axis_anchor(b)],
+                    "direction": "horizontal",
+                    "placement": [150.0, 150.0]
+                }
+            }),
+        );
+    };
+    add_axis_dimension(&mut s, distinct[0], distinct[1]);
+    add_axis_dimension(&mut s, distinct[1], distinct[2]);
+    add_axis_dimension(&mut s, distinct[0], distinct[2]);
+    for index in 0..3 {
+        run(&mut s, "set_dimension_semantics", json!({"sheet": sheet, "index": index, "reference": false}));
+    }
+    let report = run(&mut s, "check_drawing_normcontrol", json!({"sheet": sheet}));
+    let issues = issues_of(&report);
+    assert!(
+        issues.iter().any(|issue| matches!(
+            issue,
+            NormcontrolIssue::ClosedDimensionChain { view: issue_view, direction: mcadr_drawing::dimension::LinearDirection::Horizontal, annotations }
+                if *issue_view == view && annotations == &vec![0, 1, 2]
+        )),
+        "{issues:?}"
+    );
+    // Repeating the same axis dimension is detected as a duplicate unless it is reference.
+    add_axis_dimension(&mut s, distinct[0], distinct[1]);
+    run(&mut s, "set_dimension_semantics", json!({"sheet": sheet, "index": 3, "reference": false}));
+    let issues = issues_of(&run(&mut s, "check_drawing_normcontrol", json!({"sheet": sheet})));
+    assert!(
+        issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { first_annotation: 0, second_annotation: 3 })),
+        "{issues:?}"
+    );
+    run(&mut s, "set_dimension_semantics", json!({"sheet": sheet, "index": 0, "reference": true}));
+    let issues = issues_of(&run(&mut s, "check_drawing_normcontrol", json!({"sheet": sheet})));
+    assert!(!issues.iter().any(|issue| matches!(issue, NormcontrolIssue::DuplicateDimension { .. })), "{issues:?}");
 }

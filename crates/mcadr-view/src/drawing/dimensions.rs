@@ -1,6 +1,8 @@
 use egui::Pos2;
 use mcadr_brep::TopoId;
-use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle, SlopeFormat, SpherePrefix};
+use mcadr_drawing::dimension::{
+    DiameterStyle, DimensionQualifier, DimensionRole, LinearDirection, NumberPlacement, RadiusStyle, SlopeFormat, SpherePrefix,
+};
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::sheet::SmartDimensionRules;
 use mcadr_model::drawing::DrawingPage;
@@ -194,12 +196,15 @@ struct SmartState {
     last_cursor: Option<[f64; 2]>,
     tab_pending: bool,
     confirm_pending: bool,
+    number_placement: NumberPlacement,
 }
 
 pub(super) struct DimensionTool {
     mode: Mode,
     repair_view: Option<DimensionView>,
     reference: bool,
+    role: DimensionRole,
+    qualifier: DimensionQualifier,
     series: Series,
     ordinate_placement: Option<[f64; 2]>,
     step: Step,
@@ -208,6 +213,7 @@ pub(super) struct DimensionTool {
     omitted: bool,
     direct: bool,
     sphere: SpherePrefix,
+    number_placement: NumberPlacement,
     smart: SmartState,
 }
 
@@ -217,6 +223,8 @@ impl DimensionTool {
             mode,
             repair_view: None,
             reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
             series: Series::Single,
             ordinate_placement: None,
             step: Step::First,
@@ -225,6 +233,7 @@ impl DimensionTool {
             omitted: false,
             direct: false,
             sphere: SpherePrefix::None,
+            number_placement: NumberPlacement::Auto,
             smart: SmartState::default(),
         }
     }
@@ -232,10 +241,14 @@ impl DimensionTool {
     fn repair(dimension: &DrawingAnnotation) -> Self {
         let mut tool = Self::new(Mode::of(dimension));
         tool.repair_view = Some(dimension.view());
+        tool.reference = dimension.reference().unwrap_or(false);
+        tool.role = dimension.role().unwrap_or_default();
+        tool.qualifier = dimension.qualifier().unwrap_or_default();
         match dimension {
             DrawingAnnotation::Linear(d) => {
                 tool.square = d.square;
                 tool.reference = d.reference;
+                tool.number_placement = d.number_placement;
                 if d.from_zero {
                     tool.series = Series::Ordinate;
                 }
@@ -661,6 +674,42 @@ impl DrawingView {
 
     fn dimension_parameters(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
         if let Some(tool) = &mut self.dimension {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut tool.reference, i18n.t("drawing-inline-reference", "Reference (*)"))
+                    .on_hover_text(i18n.t("add-reference-hint", "Measured, constrains nothing"));
+                ui.label(i18n.t("drawing-inline-role", "Role"));
+                let role_label = |value: DimensionRole| match value {
+                    DimensionRole::Working => i18n.t("drawing-role-working", "Working"),
+                    DimensionRole::Overall => i18n.t("drawing-role-overall", "Overall"),
+                    DimensionRole::Mounting => i18n.t("drawing-role-mounting", "Mounting"),
+                    DimensionRole::Mating => i18n.t("drawing-role-mating", "Mating"),
+                };
+                egui::ComboBox::from_id_salt("dimension-tool-role").width(110.0).selected_text(role_label(tool.role)).show_ui(ui, |ui| {
+                    for value in [DimensionRole::Working, DimensionRole::Overall, DimensionRole::Mounting, DimensionRole::Mating] {
+                        ui.selectable_value(&mut tool.role, value, role_label(value));
+                    }
+                });
+                ui.label(i18n.t("drawing-inline-qualifier", "Qualifier"));
+                let qualifier_label = |value: DimensionQualifier| match value {
+                    DimensionQualifier::None => i18n.t("drawing-qualifier-none", "Normal"),
+                    DimensionQualifier::Approximate => i18n.t("drawing-qualifier-approximate", "Machining zone (≈)"),
+                    DimensionQualifier::ToolControlled => i18n.t("drawing-qualifier-tool", "Tool-controlled"),
+                    DimensionQualifier::FittingAllowance => i18n.t("drawing-qualifier-fitting", "Fitting allowance"),
+                };
+                egui::ComboBox::from_id_salt("dimension-tool-qualifier").width(160.0).selected_text(qualifier_label(tool.qualifier)).show_ui(
+                    ui,
+                    |ui| {
+                        for value in [
+                            DimensionQualifier::None,
+                            DimensionQualifier::Approximate,
+                            DimensionQualifier::ToolControlled,
+                            DimensionQualifier::FittingAllowance,
+                        ] {
+                            ui.selectable_value(&mut tool.qualifier, value, qualifier_label(value));
+                        }
+                    },
+                );
+            });
             if tool.mode == Mode::Smart {
                 if let Some(candidate) = tool.smart.candidates.get(tool.smart.selected) {
                     ui.horizontal_wrapped(|ui| {
@@ -990,6 +1039,7 @@ impl DimensionTool {
             self.smart = SmartState::default();
             return;
         }
+        self.number_placement = NumberPlacement::Auto;
         let step = self.reset();
         if let Step::Place { sheet, view, first, second: Some(second) } = step {
             let first = match self.series {
@@ -1032,9 +1082,13 @@ impl DimensionTool {
         page.dimension_views.get(&view).map(|geometry| geometry.smart_dimension_rules().keep_active_after_placement).unwrap_or(true)
     }
 
-    fn for_candidate(candidate: &DimensionCandidate, rules: &SmartDimensionRules) -> Self {
+    fn for_candidate(&self, candidate: &DimensionCandidate, rules: &SmartDimensionRules) -> Self {
         let mut tool = Self::new(candidate.mode);
         tool.omitted = rules.chamfer_omitted;
+        tool.reference = self.reference;
+        tool.role = self.role;
+        tool.qualifier = self.qualifier;
+        tool.number_placement = if self.mode == Mode::Smart { self.smart.number_placement } else { self.number_placement };
         tool
     }
 
@@ -1049,6 +1103,9 @@ impl DimensionTool {
             sphere: self.sphere,
             note: None,
             note_below: None,
+            reference: self.reference,
+            role: self.role,
+            qualifier: self.qualifier,
         })
     }
 
@@ -1072,6 +1129,9 @@ impl DimensionTool {
             label_offset: None,
             note: None,
             note_below: None,
+            reference: self.reference,
+            role: self.role,
+            qualifier: self.qualifier,
         })
     }
 
@@ -1167,10 +1227,14 @@ impl DimensionTool {
             square: self.square && !from_zero,
             from_zero,
             reference: self.reference,
+            role: self.role,
+            qualifier: self.qualifier,
             no_removal: false,
             label_offset: None,
+            number_placement: self.number_placement,
             note: None,
             note_below: None,
+            surface_link: Default::default(),
         }))
     }
 
@@ -1188,10 +1252,14 @@ impl DimensionTool {
                     square: self.square && !from_zero,
                     from_zero,
                     reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     no_removal: false,
                     label_offset: None,
+                    number_placement: self.number_placement,
                     note: None,
                     note_below: None,
+                    surface_link: Default::default(),
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
@@ -1203,6 +1271,8 @@ impl DimensionTool {
                     placement,
                     from_zero,
                     reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 }))
@@ -1212,12 +1282,22 @@ impl DimensionTool {
                 omitted: self.omitted,
                 chamfer_edge: format!("{id:?}"),
                 placement,
+                reference: self.reference,
+                role: self.role,
+                qualifier: self.qualifier,
                 note: None,
                 note_below: None,
             })),
-            (Mode::ArcLength, Target::Arc(id), None) => {
-                Some(DrawingAnnotation::ArcLength(ArcLengthDimension { view, arc: format!("{id:?}"), placement, note: None, note_below: None }))
-            }
+            (Mode::ArcLength, Target::Arc(id), None) => Some(DrawingAnnotation::ArcLength(ArcLengthDimension {
+                view,
+                arc: format!("{id:?}"),
+                placement,
+                reference: self.reference,
+                role: self.role,
+                qualifier: self.qualifier,
+                note: None,
+                note_below: None,
+            })),
             _ => None,
         }
     }
@@ -1243,7 +1323,7 @@ impl DimensionTool {
         placement: [f64; 2],
         confirmed: bool,
     ) -> Option<Placement> {
-        let executor = Self::for_candidate(candidate, rules);
+        let executor = self.for_candidate(candidate, rules);
         let dimension = executor.preview_dimension(page, candidate, self.smart.anchor_cursor, placement)?;
         Some(Placement { dimension, confirmed, standard_placement: false })
     }
@@ -1279,6 +1359,8 @@ impl DimensionTool {
             self.smart.tab_pending = false;
             if !self.smart.candidates.is_empty() && (self.smart.candidates.len() > 1 || !rules.tab_only_on_ambiguity) {
                 self.smart.selected = (self.smart.selected + 1) % self.smart.candidates.len();
+            } else if self.smart.candidates.len() == 1 && matches!(self.smart.candidates[0].mode, Mode::Linear(LinearDirection::Aligned)) {
+                self.smart.number_placement = self.smart.number_placement.next();
             }
         }
         let Some((_, placement)) = cursor else {
@@ -1313,6 +1395,7 @@ impl DimensionTool {
                 self.smart.picks = vec![(view, target)];
                 self.smart.anchor_cursor = placement;
                 self.smart.selected = 0;
+                self.smart.number_placement = NumberPlacement::Auto;
                 self.smart.candidates = resolve_candidates(page, &self.smart.picks, placement, &rules);
             }
         } else if clicked {
@@ -1390,9 +1473,9 @@ impl DimensionTool {
                 | Step::PlaceRect { .. }
                 | Step::PlaceSlope { .. }
         );
-        let mut target_at = |view, target: Target, path: &[Pos2]| {
+        let mut target_at = |view, target: Target, path: &[Pos2], force_segment: Option<bool>| {
             let from = path[0];
-            let is_segment = target.is_segment();
+            let is_segment = force_segment.unwrap_or_else(|| target.is_segment());
             let is_selected = selected.contains(&Some(target));
             if is_selected && is_segment {
                 let width = if matches!(target, Target::Anchor(..)) { 2.0 } else { 3.0 };
@@ -1424,30 +1507,44 @@ impl DimensionTool {
                 Mode::Smart => {}
                 Mode::Linear(direction) => {
                     for (id, kind, positions) in geometry.targets(direction) {
-                        target_at(view, Target::Anchor(id, kind), &positions.map(&screen));
+                        target_at(view, Target::Anchor(id, kind), &positions.map(&screen), None);
                     }
-                    for (id, positions) in geometry.edge_targets() {
-                        target_at(view, Target::Edge(id), &positions.map(&screen));
+                    for (id, positions) in geometry.edge_targets().chain(geometry.centerline_axis_targets()) {
+                        target_at(view, Target::Edge(id), &positions.map(&screen), None);
+                    }
+                    // Clicking a hole/circle also selects its centre point.
+                    let center_ids: std::collections::BTreeSet<TopoId> =
+                        geometry.targets(direction).filter_map(|(id, kind, _)| (kind == AnchorKind::Center).then_some(id)).collect();
+                    for (id, shape) in geometry.curve_targets() {
+                        if !center_ids.contains(&id) {
+                            continue;
+                        }
+                        if let Geometry::Arc { center, radius_mm, start_rad, sweep_rad } = shape
+                            && sweep_rad == std::f64::consts::TAU
+                        {
+                            let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
+                            target_at(view, Target::Anchor(id, AnchorKind::Center), &path, Some(true));
+                        }
                     }
                 }
                 Mode::Angular => {
                     for (id, positions) in geometry.angular_targets() {
-                        target_at(view, Target::Edge(id), &positions.map(&screen));
+                        target_at(view, Target::Edge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::Slope(_) => {
                     for (id, positions) in geometry.slope_targets() {
-                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
+                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::Chamfer => {
                     for (id, positions) in geometry.chamfer_targets(self.omitted) {
-                        target_at(view, Target::Edge(id), &positions.map(&screen));
+                        target_at(view, Target::Edge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::RectSection => {
                     for (id, positions) in geometry.straight_targets() {
-                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
+                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen), None);
                     }
                 }
                 Mode::ArcLength | Mode::Radius(_) | Mode::SharedRadius => {
@@ -1457,10 +1554,10 @@ impl DimensionTool {
                             continue;
                         }
                         match arc {
-                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)]),
+                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)], None),
                             Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
                                 let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
-                                target_at(view, target, &path);
+                                target_at(view, target, &path, None);
                             }
                             Geometry::Triangle { .. } => {}
                         }
@@ -1473,10 +1570,10 @@ impl DimensionTool {
                             continue;
                         }
                         match shape {
-                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)]),
+                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)], None),
                             Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
                                 let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
-                                target_at(view, target, &path);
+                                target_at(view, target, &path, None);
                             }
                             Geometry::Triangle { .. } => {}
                         }
@@ -1678,6 +1775,9 @@ impl DimensionTool {
                     line_style: RadiusStyle::Short,
                     shared_arcs: vec![RadiusAnchor { arc: format!("{:?}", second.0), fraction: second.1 }],
                     sphere: SpherePrefix::None,
+                    reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 });
@@ -1698,6 +1798,9 @@ impl DimensionTool {
                     fraction: *fraction,
                     placement,
                     format,
+                    reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 });
@@ -1709,6 +1812,9 @@ impl DimensionTool {
                     rect_edges: edges.map(|id| format!("{id:?}")),
                     fraction: *fraction,
                     placement,
+                    reference: self.reference,
+                    role: self.role,
+                    qualifier: self.qualifier,
                     note: None,
                     note_below: None,
                 });
@@ -3027,8 +3133,12 @@ mod tests {
             reference: false,
             no_removal: false,
             label_offset: None,
+            number_placement: NumberPlacement::Auto,
             note: None,
             note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
 
@@ -4120,5 +4230,173 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn places_dimension_between_selectable_centerline_axes() {
+        let graph = mcadr_model::parse(include_str!("../../../../examples/hole_table_demo.json")).unwrap();
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let view = DimensionView::Top;
+        let geometry = page.dimension_views.get(&view).unwrap();
+        let mut verticals: Vec<(TopoId, [[f64; 2]; 2])> =
+            geometry.centerline_axis_targets().filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() > 20.0).collect();
+        verticals.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+        let first = verticals.first().expect("vertical centerline axis").1;
+        let second = verticals.last().expect("vertical centerline axis").1;
+        let midpoint = |[a, b]: [[f64; 2]; 2]| [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
+        let (first_point, second_point) = (midpoint(first), midpoint(second));
+        assert!((first_point[0] - second_point[0]).abs() > 1.0);
+        let mut tool = DimensionTool::new(Mode::Linear(LinearDirection::Horizontal));
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(tool.on_page(page, ui.painter(), screen, Some((screen(first_point), first_point)), false).is_none());
+            assert!(matches!(tool.step, Step::First));
+            assert!(tool.on_page(page, ui.painter(), screen, Some((screen(first_point), first_point)), true).is_none());
+            assert!(matches!(tool.step, Step::Second { .. }));
+            let placed = tool
+                .on_page(page, ui.painter(), screen, Some((screen(second_point), second_point)), true)
+                .expect("pair of centerline axes gives a dimension");
+            assert!(!placed.confirmed);
+            let DrawingAnnotation::Linear(dimension) = &placed.dimension else { panic!("expected linear dimension") };
+            assert_eq!(dimension.anchors.each_ref().map(|anchor| anchor.kind), [AnchorKind::Edge; 2]);
+            assert!(geometry.resolve(dimension).is_some());
+            let placement = [first_point[0].min(second_point[0]), first_point[1].max(second_point[1]) + 12.0];
+            let confirmed = tool.on_page(page, ui.painter(), screen, Some((screen(placement), placement)), true);
+            assert!(confirmed.is_some_and(|placement| placement.confirmed));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn linear_dimension_can_pick_hole_centres_by_clicking_their_circles() {
+        let graph = mcadr_model::parse(include_str!("../../../../examples/hole_table_demo.json")).unwrap();
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let (_view, geometry) = page
+            .dimension_views
+            .iter()
+            .find_map(|(&view, geometry)| {
+                let mut circles: Vec<_> = geometry
+                    .curve_targets()
+                    .filter_map(|(id, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU => Some((id, center, radius_mm)),
+                        _ => None,
+                    })
+                    .collect();
+                circles.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.1[1].total_cmp(&b.1[1])));
+                let (a, b) = (circles.first()?, circles.last()?);
+                (a.0 != b.0 && ((a.1[0] - b.1[0]).abs() > 1.0 || (a.1[1] - b.1[1]).abs() > 1.0)).then_some((view, geometry))
+            })
+            .expect("view with two distinct circles");
+        let circles: Vec<_> = geometry
+            .curve_targets()
+            .filter_map(|(id, shape)| match shape {
+                Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU => Some((id, center, radius_mm)),
+                _ => None,
+            })
+            .collect();
+        let mut sorted = circles.clone();
+        sorted.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.1[1].total_cmp(&b.1[1])));
+        let (first, second) = (&sorted[0], sorted.last().unwrap());
+        let edge_point = |(_, center, radius): &(TopoId, [f64; 2], f64)| [center[0] + radius * 0.5, center[1] + radius * 0.75];
+        let first_point = edge_point(first);
+        let second_point = edge_point(second);
+        let mut tool = DimensionTool::new(Mode::Linear(LinearDirection::Aligned));
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(tool.on_page(page, ui.painter(), screen, Some((screen(first_point), first_point)), true).is_none());
+            match &tool.step {
+                Step::Second { first: Target::Anchor(id, AnchorKind::Center), .. } => assert_eq!(*id, first.0),
+                _ => panic!("expected first hole centre point"),
+            }
+            let placed = tool
+                .on_page(page, ui.painter(), screen, Some((screen(second_point), second_point)), true)
+                .expect("second hole centre produces a preview");
+            let DrawingAnnotation::Linear(dimension) = &placed.dimension else { panic!("expected linear dimension") };
+            assert_eq!(dimension.direction, LinearDirection::Aligned);
+            assert_eq!(dimension.anchors.each_ref().map(|anchor| anchor.kind), [AnchorKind::Center; 2]);
+            assert_eq!(dimension.anchors[0].id, format!("{:?}", first.0));
+            assert_eq!(dimension.anchors[1].id, format!("{:?}", second.0));
+            let placement = [f64::midpoint(first.1[0], second.1[0]) + 15.0, f64::midpoint(first.1[1], second.1[1]) + 15.0];
+            let confirmed = tool
+                .on_page(page, ui.painter(), screen, Some((screen(placement), placement)), true)
+                .expect("placement of centre-to-centre dimension");
+            assert!(confirmed.confirmed);
+            let DrawingAnnotation::Linear(dimension) = &confirmed.dimension else { panic!("expected linear dimension") };
+            assert!(geometry.resolve(dimension).is_some());
+            assert_eq!(dimension.anchors.each_ref().map(|anchor| anchor.kind), [AnchorKind::Center; 2]);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn smart_slanted_pair_tab_cycles_number_placement_stages() {
+        let graph = mcadr_model::parse(include_str!("../../../../examples/hole_table_demo.json")).unwrap();
+        let evaluation = mcadr_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = mcadr_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let (first, second, placement) = page
+            .dimension_views
+            .values()
+            .find_map(|geometry| {
+                let mut circles: Vec<_> = geometry
+                    .curve_targets()
+                    .filter_map(|(_, shape)| match shape {
+                        Geometry::Arc { center, radius_mm, sweep_rad, .. } if sweep_rad == std::f64::consts::TAU => Some((center, radius_mm)),
+                        _ => None,
+                    })
+                    .collect();
+                circles.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.0[1].total_cmp(&b.0[1])));
+                for i in 0..circles.len() {
+                    for j in i + 1..circles.len() {
+                        let (a, b) = (circles[i], circles[j]);
+                        let dx = b.0[0] - a.0[0];
+                        let dy = b.0[1] - a.0[1];
+                        if dx.abs() > 1.0 && dy.abs() > 1.0 {
+                            let len = libm::hypot(dx, dy);
+                            let dir = [dx / len, dy / len];
+                            let mid = [f64::midpoint(a.0[0], b.0[0]), f64::midpoint(a.0[1], b.0[1])];
+                            let placement = [mid[0] + dir[0] * 80.0, mid[1] + dir[1] * 80.0];
+                            return Some((a, b, placement));
+                        }
+                    }
+                }
+                None
+            })
+            .expect("two diagonal circles");
+        let point = |(center, radius): ([f64; 2], f64)| [center[0] + radius * 0.6, center[1] + radius * 0.8];
+        let first_point = point(first);
+        let second_point = point(second);
+        let mut tool = DimensionTool::new(Mode::Smart);
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = tool.on_page(page, ui.painter(), screen, Some((screen(first_point), first_point)), true);
+            assert_eq!(tool.smart.picks.len(), 1);
+            let picked = tool.on_page(page, ui.painter(), screen, Some((screen(second_point), second_point)), true);
+            assert!(picked.is_some());
+            assert_eq!(tool.smart.picks.len(), 2);
+            assert_eq!(tool.smart.candidates.len(), 1);
+            assert!(matches!(tool.smart.candidates[0].mode, Mode::Linear(LinearDirection::Aligned)));
+            let preview = |tool: &mut DimensionTool| {
+                let placed = tool.on_page(page, ui.painter(), screen, Some((screen(placement), placement)), false).expect("aligned pair preview");
+                let DrawingAnnotation::Linear(dimension) = placed.dimension else { panic!("expected linear dimension") };
+                dimension.number_placement
+            };
+            assert_eq!(preview(&mut tool), NumberPlacement::Auto);
+            for expected in [NumberPlacement::Continuation, NumberPlacement::Shelf, NumberPlacement::Leader, NumberPlacement::Auto] {
+                tool.smart_request_tab();
+                assert_eq!(preview(&mut tool), expected);
+            }
+        });
+        output.textures_delta.clear();
     }
 }

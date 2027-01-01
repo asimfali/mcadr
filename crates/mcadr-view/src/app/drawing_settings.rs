@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle};
+use mcadr_drawing::dimension::{DiameterStyle, LinearDirection, NumberPlacement, RadiusStyle};
 use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, GOST_HEIGHTS_MM, Slant};
 use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use mcadr_drawing::sheet::{
     BUILTIN_LINE_TYPES, BendAngleDimMode, BendCalloutDirectionMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, BendTableAngleMode,
     ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, FormatSpec,
-    HatchStyle, HoleSummaryMarker, HoleTableMode, HoleTableSortOrder, LayerAssignments, LayerStyle, LeaderEnding, Margins, Orientation,
-    PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode, SmartViewSettings, StandardTemplate,
-    Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
+    HatchStyle, HoleSummaryMarker, HoleTableMode, HoleTableSortOrder, LayerAssignments, LayerStyle, LeaderEnding, Margins, NormcontrolHintMode,
+    Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode, SmartViewSettings,
+    StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -29,6 +29,7 @@ enum DrawingSettingsSection {
     Layers,
     Fonts,
     Dimensions,
+    ReferenceDims,
     SmartDimensions,
     Leaders,
     HoleTable,
@@ -40,6 +41,7 @@ enum DrawingSettingsSection {
     AutomationBends,
     AutomationFlat,
     AutomationLeaders,
+    AutomationNormcontrol,
     TechReq,
     Tables,
     Pdf,
@@ -51,6 +53,7 @@ const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Layers,
     DrawingSettingsSection::Fonts,
     DrawingSettingsSection::Dimensions,
+    DrawingSettingsSection::ReferenceDims,
     DrawingSettingsSection::SmartDimensions,
     DrawingSettingsSection::Leaders,
     DrawingSettingsSection::HoleTable,
@@ -67,6 +70,7 @@ const AUTOMATION_SECTIONS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::AutomationBends,
     DrawingSettingsSection::AutomationFlat,
     DrawingSettingsSection::AutomationLeaders,
+    DrawingSettingsSection::AutomationNormcontrol,
 ];
 
 const AUTOMATION_VIEWS_FIELDS: &[&str] = &[
@@ -94,11 +98,19 @@ const AUTOMATION_BENDS_FIELDS: &[&str] = &[
     "mark_bend_angles_controlled",
 ];
 
-const AUTOMATION_LEADERS_FIELDS: &[&str] = &[
-    "leader_auto_ending_by_target",
-    "leader_avoid_obstacles",
+const AUTOMATION_LEADERS_FIELDS: &[&str] = &["leader_auto_ending_by_target", "leader_avoid_obstacles"];
+
+const AUTOMATION_NORMCONTROL_FIELDS: &[&str] = &[
     "leader_check_intersections",
     "tt_check_reference_sync",
+    "tt_check_all_reference_mode",
+    "tt_check_tool_and_fitting_notes",
+    "dim_check_approx_no_tolerance",
+    "dim_check_duplicates",
+    "dim_check_closed_chains",
+    "dim_check_machined_unmachined",
+    "tt_check_dimension_refs",
+    "normcontrol_hint_mode",
     "tt_check_letter_links",
     "bend_check_table_sync",
     "bend_check_angle_match_end_view",
@@ -128,6 +140,7 @@ impl DrawingSettingsSection {
             Self::Layers => i18n.t("drawing-settings-sec-layers", "Layers & assignments").to_owned(),
             Self::Fonts => i18n.t("drawing-settings-sec-fonts", "Fonts").to_owned(),
             Self::Dimensions => i18n.t("drawing-settings-sec-dimensions", "Dimensions").to_owned(),
+            Self::ReferenceDims => i18n.t("drawing-settings-sec-reference-dims", "Reference and special dimensions (GOST 2.307)").to_owned(),
             Self::SmartDimensions => i18n.t("drawing-settings-sec-smart-dimensions", "Smart dimension").to_owned(),
             Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
             Self::HoleTable => i18n.t("drawing-settings-sec-hole-table", "Hole table").to_owned(),
@@ -139,6 +152,7 @@ impl DrawingSettingsSection {
             Self::AutomationBends => i18n.t("drawing-settings-sec-auto-bends", "Bends").to_owned(),
             Self::AutomationFlat => i18n.t("drawing-settings-sec-auto-flat", "Flat pattern").to_owned(),
             Self::AutomationLeaders => i18n.t("drawing-settings-sec-auto-leaders", "Leaders & notes").to_owned(),
+            Self::AutomationNormcontrol => i18n.t("drawing-settings-sec-auto-normcontrol", "Norm control").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
             Self::Tables => i18n.t("drawing-settings-sec-tables", "Tables").to_owned(),
             Self::Pdf => i18n.t("drawing-settings-sec-pdf", "PDF output").to_owned(),
@@ -528,6 +542,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n, screen_colors, white_sheet_in_dark, dark_paper),
                 DrawingSettingsSection::Fonts => state.show_fonts_section(ui, i18n),
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n, dark_paper),
+                DrawingSettingsSection::ReferenceDims => state.show_reference_dims_section(ui, i18n),
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::HoleTable => state.show_hole_table_section(ui, i18n),
@@ -539,6 +554,9 @@ impl DrawingSettings {
                 DrawingSettingsSection::AutomationBends => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationBends),
                 DrawingSettingsSection::AutomationFlat => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationFlat),
                 DrawingSettingsSection::AutomationLeaders => state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationLeaders),
+                DrawingSettingsSection::AutomationNormcontrol => {
+                    state.show_automation_section(ui, i18n, DrawingSettingsSection::AutomationNormcontrol)
+                }
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
                 DrawingSettingsSection::Tables => state.show_tables_section(ui, i18n),
                 DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
@@ -738,6 +756,7 @@ impl DrawingSettings {
             .filter(|v| *v)
             .count(),
             DrawingSettingsSection::Dimensions => changed_fields("dimensions", json!(d.dimensions)),
+            DrawingSettingsSection::ReferenceDims => changed_fields("reference_dim", json!(d.reference_dim)),
             DrawingSettingsSection::SmartDimensions => changed_fields("smart_dimensions", json!(d.smart_dimensions)),
             DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
             DrawingSettingsSection::HoleTable => changed_fields("hole_table", json!(d.hole_table)),
@@ -760,6 +779,10 @@ impl DrawingSettings {
             DrawingSettingsSection::AutomationLeaders => {
                 let obj = json!(d.automation);
                 AUTOMATION_LEADERS_FIELDS.iter().filter(|&&k| obj.get(k).is_some_and(|v| prov.is_overridden(&["automation", k], v))).count()
+            }
+            DrawingSettingsSection::AutomationNormcontrol => {
+                let obj = json!(d.automation);
+                AUTOMATION_NORMCONTROL_FIELDS.iter().filter(|&&k| obj.get(k).is_some_and(|v| prov.is_overridden(&["automation", k], v))).count()
             }
             DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
             DrawingSettingsSection::Tables => {
@@ -1659,6 +1682,138 @@ impl DrawingSettings {
         {
             draw_dimension_preview(ui, &self.draft, dark_paper, i18n);
         }
+    }
+
+    fn show_reference_dims_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "reference_dim",
+            draft: &mut self.draft.reference_dim,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.reference_dim.clone()),
+            shown: false,
+        };
+        show_param_grid("drawing-reference-dims-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "reference_note_single",
+                i18n.t("drawing-settings-ref-note-single", "Single reference note"),
+                |r| &mut r.reference_note_single,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "reference_note_plural",
+                i18n.t("drawing-settings-ref-note-plural", "Plural reference note"),
+                |r| &mut r.reference_note_plural,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "all_reference_note",
+                i18n.t("drawing-settings-ref-note-all", "All-reference note"),
+                |r| &mut r.all_reference_note,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "approx_symbol",
+                i18n.t("drawing-settings-ref-approx-symbol", "Approximate symbol"),
+                |r| &mut r.approx_symbol,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(60.0));
+                },
+            );
+            grid.row(
+                ui,
+                "tool_controlled_mark",
+                i18n.t("drawing-settings-ref-tool-mark", "Tool-controlled mark"),
+                |r| &mut r.tool_controlled_mark,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(60.0));
+                },
+            );
+            grid.row(
+                ui,
+                "tool_controlled_note",
+                i18n.t("drawing-settings-ref-tool-note", "Tool-controlled note"),
+                |r| &mut r.tool_controlled_note,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+            grid.row(
+                ui,
+                "fitting_allowance_mark",
+                i18n.t("drawing-settings-ref-fitting-mark", "Fitting allowance mark"),
+                |r| &mut r.fitting_allowance_mark,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(60.0));
+                },
+            );
+            grid.row(
+                ui,
+                "fitting_allowance_note",
+                i18n.t("drawing-settings-ref-fitting-note", "Fitting allowance note"),
+                |r| &mut r.fitting_allowance_note,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(240.0));
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        let reference_suffix = self.draft.automation.reference_suffix.clone();
+        let style = self.draft.reference_dim.label_style(&reference_suffix, false);
+        let style_all = self.draft.reference_dim.label_style(&reference_suffix, true);
+        let example_ref =
+            mcadr_drawing::dimension::dimension_label_text("", "120".into(), true, mcadr_drawing::dimension::DimensionQualifier::None, None, &style);
+        let example_approx = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "25".into(),
+            false,
+            mcadr_drawing::dimension::DimensionQualifier::Approximate,
+            None,
+            &style,
+        );
+        let example_tool = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "25".into(),
+            false,
+            mcadr_drawing::dimension::DimensionQualifier::ToolControlled,
+            None,
+            &style,
+        );
+        let example_fit = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "25".into(),
+            false,
+            mcadr_drawing::dimension::DimensionQualifier::FittingAllowance,
+            None,
+            &style,
+        );
+        let all_ref = mcadr_drawing::dimension::dimension_label_text(
+            "",
+            "120".into(),
+            true,
+            mcadr_drawing::dimension::DimensionQualifier::None,
+            None,
+            &style_all,
+        );
+        ui.label(format!(
+            "{}: {example_ref}, {example_approx}, {example_tool}, {example_fit} · {}: {all_ref} — {}",
+            i18n.t("drawing-settings-preview", "Preview"),
+            i18n.t("drawing-settings-ref-all-mode", "All reference"),
+            self.draft.reference_dim.all_reference_note,
+        ));
     }
 
     fn show_smart_dimensions_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -2853,7 +3008,7 @@ impl DrawingSettings {
         }
 
         if section == DrawingSettingsSection::AutomationLeaders {
-            ui.strong(i18n.t("drawing-settings-auto-grp-leaders", "Leaders, notes & norm control"));
+            ui.strong(i18n.t("drawing-settings-auto-grp-leaders", "Leaders and notes"));
             show_param_grid("drawing-auto-leaders-grid", ui, i18n, |ui| {
                 grid.row(
                     ui,
@@ -2873,6 +3028,12 @@ impl DrawingSettings {
                         ui.checkbox(v, "");
                     },
                 );
+            });
+        }
+
+        if section == DrawingSettingsSection::AutomationNormcontrol {
+            ui.strong(i18n.t("drawing-settings-auto-grp-normcontrol", "Norm control checks"));
+            show_param_grid("drawing-auto-normcontrol-grid", ui, i18n, |ui| {
                 grid.row(
                     ui,
                     "leader_check_intersections",
@@ -2889,6 +3050,83 @@ impl DrawingSettings {
                     |a| &mut a.tt_check_reference_sync,
                     |ui, v| {
                         ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "tt_check_all_reference_mode",
+                    i18n.t("drawing-settings-auto-tt-all-reference", "Check all-reference sheet mode"),
+                    |a| &mut a.tt_check_all_reference_mode,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "tt_check_tool_and_fitting_notes",
+                    i18n.t("drawing-settings-auto-tt-tool-fitting", "Check tool-controlled and fitting-allowance notes"),
+                    |a| &mut a.tt_check_tool_and_fitting_notes,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_approx_no_tolerance",
+                    i18n.t("drawing-settings-auto-approx-tolerance", "Flag tolerances on reference or approximate dimensions"),
+                    |a| &mut a.dim_check_approx_no_tolerance,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_duplicates",
+                    i18n.t("drawing-settings-auto-duplicates", "Check duplicate non-reference dimensions"),
+                    |a| &mut a.dim_check_duplicates,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_closed_chains",
+                    i18n.t("drawing-settings-auto-closed-chains", "Check closed dimension chains without *"),
+                    |a| &mut a.dim_check_closed_chains,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_machined_unmachined",
+                    i18n.t("drawing-settings-auto-machined-unmachined", "Check GOST 4.15 machined/unmachined links"),
+                    |a| &mut a.dim_check_machined_unmachined,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "tt_check_dimension_refs",
+                    i18n.t("drawing-settings-auto-tt-dimension-refs", "Check TT references to dimensions"),
+                    |a| &mut a.tt_check_dimension_refs,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "normcontrol_hint_mode",
+                    i18n.t("drawing-settings-auto-normcontrol-hint-mode", "Norm-control hints"),
+                    |a| &mut a.normcontrol_hint_mode,
+                    |ui, v| {
+                        let variants = [
+                            (NormcontrolHintMode::BadgeAndPanel, i18n.t("drawing-settings-hint-badge-panel", "Badge and panel")),
+                            (NormcontrolHintMode::PanelOnly, i18n.t("drawing-settings-hint-panel-only", "Panel only")),
+                            (NormcontrolHintMode::Quiet, i18n.t("drawing-settings-hint-quiet", "Quiet")),
+                        ];
+                        edit_enum(ui, "normcontrol-hint-mode", v, &variants);
                     },
                 );
                 grid.row(
@@ -3771,7 +4009,18 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_pape
     let mut labels = Vec::new();
     let stagger = dims.spacing_mm <= dims.stagger_gap(h);
     let mut add = |anchors, placement, direction, nominal_mm, side, ends: [DimensionEnd; 2]| {
-        let sample = LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Plain, reference: false, label_offset: None };
+        let sample = LinearDimension {
+            anchors,
+            placement,
+            direction,
+            nominal_mm,
+            mark: LinearMark::Plain,
+            reference: false,
+            label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            role: Default::default(),
+            qualifier: Default::default(),
+        };
         let Some(line) = sample.line() else { return };
         let start = strokes.len();
         let mut layout = line.layout(ends, dims, width_mm, &style, face, &mut strokes);
@@ -3915,6 +4164,7 @@ fn placeholder_template() -> StandardTemplate {
         section_mark: SectionMarkStyle::default(),
         part_break: PartBreakSettings::default(),
         automation: DrawingAutomationSettings::default(),
+        reference_dim: mcadr_drawing::sheet::ReferenceDimStyle::default(),
         smart_view: mcadr_drawing::SmartViewSettings::default(),
         table_pagination: Default::default(),
         pdf: PdfSettings::default(),
@@ -4361,6 +4611,7 @@ mod tests {
             DrawingSettingsSection::AutomationBends,
             DrawingSettingsSection::AutomationFlat,
             DrawingSettingsSection::AutomationLeaders,
+            DrawingSettingsSection::AutomationNormcontrol,
             DrawingSettingsSection::TechReq,
             DrawingSettingsSection::Tables,
             DrawingSettingsSection::Pdf,
@@ -4377,6 +4628,7 @@ mod tests {
         render(DrawingSettingsSection::AutomationBends, true);
         render(DrawingSettingsSection::AutomationFlat, true);
         render(DrawingSettingsSection::AutomationLeaders, true);
+        render(DrawingSettingsSection::AutomationNormcontrol, true);
         render(DrawingSettingsSection::Tables, true);
         render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();
@@ -4512,7 +4764,7 @@ mod tests {
         assert!(automation_defaults.bend_check_angle_match_end_view);
         assert!(automation_defaults.bend_check_callout_collisions);
         for key in ["bend_check_table_sync", "bend_check_angle_match_end_view", "bend_check_callout_collisions"] {
-            assert!(AUTOMATION_LEADERS_FIELDS.contains(&key), "AUTOMATION_LEADERS_FIELDS missing `{key}`");
+            assert!(AUTOMATION_NORMCONTROL_FIELDS.contains(&key), "AUTOMATION_NORMCONTROL_FIELDS missing `{key}`");
         }
 
         settings.draft.leaders.bend_direction_on_callout = BendCalloutDirectionMode::Text;
@@ -4533,7 +4785,7 @@ mod tests {
             assert_eq!(settings.field_origin(path, value), Some(ValueOrigin::Overridden), "path {path:?}");
         }
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 3);
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 3);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationNormcontrol), 3);
 
         let parent_template = settings.provenance.as_ref().unwrap().base_template().unwrap().clone();
         let provenance = settings.provenance.clone().unwrap();
@@ -4684,7 +4936,7 @@ mod tests {
         let texts = render(&mut state);
         assert!(texts.iter().any(|text| text == "Bend callout sample: 1 (вверх); 60° turn → 60° in table"), "text preview missing: {texts:?}");
 
-        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationLeaders;
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
         let texts = render(&mut state);
         for label in [
             "Check bend numbers, ЛС (N) against the bend table",
@@ -4765,7 +5017,7 @@ mod tests {
         assert!(automation_defaults.hole_check_duplicate_dims);
         assert!(automation_defaults.hole_check_callout_collisions);
         for key in ["hole_check_table_sync", "hole_check_duplicate_dims", "hole_check_callout_collisions"] {
-            assert!(AUTOMATION_LEADERS_FIELDS.contains(&key), "AUTOMATION_LEADERS_FIELDS missing `{key}`");
+            assert!(AUTOMATION_NORMCONTROL_FIELDS.contains(&key), "AUTOMATION_NORMCONTROL_FIELDS missing `{key}`");
         }
         assert!(APPEARANCE_BEFORE_VIEWS.contains(&DrawingSettingsSection::HoleTable));
 
@@ -4791,7 +5043,7 @@ mod tests {
             assert_eq!(settings.field_origin(path, value), Some(ValueOrigin::Overridden), "path {path:?}");
         }
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::HoleTable), 5);
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationLeaders), 3);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationNormcontrol), 3);
 
         let parent_template = settings.provenance.as_ref().unwrap().base_template().unwrap().clone();
         let provenance = settings.provenance.clone().unwrap();
@@ -4964,7 +5216,7 @@ mod tests {
             "summary symbol preview missing: {texts:?}"
         );
 
-        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationLeaders;
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
         let texts = render(&mut state);
         for label in ["Check hole designations and hole table sync", "Check duplicate hole dimensions", "Check hole designation collisions"] {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
