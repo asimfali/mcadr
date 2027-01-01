@@ -40,7 +40,7 @@ cargo test --workspace
 # every opt level, so the hashes are the release ones.
 mcadr_bin=""
 if [[ -d apps/mcadr-cli && -d tests/models ]]; then
-    cargo build -q --profile test -p mcadr-cli
+    cargo build --profile test --workspace
     mcadr_bin="${CARGO_TARGET_DIR:-target}/debug/mcadr"
     [[ -f $mcadr_bin ]] || mcadr_bin="$mcadr_bin.exe"
 fi
