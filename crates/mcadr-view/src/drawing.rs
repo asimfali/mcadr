@@ -4431,9 +4431,12 @@ impl Standalone {
         }
     }
 
-    fn add_dimension(&mut self, name: &str, dimension: DrawingAnnotation) -> Result<(), String> {
+    fn add_dimension(&mut self, name: &str, mut dimension: DrawingAnnotation) -> Result<(), String> {
         let key = dimension.view();
         let page = self.pages().iter().position(|p| p.name == name && p.dimension_views.contains_key(&key)).ok_or("missing drawing view")?;
+        if self.pages()[page].annotation_closes_chain(&dimension) {
+            dimension.set_reference(true);
+        }
         let sheet = self.session_edit(|session| {
             session.edit(|doc| {
                 let (index, sheet) = doc
@@ -9724,6 +9727,65 @@ mod tests {
         run_show(&mut drawing, &ctx);
         wait_for_preview(&mut drawing);
         assert!(drawing.pages()[1].unresolved_dimensions.is_empty());
+    }
+
+    #[test]
+    fn adding_a_closing_chain_dimension_persists_its_reference_star() {
+        use mcadr_drawing::dimension::LinearDirection;
+        use mcadr_model::drawing::dimensions::AnchorKind;
+        let (dir, path) = make_sheet_flange_drawing("closing-chain-reference", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let (sheet_name, dims) = {
+            let page = &drawing.pages()[0];
+            let view_key = page.views[0].key();
+            let geometry = &page.dimension_views[&view_key];
+            let mut targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+            targets.sort_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0]));
+            let mut endpoints: Vec<(TopoId, AnchorKind, [[f64; 2]; 2])> = Vec::new();
+            for target in targets {
+                if endpoints.last().is_none_or(|last| (last.2[0][0] - target.2[0][0]).abs() > 1.0) {
+                    endpoints.push(target);
+                }
+            }
+            assert!(endpoints.len() >= 3, "expected three distinct x anchors");
+            let a = endpoints[0];
+            let b = endpoints[endpoints.len() / 2];
+            let c = *endpoints.last().unwrap();
+            let y = endpoints.iter().flat_map(|target| target.2.iter()).map(|point| point[1]).fold(f64::INFINITY, f64::min) - 18.0;
+            let make = |first: &(TopoId, AnchorKind, [[f64; 2]; 2]), second: &(TopoId, AnchorKind, [[f64; 2]; 2])| {
+                let placement = [f64::midpoint(first.2[0][0], second.2[0][0]), y];
+                serde_json::from_value(serde_json::json!({
+                    "view": view_key,
+                    "direction": "horizontal",
+                    "placement": placement,
+                    "anchors": [
+                        { "id": format!("{:?}", first.0), "kind": first.1 },
+                        { "id": format!("{:?}", second.0), "kind": second.1 }
+                    ]
+                }))
+                .unwrap()
+            };
+            (page.name.clone(), [make(&a, &b), make(&b, &c), make(&a, &c)])
+        };
+        for dim in dims {
+            drawing.add_dimension(&sheet_name, dim).unwrap();
+            drawing.start_render(ctx.clone(), OpenModels::default());
+            wait_for_preview(&mut drawing);
+        }
+        let page = &drawing.pages()[0];
+        assert_eq!(page.annotations().len(), 3);
+        assert_eq!(page.annotations()[2].reference(), Some(true), "closing member must be stored as reference");
+        let stored = drawing.doc().unwrap().sheets()[0]["metadata"][METADATA_KEY].as_array().unwrap();
+        let last: DrawingAnnotation = serde_json::from_value(stored[2].clone()).unwrap();
+        assert_eq!(last.reference(), Some(true));
+        assert!(
+            page.sheet.texts.iter().any(|text| text.element == DrawingElement::DimensionText && text.text.ends_with('*')),
+            "reference star must stay visible after placement: {:?}",
+            page.sheet.texts.iter().filter(|text| text.element == DrawingElement::DimensionText).map(|text| text.text.as_str()).collect::<Vec<_>>()
+        );
+        let _ = dir;
     }
 
     #[test]
