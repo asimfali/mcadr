@@ -1240,16 +1240,21 @@ impl DrawingPage {
         Ok(overlay)
     }
 
-    pub fn preview_dimension(&self, dimension: &DrawingDimension, fonts: &FontStore) -> Option<DimensionOverlay> {
-        let geometry = self.dimension_views.get(&dimension.view)?;
-        let resolved = geometry.resolve(dimension)?;
-        let original = resolved.line()?;
-        let mut distance = geometry.width_mm() * 3.0;
-        let mut snapped = None;
-        // Snap only an adjoining interval on the same view, within three line widths on paper.
-        for placed in self.dimensions.dimensions.iter().filter(|placed| !dimension.from_zero && placed.view == dimension.view) {
+    /// Existing adjoining linear dimension lines that this dimension can join in one chain.
+    fn linear_chain_targets(&self, dimension: &DrawingDimension, geometry: &DimensionGeometry) -> Vec<([f64; 2], f64)> {
+        if dimension.from_zero {
+            return Vec::new();
+        }
+        let Some(resolved) = geometry.resolve(dimension) else { return Vec::new() };
+        let Some(original) = resolved.line() else { return Vec::new() };
+        let mut targets: Vec<([f64; 2], f64)> = Vec::new();
+        for placed in self.dimensions.dimensions.iter().filter(|placed| placed.view == dimension.view) {
             let PlacedGeometry::Linear(neighbor, _) = &placed.geometry else { continue };
             if neighbor.mark == LinearMark::Ordinate {
+                continue;
+            }
+            let Some(neighbor_line) = neighbor.line() else { continue };
+            if neighbor_line.along != original.along {
                 continue;
             }
             let mut candidate = dimension.clone();
@@ -1259,17 +1264,34 @@ impl DrawingPage {
                 LinearDirection::Aligned => candidate.placement = neighbor.placement,
             }
             let Some(candidate) = geometry.resolve(&candidate) else { continue };
-            let (Some(line), Some(neighbor)) = (candidate.line(), neighbor.line()) else { continue };
+            let Some(line) = candidate.line() else { continue };
             let [start, end] = line.tips;
-            let [other_start, other_end] = neighbor.tips;
-            if line.along == neighbor.along && (start == other_end || end == other_start) {
+            let [other_start, other_end] = neighbor_line.tips;
+            if start == other_end || end == other_start {
                 let gap = libm::hypot(start[0] - original.tips[0][0], start[1] - original.tips[0][1]);
-                if gap < distance {
-                    distance = gap;
-                    snapped = Some(candidate);
+                let placement = candidate.placement;
+                if let Some(existing) = targets.iter_mut().find(|(target, _)| *target == placement) {
+                    existing.1 = existing.1.min(gap);
+                } else {
+                    targets.push((placement, gap));
                 }
             }
         }
+        targets.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0[0].total_cmp(&b.0[0])).then_with(|| a.0[1].total_cmp(&b.0[1])));
+        targets
+    }
+
+    pub fn preview_dimension(&self, dimension: &DrawingDimension, fonts: &FontStore) -> Option<DimensionOverlay> {
+        let geometry = self.dimension_views.get(&dimension.view)?;
+        let resolved = geometry.resolve(dimension)?;
+        let original = resolved.line()?;
+        let distance = geometry.width_mm() * 3.0;
+        let mut snapped =
+            self.linear_chain_targets(dimension, geometry).into_iter().next().filter(|(_, gap)| *gap < distance).and_then(|(placement, _)| {
+                let mut candidate = dimension.clone();
+                candidate.placement = placement;
+                geometry.resolve(&candidate)
+            });
         // Preserve chain priority and explicit placements. Only attract the cursor
         // within one pen width of a parallel line's spacing or the first offset.
         if snapped.is_none() && !dimension.from_zero {
@@ -1462,7 +1484,21 @@ impl DrawingPage {
         };
         let contour_allowed = matches!(dimension, DrawingAnnotation::Diameter(_));
         let face = fonts.resolve_style(geometry.text_style()).ok()?;
+        let mut candidates = Vec::new();
+        if let DrawingAnnotation::Linear(dimension) = dimension {
+            // An adjoining chain shares its established dimension line before any new offset.
+            for (placement, _) in self.linear_chain_targets(dimension, geometry) {
+                if !candidates.contains(&placement) {
+                    candidates.push(placement);
+                }
+            }
+        }
         for candidate in geometry.smart_placements(dimension, cursor, max_level, omitted_tip) {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        for candidate in candidates {
             let mut placement = dimension.clone();
             placement.set_placement(candidate);
             let Some(overlay) = self.preview_annotation(&placement, fonts) else { continue };
@@ -23172,5 +23208,92 @@ mod tests {
             .any(|(_, [a, b])| (a[0] - isolated[0]).abs() < 1e-6 && (b[0] - isolated[0]).abs() < 1e-6 && a[1] != b[1]);
         assert!(own_mark, "isolated hole must have its own horizontal centre mark");
         assert!(symmetry, "view vertical symmetry axis must be selectable");
+    }
+
+    #[test]
+    fn smart_placement_keeps_an_adjoining_chain_on_the_first_dimension_line() {
+        use dimensions::AnchorKind;
+
+        let fonts = repo_fonts();
+        let mut graph = crate::parse(include_str!("../../../examples/hole_table_demo.json")).unwrap();
+        let pages = |graph: &Graph| layout_graph_sheets(graph, &Evaluator::default().evaluate(graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let initial = pages(&graph);
+        let page = &initial[0];
+        let geometry = &page.dimension_views[&DimensionView::Top];
+        let targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+        let centers: Vec<_> =
+            targets.iter().filter(|(_, kind, _)| *kind == AnchorKind::Center).map(|(id, _, positions)| (*id, positions[0])).collect();
+        let mut pair = None;
+        for i in 0..centers.len() {
+            for j in i + 1..centers.len() {
+                let (a, b) = (centers[i], centers[j]);
+                if (a.1[1] - b.1[1]).abs() > 1e-9 {
+                    continue;
+                }
+                let dx = (a.1[0] - b.1[0]).abs();
+                if dx <= 1.0 {
+                    continue;
+                }
+                if pair.is_none_or(|(_, _, best_dx): (TopoId, TopoId, f64)| dx > best_dx + 1e-9) {
+                    let (left, right) = if a.1[0] < b.1[0] { (a, b) } else { (b, a) };
+                    pair = Some((left.0, right.0, dx));
+                }
+            }
+        }
+        let (left_center, right_center, _) = pair.expect("two equal-y centres in a row");
+        let left_center_point = centers.iter().find(|(id, _)| *id == left_center).unwrap().1;
+        let right_center_point = centers.iter().find(|(id, _)| *id == right_center).unwrap().1;
+        let (left_edge, edge_segment) = geometry
+            .edge_targets()
+            .filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9)
+            .min_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]).then_with(|| a.1[0][1].total_cmp(&b.1[0][1])))
+            .expect("left vertical contour edge");
+        let max_y = targets
+            .iter()
+            .flat_map(|(_, _, positions)| positions.iter())
+            .chain(edge_segment.iter())
+            .map(|point| point[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let linear = |anchors: [Anchor; 2]| DrawingDimension {
+            view: DimensionView::Top,
+            anchors,
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, 0.0],
+            square: false,
+            from_zero: false,
+            reference: false,
+            no_removal: false,
+            label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            note: None,
+            note_below: None,
+            role: Default::default(),
+            qualifier: Default::default(),
+            surface_link: Default::default(),
+        };
+        let mut first = linear([
+            Anchor { id: format!("{left_edge:?}"), kind: AnchorKind::Edge },
+            Anchor { id: format!("{left_center:?}"), kind: AnchorKind::Center },
+        ]);
+        let first_placement = page
+            .smart_placement(&DrawingAnnotation::Linear(first.clone()), Some([left_center_point[0], max_y + 50.0]), &fonts)
+            .expect("first dimension standard placement");
+        first.placement = first_placement;
+        graph.set_metadata(
+            graph.find("coordinate").expect("coordinate sheet node"),
+            BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value([first]).unwrap())]),
+        );
+        let saved = pages(&graph);
+        let second = linear([
+            Anchor { id: format!("{left_center:?}"), kind: AnchorKind::Center },
+            Anchor { id: format!("{right_center:?}"), kind: AnchorKind::Center },
+        ]);
+        let second_center = [f64::midpoint(left_center_point[0], right_center_point[0]), left_center_point[1]];
+        let second_placement =
+            saved[0].smart_placement(&DrawingAnnotation::Linear(second), Some(second_center), &fonts).expect("second dimension standard placement");
+        assert!(
+            (second_placement[1] - first_placement[1]).abs() < 1e-9,
+            "adjoining chain must share the first dimension line: first {first_placement:?}, second {second_placement:?}"
+        );
     }
 }
