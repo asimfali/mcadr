@@ -10,7 +10,7 @@ use mcadr_brep::TopoId;
 use mcadr_drawing::dimension::NumberPlacement;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
-use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
+use mcadr_model::drawing::dimensions::{CurveRotation, DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use mcadr_model::drawing::{
     BEND_LS_CALLOUT_KEY, BreakAxis, CropSide, DimensionOverlay, DrawingPage, HoleTableConfig, LocalSection, PartBreak, PlacedBendCallout,
     PlacedHoleCallout, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
@@ -230,10 +230,33 @@ struct DimensionDrag {
     initial_offset: Option<f64>,
     shift: bool,
     number_placement: NumberPlacement,
+    rotation: Option<CurveRotation>,
+    rotation_angle: f64,
+    rotation_last_angle: Option<f64>,
 }
 
 impl DimensionDrag {
+    fn update_rotation(&mut self, local: [f64; 2], shift: bool) {
+        self.shift = shift;
+        let Some(rotation) = self.rotation else { return };
+        let angle = libm::atan2(local[1] - rotation.center[1], local[0] - rotation.center[0]);
+        if let Some(previous) = self.rotation_last_angle {
+            let delta = (angle - previous + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            if shift {
+                self.rotation_angle += delta;
+            }
+        }
+        self.rotation_last_angle = Some(angle);
+    }
+
     fn candidate(&self) -> DrawingAnnotation {
+        if self.shift
+            && let Some(rotation) = self.rotation
+            && self.rotation_angle != 0.0
+            && let Some(rotated) = rotation.rotate(&self.original, self.rotation_angle)
+        {
+            return rotated;
+        }
         let mut candidate = self.original.clone();
         candidate.set_number_placement(self.number_placement);
         let displacement = if self.shift || self.along.is_none() {
@@ -6288,6 +6311,8 @@ impl Preview {
                             Some((centre[0] - mid[0]) * along[0] + (centre[1] - mid[1]) * along[1])
                         });
                         let number_placement = original.number_placement().unwrap_or_default();
+                        let rotation = page.dimension_views.get(&original.view()).and_then(|geometry| geometry.curve_rotation(&original));
+                        let rotation_last_angle = rotation.map(|rotation| libm::atan2(local[1] - rotation.center[1], local[0] - rotation.center[0]));
                         view.dimension_drag = Some(DimensionDrag {
                             page: index,
                             annotation: hit.annotation,
@@ -6298,6 +6323,9 @@ impl Preview {
                             initial_offset,
                             shift,
                             number_placement,
+                            rotation,
+                            rotation_angle: 0.0,
+                            rotation_last_angle,
                         });
                         view.move_drag = None;
                         view.flat_drag = None;
@@ -6786,7 +6814,7 @@ impl Preview {
                 let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
                 if let (Some(local), Some(drag)) = (local, &mut view.dimension_drag) {
                     drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
-                    drag.shift = shift;
+                    drag.update_rotation(local, shift);
                 }
             }
         }
@@ -6796,13 +6824,14 @@ impl Preview {
             if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
-                drag.shift = shift;
+                drag.update_rotation(local, shift);
             }
             if drag.delta != [0.0, 0.0] {
                 let candidate = drag.candidate();
                 let changed = candidate.placement() != drag.original.placement()
                     || candidate.label_offset() != drag.original.label_offset()
-                    || candidate.number_placement() != drag.original.number_placement();
+                    || candidate.number_placement() != drag.original.number_placement()
+                    || candidate.curve_fraction() != drag.original.curve_fraction();
                 if changed
                     && let Some(page) = self.pages.get(drag.page)
                     && let Some(overlay) = page.preview_replacement(drag.annotation, &candidate, &self.fonts)
@@ -10401,7 +10430,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
         wait_for_preview(&mut drawing);
-        let (sheet_name, dim) = {
+        let (sheet_name, dim, circle_center) = {
             let page = &drawing.pages()[0];
             let (view_key, id, center, radius) = page
                 .dimension_views
@@ -10431,7 +10460,7 @@ mod tests {
                 role: Default::default(),
                 qualifier: Default::default(),
             });
-            (page.name.clone(), dim)
+            (page.name.clone(), dim, center)
         };
         drawing.add_dimension(&sheet_name, dim).unwrap();
         drawing.start_render(ctx.clone(), OpenModels::default());
@@ -10464,11 +10493,50 @@ mod tests {
             );
             wait_for_preview(&mut drawing);
         }
-        let page = &drawing.pages()[0];
-        let after = page.annotations()[0].placement();
+        let (after, label_after, fraction_before) = {
+            let page = &drawing.pages()[0];
+            (
+                page.annotations()[0].placement(),
+                page.dimension_label(0).expect("dimension label after drag").center,
+                page.annotations()[0].curve_fraction().expect("diameter fraction"),
+            )
+        };
         assert!(after[0] > before[0] + 0.5, "shelf must follow the dragged number: {before:?} -> {after:?}");
-        let label_after = page.dimension_label(0).expect("dimension label after drag").center;
         assert!(label_after[0] > label_before[0] + 0.5, "label must move with the extended leader: {label_before:?} -> {label_after:?}");
+
+        // Shift+drag rotates the selected diameter around the hole; the leader and number follow.
+        let (rotate_start, rotate_target, placement_before_rotate) = {
+            let page = &drawing.pages()[0];
+            let screen_point = |point: [f64; 2]| drawing.view.canvas.screen(screen, [point[0] + page.sheet.origin_x_mm, point[1]]);
+            let dx = label_after[0] - circle_center[0];
+            let dy = label_after[1] - circle_center[1];
+            let rotated = [circle_center[0] - dy, circle_center[1] + dx];
+            (screen_point(label_after), screen_point(rotated), page.annotations()[0].placement())
+        };
+        let rotated_events = |pressed: bool, pos: Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), egui::Event::PointerMoved(rotate_start), rotated_events(true, rotate_start)],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(rotate_target)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![rotated_events(false, rotate_target)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        wait_for_preview(&mut drawing);
+        let page = &drawing.pages()[0];
+        let fraction_after = page.annotations()[0].curve_fraction().expect("rotated diameter fraction");
+        assert!((fraction_after - fraction_before - 0.25).abs() < 0.03, "rotated fraction {fraction_before} -> {fraction_after}");
+        let placement_after = page.annotations()[0].placement();
+        let angle_before = libm::atan2(placement_before_rotate[1] - circle_center[1], placement_before_rotate[0] - circle_center[0]);
+        let angle_after = libm::atan2(placement_after[1] - circle_center[1], placement_after[0] - circle_center[0]);
+        let turn = (angle_after - angle_before + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        assert!((turn - std::f64::consts::FRAC_PI_2).abs() < 0.08, "placement must rotate with the arrow: {turn}");
         let _ = dir;
     }
 

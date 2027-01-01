@@ -209,6 +209,47 @@ pub struct DiameterDimension {
     pub note_below: Option<String>,
 }
 
+/// Circular track used to rotate a radius/diameter dimension about its arc or circle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurveRotation {
+    pub center: [f64; 2],
+    /// Positive angular sweep of the arc; `TAU` for a full circle.
+    pub sweep: f64,
+    pub full_circle: bool,
+}
+
+impl CurveRotation {
+    /// Rotate the arrow and its number together about `center`; arcs clamp the arrow at their ends.
+    pub fn rotate(&self, dimension: &DrawingAnnotation, angle: f64) -> Option<DrawingAnnotation> {
+        if !angle.is_finite() || !self.sweep.is_finite() || self.sweep <= 0.0 {
+            return None;
+        }
+        let fraction = dimension.curve_fraction()?;
+        if !matches!(dimension, DrawingAnnotation::Radius(_) | DrawingAnnotation::Diameter(_)) {
+            return None;
+        }
+        let (new_fraction, applied) = if self.full_circle {
+            let new_fraction = if angle == 0.0 { fraction } else { (fraction + angle / self.sweep).rem_euclid(1.0) };
+            (new_fraction, angle)
+        } else {
+            let new_fraction = (fraction + angle / self.sweep).clamp(0.0, 1.0);
+            (new_fraction, (new_fraction - fraction) * self.sweep)
+        };
+        let mut rotated = dimension.clone();
+        let [x, y] = rotated.placement();
+        let (sin, cos) = libm::sincos(applied);
+        let dx = x - self.center[0];
+        let dy = y - self.center[1];
+        rotated.set_placement([self.center[0] + dx * cos - dy * sin, self.center[1] + dx * sin + dy * cos]);
+        match &mut rotated {
+            DrawingAnnotation::Radius(dimension) => dimension.fraction = new_fraction,
+            DrawingAnnotation::Diameter(dimension) => dimension.fraction = new_fraction,
+            _ => return None,
+        }
+        Some(rotated)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RectSectionDimension {
@@ -483,6 +524,14 @@ impl DrawingAnnotation {
     pub fn set_number_placement(&mut self, placement: NumberPlacement) {
         if let Self::Linear(dimension) = self {
             dimension.number_placement = placement;
+        }
+    }
+
+    pub fn curve_fraction(&self) -> Option<f64> {
+        match self {
+            Self::Radius(dimension) => Some(dimension.fraction),
+            Self::Diameter(dimension) => Some(dimension.fraction),
+            _ => None,
         }
     }
 
@@ -2753,6 +2802,38 @@ impl DimensionGeometry {
     }
 
     /// Selects a ray through the visible portion nearest the pointer.
+    /// Circular track for rotating a radius or diameter dimension around its arc or circle.
+    pub fn curve_rotation(&self, dimension: &DrawingAnnotation) -> Option<CurveRotation> {
+        use std::f64::consts::TAU;
+
+        match dimension {
+            DrawingAnnotation::Radius(dimension) if dimension.shared_arcs.is_empty() => {
+                let id = TopoId::parse(&dimension.arc)?;
+                if let Some(circle) = self.data.projected_circles.get(&id)
+                    && !self.data.arcs.contains_key(&id)
+                {
+                    return Some(CurveRotation { center: self.transform.paper(circle.center.into()), sweep: TAU, full_circle: true });
+                }
+                let arc = self.data.arcs.get(&id)?;
+                (arc.sweep > 0.0).then(|| CurveRotation { center: self.transform.paper(arc.center.into()), sweep: arc.sweep, full_circle: false })
+            }
+            DrawingAnnotation::Diameter(dimension) if matches!(dimension.diameter_style, DiameterStyle::Inside | DiameterStyle::Broken) => {
+                let id = TopoId::parse(&dimension.diameter_target)?;
+                if let Some(circle) = self.data.projected_circles.get(&id)
+                    && !self.data.arcs.contains_key(&id)
+                {
+                    return Some(CurveRotation { center: self.transform.paper(circle.center.into()), sweep: TAU, full_circle: true });
+                }
+                if dimension.diameter_style != DiameterStyle::Broken {
+                    return None;
+                }
+                let arc = self.data.arcs.get(&id)?;
+                (arc.sweep > 0.0).then(|| CurveRotation { center: self.transform.paper(arc.center.into()), sweep: arc.sweep, full_circle: false })
+            }
+            _ => None,
+        }
+    }
+
     pub fn radius_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
         let local = self.transform.local(point);
         if let Some(arc) = self.data.arcs.get(&id) {
@@ -4871,5 +4952,55 @@ mod hole_pattern_tests {
         assert!(geometry.nearest_anchor(paper, f64::NAN).is_none());
         let missing = Anchor { id: format!("{:?}", TopoId::derive("missing.hole.datum").finish()), kind: AnchorKind::Center };
         assert_eq!(geometry.datum_point(Some(&missing)), None);
+    }
+}
+
+#[cfg(test)]
+mod curve_rotation_tests {
+    use super::*;
+
+    fn radius(fraction: f64, placement: [f64; 2]) -> DrawingAnnotation {
+        DrawingAnnotation::Radius(RadiusDimension {
+            view: DimensionView::Top,
+            arc: "arc".into(),
+            fraction,
+            placement,
+            line_style: RadiusStyle::Short,
+            shared_arcs: Vec::new(),
+            sphere: SpherePrefix::None,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            note: None,
+            note_below: None,
+        })
+    }
+
+    #[test]
+    fn circle_rotation_wraps_fraction_and_rotates_placement() {
+        let rotation = CurveRotation { center: [10.0, 20.0], sweep: std::f64::consts::TAU, full_circle: true };
+        let rotated = rotation.rotate(&radius(0.25, [30.0, 20.0]), std::f64::consts::FRAC_PI_2).unwrap();
+        assert!((rotated.curve_fraction().unwrap() - 0.5).abs() < 1e-12);
+        let placement = rotated.placement();
+        assert!((placement[0] - 10.0).abs() < 1e-9 && (placement[1] - 40.0).abs() < 1e-9, "{placement:?}");
+        let wrapped = rotation.rotate(&radius(0.9, [30.0, 20.0]), std::f64::consts::FRAC_PI_2).unwrap();
+        assert!((wrapped.curve_fraction().unwrap() - 0.15).abs() < 1e-12);
+    }
+
+    #[test]
+    fn arc_rotation_clamps_the_arrow_and_rotates_by_the_applied_angle() {
+        let rotation = CurveRotation { center: [0.0, 0.0], sweep: std::f64::consts::FRAC_PI_2, full_circle: false };
+        let rotated = rotation.rotate(&radius(0.25, [10.0, 0.0]), std::f64::consts::PI).unwrap();
+        assert_eq!(rotated.curve_fraction(), Some(1.0));
+        let placement = rotated.placement();
+        let expected = std::f64::consts::FRAC_PI_2 * 0.75;
+        assert!((placement[0] - 10.0 * libm::cos(expected)).abs() < 1e-9, "{placement:?}");
+        assert!((placement[1] - 10.0 * libm::sin(expected)).abs() < 1e-9, "{placement:?}");
+        let clamped_start = rotation.rotate(&radius(0.25, [10.0, 0.0]), -std::f64::consts::PI).unwrap();
+        assert_eq!(clamped_start.curve_fraction(), Some(0.0));
+        let expected = -std::f64::consts::FRAC_PI_2 * 0.25;
+        let placement = clamped_start.placement();
+        assert!((placement[0] - 10.0 * libm::cos(expected)).abs() < 1e-9, "{placement:?}");
+        assert!((placement[1] - 10.0 * libm::sin(expected)).abs() < 1e-9, "{placement:?}");
     }
 }
