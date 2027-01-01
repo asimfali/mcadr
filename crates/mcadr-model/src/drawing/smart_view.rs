@@ -376,6 +376,7 @@ mod tests {
             technical_requirements: Vec::new(),
             all_dimensions_reference: false,
             reference_dim: Default::default(),
+            muted_normcontrol_issues: Default::default(),
             tech_req_rects: Vec::new(),
             title_block_rect: None,
             title_block_template: None,

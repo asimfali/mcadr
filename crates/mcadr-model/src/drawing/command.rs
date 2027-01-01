@@ -221,12 +221,22 @@ pub enum DrawingEdit {
         role: Option<mcadr_drawing::dimension::DimensionRole>,
         #[serde(default)]
         qualifier: Option<mcadr_drawing::dimension::DimensionQualifier>,
+        #[serde(default)]
+        surface_link: Option<mcadr_drawing::dimension::SurfaceLink>,
     },
     SetAllDimensionsReference {
         index: usize,
         all_dimensions_reference: bool,
     },
     SyncReferenceTechnicalRequirements {
+        index: usize,
+    },
+    MuteNormcontrolIssue {
+        index: usize,
+        key: String,
+        muted: bool,
+    },
+    ClearMutedNormcontrolIssues {
         index: usize,
     },
 }
@@ -365,8 +375,8 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             DrawingEdit::ShowAllHoleCallouts { index } => {
                 session.show_all_hole_callouts(*index)?;
             }
-            DrawingEdit::SetDimensionSemantics { index, annotation, reference, role, qualifier } => {
-                session.set_dimension_semantics(*index, *annotation, *reference, *role, *qualifier)?;
+            DrawingEdit::SetDimensionSemantics { index, annotation, reference, role, qualifier, surface_link } => {
+                session.set_dimension_semantics(*index, *annotation, *reference, *role, *qualifier, *surface_link)?;
             }
             DrawingEdit::SetAllDimensionsReference { index, all_dimensions_reference } => {
                 session.set_all_dimensions_reference(*index, *all_dimensions_reference)?;
@@ -386,6 +396,12 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
                 let page = rendered.pages.iter().find(|page| page.name == sheet_name).ok_or("missing drawing page")?;
                 let lines = super::automation::sync_reference_technical_requirements(page, &template);
                 session.set_technical_requirements(*index, lines)?;
+            }
+            DrawingEdit::MuteNormcontrolIssue { index, key, muted } => {
+                session.mute_normcontrol_issue(*index, key, *muted)?;
+            }
+            DrawingEdit::ClearMutedNormcontrolIssues { index } => {
+                session.clear_muted_normcontrol_issues(*index)?;
             }
         }
     }
@@ -1572,6 +1588,47 @@ mod tests {
             thin_lines: None,
         });
         assert!(result.is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_command_mutes_and_clears_normcontrol_issues() {
+        let dir = project_dir("normcontrol-mute");
+        let path = dir.join("drawings/mute.drawing.json");
+        fs::write(&path, drawing_text()).unwrap();
+        let result = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::MuteNormcontrolIssue { index: 0, key: "duplicate_dimension:0:1".into(), muted: true }],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        assert_eq!(result["sheets"][0]["metadata"]["drawing.muted_normcontrol_issues"], json!(["duplicate_dimension:0:1"]));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["metadata"]["drawing.muted_normcontrol_issues"], json!(["duplicate_dimension:0:1"]));
+        run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::ClearMutedNormcontrolIssues { index: 0 }],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["sheets"][0]["metadata"].get("drawing.muted_normcontrol_issues").is_none());
+        let error = run_drawing(&DrawingCommand {
+            path,
+            edits: vec![DrawingEdit::MuteNormcontrolIssue { index: 0, key: "   ".into(), muted: true }],
+            save: false,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap_err();
+        assert!(error.contains("empty"), "{error}");
         fs::remove_dir_all(dir).unwrap();
     }
 }

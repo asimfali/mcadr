@@ -640,11 +640,23 @@ fn reference_dimension_commands_and_drawing_edits_are_exposed() {
     let mut s = Server::default();
     let commands = tool(&mut s, "list_commands", json!({})).1;
     let listed = commands["commands"].as_array().unwrap();
-    for name in ["set_dimension_semantics", "set_all_dimensions_reference", "sync_reference_technical_requirements"] {
+    for name in [
+        "set_dimension_semantics",
+        "set_all_dimensions_reference",
+        "sync_reference_technical_requirements",
+        "mute_normcontrol_issue",
+        "clear_muted_normcontrol_issues",
+    ] {
         assert!(listed.iter().any(|command| command["name"] == name), "missing command `{name}`");
     }
     let drawing_command = listed.iter().find(|command| command["name"] == "drawing").unwrap();
-    for op in ["set_dimension_semantics", "set_all_dimensions_reference", "sync_reference_technical_requirements"] {
+    for op in [
+        "set_dimension_semantics",
+        "set_all_dimensions_reference",
+        "sync_reference_technical_requirements",
+        "mute_normcontrol_issue",
+        "clear_muted_normcontrol_issues",
+    ] {
         assert!(drawing_command["params"].to_string().contains(op), "drawing schema missing `{op}`");
         assert!(drawing_command["description"].as_str().unwrap().contains(op), "drawing description missing `{op}`");
     }
@@ -661,4 +673,18 @@ fn reference_dimension_commands_and_drawing_edits_are_exposed() {
     assert!(!err, "sync reference notes: {err}");
     let (err, _) = tool(&mut s, "execute", json!({"command": "undo", "params": {}}));
     assert!(!err, "undo sync: {err}");
+
+    // Norm-control muting is exposed via MCP with the sheet's metadata key.
+    let (err, _) = tool(
+        &mut s,
+        "execute",
+        json!({"command": "mute_normcontrol_issue", "params": {"sheet": "drawing", "key": "duplicate_dimension:\"a\"", "muted": true}}),
+    );
+    assert!(!err, "mute normcontrol issue: {err}");
+    let inspected = tool(&mut s, "inspect_model", json!({})).1;
+    assert_eq!(feature(&inspected, "drawing")["metadata"]["drawing.muted_normcontrol_issues"], json!(["duplicate_dimension:\"a\""]));
+    let (err, _) = tool(&mut s, "execute", json!({"command": "clear_muted_normcontrol_issues", "params": {"sheet": "drawing"}}));
+    assert!(!err, "clear muted normcontrol issues: {err}");
+    let inspected = tool(&mut s, "inspect_model", json!({})).1;
+    assert!(feature(&inspected, "drawing")["metadata"].get("drawing.muted_normcontrol_issues").is_none());
 }

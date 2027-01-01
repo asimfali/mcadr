@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mcadr_brep::{Body, Ix, Surface, TopoId};
-use mcadr_drawing::dimension::{DimensionQualifier, LinearDirection, RadiusStyle, SpherePrefix, stroke_intersects_rect};
+use mcadr_drawing::dimension::{DimensionQualifier, LinearDirection, RadiusStyle, SpherePrefix, SurfaceLink, stroke_intersects_rect};
 use mcadr_drawing::hatch::nominal_text_masks;
 use mcadr_drawing::leader::{LeaderObstacles, segments_intersect_exact};
 use mcadr_drawing::pdf::Geometry;
@@ -594,9 +594,17 @@ pub fn evaluate_view_suitability(reqs: &SheetRequirements, page: &DrawingPage) -
 pub fn analyze_existing_coverage(reqs: &SheetRequirements, page: &DrawingPage, settings: &DrawingAutomationSettings) -> CoverageReport {
     let mut report = CoverageReport::default();
     let mut hits: BTreeMap<RequirementId, Vec<DimensionView>> = BTreeMap::new();
+    let mut non_reference_hits: BTreeMap<RequirementId, Vec<DimensionView>> = BTreeMap::new();
 
     for ann in &page.dimensions.annotations {
         let view = ann.view();
+        let is_reference = annotation_reference(ann, settings);
+        let mut record = |id: RequirementId| {
+            hits.entry(id).or_default().push(view);
+            if !is_reference {
+                non_reference_hits.entry(id).or_default().push(view);
+            }
+        };
         match ann {
             DrawingAnnotation::Linear(dim) => {
                 let nominal = linear_annotation_nominal(page, dim);
@@ -611,7 +619,7 @@ pub fn analyze_existing_coverage(reqs: &SheetRequirements, page: &DrawingPage, s
                         _ => false,
                     };
                     if matches {
-                        hits.entry(item.id).or_default().push(view);
+                        record(item.id);
                     }
                 }
             }
@@ -620,7 +628,7 @@ pub fn analyze_existing_coverage(reqs: &SheetRequirements, page: &DrawingPage, s
                     if let RequirementId::BendAngle { .. } = item.id {
                         let id_match = ang.edges.iter().any(|e| item.support_ids.iter().any(|id| format!("{id:?}") == *e));
                         if id_match {
-                            hits.entry(item.id).or_default().push(view);
+                            record(item.id);
                         }
                     }
                 }
@@ -630,7 +638,7 @@ pub fn analyze_existing_coverage(reqs: &SheetRequirements, page: &DrawingPage, s
                     if let RequirementId::BendRadius { bend_face } = item.id
                         && format!("{bend_face:?}") == rad.arc
                     {
-                        hits.entry(item.id).or_default().push(view);
+                        record(item.id);
                     }
                 }
             }
@@ -643,8 +651,13 @@ pub fn analyze_existing_coverage(reqs: &SheetRequirements, page: &DrawingPage, s
         if let Some(&first) = views.first() {
             report.covered.insert(req_id, CoverageReason::ExistingDimension(first));
         }
-        if settings.deduplicate_across_views && views.len() > 1 {
-            report.duplicates.push((req_id, views));
+        if settings.deduplicate_across_views
+            && let Some(mut duplicate_views) = non_reference_hits.get(&req_id).cloned()
+        {
+            duplicate_views.sort();
+            if duplicate_views.len() > 1 {
+                report.duplicates.push((req_id, duplicate_views));
+            }
         }
     }
 
@@ -1639,6 +1652,7 @@ pub fn synthesize_flat_dimensions(
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x, y: placement[1] - pad_h, w: w.max(20.0), h: pad_h * 2.4 });
@@ -1668,6 +1682,7 @@ pub fn synthesize_flat_dimensions(
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x: placement[0] - pad_h, y, w: pad_h * 2.4, h: h.max(20.0) });
@@ -1862,6 +1877,7 @@ pub fn synthesize_flat_dimensions(
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(bbox);
@@ -2723,6 +2739,7 @@ fn build_flange_dimension(
         note_below: None,
         role: Default::default(),
         qualifier: Default::default(),
+        surface_link: Default::default(),
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -3178,6 +3195,7 @@ fn build_thickness_dimension(
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         if geom.resolve(&dim).is_some() {
             *side_tiers.entry((view, exit.chosen_side)).or_insert(0) += 1;
@@ -3255,6 +3273,7 @@ fn build_thickness_dimension(
         note_below: None,
         role: Default::default(),
         qualifier: Default::default(),
+        surface_link: Default::default(),
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -3363,6 +3382,7 @@ fn build_overall_dimension(
         note_below: None,
         role: Default::default(),
         qualifier: Default::default(),
+        surface_link: Default::default(),
     };
     let resolved = geom.resolve(&dim)?;
     if (resolved.nominal_mm - item.nominal).abs() > 0.35 {
@@ -3525,12 +3545,64 @@ pub enum NormcontrolIssue {
     DanglingFittingAllowanceNote,
     /// A reference or approximate dimension carries limiting deviations (GOST 2.307-2011, 4.13, 4.14а).
     ReferenceOrApproxHasTolerance { annotation: usize },
+    /// Two non-reference dimensions measure the same geometry (allowed only as a reference repetition).
+    DuplicateDimension { first_annotation: usize, second_annotation: usize },
+    /// A closed linear dimension chain has no reference link (GOST 2.307-2011, 4.13).
+    ClosedDimensionChain { view: DimensionView, direction: LinearDirection, annotations: Vec<usize> },
+    /// More than one non-reference machined/unmachined link in one coordinate direction (GOST 2.307-2011, 4.15).
+    MachinedUnmachinedMultipleLinks { direction: LinearDirection, annotations: Vec<usize> },
+    /// A technical-requirement line references a dimension value absent from the sheet.
+    DanglingTtDimensionRef { value: String, line_index: usize },
+}
+
+impl NormcontrolIssue {
+    /// Stable deterministic key used to mute/hide this issue on a sheet.
+    pub fn stable_key(&self) -> String {
+        let value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        let mut out = String::new();
+        canonical_issue_key(&value, &mut out);
+        out
+    }
+}
+
+fn canonical_issue_key(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        serde_json::Value::Number(value) => out.push_str(&value.to_string()),
+        serde_json::Value::String(value) => out.push_str(&serde_json::to_string(value).unwrap_or_default()),
+        serde_json::Value::Array(values) => {
+            out.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_issue_key(value, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let sorted: BTreeMap<&String, &serde_json::Value> = map.iter().collect();
+            for (index, (key, value)) in sorted.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                canonical_issue_key(value, out);
+            }
+            out.push('}');
+        }
+    }
 }
 
 /// Deterministic norm-control report for one drawing sheet.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NormcontrolReport {
     pub issues: Vec<NormcontrolIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted: Vec<NormcontrolIssue>,
 }
 
 impl NormcontrolReport {
@@ -4230,6 +4302,415 @@ fn push_hole_collision_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIs
     }
 }
 
+fn quantized_coordinate(value: f64) -> i64 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let scaled = (value * 1_000_000.0).round();
+    if scaled == 0.0 { 0 } else { scaled as i64 }
+}
+
+fn dimension_geometry_key(annotation: &DrawingAnnotation) -> Option<String> {
+    match annotation {
+        DrawingAnnotation::Linear(dim) => {
+            let mut anchors = [&dim.anchors[0], &dim.anchors[1]];
+            anchors.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind))));
+            Some(format!("linear:{:?}:{}:{:?}:{}:{:?}", dim.direction, anchors[0].id, anchors[0].kind, anchors[1].id, anchors[1].kind))
+        }
+        DrawingAnnotation::Angular(dim) => {
+            let mut edges = [dim.edges[0].as_str(), dim.edges[1].as_str()];
+            edges.sort();
+            Some(format!("angular:{}|{}", edges[0], edges[1]))
+        }
+        DrawingAnnotation::ArcLength(dim) => Some(format!("arc_length:{}", dim.arc)),
+        DrawingAnnotation::Radius(dim) => Some(format!("radius:{}", dim.arc)),
+        DrawingAnnotation::Diameter(dim) => Some(format!("diameter:{}", dim.diameter_target)),
+        DrawingAnnotation::RectSection(dim) => {
+            let mut edges = [dim.rect_edges[0].as_str(), dim.rect_edges[1].as_str()];
+            edges.sort();
+            Some(format!("rect_section:{}|{}", edges[0], edges[1]))
+        }
+        DrawingAnnotation::Chamfer(dim) => Some(format!("chamfer:{}", dim.chamfer_edge)),
+        DrawingAnnotation::Slope(dim) => Some(format!("slope:{}", dim.slope_edge)),
+        DrawingAnnotation::Leader(_) => None,
+    }
+}
+
+fn push_duplicate_dimension_issues(page: &DrawingPage, settings: &DrawingAutomationSettings, issues: &mut Vec<NormcontrolIssue>) {
+    if page.all_dimensions_reference {
+        return;
+    }
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, annotation) in page.annotations().iter().enumerate() {
+        if annotation.reference().is_none() || annotation_reference(annotation, settings) {
+            continue;
+        }
+        if let Some(key) = dimension_geometry_key(annotation) {
+            groups.entry(key).or_default().push(index);
+        }
+    }
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        for (position, &first) in indices.iter().enumerate() {
+            for &second in &indices[position + 1..] {
+                issues.push(NormcontrolIssue::DuplicateDimension { first_annotation: first, second_annotation: second });
+            }
+        }
+    }
+}
+
+fn collect_simple_cycles(
+    start: i64,
+    current: i64,
+    adjacency: &BTreeMap<i64, Vec<(i64, usize)>>,
+    visited: &mut BTreeSet<i64>,
+    edges: &mut Vec<usize>,
+    cycles: &mut BTreeSet<Vec<usize>>,
+) {
+    for &(next, annotation) in adjacency.get(&current).into_iter().flatten() {
+        if next == start {
+            if edges.len() + 1 >= 3 {
+                let mut cycle = edges.clone();
+                cycle.push(annotation);
+                cycle.sort_unstable();
+                cycle.dedup();
+                if cycle.len() >= 3 {
+                    cycles.insert(cycle);
+                }
+            }
+            continue;
+        }
+        if next < start || visited.contains(&next) || edges.contains(&annotation) {
+            continue;
+        }
+        visited.insert(next);
+        edges.push(annotation);
+        collect_simple_cycles(start, next, adjacency, visited, edges, cycles);
+        edges.pop();
+        visited.remove(&next);
+    }
+}
+
+fn push_closed_chain_issues(page: &DrawingPage, settings: &DrawingAutomationSettings, issues: &mut Vec<NormcontrolIssue>) {
+    if page.all_dimensions_reference {
+        return;
+    }
+    let mut by_direction: BTreeMap<(DimensionView, LinearDirection), Vec<usize>> = BTreeMap::new();
+    for (index, annotation) in page.annotations().iter().enumerate() {
+        let DrawingAnnotation::Linear(dim) = annotation else { continue };
+        if dim.from_zero || annotation_reference(annotation, settings) {
+            continue;
+        }
+        if !matches!(dim.direction, LinearDirection::Horizontal | LinearDirection::Vertical) {
+            continue;
+        }
+        by_direction.entry((dim.view, dim.direction)).or_default().push(index);
+    }
+    for ((view, direction), indices) in by_direction {
+        if indices.len() < 3 {
+            continue;
+        }
+        let Some(geometry) = page.dimension_views.get(&view) else { continue };
+        let axis = usize::from(direction == LinearDirection::Vertical);
+        let mut adjacency: BTreeMap<i64, Vec<(i64, usize)>> = BTreeMap::new();
+        for index in indices {
+            let DrawingAnnotation::Linear(dim) = &page.annotations()[index] else { continue };
+            let (Some(a), Some(b)) = (geometry.anchor_point(&dim.anchors[0]), geometry.anchor_point(&dim.anchors[1])) else { continue };
+            let from = quantized_coordinate(a[axis]);
+            let to = quantized_coordinate(b[axis]);
+            if from == to {
+                continue;
+            }
+            adjacency.entry(from).or_default().push((to, index));
+            adjacency.entry(to).or_default().push((from, index));
+        }
+        for neighbors in adjacency.values_mut() {
+            neighbors.sort_unstable();
+            neighbors.dedup();
+        }
+        let mut cycles: BTreeSet<Vec<usize>> = BTreeSet::new();
+        let starts: Vec<i64> = adjacency.keys().copied().collect();
+        for start in starts {
+            let mut visited = BTreeSet::from([start]);
+            let mut edges = Vec::new();
+            collect_simple_cycles(start, start, &adjacency, &mut visited, &mut edges, &mut cycles);
+        }
+        for cycle in cycles {
+            issues.push(NormcontrolIssue::ClosedDimensionChain { view, direction, annotations: cycle });
+        }
+    }
+}
+
+fn push_machined_unmachined_issues(page: &DrawingPage, settings: &DrawingAutomationSettings, issues: &mut Vec<NormcontrolIssue>) {
+    if page.all_dimensions_reference {
+        return;
+    }
+    let mut by_direction: BTreeMap<LinearDirection, Vec<usize>> = BTreeMap::new();
+    for (index, annotation) in page.annotations().iter().enumerate() {
+        let DrawingAnnotation::Linear(dim) = annotation else { continue };
+        if !matches!(dim.direction, LinearDirection::Horizontal | LinearDirection::Vertical) {
+            continue;
+        }
+        if annotation_reference(annotation, settings) {
+            continue;
+        }
+        if dim.surface_link == SurfaceLink::MachinedToUnmachined {
+            by_direction.entry(dim.direction).or_default().push(index);
+        }
+    }
+    for (direction, mut indices) in by_direction {
+        if indices.len() > 1 {
+            indices.sort_unstable();
+            issues.push(NormcontrolIssue::MachinedUnmachinedMultipleLinks { direction, annotations: indices });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DimensionRefPrefix {
+    None,
+    Diameter,
+    Radius,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedDimensionRef {
+    raw: String,
+    value: f64,
+    star: bool,
+    prefix: DimensionRefPrefix,
+    start: usize,
+}
+
+fn parse_dimension_ref_at(chars: &[char], start_pos: usize, allow_prefix: bool, require_prefix: bool) -> Option<(ParsedDimensionRef, usize)> {
+    let mut pos = start_pos;
+    let mut prefix = DimensionRefPrefix::None;
+    if allow_prefix && pos < chars.len() {
+        match chars[pos] {
+            'Ø' | '⌀' => {
+                prefix = DimensionRefPrefix::Diameter;
+                pos += 1;
+            }
+            'R' => {
+                prefix = DimensionRefPrefix::Radius;
+                pos += 1;
+            }
+            _ => {}
+        }
+    }
+    if require_prefix && prefix == DimensionRefPrefix::None {
+        return None;
+    }
+    while pos < chars.len() && chars[pos].is_whitespace() {
+        pos += 1;
+    }
+    let number_start = pos;
+    let mut sees_digit = false;
+    while pos < chars.len() && chars[pos].is_ascii_digit() {
+        sees_digit = true;
+        pos += 1;
+    }
+    if !sees_digit {
+        return None;
+    }
+    if pos + 1 < chars.len() && matches!(chars[pos], ',' | '.') && chars[pos + 1].is_ascii_digit() {
+        pos += 1;
+        while pos < chars.len() && chars[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    let number: String = chars[number_start..pos].iter().collect();
+    let value: f64 = number.replace(',', ".").parse().ok()?;
+    let mut raw_end = pos;
+    let mut star = false;
+    let mut star_pos = pos;
+    while star_pos < chars.len() && chars[star_pos].is_whitespace() {
+        star_pos += 1;
+    }
+    if star_pos < chars.len() && chars[star_pos] == '*' {
+        star = true;
+        star_pos += 1;
+        raw_end = star_pos;
+        pos = star_pos;
+    }
+    while raw_end > start_pos && chars[raw_end - 1].is_whitespace() {
+        raw_end -= 1;
+    }
+    let raw: String = chars[start_pos..raw_end].iter().collect();
+    Some((ParsedDimensionRef { raw, value, star, prefix, start: start_pos }, pos))
+}
+
+fn parse_tt_dimension_refs(line: &str) -> Vec<ParsedDimensionRef> {
+    let chars: Vec<char> = line.chars().collect();
+    let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let roots = ["размер", "размера", "размеру", "размером", "размере", "размеры", "размеров", "размерам", "размерами"];
+    let mut out = Vec::new();
+    let mut covered_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_alphabetic() || (index > 0 && chars[index - 1].is_alphabetic()) {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < chars.len() && chars[end].is_alphabetic() {
+            end += 1;
+        }
+        let word: String = lower[index..end].iter().collect();
+        let is_size_word = roots.contains(&word.as_str())
+            || word.strip_prefix("размер").is_some_and(|suffix| matches!(suffix, "а" | "у" | "ом" | "е" | "ы" | "ов" | "ам" | "ами"));
+        if is_size_word {
+            let mut pos = end;
+            let mut first = true;
+            loop {
+                while pos < chars.len() && (chars[pos].is_whitespace() || (first && matches!(chars[pos], ':' | '-' | '–' | '—' | '='))) {
+                    pos += 1;
+                }
+                first = false;
+                if pos >= chars.len() {
+                    break;
+                }
+                let Some((parsed, next)) = parse_dimension_ref_at(&chars, pos, true, false) else { break };
+                covered_ranges.push(parsed.start..next);
+                out.push(parsed);
+                pos = next;
+                while pos < chars.len() && chars[pos].is_whitespace() {
+                    pos += 1;
+                }
+                if pos >= chars.len() {
+                    break;
+                }
+                if chars[pos] == ',' && chars.get(pos + 1).is_some_and(|c| c.is_whitespace()) {
+                    pos += 1;
+                    continue;
+                }
+                if lower.get(pos) == Some(&'и') && chars.get(pos + 1).is_none_or(|c| !c.is_alphabetic()) {
+                    pos += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        index = end;
+    }
+    // Standalone diameter/radius tokens such as "Ø12" or "R5".
+    let mut pos = 0;
+    while pos < chars.len() {
+        if matches!(chars[pos], 'Ø' | '⌀' | 'R')
+            && (pos == 0 || (!chars[pos - 1].is_alphabetic() && chars[pos - 1] != '_'))
+            && !covered_ranges.iter().any(|range| range.contains(&pos))
+            && let Some((parsed, next)) = parse_dimension_ref_at(&chars, pos, true, true)
+        {
+            covered_ranges.push(parsed.start..next);
+            out.push(parsed);
+            pos = next;
+            continue;
+        }
+        pos += 1;
+    }
+    out.sort_by_key(|reference| reference.start);
+    out
+}
+
+fn numeric_tokens(text: &str) -> Vec<(f64, bool, DimensionRefPrefix)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < chars.len() {
+        if chars[pos].is_ascii_digit() {
+            let start = pos;
+            while pos < chars.len() && chars[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos + 1 < chars.len() && matches!(chars[pos], ',' | '.') && chars[pos + 1].is_ascii_digit() {
+                pos += 1;
+                while pos < chars.len() && chars[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+            }
+            let number: String = chars[start..pos].iter().collect();
+            if let Ok(value) = number.replace(',', ".").parse::<f64>() {
+                let prefix = if start > 0 {
+                    match chars[start - 1] {
+                        'Ø' | '⌀' => DimensionRefPrefix::Diameter,
+                        'R' => DimensionRefPrefix::Radius,
+                        _ => DimensionRefPrefix::None,
+                    }
+                } else {
+                    DimensionRefPrefix::None
+                };
+                let mut star_pos = pos;
+                while star_pos < chars.len() && chars[star_pos].is_whitespace() {
+                    star_pos += 1;
+                }
+                let star = chars.get(star_pos) == Some(&'*');
+                out.push((value, star, prefix));
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    out
+}
+
+fn collect_available_dimension_refs(
+    page: &DrawingPage,
+    settings: &DrawingAutomationSettings,
+) -> (BTreeSet<i64>, BTreeSet<i64>, BTreeSet<i64>, BTreeSet<i64>) {
+    let mut any = BTreeSet::new();
+    let mut stars = BTreeSet::new();
+    let mut diameters = BTreeSet::new();
+    let mut radii = BTreeSet::new();
+    let mut add = |value: f64, star: bool, prefix: DimensionRefPrefix| {
+        let key = quantized_coordinate(value);
+        any.insert(key);
+        if star {
+            stars.insert(key);
+        }
+        match prefix {
+            DimensionRefPrefix::Diameter => {
+                diameters.insert(key);
+            }
+            DimensionRefPrefix::Radius => {
+                radii.insert(key);
+            }
+            DimensionRefPrefix::None => {}
+        }
+    };
+    for (index, annotation) in page.annotations().iter().enumerate() {
+        if matches!(annotation, DrawingAnnotation::Leader(_)) {
+            continue;
+        }
+        let is_reference = annotation_reference(annotation, settings) || page.all_dimensions_reference;
+        if let Some(text) = page.dimension_label(index).map(|mark| mark.text.as_str()) {
+            for (value, star, prefix) in numeric_tokens(text) {
+                add(value, star || is_reference, prefix);
+            }
+        }
+    }
+    (any, stars, diameters, radii)
+}
+
+fn push_dangling_tt_dimension_refs(page: &DrawingPage, settings: &DrawingAutomationSettings, lines: &[String], issues: &mut Vec<NormcontrolIssue>) {
+    let (any, stars, diameters, radii) = collect_available_dimension_refs(page, settings);
+    let mut reported: BTreeSet<(usize, String)> = BTreeSet::new();
+    for (line_index, line) in lines.iter().enumerate() {
+        for reference in parse_tt_dimension_refs(line) {
+            let key = quantized_coordinate(reference.value);
+            let exists = match reference.prefix {
+                DimensionRefPrefix::None => any.contains(&key),
+                DimensionRefPrefix::Diameter => diameters.contains(&key),
+                DimensionRefPrefix::Radius => radii.contains(&key),
+            } && (!reference.star || stars.contains(&key));
+            if !exists && reported.insert((line_index, reference.raw.clone())) {
+                issues.push(NormcontrolIssue::DanglingTtDimensionRef { value: reference.raw, line_index });
+            }
+        }
+    }
+}
+
 /// Checks technical requirement references, letter links and leader intersections on a sheet.
 pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
     analyze_leaders_and_tt_normcontrol_with_lines(page, settings, &page.technical_requirements)
@@ -4379,7 +4860,28 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
     if settings.hole_check_callout_collisions {
         push_hole_collision_issues(page, &mut issues);
     }
-    NormcontrolReport { issues }
+    if settings.dim_check_duplicates {
+        push_duplicate_dimension_issues(page, settings, &mut issues);
+    }
+    if settings.dim_check_closed_chains {
+        push_closed_chain_issues(page, settings, &mut issues);
+    }
+    if settings.dim_check_machined_unmachined {
+        push_machined_unmachined_issues(page, settings, &mut issues);
+    }
+    if settings.tt_check_dimension_refs {
+        push_dangling_tt_dimension_refs(page, settings, lines, &mut issues);
+    }
+    let mut active = Vec::new();
+    let mut muted = Vec::new();
+    for issue in issues {
+        if page.muted_normcontrol_issues.contains(&issue.stable_key()) {
+            muted.push(issue);
+        } else {
+            active.push(issue);
+        }
+    }
+    NormcontrolReport { issues: active, muted }
 }
 
 /// Recommends a shelf placement point for `leader` avoiding the current obstacles on `page`.
@@ -5518,6 +6020,7 @@ mod tests {
                 note_below: None,
                 role: Default::default(),
                 qualifier: Default::default(),
+                surface_link: Default::default(),
             })
         };
         let mut linear_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));

@@ -8,9 +8,9 @@ use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParag
 use mcadr_drawing::sheet::{
     BUILTIN_LINE_TYPES, BendAngleDimMode, BendCalloutDirectionMode, BendChainMode, BendFlangeDimMode, BendRadiusDimMode, BendTableAngleMode,
     ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingAutomationSettings, DrawingElement, FlatViewOrientation, FormatSpec,
-    HatchStyle, HoleSummaryMarker, HoleTableMode, HoleTableSortOrder, LayerAssignments, LayerStyle, LeaderEnding, Margins, Orientation,
-    PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode, SmartViewSettings, StandardTemplate,
-    Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
+    HatchStyle, HoleSummaryMarker, HoleTableMode, HoleTableSortOrder, LayerAssignments, LayerStyle, LeaderEnding, Margins, NormcontrolHintMode,
+    Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode, SmartViewSettings,
+    StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -104,6 +104,11 @@ const AUTOMATION_LEADERS_FIELDS: &[&str] = &[
     "tt_check_all_reference_mode",
     "tt_check_tool_and_fitting_notes",
     "dim_check_approx_no_tolerance",
+    "dim_check_duplicates",
+    "dim_check_closed_chains",
+    "dim_check_machined_unmachined",
+    "tt_check_dimension_refs",
+    "normcontrol_hint_mode",
     "tt_check_letter_links",
     "bend_check_table_sync",
     "bend_check_angle_match_end_view",
@@ -3056,6 +3061,56 @@ impl DrawingSettings {
                     |a| &mut a.dim_check_approx_no_tolerance,
                     |ui, v| {
                         ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_duplicates",
+                    i18n.t("drawing-settings-auto-duplicates", "Check duplicate non-reference dimensions"),
+                    |a| &mut a.dim_check_duplicates,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_closed_chains",
+                    i18n.t("drawing-settings-auto-closed-chains", "Check closed dimension chains without *"),
+                    |a| &mut a.dim_check_closed_chains,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_machined_unmachined",
+                    i18n.t("drawing-settings-auto-machined-unmachined", "Check GOST 4.15 machined/unmachined links"),
+                    |a| &mut a.dim_check_machined_unmachined,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "tt_check_dimension_refs",
+                    i18n.t("drawing-settings-auto-tt-dimension-refs", "Check TT references to dimensions"),
+                    |a| &mut a.tt_check_dimension_refs,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "normcontrol_hint_mode",
+                    i18n.t("drawing-settings-auto-normcontrol-hint-mode", "Norm-control hints"),
+                    |a| &mut a.normcontrol_hint_mode,
+                    |ui, v| {
+                        let variants = [
+                            (NormcontrolHintMode::BadgeAndPanel, i18n.t("drawing-settings-hint-badge-panel", "Badge and panel")),
+                            (NormcontrolHintMode::PanelOnly, i18n.t("drawing-settings-hint-panel-only", "Panel only")),
+                            (NormcontrolHintMode::Quiet, i18n.t("drawing-settings-hint-quiet", "Quiet")),
+                        ];
+                        edit_enum(ui, "normcontrol-hint-mode", v, &variants);
                     },
                 );
                 grid.row(

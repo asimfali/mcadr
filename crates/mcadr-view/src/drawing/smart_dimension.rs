@@ -849,6 +849,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         });
         let vertical_dimension = DrawingAnnotation::Linear(DrawingDimension {
             view,
@@ -864,6 +865,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         });
 
         let above = page.smart_placement(&horizontal_dimension, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
@@ -903,6 +905,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         });
         let pair_placement = page.smart_placement(&pair, Some([h_mid[0], h_max_y + 50.0]), &fonts).unwrap();
         assert!((pair_placement[1] - (h_max_y + first)).abs() < 1e-9, "parallel pair: {pair_placement:?}");
@@ -933,6 +936,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         });
         let max_vertex_y = first_vertex.1[1].max(last_vertex.1[1]);
         let points_placement = page.smart_placement(&points_dimension, Some([h_mid[0], max_vertex_y + 50.0]), &fonts).unwrap();
@@ -1018,6 +1022,7 @@ mod tests {
                 note_below: None,
                 role: Default::default(),
                 qualifier: Default::default(),
+                surface_link: Default::default(),
             })
         };
         let bottom_mid = midpoint(bottom.1);
@@ -1060,6 +1065,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         });
         let saved = layout_with_dimensions(&skewed, &[existing]);
         let annotation = DrawingAnnotation::Linear(DrawingDimension {
@@ -1079,6 +1085,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         });
         let placement = saved[0].smart_placement(&annotation, Some([bottom.1[0][0], bottom_y - 50.0]), &fonts).unwrap();
         assert!((placement[1] - (bottom_y - first - 2.0 * spacing)).abs() < 1e-9, "an existing extension line blocks the first level: {placement:?}");

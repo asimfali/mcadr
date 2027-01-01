@@ -81,8 +81,8 @@ pub struct DrawingRenderSettings {
 mod linked;
 mod standard;
 use dimensions::{
-    ALL_DIMENSIONS_REFERENCE_KEY, Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, SectionCylinderView,
-    TECHNICAL_REQUIREMENTS_KEY, chain_ends, clip_segment_to_circle, stagger_sides,
+    ALL_DIMENSIONS_REFERENCE_KEY, Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY,
+    MUTED_NORMCONTROL_ISSUES_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY, chain_ends, clip_segment_to_circle, stagger_sides,
 };
 pub use linked::{
     BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, CalloutOverride, HOLE_CALLOUTS_KEY,
@@ -377,6 +377,8 @@ pub struct DrawingPage {
     pub all_dimensions_reference: bool,
     /// Reference-dimension note and mark style of the sheet standard.
     pub reference_dim: ReferenceDimStyle,
+    /// Stable keys of muted norm-control issues on this sheet.
+    pub muted_normcontrol_issues: BTreeSet<String>,
     /// Occupied rectangles of the technical requirement columns on the sheet.
     pub tech_req_rects: Vec<SheetRect>,
     /// Active title-block bounding box `[x, y, w, h]` in sheet millimetres (relative to sheet origin).
@@ -1811,6 +1813,14 @@ fn layout_sources(
             .transpose()?
             .unwrap_or_default();
         let all_dimensions_reference = node.metadata.get(ALL_DIMENSIONS_REFERENCE_KEY).and_then(Value::as_bool).unwrap_or(false);
+        let muted_normcontrol_issues: BTreeSet<String> = node
+            .metadata
+            .get(MUTED_NORMCONTROL_ISSUES_KEY)
+            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let label_style = view_text_style(template);
         let label_margin = 2. * label_style.height_mm;
@@ -1876,6 +1886,7 @@ fn layout_sources(
             technical_requirements,
             all_dimensions_reference,
             reference_dim: template.reference_dim.clone(),
+            muted_normcontrol_issues,
             tech_req_rects: Vec::new(),
             title_block_rect: tb_rect,
             title_block_template: tb_template_for_page,
@@ -12212,6 +12223,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let set = |graph: &mut Graph, dimensions: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), dimensions)]));
@@ -12291,6 +12303,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let set = |graph: &mut Graph, dims: &[DrawingDimension]| {
             let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dims).unwrap())]);
@@ -12384,6 +12397,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let set = |graph: &mut Graph, dimensions: &[DrawingDimension]| {
             let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dimensions).unwrap())]);
@@ -12507,6 +12521,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let preview = page.preview_dimension(&dimension, &fonts).unwrap();
         assert!(preview.can_place(page));
@@ -13104,6 +13119,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let resolved = geometry.resolve(&dimension).expect("height dimension between section contour lines resolves");
         assert!((resolved.nominal_mm - height).abs() < 1e-9, "{} != {height}", resolved.nominal_mm);
@@ -14409,6 +14425,7 @@ mod tests {
                     note_below: None,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    surface_link: Default::default(),
                 };
                 if geometry.resolve(&candidate).is_some() {
                     dimension = Some(candidate);
@@ -15388,6 +15405,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let [x, y] = centers[0].2[0];
         let [right, _] = centers[2].2[0];
@@ -15507,6 +15525,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         assert_eq!(geometry.grid_pitch(&dimension), Some((2, 14.)));
         model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):[diameter,dimension]});
@@ -15941,6 +15960,7 @@ mod tests {
                 note_below: None,
                 role: Default::default(),
                 qualifier: Default::default(),
+                surface_link: Default::default(),
             }
         };
 
@@ -16175,6 +16195,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         assert_eq!(geometry.resolve(&dimension).unwrap().nominal_mm, flat.size.x);
         assert!(geometry.corner_guides(&dimension)[0].is_some());
@@ -16254,6 +16275,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let initial = geometry.resolve(&dimension).unwrap();
         assert_eq!(initial.nominal_mm, 2.0);
@@ -16570,6 +16592,7 @@ mod tests {
                     note_below: None,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    surface_link: Default::default(),
                 })
             };
             let horizontal = linear(Horizontal, [x - 8., y - 13.]);
@@ -16774,6 +16797,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let original = top.resolve(&dimension).unwrap();
         assert!(original.nominal_mm > 0.0 && original.nominal_mm < 40.0);
@@ -17291,6 +17315,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         dim_graph.set_metadata(dim_graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::json!([dim]))]));
         let broken_eval = Evaluator::default().evaluate(&dim_graph);
@@ -17349,6 +17374,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         graph.set_metadata(graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
 
@@ -17418,6 +17444,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let nominal = geometry.resolve(&dimension).unwrap().nominal_mm;
         let bends: Vec<_> = geometry.targets(LinearDirection::Vertical).filter(|(_, kind, _)| *kind == AnchorKind::Bend).collect();
@@ -17435,6 +17462,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         assert!(geometry.resolve(&bend_dimension).unwrap().nominal_mm > 0.0);
         let initial_texts = pages[1].sheet.texts.len();
@@ -18222,6 +18250,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
 
         // Rectangular section 60×40 (bottom edge -> below) and 40×60 (right edge -> right) on Top view.
@@ -18705,6 +18734,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let set = |graph: &mut Graph, values: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
@@ -18752,6 +18782,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         session
             .execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": dimension(centers[1].clone(), centers[0].clone(), chain)}))
@@ -18848,6 +18879,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         for (index, distance) in [(3, 12.), (4, 22.)] {
             add(&mut s1, json!(offset(centers[index].clone(), distance)));
@@ -18881,6 +18913,7 @@ mod tests {
                 note_below: None,
                 role: Default::default(),
                 qualifier: Default::default(),
+                surface_link: Default::default(),
             }),
         );
         let (done1, _) = s1.drawing_pages().unwrap();
@@ -18944,6 +18977,7 @@ mod tests {
                 note_below: None,
                 role: Default::default(),
                 qualifier: Default::default(),
+                surface_link: Default::default(),
             };
             add(&mut s3, json!(plain(centers[1].clone(), centers[0].clone(), chain)));
             add(&mut s3, json!(plain(centers[2].clone(), centers[1].clone(), chain)));
@@ -21738,6 +21772,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         });
         let (circle_id, center, radius) = geom
             .diameter_targets(DiameterStyle::Outside)
@@ -22031,6 +22066,7 @@ mod tests {
             technical_requirements: Vec::new(),
             all_dimensions_reference: false,
             reference_dim: Default::default(),
+            muted_normcontrol_issues: Default::default(),
             tech_req_rects: Vec::new(),
             title_block_rect: None,
             title_block_template: None,

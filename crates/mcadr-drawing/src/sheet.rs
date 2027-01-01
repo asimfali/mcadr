@@ -1426,6 +1426,16 @@ impl ReferenceDimStyle {
     }
 }
 
+/// How non-intrusive norm-control hints are presented in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NormcontrolHintMode {
+    #[default]
+    BadgeAndPanel,
+    PanelOnly,
+    Quiet,
+}
+
 /// Declarative drawing automation rules for symmetry axes, view bend dimensioning,
 /// cross-view density/deduplication, and flat pattern auto-layout (D502).
 ///
@@ -1518,6 +1528,16 @@ pub struct DrawingAutomationSettings {
     pub tt_check_tool_and_fitting_notes: bool,
     /// Flag tolerances on reference or approximate dimensions (GOST 2.307-2011, 4.13/4.14а).
     pub dim_check_approx_no_tolerance: bool,
+    /// Flag duplicate non-reference dimensions (allowed repeated reference marks excluded).
+    pub dim_check_duplicates: bool,
+    /// Flag closed linear dimension chains without a reference link (GOST 2.307-2011, 4.13).
+    pub dim_check_closed_chains: bool,
+    /// Flag more than one non-reference machined/unmachined link per coordinate direction (GOST 2.307-2011, 4.15).
+    pub dim_check_machined_unmachined: bool,
+    /// Check explicit references from technical requirements to sheet dimensions.
+    pub tt_check_dimension_refs: bool,
+    /// How norm-control hints are shown on screen.
+    pub normcontrol_hint_mode: NormcontrolHintMode,
 }
 
 impl Default for DrawingAutomationSettings {
@@ -1563,6 +1583,11 @@ impl Default for DrawingAutomationSettings {
             tt_check_all_reference_mode: true,
             tt_check_tool_and_fitting_notes: true,
             dim_check_approx_no_tolerance: true,
+            dim_check_duplicates: true,
+            dim_check_closed_chains: true,
+            dim_check_machined_unmachined: true,
+            tt_check_dimension_refs: true,
+            normcontrol_hint_mode: NormcontrolHintMode::BadgeAndPanel,
         }
     }
 }
@@ -5363,6 +5388,12 @@ mod tests {
         assert_eq!(style.tool_controlled_note, "Размер обеспечивается инструментом");
         assert_eq!(style.fitting_allowance_mark, "*");
         assert_eq!(style.fitting_allowance_note, "Размер с припуском на пригонку");
+        assert_eq!(NormcontrolHintMode::default(), NormcontrolHintMode::BadgeAndPanel);
+        for mode in [NormcontrolHintMode::BadgeAndPanel, NormcontrolHintMode::PanelOnly, NormcontrolHintMode::Quiet] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<NormcontrolHintMode>(&json).unwrap(), mode);
+            assert!(json.starts_with('"'));
+        }
         assert!(style.valid());
         let encoded = serde_json::to_string(&style).unwrap();
         assert_eq!(serde_json::from_str::<ReferenceDimStyle>(&encoded).unwrap(), style);
@@ -5371,6 +5402,11 @@ mod tests {
         assert!(automation.tt_check_all_reference_mode);
         assert!(automation.tt_check_tool_and_fitting_notes);
         assert!(automation.dim_check_approx_no_tolerance);
+        assert!(automation.dim_check_duplicates);
+        assert!(automation.dim_check_closed_chains);
+        assert!(automation.dim_check_machined_unmachined);
+        assert!(automation.tt_check_dimension_refs);
+        assert_eq!(automation.normcontrol_hint_mode, NormcontrolHintMode::BadgeAndPanel);
         let legacy: DrawingAutomationSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy, automation);
         assert_eq!(serde_json::from_str::<ReferenceDimStyle>("{}").unwrap(), style);

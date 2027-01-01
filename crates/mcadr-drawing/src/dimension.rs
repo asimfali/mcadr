@@ -41,6 +41,24 @@ impl DimensionQualifier {
     }
 }
 
+/// Surface-finish relation between the two supports of a linear dimension
+/// (GOST 2.307-2011, clause 4.15: machined vs unmachined).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceLink {
+    #[default]
+    Unspecified,
+    MachinedToMachined,
+    UnmachinedToUnmachined,
+    MachinedToUnmachined,
+}
+
+impl SurfaceLink {
+    pub fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
 /// Configurable marks and note suppression used while rendering dimension labels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DimensionLabelStyle {
@@ -94,7 +112,7 @@ pub fn dimension_label_text(
 }
 
 /// Direction of measurement on the sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LinearDirection {
     Horizontal,
@@ -5942,5 +5960,23 @@ mod tests {
             )),
             "25*"
         );
+    }
+
+    #[test]
+    fn surface_link_defaults_and_serde_names() {
+        assert_eq!(SurfaceLink::default(), SurfaceLink::Unspecified);
+        assert!(SurfaceLink::Unspecified.is_unspecified());
+        assert!(!SurfaceLink::MachinedToUnmachined.is_unspecified());
+        let links = [
+            (SurfaceLink::Unspecified, "\"unspecified\""),
+            (SurfaceLink::MachinedToMachined, "\"machined_to_machined\""),
+            (SurfaceLink::UnmachinedToUnmachined, "\"unmachined_to_unmachined\""),
+            (SurfaceLink::MachinedToUnmachined, "\"machined_to_unmachined\""),
+        ];
+        for (link, name) in links {
+            let encoded = serde_json::to_string(&link).unwrap();
+            assert_eq!(encoded, name);
+            assert_eq!(serde_json::from_str::<SurfaceLink>(&encoded).unwrap(), link);
+        }
     }
 }

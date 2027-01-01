@@ -9012,8 +9012,36 @@ impl Viewer {
         let params = table_fill::show(ui, &mut doc.table_fill, &preview.pages, i18n, || {
             mcadr_model::workspace::project_of(path.as_deref(), project.as_deref())
         });
+        let normcontrol_action = if preview.pages.is_empty() {
+            None
+        } else {
+            let page_index = self.docs[active].drawing_view.selected_sheet().filter(|index| *index < preview.pages.len()).unwrap_or(0);
+            let selected = self.docs[active]
+                .drawing_view
+                .selected_dimension_annotation()
+                .filter(|(page, _)| *page == page_index)
+                .map(|(_, annotation)| annotation);
+            crate::drawing::normcontrol_panel(ui, i18n, &preview.pages[page_index], selected).map(|action| (page_index, action))
+        };
         if let Some(params) = params {
             self.send(Request::Command("set_sheet_table", params));
+        }
+        if let Some((page_index, action)) = normcontrol_action {
+            match action {
+                crate::drawing::NormcontrolUiAction::SelectAnnotation(annotation) => {
+                    self.docs[active].drawing_view.select_dimension_annotation(page_index, annotation);
+                }
+                crate::drawing::NormcontrolUiAction::Mute { key } => {
+                    if let Some(sheet) = preview.pages.get(page_index).map(|page| page.name.clone()) {
+                        self.send(Request::Command("mute_normcontrol_issue", json!({"sheet": sheet, "key": key, "muted": true})));
+                    }
+                }
+                crate::drawing::NormcontrolUiAction::ClearMuted => {
+                    if let Some(sheet) = preview.pages.get(page_index).map(|page| page.name.clone()) {
+                        self.send(Request::Command("clear_muted_normcontrol_issues", json!({"sheet": sheet})));
+                    }
+                }
+            }
         }
     }
 

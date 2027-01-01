@@ -1,6 +1,6 @@
 //! Interactive leader/note tool and technical requirement editors (ESKD 4.4).
 
-use mcadr_drawing::dimension::{DimensionQualifier, DimensionRole};
+use mcadr_drawing::dimension::{DimensionQualifier, DimensionRole, SurfaceLink};
 use mcadr_drawing::leader::{LeaderKind, LeaderShelfSide};
 use mcadr_drawing::sheet::LeaderEnding;
 use mcadr_model::drawing::DrawingPage;
@@ -123,6 +123,7 @@ pub(crate) enum TwoRowMini<'a> {
         reference: Option<&'a mut bool>,
         role: Option<&'a mut DimensionRole>,
         qualifier: Option<&'a mut DimensionQualifier>,
+        surface_link: Option<&'a mut SurfaceLink>,
         all_reference: bool,
     },
 }
@@ -431,7 +432,7 @@ impl TwoRowInlineEditor {
                                     ui.selectable_value(*ending, Some(LeaderEnding::None), lang.t("drawing-settings-leader-ending-none", "None"));
                                 });
                             }
-                            TwoRowMini::Dimension { reference, role, qualifier, all_reference } => {
+                            TwoRowMini::Dimension { reference, role, qualifier, surface_link, all_reference } => {
                                 if let Some(reference) = reference {
                                     let response = ui.checkbox(reference, lang.t("drawing-inline-reference", "Reference (*)"));
                                     if *all_reference {
@@ -480,6 +481,34 @@ impl TwoRowInlineEditor {
                                                 (DimensionQualifier::FittingAllowance, lang.t("drawing-qualifier-fitting", "Fitting allowance")),
                                             ] {
                                                 ui.selectable_value(&mut **qualifier, value, label);
+                                            }
+                                        },
+                                    );
+                                }
+                                if let Some(link) = surface_link {
+                                    ui.label(lang.t("drawing-inline-surface-link", "Surfaces"));
+                                    let selected = match *link {
+                                        SurfaceLink::Unspecified => lang.t("drawing-surface-link-unspecified", "Not set"),
+                                        SurfaceLink::MachinedToMachined => lang.t("drawing-surface-link-machined", "Machined — machined"),
+                                        SurfaceLink::UnmachinedToUnmachined => lang.t("drawing-surface-link-unmachined", "Unmachined — unmachined"),
+                                        SurfaceLink::MachinedToUnmachined => lang.t("drawing-surface-link-mixed", "Machined — unmachined (4.15)"),
+                                    };
+                                    egui::ComboBox::from_id_salt("two-row-dimension-surface-link").width(180.0).selected_text(selected).show_ui(
+                                        ui,
+                                        |ui| {
+                                            for (value, label) in [
+                                                (SurfaceLink::Unspecified, lang.t("drawing-surface-link-unspecified", "Not set")),
+                                                (SurfaceLink::MachinedToMachined, lang.t("drawing-surface-link-machined", "Machined — machined")),
+                                                (
+                                                    SurfaceLink::UnmachinedToUnmachined,
+                                                    lang.t("drawing-surface-link-unmachined", "Unmachined — unmachined"),
+                                                ),
+                                                (
+                                                    SurfaceLink::MachinedToUnmachined,
+                                                    lang.t("drawing-surface-link-mixed", "Machined — unmachined (4.15)"),
+                                                ),
+                                            ] {
+                                                ui.selectable_value(&mut **link, value, label);
                                             }
                                         },
                                     );
@@ -742,6 +771,7 @@ pub(crate) struct DimensionEditor {
     reference: Option<bool>,
     role: Option<DimensionRole>,
     qualifier: Option<DimensionQualifier>,
+    surface_link: Option<SurfaceLink>,
     all_reference: bool,
     inline: TwoRowInlineEditor,
 }
@@ -755,9 +785,10 @@ impl DimensionEditor {
         let reference = original.reference();
         let role = original.role();
         let qualifier = original.qualifier();
+        let surface_link = original.surface_link();
         let all_reference = page.all_dimensions_reference;
         let inline = TwoRowInlineEditor::new(original.note().unwrap_or("").to_owned(), original.note_below().unwrap_or("").to_owned());
-        Self { page_index, original, anchor_mm, nominal, reference, role, qualifier, all_reference, inline }
+        Self { page_index, original, anchor_mm, nominal, reference, role, qualifier, surface_link, all_reference, inline }
     }
 
     pub(crate) fn updated(&self) -> DrawingAnnotation {
@@ -774,6 +805,9 @@ impl DimensionEditor {
         if let Some(qualifier) = self.qualifier {
             updated.set_qualifier(qualifier);
         }
+        if let Some(surface_link) = self.surface_link {
+            updated.set_surface_link(surface_link);
+        }
         updated
     }
 
@@ -784,6 +818,7 @@ impl DimensionEditor {
             reference: self.reference.as_mut(),
             role: self.role.as_mut(),
             qualifier: self.qualifier.as_mut(),
+            surface_link: self.surface_link.as_mut(),
             all_reference: self.all_reference,
         };
         match self.inline.show(ui, viewport, anchor, TwoRowAnchorSide::Center, Some(&self.nominal), hints, lang, &mut mini) {
@@ -831,7 +866,7 @@ fn technical_requirements_area(page: &DrawingPage) -> [f64; 4] {
     [page.sheet.origin_x_mm + x, y, w, h]
 }
 
-fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
+pub(crate) fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
     match issue {
         NormcontrolIssue::MissingReferenceNote => {
             lang.t("drawing-tr-issue-missing-ref", "The sheet has * reference dimensions, but TT lacks the * note.").to_owned()
@@ -969,6 +1004,42 @@ fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> String {
             "drawing-tr-issue-ref-tolerance",
             "Reference or approximate dimension { $index } must not carry limiting deviations.",
             &[("index", &(annotation + 1).to_string())],
+        ),
+        NormcontrolIssue::DuplicateDimension { first_annotation, second_annotation } => lang.f(
+            "drawing-tr-issue-duplicate-dimension",
+            "Dimensions { $first } and { $second } duplicate the same geometry.",
+            &[("first", &(first_annotation + 1).to_string()), ("second", &(second_annotation + 1).to_string())],
+        ),
+        NormcontrolIssue::ClosedDimensionChain { view, direction, annotations } => {
+            let list = annotations.iter().map(|index| (index + 1).to_string()).collect::<Vec<_>>().join(", ");
+            let direction = match direction {
+                mcadr_drawing::dimension::LinearDirection::Horizontal => lang.t("drawing-direction-horizontal", "horizontal"),
+                mcadr_drawing::dimension::LinearDirection::Vertical => lang.t("drawing-direction-vertical", "vertical"),
+                mcadr_drawing::dimension::LinearDirection::Aligned => lang.t("drawing-direction-aligned", "aligned"),
+            };
+            lang.f(
+                "drawing-tr-issue-closed-chain",
+                "Closed { $direction } dimension chain on view { $view } ({ $annotations }) lacks a reference (*) link.",
+                &[("direction", direction), ("view", &format!("{view:?}")), ("annotations", &list)],
+            )
+        }
+        NormcontrolIssue::MachinedUnmachinedMultipleLinks { direction, annotations } => {
+            let list = annotations.iter().map(|index| (index + 1).to_string()).collect::<Vec<_>>().join(", ");
+            let direction = match direction {
+                mcadr_drawing::dimension::LinearDirection::Horizontal => lang.t("drawing-direction-horizontal", "horizontal"),
+                mcadr_drawing::dimension::LinearDirection::Vertical => lang.t("drawing-direction-vertical", "vertical"),
+                mcadr_drawing::dimension::LinearDirection::Aligned => lang.t("drawing-direction-aligned", "aligned"),
+            };
+            lang.f(
+                "drawing-tr-issue-machined-unmachined",
+                "More than one non-reference { $direction } dimension links machined and unmachined surfaces: { $annotations }.",
+                &[("direction", direction), ("annotations", &list)],
+            )
+        }
+        NormcontrolIssue::DanglingTtDimensionRef { value, line_index } => lang.f(
+            "drawing-tr-issue-tt-dimension-ref",
+            "TT line { $line } references dimension { $value }, which is not on the sheet.",
+            &[("line", &(line_index + 1).to_string()), ("value", value)],
         ),
     }
 }
@@ -1378,13 +1449,20 @@ mod tests {
             assert!(original.qualifier().is_some());
             let mut editor = DimensionEditor::open(&page, 0, 0, original.clone(), "25".into());
             assert_eq!(editor.reference, Some(false));
+            assert_eq!(editor.surface_link.is_some(), original.surface_link().is_some());
             editor.reference = Some(true);
             editor.role = Some(DimensionRole::Mounting);
             editor.qualifier = Some(DimensionQualifier::Approximate);
+            if editor.surface_link.is_some() {
+                editor.surface_link = Some(SurfaceLink::MachinedToUnmachined);
+            }
             let updated = editor.updated();
             assert_eq!(updated.reference(), Some(true));
             assert_eq!(updated.role(), Some(DimensionRole::Mounting));
             assert_eq!(updated.qualifier(), Some(DimensionQualifier::Approximate));
+            if original.surface_link().is_some() {
+                assert_eq!(updated.surface_link(), Some(SurfaceLink::MachinedToUnmachined));
+            }
         }
     }
 }

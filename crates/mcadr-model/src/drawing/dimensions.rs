@@ -7,7 +7,7 @@ use mcadr_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, Projecte
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ChamferCallout, DiameterLine, DiameterStyle, DimensionEnd, DimensionLabelStyle, DimensionLayout, DimensionLine,
     DimensionQualifier, DimensionRole, LinearDimension, LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine,
-    SlopeFormat, SlopeLine, SpherePrefix, angle_text,
+    SlopeFormat, SlopeLine, SpherePrefix, SurfaceLink, angle_text,
 };
 use mcadr_drawing::font::{FontFace, TextStyle};
 use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderShelfSide, LeaderTip};
@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 pub const METADATA_KEY: &str = "drawing.dimensions";
 pub const TECHNICAL_REQUIREMENTS_KEY: &str = "drawing.technical_requirements";
 pub const ALL_DIMENSIONS_REFERENCE_KEY: &str = "drawing.all_dimensions_reference";
+pub const MUTED_NORMCONTROL_ISSUES_KEY: &str = "drawing.muted_normcontrol_issues";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +98,8 @@ pub struct DrawingDimension {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_below: Option<String>,
+    #[serde(default, skip_serializing_if = "SurfaceLink::is_unspecified")]
+    pub surface_link: SurfaceLink,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -435,6 +438,19 @@ impl DrawingAnnotation {
             Self::Chamfer(dimension) => dimension.qualifier = qualifier,
             Self::Slope(dimension) => dimension.qualifier = qualifier,
             Self::Leader(_) => {}
+        }
+    }
+
+    pub fn surface_link(&self) -> Option<SurfaceLink> {
+        match self {
+            Self::Linear(dimension) => Some(dimension.surface_link),
+            _ => None,
+        }
+    }
+
+    pub fn set_surface_link(&mut self, link: SurfaceLink) {
+        if let Self::Linear(dimension) = self {
+            dimension.surface_link = link;
         }
     }
 
@@ -4670,6 +4686,7 @@ mod hole_pattern_tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
         assert!(resolved.nominal_mm > 0.0);

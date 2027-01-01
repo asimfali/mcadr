@@ -1225,6 +1225,7 @@ impl DimensionTool {
             label_offset: None,
             note: None,
             note_below: None,
+            surface_link: Default::default(),
         }))
     }
 
@@ -1248,6 +1249,7 @@ impl DimensionTool {
                     label_offset: None,
                     note: None,
                     note_below: None,
+                    surface_link: Default::default(),
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
@@ -3108,6 +3110,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            surface_link: Default::default(),
         };
         let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
 

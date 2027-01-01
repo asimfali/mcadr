@@ -72,6 +72,79 @@ fn auto_layout_sheet_button(ui: &mut egui::Ui, lang: &crate::i18n::I18n) -> bool
     .inner
 }
 
+/// Result of a click in the non-intrusive norm-control panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NormcontrolUiAction {
+    SelectAnnotation(usize),
+    Mute { key: String },
+    ClearMuted,
+}
+
+fn normcontrol_issue_annotations(issue: &mcadr_model::drawing::automation::NormcontrolIssue) -> Vec<usize> {
+    use mcadr_model::drawing::automation::{BendCollisionTarget, HoleCollisionTarget, NormcontrolIssue};
+    match issue {
+        NormcontrolIssue::DuplicateDimension { first_annotation, second_annotation } => {
+            vec![*first_annotation, *second_annotation]
+        }
+        NormcontrolIssue::ClosedDimensionChain { annotations, .. } => annotations.clone(),
+        NormcontrolIssue::MachinedUnmachinedMultipleLinks { annotations, .. } => annotations.clone(),
+        NormcontrolIssue::ReferenceOrApproxHasTolerance { annotation } => vec![*annotation],
+        NormcontrolIssue::HoleDuplicateDimension { annotation, .. } => vec![*annotation],
+        NormcontrolIssue::BendCalloutCollision { target: BendCollisionTarget::Dimension(index), .. } => vec![*index],
+        NormcontrolIssue::HoleCalloutCollision { target: HoleCollisionTarget::Dimension(index), .. } => vec![*index],
+        _ => Vec::new(),
+    }
+}
+
+/// Compact norm-control indicator and expandable issue list on a sheet panel.
+pub(crate) fn normcontrol_panel(
+    ui: &mut egui::Ui,
+    lang: &crate::i18n::I18n,
+    page: &DrawingPage,
+    selected_annotation: Option<usize>,
+) -> Option<NormcontrolUiAction> {
+    if page.automation_settings().normcontrol_hint_mode == mcadr_drawing::sheet::NormcontrolHintMode::Quiet {
+        return None;
+    }
+    let report = mcadr_model::drawing::automation::analyze_leaders_and_tt_normcontrol(page, &page.automation_settings());
+    let mut action = None;
+    ui.group(|ui| {
+        let ok_text = lang.t("drawing-normcontrol-ok", "Нормоконтроль: ОК");
+        let title = if report.issues.is_empty() {
+            ok_text.to_owned()
+        } else {
+            lang.f("drawing-normcontrol-count", "Нормоконтроль: { $count }", &[("count", &report.issues.len().to_string())])
+        };
+        egui::CollapsingHeader::new(title).id_salt("drawing-normcontrol-panel").default_open(true).show(ui, |ui| {
+            for issue in &report.issues {
+                let text = leaders::normcontrol_issue_text(lang, issue);
+                let annotations = normcontrol_issue_annotations(issue);
+                ui.horizontal_wrapped(|ui| {
+                    let selected = annotations.iter().any(|index| selected_annotation == Some(*index));
+                    let label = if annotations.is_empty() { ui.label(text) } else { ui.selectable_label(selected, text) };
+                    if label.clicked()
+                        && let Some(index) = annotations.first().copied()
+                    {
+                        action = Some(NormcontrolUiAction::SelectAnnotation(index));
+                    }
+                    let hide = lang.t("drawing-normcontrol-hide", "Скрыть");
+                    if ui.small_button(hide).clicked() {
+                        action = Some(NormcontrolUiAction::Mute { key: issue.stable_key() });
+                    }
+                });
+            }
+            let hidden = report.muted.len().max(page.muted_normcontrol_issues.len());
+            if hidden > 0 {
+                let label = lang.f("drawing-normcontrol-show-hidden", "Показать скрытые ({ $count })", &[("count", &hidden.to_string())]);
+                if ui.button(label).clicked() {
+                    action = Some(NormcontrolUiAction::ClearMuted);
+                }
+            }
+        });
+    });
+    action
+}
+
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
@@ -970,6 +1043,20 @@ impl DrawingView {
         self.selected_dimension
     }
 
+    pub(crate) fn selected_dimension_annotation(&self) -> Option<(usize, usize)> {
+        self.selected_dimension
+    }
+
+    pub(crate) fn select_dimension_annotation(&mut self, page_index: usize, annotation_index: usize) {
+        self.selected_dimension = Some((page_index, annotation_index));
+        self.selected_leader = None;
+        self.selected_view = None;
+        self.selected_bend_callout = None;
+        self.selected_hole_callout = None;
+        self.selected_requirements = None;
+        self.selected_table = None;
+    }
+
     /// The leader picked from the tree or canvas: its page and annotation index.
     #[cfg(test)]
     pub(crate) fn selected_leader(&self) -> Option<(usize, usize)> {
@@ -1737,6 +1824,9 @@ fn annotation_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &
             Some(mcadr_drawing::dimension::DimensionQualifier::ToolControlled) => marks.push(lang.t("drawing-tree-mark-tool", "Инстр.").into()),
             Some(mcadr_drawing::dimension::DimensionQualifier::FittingAllowance) => marks.push(lang.t("drawing-tree-mark-fitting", "Приг.").into()),
             _ => {}
+        }
+        if annotation.surface_link() == Some(mcadr_drawing::dimension::SurfaceLink::MachinedToUnmachined) {
+            marks.push(lang.t("drawing-tree-mark-4-15", "п.4.15").into());
         }
         let marks = if marks.is_empty() { String::new() } else { format!(" [{}]", marks.join(" ")) };
         let kind = format!("{kind}{marks}");
@@ -3821,6 +3911,7 @@ impl Standalone {
         let all_reference_mode = page_index.and_then(|index| self.pages().get(index)).is_some_and(|page| page.all_dimensions_reference);
         let mut toggle_all_reference = None;
         let mut sync_reference = false;
+        let mut normcontrol_action: Option<NormcontrolUiAction> = None;
 
         ui.group(|ui| {
             ui.strong(lang.t("drawing-tables-group", "Tables"));
@@ -3934,6 +4025,25 @@ impl Standalone {
             }
         });
 
+        if let Some(page) = page_index.and_then(|index| self.pages().get(index)) {
+            let selected_annotation = self.view.selected_dimension.filter(|(page, _)| Some(*page) == page_index).map(|(_, index)| index);
+            normcontrol_action = normcontrol_panel(ui, lang, page, selected_annotation);
+        }
+        if let Some(action) = normcontrol_action {
+            match action {
+                NormcontrolUiAction::SelectAnnotation(annotation) => {
+                    if let Some(page_index) = page_index {
+                        self.view.select_dimension_annotation(page_index, annotation);
+                    }
+                }
+                NormcontrolUiAction::Mute { key } => {
+                    self.mute_normcontrol_issue(&page_name, &key, true).ok();
+                }
+                NormcontrolUiAction::ClearMuted => {
+                    self.clear_muted_normcontrol_issues(&page_name).ok();
+                }
+            }
+        }
         if let Some(enabled) = toggle_all_reference {
             self.set_all_dimensions_reference(&page_name, enabled).ok();
         }
@@ -4241,6 +4351,16 @@ impl Standalone {
     pub(crate) fn set_all_dimensions_reference(&mut self, sheet_name: &str, enabled: bool) -> Result<(), String> {
         let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
         self.session_edit(|session| session.set_all_dimensions_reference(index, enabled))
+    }
+
+    pub(crate) fn mute_normcontrol_issue(&mut self, sheet_name: &str, key: &str, muted: bool) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.mute_normcontrol_issue(index, key, muted))
+    }
+
+    pub(crate) fn clear_muted_normcontrol_issues(&mut self, sheet_name: &str) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.clear_muted_normcontrol_issues(index))
     }
 
     pub(crate) fn sync_reference_technical_requirements(&mut self, sheet_name: &str) -> Result<(), String> {
@@ -13433,7 +13553,8 @@ mod tests {
                 "placement": [10.0, 20.0],
                 "reference": true,
                 "role": "overall",
-                "qualifier": "approximate"
+                "qualifier": "approximate",
+                "surface_link": "machined_to_unmachined"
             }
         ]});
         let (rows, leaders) = annotation_rows(Some(&metadata), None, &lang);
@@ -13442,6 +13563,7 @@ mod tests {
         assert!(rows[0].label.contains("*"), "{}", rows[0].label);
         assert!(rows[0].label.contains("Габ."), "{}", rows[0].label);
         assert!(rows[0].label.contains("≈"), "{}", rows[0].label);
+        assert!(rows[0].label.contains("п.4.15"), "{}", rows[0].label);
     }
 
     #[test]
@@ -13474,5 +13596,96 @@ mod tests {
         wait_for_preview(&mut drawing);
         assert!(drawing.pages()[1].all_dimensions_reference);
         assert!(drawing.pages()[1].technical_requirements.iter().any(|line| line == "Размеры для справок"));
+    }
+
+    #[test]
+    fn normcontrol_panel_lists_selects_and_mutes_issues() {
+        use egui_kittest::kittest::Queryable;
+        use mcadr_model::Session;
+
+        let mut session = Session::default();
+        session
+            .execute(
+                "add",
+                &serde_json::json!({
+                    "name": "plate", "op": "prism",
+                    "polygon": [[0, 0], [100, 0], [100, 50], [0, 50]], "z0": 0, "z1": 5
+                }),
+            )
+            .unwrap();
+        session
+            .execute(
+                "add",
+                &serde_json::json!({
+                    "name": "drawing", "op": "drawing_sheet", "inputs": ["plate"],
+                    "standard": "ESKD", "format": "A3", "orientation": "landscape"
+                }),
+            )
+            .unwrap();
+        let (dimension, view) = {
+            let pages = session.drawing_pages().unwrap().0;
+            let page = &pages[0];
+            let view = page.views[0].key();
+            let targets: Vec<_> = page.dimension_views[&view].targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+            let (id_a, kind_a, points_a) = targets.iter().min_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+            let (id_b, kind_b, points_b) = targets.iter().max_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+            let placement = [f64::midpoint(points_a[0][0], points_b[0][0]), points_a[0][1].min(points_b[0][1]) - 18.0];
+            (
+                serde_json::json!({
+                    "view": view,
+                    "direction": "horizontal",
+                    "placement": placement,
+                    "anchors": [
+                        {"id": format!("{id_a:?}"), "kind": kind_a},
+                        {"id": format!("{id_b:?}"), "kind": kind_b}
+                    ]
+                }),
+                view,
+            )
+        };
+        let _ = view;
+        for _ in 0..2 {
+            session.execute("add_drawing_dimension", &serde_json::json!({"sheet": "drawing", "dimension": dimension})).unwrap();
+        }
+        let page = session.drawing_pages().unwrap().0.remove(0);
+        let report = mcadr_model::drawing::automation::analyze_leaders_and_tt_normcontrol(&page, &page.automation_settings());
+        assert_eq!(report.issues.len(), 1, "{report:?}");
+        let key = report.issues[0].stable_key();
+        let lang = crate::i18n::I18n::of("ru");
+        struct PanelState {
+            page: DrawingPage,
+            selected: Option<usize>,
+            action: Option<NormcontrolUiAction>,
+            last_action: Option<NormcontrolUiAction>,
+        }
+        let state = PanelState { page, selected: None, action: None, last_action: None };
+        let mut h = egui_kittest::Harness::builder().with_size([520.0, 600.0]).build_ui_state(
+            move |ui, state: &mut PanelState| {
+                let action = normcontrol_panel(ui, &lang, &state.page, state.selected);
+                if action.is_some() {
+                    state.last_action = action.clone();
+                }
+                state.action = action;
+            },
+            state,
+        );
+        h.run();
+        assert!(h.query_by_label_contains("Нормоконтроль: 1").is_some(), "summary indicator missing");
+        h.state_mut().last_action = None;
+        h.get_by_label_contains("дублируют").click();
+        h.run();
+        assert_eq!(h.state().last_action, Some(NormcontrolUiAction::SelectAnnotation(0)));
+        h.state_mut().last_action = None;
+        h.get_by_label("Скрыть").click();
+        h.run();
+        assert_eq!(h.state().last_action, Some(NormcontrolUiAction::Mute { key: key.clone() }));
+        h.state_mut().page.muted_normcontrol_issues.insert(key);
+        h.run();
+        assert!(h.query_by_label("Нормоконтроль: ОК").is_some(), "all issues muted should show OK");
+        assert!(h.query_by_label("Показать скрытые (1)").is_some(), "hidden issue count missing");
+        h.state_mut().last_action = None;
+        h.get_by_label("Показать скрытые (1)").click();
+        h.run();
+        assert_eq!(h.state().last_action, Some(NormcontrolUiAction::ClearMuted));
     }
 }

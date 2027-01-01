@@ -381,7 +381,7 @@ const COMMANDS: &[Command] = &[
                       (`rename_sheet`, `add_sheet`, `remove_sheet`, `update_sheet_format`, `update_sheet_standard`, `project_view`, \
                       `orient_view`, `rename_section`, `add_leader`, `move_bend_callout`, `reset_bend_callout`, `set_bend_callout_note`, \
                       `set_bend_callout_hidden`, `show_all_bend_callouts`, `set_hole_table`, `move_hole_table`, `move_hole_callout`, \
-                      `reset_hole_callout`, `set_hole_callout_note`, `set_hole_callout_hidden`, `show_all_hole_callouts`, `set_dimension_semantics`, `set_all_dimensions_reference`, `sync_reference_technical_requirements`, `index` from 0), optionally `save` it back, and optionally export `pdf` with \
+                      `reset_hole_callout`, `set_hole_callout_note`, `set_hole_callout_hidden`, `show_all_hole_callouts`, `set_dimension_semantics`, `set_all_dimensions_reference`, `sync_reference_technical_requirements`, `mute_normcontrol_issue`, `clear_muted_normcontrol_issues`, `index` from 0), optionally `save` it back, and optionally export `pdf` with \
                       `monochrome`/`thin_lines` overrides. Edits are not written unless `save` is true; PDF of unsaved edits is refused. \
                       Returns `sheets`, `saved` and `pages`.",
         params: || json!(schemars::schema_for!(crate::drawing::DrawingCommand)),
@@ -1102,7 +1102,8 @@ const COMMANDS: &[Command] = &[
             let qualifier = schemars::schema_for!(mcadr_drawing::dimension::DimensionQualifier);
             json!({"type":"object","required":["sheet","index"],"additionalProperties":false,
             "properties":{"sheet":{"type":"string"},"index":{"type":"integer","minimum":0},
-            "reference":{"type":"boolean"},"role":role,"qualifier":qualifier}})
+            "reference":{"type":"boolean"},"role":role,"qualifier":qualifier,
+            "surface_link":schemars::schema_for!(mcadr_drawing::dimension::SurfaceLink)}})
         },
         run: |s, p| {
             let sheet = text(p, "sheet")?;
@@ -1118,7 +1119,11 @@ const COMMANDS: &[Command] = &[
                     serde_json::from_value::<mcadr_drawing::dimension::DimensionQualifier>(v.clone()).map_err(|e| format!("invalid qualifier: {e}"))
                 })
                 .transpose()?;
-            s.set_dimension_semantics(sheet, index, reference, role, qualifier)
+            let surface_link = p
+                .get("surface_link")
+                .map(|v| serde_json::from_value::<mcadr_drawing::dimension::SurfaceLink>(v.clone()).map_err(|e| format!("invalid surface_link: {e}")))
+                .transpose()?;
+            s.set_dimension_semantics(sheet, index, reference, role, qualifier, surface_link)
         },
     },
     Command {
@@ -1144,6 +1149,26 @@ const COMMANDS: &[Command] = &[
         description: "Synchronize GOST reference/tool/fitting notes in the technical requirements block of a drawing sheet as one undoable step.",
         params: || json!({"type":"object","required":["sheet"],"additionalProperties":false,"properties":{"sheet":{"type":"string"}}}),
         run: |s, p| s.sync_reference_technical_requirements(text(p, "sheet")?),
+    },
+    Command {
+        name: "mute_normcontrol_issue",
+        description: "Mute or unmute one norm-control issue on a drawing sheet by its stable key as one undoable step.",
+        params: || {
+            json!({"type":"object","required":["sheet","key","muted"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"key":{"type":"string"},"muted":{"type":"boolean"}}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let key = text(p, "key")?;
+            let muted = p.get("muted").and_then(Value::as_bool).ok_or("muted must be boolean")?;
+            s.mute_normcontrol_issue(sheet, key, muted)
+        },
+    },
+    Command {
+        name: "clear_muted_normcontrol_issues",
+        description: "Unmute all norm-control issues on a drawing sheet as one undoable step.",
+        params: || json!({"type":"object","required":["sheet"],"additionalProperties":false,"properties":{"sheet":{"type":"string"}}}),
+        run: |s, p| s.clear_muted_normcontrol_issues(text(p, "sheet")?),
     },
     Command {
         name: "check_drawing_normcontrol",
@@ -3667,6 +3692,7 @@ impl Session {
         serde_json::to_value(report).map_err(|e| e.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_dimension_semantics(
         &mut self,
         sheet: &str,
@@ -3674,6 +3700,7 @@ impl Session {
         reference: Option<bool>,
         role: Option<mcadr_drawing::dimension::DimensionRole>,
         qualifier: Option<mcadr_drawing::dimension::DimensionQualifier>,
+        surface_link: Option<mcadr_drawing::dimension::SurfaceLink>,
     ) -> Result<Value, String> {
         use crate::drawing::dimensions::METADATA_KEY;
         let ix = self.find(sheet)?;
@@ -3696,6 +3723,9 @@ impl Session {
         if let Some(qualifier) = qualifier {
             annotation.set_qualifier(qualifier);
         }
+        if let Some(surface_link) = surface_link {
+            annotation.set_surface_link(surface_link);
+        }
         *entry = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())
@@ -3713,6 +3743,53 @@ impl Session {
         } else {
             metadata.remove(ALL_DIMENSIONS_REFERENCE_KEY);
         }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn mute_normcontrol_issue(&mut self, sheet: &str, key: &str, muted: bool) -> Result<Value, String> {
+        use crate::drawing::dimensions::MUTED_NORMCONTROL_ISSUES_KEY;
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, mcadr_ops::Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("muted norm-control issue key must not be empty".into());
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let mut keys: std::collections::BTreeSet<String> = metadata
+            .get(MUTED_NORMCONTROL_ISSUES_KEY)
+            .cloned()
+            .map(serde_json::from_value::<Vec<String>>)
+            .transpose()
+            .map_err(|e| format!("invalid muted norm-control issue list: {e}"))?
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if muted {
+            keys.insert(key.to_owned());
+        } else {
+            keys.remove(key);
+        }
+        if keys.is_empty() {
+            metadata.remove(MUTED_NORMCONTROL_ISSUES_KEY);
+        } else {
+            let values: Vec<String> = keys.into_iter().collect();
+            metadata.insert(MUTED_NORMCONTROL_ISSUES_KEY.into(), serde_json::to_value(values).map_err(|e| e.to_string())?);
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn clear_muted_normcontrol_issues(&mut self, sheet: &str) -> Result<Value, String> {
+        use crate::drawing::dimensions::MUTED_NORMCONTROL_ISSUES_KEY;
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, mcadr_ops::Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        metadata.remove(MUTED_NORMCONTROL_ISSUES_KEY);
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())
     }
