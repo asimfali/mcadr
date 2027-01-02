@@ -7905,8 +7905,11 @@ fn place_roughness_fallback_chain(
                         round_caps: false,
                     },
                 );
-                candidate.bbox = layout_bbox_public(&candidate.strokes, &candidate.texts, apex);
-                if fits_frame(candidate.bbox) && clear_of_view(sign_bbox) {
+                let ext_inside = ext_end[0] >= frame.x + margin
+                    && ext_end[0] <= frame.x + frame.w - margin
+                    && ext_end[1] >= frame.y + margin
+                    && ext_end[1] <= frame.y + frame.h - margin;
+                if fits_frame(sign_bbox) && ext_inside && clear_of_view(sign_bbox) {
                     if clear_of_obstacles(sign_bbox) {
                         return Some((candidate, true));
                     }
