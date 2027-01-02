@@ -4207,17 +4207,31 @@ impl Standalone {
 
         ui.separator();
         let mut arm_pointer = false;
+        let mut start_thickness_callout = false;
         ui.group(|ui| {
             ui.strong(lang.t("drawing-leaders-group", "Leaders & notes"));
             ui.horizontal_wrapped(|ui| {
                 let leader_label = lang.t("drawing-leader-tool-button", "Leader / note");
-                let on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
+                let on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && !tool.thickness_callout);
                 if crate::icons::tile(ui, leader_label, leader_label, on, true, |p, c, colour| {
                     crate::icons::paint(p, c, crate::icons::Icon::Dimension, colour)
                 })
                 .clicked()
                 {
                     start_leader = true;
+                }
+                let thickness_label = lang.t("drawing-thickness-callout-button", "Thickness (s)");
+                let thickness_hint = lang.t(
+                    "drawing-thickness-callout-hint",
+                    "Sheet thickness callout s<t> with dot on surface and GOST 2.309 no-removal signs on both sides at 1/3 of the leader",
+                );
+                let thickness_on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && tool.thickness_callout);
+                if crate::icons::tile(ui, thickness_label, thickness_hint, thickness_on, true, |p, c, colour| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Dimension, colour)
+                })
+                .clicked()
+                {
+                    start_thickness_callout = true;
                 }
                 let tr_label = lang.t("drawing-tr-editor-button", "Technical requirements");
                 if crate::icons::tile(ui, tr_label, tr_label, self.view.requirements_editor.is_some(), true, |p, c, colour| {
@@ -4425,12 +4439,25 @@ impl Standalone {
             tool.add_pointer = true;
         }
         if start_leader {
-            let active = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
+            let active = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && !tool.thickness_callout);
             if active {
                 self.view.leader_tool = None;
             } else {
                 self.cancel_command();
                 self.view.leader_tool = Some(leaders::LeaderTool::new(page_name.clone()));
+                self.view.selected_leader = None;
+                self.view.selected_dimension = None;
+                self.view.selected_bend_callout = None;
+                self.view.selected_hole_callout = None;
+            }
+        }
+        if start_thickness_callout {
+            let active = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && tool.thickness_callout);
+            if active {
+                self.view.leader_tool = None;
+            } else {
+                self.cancel_command();
+                self.view.leader_tool = Some(leaders::LeaderTool::new_thickness(page_name.clone()));
                 self.view.selected_leader = None;
                 self.view.selected_dimension = None;
                 self.view.selected_bend_callout = None;
@@ -7499,6 +7526,13 @@ impl Preview {
             {
                 let shift = ui.input(|i| i.modifiers.shift);
                 if tool.click(page, local, shift, scale) {
+                    if tool.thickness_callout
+                        && tool.editor_active()
+                        && let Some(annotation) = tool.annotation()
+                    {
+                        pick = Some(DrawingAction::AddLeader(page, annotation));
+                        tool.reset_current();
+                    }
                     ui.ctx().request_repaint();
                 }
             }
@@ -11079,6 +11113,7 @@ mod tests {
             text_below: vec!["Низ".into()],
             placement: [frame.x + 55.0, frame.y + frame.h - 40.0],
             shelf_side: mcadr_drawing::leader::LeaderShelfSide::Right,
+            thickness_callout: false,
         }
     }
 
@@ -11957,6 +11992,7 @@ mod tests {
                 text_below: Vec::new(),
                 placement,
                 shelf_side: mcadr_drawing::leader::LeaderShelfSide::Right,
+                thickness_callout: false,
             };
             (page.name.clone(), view, origin, [w, h], leader)
         };

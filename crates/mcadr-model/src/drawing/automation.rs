@@ -625,6 +625,13 @@ pub fn analyze_existing_coverage(reqs: &SheetRequirements, page: &DrawingPage, s
                     }
                 }
             }
+            DrawingAnnotation::Leader(leader) if leader.thickness_callout => {
+                for item in &reqs.items {
+                    if let RequirementId::SheetThickness { .. } = item.id {
+                        record(item.id);
+                    }
+                }
+            }
             DrawingAnnotation::Angular(ang) => {
                 for item in &reqs.items {
                     if let RequirementId::BendAngle { .. } = item.id {
@@ -1013,6 +1020,45 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
             }
             occupied.push(bbox);
             added.push(ann);
+        }
+    }
+
+    // If sheet thickness could not be placed as a linear dimension (e.g. single flat view with no
+    // edge view), synthesize a GOST 2.307 cl. 5.38 `s<t>` leader callout with two "no material
+    // removal" signs at 1/3 of the inclined leader from the shelf.
+    let thickness_already_added = added
+        .iter()
+        .any(|ann| matches!(ann, DrawingAnnotation::Linear(d) if d.no_removal) || matches!(ann, DrawingAnnotation::Leader(l) if l.thickness_callout));
+    if template.automation.auto_thickness_dim && !thickness_already_added {
+        let frame = page.sheet.frame;
+        for item in &analysis.requirements.items {
+            if let RequirementId::SheetThickness { .. } = item.id
+                && !analysis.coverage.covered.contains_key(&item.id)
+                && let Some((&view, occ)) = analysis.occupancy.views.iter().next()
+                && let Some(geom) = page.dimension_views.get(&view)
+                && let Some(face_id) = geom.any_visible_face()
+            {
+                let vr = occ.rect;
+                let tip = [vr.x + vr.w * 0.72, vr.y + vr.h * 0.72];
+                let placement = [(vr.x + vr.w + 8.0).min(frame.x + frame.w - 22.0), (vr.y + vr.h + 8.0).min(frame.y + frame.h - 10.0)];
+                let ann = DrawingAnnotation::Leader(super::dimensions::LeaderAnnotation {
+                    view,
+                    tips: vec![super::dimensions::LeaderTipSpec {
+                        target: super::dimensions::LeaderTarget::Surface { face_id, point: tip },
+                        ending: Some(mcadr_drawing::sheet::LeaderEnding::Dot),
+                        bend: None,
+                    }],
+                    kind: mcadr_drawing::leader::LeaderKind::Note,
+                    text_above: vec![super::dimensions::format_sheet_thickness_label(item.nominal)],
+                    text_below: Vec::new(),
+                    placement,
+                    shelf_side: mcadr_drawing::leader::LeaderShelfSide::Auto,
+                    thickness_callout: true,
+                });
+                if page.dimension_resolves(&ann) {
+                    added.push(ann);
+                }
+            }
         }
     }
 
@@ -5095,7 +5141,7 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
 /// Recommends a shelf placement point for `leader` avoiding the current obstacles on `page`.
 pub fn suggest_leader_placement(page: &DrawingPage, leader: &LeaderAnnotation, settings: &DrawingAutomationSettings) -> Option<[f64; 2]> {
     let geometry = page.dimension_views.get(&leader.view)?;
-    let callout = geometry.resolve_leader(leader)?;
+    let callout = geometry.resolve_leader(leader, page.detected_sheet_thickness_mm())?;
     let face = page.label_face.as_ref()?;
     let target_index =
         page.annotations().iter().position(|annotation| matches!(annotation, DrawingAnnotation::Leader(existing) if existing == leader));

@@ -545,6 +545,8 @@ pub(crate) struct LeaderTool {
     pub(crate) shelf_side: LeaderShelfSide,
     pub(crate) ending: Option<LeaderEnding>,
     pub(crate) add_pointer: bool,
+    /// Dedicated GOST 2.307 cl. 5.38 sheet-thickness callout mode (`s<t>` + two no-removal signs at 1/3).
+    pub(crate) thickness_callout: bool,
     inline: TwoRowInlineEditor,
 }
 
@@ -592,8 +594,13 @@ impl LeaderTool {
             shelf_side: LeaderShelfSide::Auto,
             ending: None,
             add_pointer: false,
+            thickness_callout: false,
             inline: TwoRowInlineEditor::new(String::new(), String::new()),
         }
+    }
+
+    pub(crate) fn new_thickness(sheet_name: String) -> Self {
+        Self { ending: Some(LeaderEnding::Dot), thickness_callout: true, ..Self::new(sheet_name) }
     }
 
     pub(crate) fn sheet_matches(&self, name: &str) -> bool {
@@ -633,13 +640,28 @@ impl LeaderTool {
         }
         let Some(view) = self.view else { return false };
         if self.tips.is_empty() || self.add_pointer || shift {
-            let target = target_at(page, view, paper, scale);
-            self.tips.push(LeaderTipSpec { target, ending: None, bend: None });
+            let target = if self.thickness_callout {
+                if let Some(geometry) = page.dimension_views.get(&view)
+                    && let Some(face_id) = geometry.any_visible_face()
+                {
+                    LeaderTarget::Surface { face_id, point: paper }
+                } else {
+                    LeaderTarget::Point { point: paper }
+                }
+            } else {
+                target_at(page, view, paper, scale)
+            };
+            self.tips.push(LeaderTipSpec { target, ending: self.ending, bend: None });
             self.add_pointer = false;
             return true;
         }
         self.placement = Some(paper);
-        self.inline = TwoRowInlineEditor::new(String::new(), String::new());
+        let initial_top = if self.thickness_callout {
+            page.detected_sheet_thickness_mm().map(mcadr_model::drawing::dimensions::format_sheet_thickness_label).unwrap_or_else(|| "s".into())
+        } else {
+            String::new()
+        };
+        self.inline = TwoRowInlineEditor::new(initial_top, String::new());
         true
     }
 
@@ -661,6 +683,7 @@ impl LeaderTool {
             text_below: split_lines(&self.inline.bottom),
             placement,
             shelf_side: self.shelf_side,
+            thickness_callout: self.thickness_callout,
         })
     }
 
@@ -683,6 +706,7 @@ impl LeaderTool {
             text_below: Vec::new(),
             placement: hover_paper,
             shelf_side: self.shelf_side,
+            thickness_callout: self.thickness_callout,
         })
     }
 

@@ -769,6 +769,13 @@ impl DrawingPage {
         ))
     }
 
+    /// Sheet thickness (mm) inferred from the page's source body, if it is a sheet/plate part.
+    pub fn detected_sheet_thickness_mm(&self) -> Option<f64> {
+        let body = self.source_body.as_ref()?.body()?;
+        let reqs = automation::extract_sheet_requirements(body, &mcadr_drawing::sheet::DrawingAutomationSettings::default());
+        reqs.thickness_mm
+    }
+
     /// Outward paper-space normal of a contour anchor on `view` (away from the material).
     pub fn roughness_contour_normal(&self, view: DimensionView, anchor: &dimensions::Anchor) -> Option<[f64; 2]> {
         let geometry = self.dimension_views.get(&view)?;
@@ -869,7 +876,7 @@ impl DrawingPage {
             }
             DrawingAnnotation::Slope(d) => PlacedGeometry::Slope(anchors.resolve_slope(d)?, d.format),
             DrawingAnnotation::RectSection(dimension) => PlacedGeometry::RectSection(anchors.resolve_rect_section(dimension)?),
-            DrawingAnnotation::Leader(leader) => PlacedGeometry::Leader(anchors.resolve_leader(leader)?),
+            DrawingAnnotation::Leader(leader) => PlacedGeometry::Leader(anchors.resolve_leader(leader, self.detected_sheet_thickness_mm())?),
             DrawingAnnotation::Roughness(roughness) => {
                 let dimension_point = match &roughness.attachment {
                     RoughnessAttachment::DimensionLine { annotation } => {
@@ -11325,6 +11332,7 @@ fn emit_text_callout(
             kind: LeaderKind::Note,
             text_above: vec![text.to_owned()],
             text_below: vec![note.to_owned()],
+            thickness_no_removal: false,
         };
         let layout = callout.layout(dim_style, leaders, dim_line_width, style, face);
         strokes.extend(layout.strokes);

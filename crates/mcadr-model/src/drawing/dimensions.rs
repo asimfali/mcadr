@@ -356,6 +356,18 @@ pub struct LeaderAnnotation {
     pub placement: [f64; 2],
     #[serde(default)]
     pub shelf_side: LeaderShelfSide,
+    /// Sheet-thickness callout (`s<t>`, GOST 2.307 cl. 5.38) with GOST 2.309 "no material removal"
+    /// signs on both sides at 1/3 of the inclined leader from the shelf.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thickness_callout: bool,
+}
+
+/// Format a sheet-thickness callout label per GOST 2.307 cl. 5.38 (`s0,4`, `s2`, `s1,5`).
+pub fn format_sheet_thickness_label(thickness_mm: f64) -> String {
+    let rounded = (thickness_mm * 100.0).round() / 100.0;
+    let formatted = format!("{rounded:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    format!("s{}", trimmed.replace('.', ","))
 }
 
 /// Support a roughness sign attaches to (GOST 2.309).
@@ -3578,7 +3590,7 @@ impl DimensionGeometry {
         }
     }
 
-    pub(super) fn resolve_leader(&self, leader: &LeaderAnnotation) -> Option<LeaderCallout> {
+    pub(super) fn resolve_leader(&self, leader: &LeaderAnnotation, sheet_thickness_mm: Option<f64>) -> Option<LeaderCallout> {
         if leader.tips.is_empty() || !leader.placement.iter().all(|value| value.is_finite()) {
             return None;
         }
@@ -3588,15 +3600,29 @@ impl DimensionGeometry {
                 return None;
             }
             let point = self.leader_target_point(&spec.target, leader.placement)?;
-            tips.push(LeaderTip { point, ending: self.leader_ending(&spec.target, spec.ending), bend: spec.bend });
+            let ending =
+                if leader.thickness_callout && spec.ending.is_none() { LeaderEnding::Dot } else { self.leader_ending(&spec.target, spec.ending) };
+            tips.push(LeaderTip { point, ending, bend: spec.bend });
         }
+        let text_above = if leader.thickness_callout {
+            if let Some(t) = sheet_thickness_mm.filter(|t| t.is_finite() && *t > 0.0) {
+                vec![format_sheet_thickness_label(t)]
+            } else if !leader.text_above.is_empty() {
+                leader.text_above.clone()
+            } else {
+                vec!["s".into()]
+            }
+        } else {
+            leader.text_above.clone()
+        };
         Some(LeaderCallout {
             tips,
             placement: leader.placement,
             shelf_side: leader.shelf_side,
             kind: leader.kind,
-            text_above: leader.text_above.clone(),
+            text_above,
             text_below: leader.text_below.clone(),
+            thickness_no_removal: leader.thickness_callout,
         })
     }
 
