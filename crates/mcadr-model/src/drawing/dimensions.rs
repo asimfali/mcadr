@@ -3657,6 +3657,7 @@ impl DimensionGeometry {
         roughness: &RoughnessAnnotation,
         dimension_point: Option<[f64; 2]>,
         outward_normal: Option<[f64; 2]>,
+        support_segment: Option<[[f64; 2]; 2]>,
     ) -> Option<super::ResolvedRoughness> {
         if !roughness.placement.iter().all(|value| value.is_finite()) {
             return None;
@@ -3702,7 +3703,17 @@ impl DimensionGeometry {
                 }
             }
         };
-        Some(super::ResolvedRoughness { designation, mount, boundary, placement: placement_override, dimension_target })
+        let auto_fallback = !leader_requested && matches!(roughness.attachment, RoughnessAttachment::Contour { .. });
+        let support_segment = support_segment.zip(outward_normal);
+        Some(super::ResolvedRoughness {
+            designation,
+            mount,
+            boundary,
+            placement: placement_override,
+            dimension_target,
+            support_segment,
+            auto_fallback,
+        })
     }
 
     pub fn targets(&self, direction: LinearDirection) -> impl Iterator<Item = (TopoId, AnchorKind, [[f64; 2]; 2])> + '_ {

@@ -2,7 +2,7 @@
 
 use mcadr_drawing::dimension::{LinearDirection, stroke_intersects_rect};
 use mcadr_drawing::leader::LeaderShelfSide;
-use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessDirection, RoughnessEntry, RoughnessParameter, RoughnessShape, allows_direct_mount};
+use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessDirection, RoughnessEntry, RoughnessParameter, RoughnessShape};
 use mcadr_drawing::sheet::{HoleTableMode, SheetRect};
 use mcadr_model::drawing::dimensions::{
     Anchor, AnchorKind, DimensionView, DrawingAnnotation, OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment,
@@ -383,17 +383,16 @@ impl RoughnessTool {
                     _ => paper,
                 });
                 let is_hole = matches!(attachment, RoughnessAttachment::Hole { .. });
-                let mut leader = self.leader || is_hole;
+                let leader = self.leader || is_hole;
                 let shelf_side = if is_hole { LeaderShelfSide::Auto } else { self.shelf_side };
                 if let RoughnessAttachment::Contour { anchor, .. } = &attachment
                     && let Some(normal) = page.roughness_contour_normal(view, anchor)
                 {
                     let tip = picked.apex.unwrap_or(placement);
-                    if !allows_direct_mount(normal) {
+                    if self.leader {
                         placement = page.roughness_auto_leader_placement(view, tip, normal).unwrap_or(placement);
-                        leader = true;
-                    } else if self.leader {
-                        placement = page.roughness_auto_leader_placement(view, tip, normal).unwrap_or(placement);
+                    } else {
+                        placement = tip;
                     }
                 }
                 if is_hole {
@@ -999,11 +998,9 @@ mod tests {
         let left_sign = tool.click(&page, left, 4.0).expect("left vertical contour sign");
         assert!(!left_sign.leader, "a left surface keeps the sign on the contour (it rotates)");
         let right_sign = tool.click(&page, right, 4.0).expect("right vertical contour sign");
-        assert!(right_sign.leader, "a right surface moves the sign onto a leader");
-        assert!(right_sign.placement[0] > right[0], "the leader shelf sits right of the right contour");
-        assert!(right_sign.placement[1] > right[1], "the leader shelf sits above the arrow");
+        assert!(!right_sign.leader, "right surface leaves leader=false so the kernel fallback chain chooses leader vs extension line");
         let RoughnessAttachment::Contour { point: Some(support), .. } = &right_sign.attachment else {
-            panic!("the clicked support point is kept for the leader arrow");
+            panic!("the clicked support point is kept for the fallback chain");
         };
         assert!((support[0] - right[0]).abs() < 1e-9 && (support[1] - right[1]).abs() < 1e-9);
 

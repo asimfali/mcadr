@@ -1512,6 +1512,21 @@ pub enum NormcontrolHintMode {
     Quiet,
 }
 
+/// Fallback placement chain when a roughness sign cannot sit directly on a contour (GOST 2.309).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoughnessFallbackOrder {
+    /// Try an outward horizontal leader shelf first, then a contour extension line (GOST 2.309 fig. 9–10).
+    #[default]
+    LeaderThenExtensionLine,
+    /// Try a contour extension line first, then an outward horizontal leader shelf.
+    ExtensionLineThenLeader,
+    /// Use an outward horizontal leader shelf only.
+    LeaderOnly,
+    /// Use a contour extension line only.
+    ExtensionLineOnly,
+}
+
 /// Declarative drawing automation rules for symmetry axes, view bend dimensioning,
 /// cross-view density/deduplication, and flat pattern auto-layout (D502).
 ///
@@ -1612,6 +1627,8 @@ pub struct DrawingAutomationSettings {
     pub dim_check_machined_unmachined: bool,
     /// Check explicit references from technical requirements to sheet dimensions.
     pub tt_check_dimension_refs: bool,
+    /// Fallback placement chain for roughness signs when direct placement is disallowed or tight (GOST 2.309).
+    pub roughness_fallback_order: RoughnessFallbackOrder,
     /// Check overall vs local roughness for duplicate and bracketed exception ambiguity (GOST 2.309).
     pub roughness_check_overall_ambiguity: bool,
     /// Flag local roughness signs whose support binding was lost.
@@ -1669,6 +1686,7 @@ impl Default for DrawingAutomationSettings {
             dim_check_closed_chains: true,
             dim_check_machined_unmachined: true,
             tt_check_dimension_refs: true,
+            roughness_fallback_order: RoughnessFallbackOrder::LeaderThenExtensionLine,
             roughness_check_overall_ambiguity: true,
             roughness_check_lost_bindings: true,
             roughness_check_collisions: true,

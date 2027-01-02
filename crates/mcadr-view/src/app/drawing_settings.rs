@@ -100,7 +100,7 @@ const AUTOMATION_BENDS_FIELDS: &[&str] = &[
     "mark_bend_angles_controlled",
 ];
 
-const AUTOMATION_LEADERS_FIELDS: &[&str] = &["leader_auto_ending_by_target", "leader_avoid_obstacles"];
+const AUTOMATION_LEADERS_FIELDS: &[&str] = &["leader_auto_ending_by_target", "leader_avoid_obstacles", "roughness_fallback_order"];
 
 const AUTOMATION_NORMCONTROL_FIELDS: &[&str] = &[
     "leader_check_intersections",
@@ -3184,6 +3184,35 @@ impl DrawingSettings {
                     |a| &mut a.leader_avoid_obstacles,
                     |ui, v| {
                         ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "roughness_fallback_order",
+                    i18n.t("drawing-settings-auto-roughness-fallback", "Roughness fallback placement"),
+                    |a| &mut a.roughness_fallback_order,
+                    |ui, v| {
+                        use mcadr_drawing::sheet::RoughnessFallbackOrder;
+                        let label = |mode: RoughnessFallbackOrder| match mode {
+                            RoughnessFallbackOrder::LeaderThenExtensionLine => {
+                                i18n.t("drawing-settings-auto-roughness-fb-leader-ext", "Leader shelf → extension line")
+                            }
+                            RoughnessFallbackOrder::ExtensionLineThenLeader => {
+                                i18n.t("drawing-settings-auto-roughness-fb-ext-leader", "Extension line → leader shelf")
+                            }
+                            RoughnessFallbackOrder::LeaderOnly => i18n.t("drawing-settings-auto-roughness-fb-leader-only", "Leader shelf only"),
+                            RoughnessFallbackOrder::ExtensionLineOnly => i18n.t("drawing-settings-auto-roughness-fb-ext-only", "Extension line only"),
+                        };
+                        egui::ComboBox::from_id_salt("roughness_fallback_order").selected_text(label(*v)).show_ui(ui, |ui| {
+                            for mode in [
+                                RoughnessFallbackOrder::LeaderThenExtensionLine,
+                                RoughnessFallbackOrder::ExtensionLineThenLeader,
+                                RoughnessFallbackOrder::LeaderOnly,
+                                RoughnessFallbackOrder::ExtensionLineOnly,
+                            ] {
+                                ui.selectable_value(v, mode, label(mode));
+                            }
+                        });
                     },
                 );
             });

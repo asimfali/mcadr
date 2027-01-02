@@ -331,6 +331,10 @@ pub(crate) struct ResolvedRoughness {
     pub placement: Option<[f64; 2]>,
     /// Target dimension annotation index for [`RoughnessAttachment::DimensionLine`].
     pub dimension_target: Option<usize>,
+    /// Contour edge endpoints and outward normal for fallback placement (leader / extension line).
+    pub support_segment: Option<([[f64; 2]; 2], [f64; 2])>,
+    /// True when the solver may choose between leader and contour extension line.
+    pub auto_fallback: bool,
 }
 
 /// A sheet and the vector primitives of its optional drawing views.
@@ -877,11 +881,13 @@ impl DrawingPage {
                     }
                     _ => None,
                 };
-                let outward = match &roughness.attachment {
-                    RoughnessAttachment::Contour { anchor, .. } => self.contour_outward_normal(view, anchors, anchor),
-                    _ => None,
+                let (outward, support_segment) = match &roughness.attachment {
+                    RoughnessAttachment::Contour { anchor, .. } => {
+                        (self.contour_outward_normal(view, anchors, anchor), anchors.anchor_segment_paper(anchor))
+                    }
+                    _ => (None, None),
                 };
-                PlacedGeometry::Roughness(anchors.resolve_roughness(roughness, dimension_point, outward)?)
+                PlacedGeometry::Roughness(anchors.resolve_roughness(roughness, dimension_point, outward, support_segment)?)
             }
         };
         let grid_pitch = if let DrawingAnnotation::Linear(d) = dimension { anchors.grid_pitch(d) } else { None };
@@ -1408,90 +1414,91 @@ impl DrawingPage {
                     RoughnessMount::Standalone => {}
                 }
             }
-            let mut laid = layout_roughness(
-                &resolved.designation,
-                rough_style,
-                geometry.style,
-                effective_placement,
-                mount.clone(),
-                geometry.roughness_sign_width_mm,
-                geometry.text_style(),
-                face,
-                1.0,
-            );
-            let frame = self.sheet.frame;
-            let fits_frame = |bbox: SheetRect| {
-                bbox.x >= frame.x && bbox.y >= frame.y && bbox.x + bbox.w <= frame.x + frame.w && bbox.y + bbox.h <= frame.y + frame.h
-            };
-            if !fits_frame(laid.bbox) {
-                // Keep roughness signs near a sheet border (e.g. a right vertical edge close to the
-                // frame) inside the frame by flipping the shelf side or nudging the leader shelf
-                // instead of dropping the sign as blocked (`?`).
-                let mut retry_mount = match &mount {
-                    RoughnessMount::Leader { tips, .. } => {
-                        let flipped = if laid.bbox.x + laid.bbox.w > frame.x + frame.w {
-                            LeaderShelfSide::Left
-                        } else if laid.bbox.x < frame.x {
-                            LeaderShelfSide::Right
-                        } else {
-                            LeaderShelfSide::Auto
-                        };
-                        Some(RoughnessMount::Leader { tips: tips.clone(), shelf_side: flipped })
-                    }
-                    RoughnessMount::Direct { apex, normal } => {
-                        effective_placement = mcadr_drawing::roughness::auto_leader_placement(*apex, *normal, rough_style, geometry.text_style());
-                        Some(RoughnessMount::Leader { tips: vec![*apex], shelf_side: LeaderShelfSide::Auto })
-                    }
-                    RoughnessMount::Standalone => None,
+            let view_rect = view_bounds.get(&view).copied();
+            let mut laid = if resolved.auto_fallback
+                && let Some((segment, normal)) = resolved.support_segment
+                && !mcadr_drawing::roughness::allows_direct_mount(normal)
+            {
+                let tip = match &mount {
+                    RoughnessMount::Leader { tips, .. } => tips.first().copied().unwrap_or(placement),
+                    RoughnessMount::Direct { apex, .. } => *apex,
+                    RoughnessMount::Standalone => placement,
                 };
-                if let Some(candidate_mount) = retry_mount.take() {
-                    let mut candidate = layout_roughness(
+                place_roughness_fallback_chain(
+                    &resolved.designation,
+                    rough_style,
+                    geometry.style,
+                    geometry.automation.roughness_fallback_order,
+                    tip,
+                    segment,
+                    normal,
+                    geometry.roughness_sign_width_mm,
+                    geometry.width_mm(),
+                    geometry.text_style(),
+                    face,
+                    self.sheet.frame,
+                    view_rect,
+                    &roughness_forbidden,
+                )
+                .unwrap_or_else(|| {
+                    layout_roughness(
                         &resolved.designation,
                         rough_style,
                         geometry.style,
                         effective_placement,
-                        candidate_mount.clone(),
+                        mount.clone(),
                         geometry.roughness_sign_width_mm,
                         geometry.text_style(),
                         face,
                         1.0,
-                    );
-                    if !fits_frame(candidate.bbox) {
-                        let margin = 1.0;
-                        let dx = if candidate.bbox.x + candidate.bbox.w > frame.x + frame.w - margin {
-                            (frame.x + frame.w - margin) - (candidate.bbox.x + candidate.bbox.w)
-                        } else if candidate.bbox.x < frame.x + margin {
-                            (frame.x + margin) - candidate.bbox.x
-                        } else {
-                            0.0
-                        };
-                        let dy = if candidate.bbox.y + candidate.bbox.h > frame.y + frame.h - margin {
-                            (frame.y + frame.h - margin) - (candidate.bbox.y + candidate.bbox.h)
-                        } else if candidate.bbox.y < frame.y + margin {
-                            (frame.y + margin) - candidate.bbox.y
-                        } else {
-                            0.0
-                        };
-                        if dx != 0.0 || dy != 0.0 {
-                            let shifted = [effective_placement[0] + dx, effective_placement[1] + dy];
-                            candidate = layout_roughness(
-                                &resolved.designation,
-                                rough_style,
-                                geometry.style,
-                                shifted,
-                                candidate_mount,
-                                geometry.roughness_sign_width_mm,
-                                geometry.text_style(),
-                                face,
-                                1.0,
-                            );
-                        }
-                    }
-                    if fits_frame(candidate.bbox) {
-                        laid = candidate;
+                    )
+                })
+            } else {
+                let mut laid = layout_roughness(
+                    &resolved.designation,
+                    rough_style,
+                    geometry.style,
+                    effective_placement,
+                    mount.clone(),
+                    geometry.roughness_sign_width_mm,
+                    geometry.text_style(),
+                    face,
+                    1.0,
+                );
+                let frame = self.sheet.frame;
+                let fits_frame = |bbox: SheetRect| {
+                    bbox.x >= frame.x && bbox.y >= frame.y && bbox.x + bbox.w <= frame.x + frame.w && bbox.y + bbox.h <= frame.y + frame.h
+                };
+                if !fits_frame(laid.bbox)
+                    && resolved.auto_fallback
+                    && let Some((segment, normal)) = resolved.support_segment
+                {
+                    let tip = match &mount {
+                        RoughnessMount::Direct { apex, .. } => *apex,
+                        RoughnessMount::Leader { tips, .. } => tips.first().copied().unwrap_or(placement),
+                        RoughnessMount::Standalone => placement,
+                    };
+                    if let Some(alt) = place_roughness_fallback_chain(
+                        &resolved.designation,
+                        rough_style,
+                        geometry.style,
+                        geometry.automation.roughness_fallback_order,
+                        tip,
+                        segment,
+                        normal,
+                        geometry.roughness_sign_width_mm,
+                        geometry.width_mm(),
+                        geometry.text_style(),
+                        face,
+                        frame,
+                        view_rect,
+                        &roughness_forbidden,
+                    ) {
+                        laid = alt;
                     }
                 }
-            }
+                laid
+            };
             if !resolved.boundary.is_empty() {
                 let closed = resolved.boundary.len() >= 3;
                 let mut edges: Vec<[[f64; 2]; 2]> = Vec::new();
@@ -7686,6 +7693,174 @@ pub(crate) fn nudge_dimensions_away_from_roughness(
         }
     }
     Ok(moved_any)
+}
+
+/// Deterministic fallback placement chain for contour roughness signs (GOST 2.309 fig. 9–10, D519).
+///
+/// Evaluates candidate positions in the order configured by `order` (outward leader shelf vs
+/// contour extension line beyond the part), verifying sheet frame bounds, part contour clearance,
+/// and obstacle masks. Never flips a leader shelf inward across the part contour.
+#[allow(clippy::too_many_arguments)]
+fn place_roughness_fallback_chain(
+    designation: &mcadr_drawing::roughness::RoughnessDesignation,
+    rough_style: mcadr_drawing::sheet::RoughnessStyle,
+    dim_style: mcadr_drawing::sheet::DimensionStyle,
+    order: mcadr_drawing::sheet::RoughnessFallbackOrder,
+    tip: [f64; 2],
+    segment: [[f64; 2]; 2],
+    normal: [f64; 2],
+    sign_width_mm: f64,
+    ext_width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    frame: SheetRect,
+    view_rect: Option<SheetRect>,
+    forbidden: &[SheetRect],
+) -> Option<mcadr_drawing::roughness::RoughnessLayout> {
+    use mcadr_drawing::sheet::RoughnessFallbackOrder;
+
+    let margin = 1.0;
+    let fits_frame = |bbox: SheetRect| {
+        bbox.x >= frame.x + margin
+            && bbox.y >= frame.y + margin
+            && bbox.x + bbox.w <= frame.x + frame.w - margin
+            && bbox.y + bbox.h <= frame.y + frame.h - margin
+    };
+    let rects_overlap = |a: SheetRect, b: SheetRect| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    let clear_of_view = |bbox: SheetRect| {
+        view_rect.is_none_or(|vr| {
+            let inset = 0.5;
+            let inner = SheetRect { x: vr.x + inset, y: vr.y + inset, w: (vr.w - 2.0 * inset).max(0.0), h: (vr.h - 2.0 * inset).max(0.0) };
+            !rects_overlap(bbox, inner)
+        })
+    };
+    let clear_of_obstacles = |bbox: SheetRect| forbidden.iter().all(|&rect| !rects_overlap(bbox, rect));
+
+    let try_leader = || -> Option<(mcadr_drawing::roughness::RoughnessLayout, bool)> {
+        let shelf_side = if normal[0] > 0.1 {
+            LeaderShelfSide::Right
+        } else if normal[0] < -0.1 {
+            LeaderShelfSide::Left
+        } else {
+            LeaderShelfSide::Auto
+        };
+        let base = mcadr_drawing::roughness::auto_leader_placement(tip, normal, rough_style, text_style);
+        let mut fallback_inside: Option<mcadr_drawing::roughness::RoughnessLayout> = None;
+        for shift_y in [0.0, 6.0, -6.0, 12.0] {
+            let candidate_pos = [base[0], base[1] + shift_y];
+            let candidate = layout_roughness(
+                designation,
+                rough_style,
+                dim_style,
+                candidate_pos,
+                RoughnessMount::Leader { tips: vec![tip], shelf_side },
+                sign_width_mm,
+                text_style,
+                face,
+                1.0,
+            );
+            if fits_frame(candidate.bbox) && clear_of_view(candidate.bbox) {
+                if clear_of_obstacles(candidate.bbox) {
+                    return Some((candidate, true));
+                }
+                if fallback_inside.is_none() {
+                    fallback_inside = Some(candidate);
+                }
+            }
+        }
+        fallback_inside.map(|layout| (layout, false))
+    };
+
+    let try_extension_line = || -> Option<(mcadr_drawing::roughness::RoughnessLayout, bool)> {
+        let [a, b] = segment;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = libm::hypot(dx, dy);
+        if !(len > 1e-6 && len.is_finite()) {
+            return None;
+        }
+        let vertical = dx.abs() <= dy.abs();
+        let continuations: [([f64; 2], [f64; 2], [f64; 2]); 2] = if vertical {
+            let (top, bot) = if a[1] >= b[1] { (a, b) } else { (b, a) };
+            let up_dir = [(top[0] - bot[0]) / len, (top[1] - bot[1]) / len];
+            let down_dir = [-up_dir[0], -up_dir[1]];
+            let sign_normal = [-1.0, 0.0];
+            [(top, up_dir, sign_normal), (bot, down_dir, sign_normal)]
+        } else {
+            let (right, left) = if a[0] >= b[0] { (a, b) } else { (b, a) };
+            let right_dir = [(right[0] - left[0]) / len, (right[1] - left[1]) / len];
+            let left_dir = [-right_dir[0], -right_dir[1]];
+            let sign_normal = [0.0, 1.0];
+            [(right, right_dir, sign_normal), (left, left_dir, sign_normal)]
+        };
+        let mut fallback_inside: Option<mcadr_drawing::roughness::RoughnessLayout> = None;
+        for (end, dir, sign_normal) in continuations {
+            for offset in [6.0, 12.0, 18.0, 26.0, 34.0] {
+                let apex = [end[0] + dir[0] * offset, end[1] + dir[1] * offset];
+                let mut candidate = layout_roughness(
+                    designation,
+                    rough_style,
+                    dim_style,
+                    apex,
+                    RoughnessMount::Direct { apex, normal: sign_normal },
+                    sign_width_mm,
+                    text_style,
+                    face,
+                    1.0,
+                );
+                let sign_bbox = candidate.bbox;
+                let corners = [
+                    [sign_bbox.x, sign_bbox.y],
+                    [sign_bbox.x + sign_bbox.w, sign_bbox.y],
+                    [sign_bbox.x + sign_bbox.w, sign_bbox.y + sign_bbox.h],
+                    [sign_bbox.x, sign_bbox.y + sign_bbox.h],
+                ];
+                let max_proj = corners.iter().map(|p| (p[0] - end[0]) * dir[0] + (p[1] - end[1]) * dir[1]).fold(offset, f64::max);
+                let ext_end = [end[0] + dir[0] * (max_proj + 2.0), end[1] + dir[1] * (max_proj + 2.0)];
+                candidate.strokes.insert(
+                    0,
+                    Stroke {
+                        element: DrawingElement::ExtensionLine,
+                        geometry: Geometry::Line { from: end, to: ext_end },
+                        width_mm: ext_width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: false,
+                    },
+                );
+                candidate.bbox = layout_bbox_public(&candidate.strokes, &candidate.texts, apex);
+                if fits_frame(candidate.bbox) && clear_of_view(sign_bbox) {
+                    if clear_of_obstacles(sign_bbox) {
+                        return Some((candidate, true));
+                    }
+                    if fallback_inside.is_none() {
+                        fallback_inside = Some(candidate);
+                    }
+                }
+            }
+        }
+        fallback_inside.map(|layout| (layout, false))
+    };
+
+    let steps: &[u8] = match order {
+        RoughnessFallbackOrder::LeaderThenExtensionLine => &[0, 1],
+        RoughnessFallbackOrder::ExtensionLineThenLeader => &[1, 0],
+        RoughnessFallbackOrder::LeaderOnly => &[0],
+        RoughnessFallbackOrder::ExtensionLineOnly => &[1],
+    };
+    let mut best_fallback: Option<mcadr_drawing::roughness::RoughnessLayout> = None;
+    for &step in steps {
+        let result = if step == 0 { try_leader() } else { try_extension_line() };
+        if let Some((layout, clear)) = result {
+            if clear {
+                return Some(layout);
+            }
+            if best_fallback.is_none() {
+                best_fallback = Some(layout);
+            }
+        }
+    }
+    best_fallback
 }
 
 /// Project `point` onto the nearest extension line (or fallback dimension line) of `dim_ix`.
