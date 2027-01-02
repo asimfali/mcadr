@@ -1439,6 +1439,7 @@ impl DrawingPage {
                     self.sheet.frame,
                     view_rect,
                     &roughness_forbidden,
+                    &overlay.strokes,
                 )
                 .unwrap_or_else(|| {
                     layout_roughness(
@@ -1493,6 +1494,7 @@ impl DrawingPage {
                         frame,
                         view_rect,
                         &roughness_forbidden,
+                        &overlay.strokes,
                     ) {
                         laid = alt;
                     }
@@ -7635,10 +7637,11 @@ pub(crate) fn roughness_conflicting_dimensions(page: &DrawingPage, rect: [f64; 4
             }
         }
         if !collide
-            && page
-                .strokes
-                .get(hit.strokes.clone())
-                .is_some_and(|strokes| strokes.iter().any(|stroke| mcadr_drawing::dimension::stroke_intersects_rect(*stroke, sheet_rect)))
+            && page.strokes.get(hit.strokes.clone()).is_some_and(|strokes| {
+                strokes.iter().any(|stroke| {
+                    stroke.element != DrawingElement::ExtensionLine && mcadr_drawing::dimension::stroke_intersects_rect(*stroke, sheet_rect)
+                })
+            })
         {
             collide = true;
         }
@@ -7649,7 +7652,11 @@ pub(crate) fn roughness_conflicting_dimensions(page: &DrawingPage, rect: [f64; 4
     conflicts.into_iter().collect()
 }
 
-/// Nudge dimensions conflicting with a roughness mark rectangle one step away in `dims`.
+/// Nudge dimensions conflicting with a roughness mark rectangle using smart placement rules:
+/// 1. First move outward from the view contour past `mark_rect` (e.g. upward above a roughness sign
+///    on a vertical extension line, keeping extension lines continuous per GOST 2.309 fig. 10).
+/// 2. Only if outward placement does not fit inside the sheet frame, move to the opposite side of
+///    the view on the next free tier beyond existing dimensions.
 ///
 /// Returns `Ok(true)` if at least one dimension changed its placement.
 pub(crate) fn nudge_dimensions_away_from_roughness(
@@ -7662,9 +7669,14 @@ pub(crate) fn nudge_dimensions_away_from_roughness(
     if conflicts.is_empty() {
         return Ok(false);
     }
+    let mark_corners = [
+        [mark_rect[0], mark_rect[1]],
+        [mark_rect[0] + mark_rect[2], mark_rect[1]],
+        [mark_rect[0] + mark_rect[2], mark_rect[1] + mark_rect[3]],
+        [mark_rect[0], mark_rect[1] + mark_rect[3]],
+    ];
     let mark_center = [mark_rect[0] + mark_rect[2] * 0.5, mark_rect[1] + mark_rect[3] * 0.5];
     let frame = page.sheet.frame;
-    let step = (mark_rect[3] * 0.5).max(2.0);
     let annotations = page.annotations();
     let mut moved_any = false;
     for conflict in conflicts {
@@ -7673,17 +7685,76 @@ pub(crate) fn nudge_dimensions_away_from_roughness(
         if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
             continue;
         }
+        let view = annotation.view();
+        let geometry = page.dimension_views.get(&view);
+        let spacing = geometry.map_or(7.0, |g| g.style.spacing_mm.max(4.0));
+        let first_offset = geometry.map_or(10.0, |g| g.style.first_offset_mm.max(7.0));
+        let text_h = geometry.map_or(3.5, |g| g.text_style().height_mm.max(2.5));
+        let frame_pad = text_h + 2.5;
+        let fits = |p: [f64; 2]| {
+            p[0] >= frame.x + frame_pad
+                && p[0] <= frame.x + frame.w - frame_pad
+                && p[1] >= frame.y + frame_pad
+                && p[1] <= frame.y + frame.h - frame_pad
+        };
         let old = annotation.placement();
-        let [vx, vy] = if let Some((_, along)) = annotations.get(conflict).and_then(|a| page.dimension_line_frame(a)) {
-            let normal = [-along[1], along[0]];
-            let dot = (old[0] - mark_center[0]) * normal[0] + (old[1] - mark_center[1]) * normal[1];
-            if dot < 0.0 { [-normal[0], -normal[1]] } else { normal }
+        let view_rect = page.view_contour_rect(view);
+        let view_center = view_rect.map(|[vx, vy, vw, vh]| [vx + vw * 0.5, vy + vh * 0.5]);
+
+        // Unit normal perpendicular to the dimension line, oriented outward from the view contour.
+        let outward = if let Some((_, along)) = annotations.get(conflict).and_then(|a| page.dimension_line_frame(a)) {
+            let mut n = [-along[1], along[0]];
+            let ref_pt = view_center.unwrap_or(mark_center);
+            let dot = (old[0] - ref_pt[0]) * n[0] + (old[1] - ref_pt[1]) * n[1];
+            if dot < 0.0 || (dot == 0.0 && n[1] < 0.0) {
+                n = [-n[0], -n[1]];
+            }
+            n
         } else {
-            let (dx, dy) = (old[0] - mark_center[0], old[1] - mark_center[1]);
+            let ref_pt = view_center.unwrap_or(mark_center);
+            let (dx, dy) = (old[0] - ref_pt[0], old[1] - ref_pt[1]);
             let len = libm::hypot(dx, dy);
             if len > 0.0 && len.is_finite() { [dx / len, dy / len] } else { [0.0, 1.0] }
         };
-        let mut next = [old[0] + vx * step, old[1] + vy * step];
+
+        // Step 1: Try moving outward past the roughness mark (e.g. upward above Ra6,3).
+        let old_proj = old[0] * outward[0] + old[1] * outward[1];
+        let mark_far = mark_corners.iter().map(|c| c[0] * outward[0] + c[1] * outward[1]).fold(f64::NEG_INFINITY, f64::max);
+        let desired_proj = (mark_far + 3.0).max(old_proj + spacing * 0.5);
+        let outward_delta = desired_proj - old_proj;
+        let outward_pos = [old[0] + outward[0] * outward_delta, old[1] + outward[1] * outward_delta];
+
+        let mut next = if fits(outward_pos) {
+            outward_pos
+        } else if let Some([vx, vy, vw, vh]) = view_rect {
+            // Step 2: Outward doesn't fit inside frame — place on the opposite side of the view
+            // on the next free tier beyond existing dimensions.
+            let opp = [-outward[0], -outward[1]];
+            let vc = [vx + vw * 0.5, vy + vh * 0.5];
+            let vc_proj = vc[0] * opp[0] + vc[1] * opp[1];
+            let view_corners = [[vx, vy], [vx + vw, vy], [vx + vw, vy + vh], [vx, vy + vh]];
+            let view_far = view_corners.iter().map(|c| c[0] * opp[0] + c[1] * opp[1]).fold(f64::NEG_INFINITY, f64::max);
+            let mut tier_proj = view_far + first_offset;
+            for (other_ix, other) in annotations.iter().enumerate() {
+                if other_ix == conflict || other_ix == target_index || other.view() != view {
+                    continue;
+                }
+                if matches!(other, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+                    continue;
+                }
+                let p = other.placement();
+                let p_proj = p[0] * opp[0] + p[1] * opp[1];
+                if p_proj > vc_proj {
+                    tier_proj = tier_proj.max(p_proj + spacing);
+                }
+            }
+            let old_opp = old[0] * opp[0] + old[1] * opp[1];
+            let delta = tier_proj - old_opp;
+            [old[0] + opp[0] * delta, old[1] + opp[1] * delta]
+        } else {
+            outward_pos
+        };
+
         next[0] = next[0].clamp(frame.x + 1.5, frame.x + frame.w - 1.5);
         next[1] = next[1].clamp(frame.y + 1.5, frame.y + frame.h - 1.5);
         if next != old {
@@ -7716,6 +7787,7 @@ fn place_roughness_fallback_chain(
     frame: SheetRect,
     view_rect: Option<SheetRect>,
     forbidden: &[SheetRect],
+    existing_strokes: &[Stroke<'_>],
 ) -> Option<mcadr_drawing::roughness::RoughnessLayout> {
     use mcadr_drawing::sheet::RoughnessFallbackOrder;
 
@@ -7734,7 +7806,12 @@ fn place_roughness_fallback_chain(
             !rects_overlap(bbox, inner)
         })
     };
-    let clear_of_obstacles = |bbox: SheetRect| forbidden.iter().all(|&rect| !rects_overlap(bbox, rect));
+    let clear_of_obstacles = |bbox: SheetRect| {
+        forbidden.iter().all(|&rect| !rects_overlap(bbox, rect))
+            && existing_strokes
+                .iter()
+                .all(|stroke| stroke.element == DrawingElement::ExtensionLine || !mcadr_drawing::dimension::stroke_intersects_rect(*stroke, bbox))
+    };
 
     let try_leader = || -> Option<(mcadr_drawing::roughness::RoughnessLayout, bool)> {
         let shelf_side = if normal[0] > 0.1 {
@@ -7795,7 +7872,7 @@ fn place_roughness_fallback_chain(
         };
         let mut fallback_inside: Option<mcadr_drawing::roughness::RoughnessLayout> = None;
         for (end, dir, sign_normal) in continuations {
-            for offset in [6.0, 12.0, 18.0, 26.0, 34.0] {
+            for offset in [6.0, 10.0, 14.0, 18.0, 22.0, 28.0, 34.0] {
                 let apex = [end[0] + dir[0] * offset, end[1] + dir[1] * offset];
                 let mut candidate = layout_roughness(
                     designation,
