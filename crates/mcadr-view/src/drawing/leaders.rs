@@ -25,19 +25,23 @@ fn split_lines(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
 }
 
-fn view_at(page: &DrawingPage, paper: [f64; 2]) -> Option<DimensionView> {
+fn view_at_with_tolerance(page: &DrawingPage, paper: [f64; 2], tolerance: f64) -> Option<DimensionView> {
     let mut best: Option<(f64, DimensionView)> = None;
     for view in &page.views {
         let key = view.key();
         let Some([x, y, w, h]) = page.view_contour_rect(key) else { continue };
-        if paper[0] >= x && paper[0] <= x + w && paper[1] >= y && paper[1] <= y + h {
+        if paper[0] >= x - tolerance && paper[0] <= x + w + tolerance && paper[1] >= y - tolerance && paper[1] <= y + h + tolerance {
             let area = w * h;
             if best.as_ref().is_none_or(|(best_area, _)| area < *best_area) {
                 best = Some((area, key));
             }
         }
     }
-    best.map(|(_, key)| key).or_else(|| page.views.first().map(|view| view.key()))
+    best.map(|(_, key)| key)
+}
+
+fn view_at(page: &DrawingPage, paper: [f64; 2]) -> Option<DimensionView> {
+    view_at_with_tolerance(page, paper, 0.0).or_else(|| page.views.first().map(|view| view.key()))
 }
 
 fn point_segment_dist(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -53,23 +57,32 @@ fn point_segment_dist(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 
 struct ThicknessEdgePick {
     len_mm: f64,
+    segment: [[f64; 2]; 2],
     dim: Option<([Anchor; 2], LinearDirection)>,
 }
 
-/// If `paper` clicks a straight contour edge on `view`, returns its model length and anchors.
-fn pick_thickness_edge(page: &DrawingPage, view: DimensionView, paper: [f64; 2], tolerance: f64) -> Option<ThicknessEdgePick> {
+/// If `paper` clicks/hovers a straight contour edge on `view`, returns its model length, segment and anchors.
+/// When `sheet_t` is given, prefers an edge whose model length matches `sheet_t` over longer adjacent edges at corners.
+fn pick_thickness_edge(page: &DrawingPage, view: DimensionView, paper: [f64; 2], tolerance: f64, sheet_t: Option<f64>) -> Option<ThicknessEdgePick> {
     let geometry = page.dimension_views.get(&view)?;
     let view_scale = page.views.iter().find(|v| v.key() == view).map_or(1.0, |v| v.scale);
-    let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+    let mut best_matching: Option<(f64, f64, [f64; 2], [f64; 2])> = None;
+    let mut best_any: Option<(f64, f64, [f64; 2], [f64; 2])> = None;
     for (_, [a, b]) in geometry.straight_targets() {
         let dist = point_segment_dist(paper, a, b);
-        if dist <= tolerance && best.as_ref().is_none_or(|(best_d, ..)| dist < *best_d) {
-            best = Some((dist, a, b));
+        if dist > tolerance {
+            continue;
+        }
+        let paper_len = libm::hypot(b[0] - a[0], b[1] - a[1]);
+        let model_len = paper_len * view_scale;
+        if sheet_t.is_some_and(|t| (model_len - t).abs() <= 0.15) && best_matching.as_ref().is_none_or(|(best_d, ..)| dist < *best_d) {
+            best_matching = Some((dist, model_len, a, b));
+        }
+        if best_any.as_ref().is_none_or(|(best_d, ..)| dist < *best_d) {
+            best_any = Some((dist, model_len, a, b));
         }
     }
-    let (_, a, b) = best?;
-    let paper_len = libm::hypot(b[0] - a[0], b[1] - a[1]);
-    let model_len = paper_len * view_scale;
+    let (_, model_len, a, b) = best_matching.or(best_any)?;
     let direction = if (a[0] - b[0]).abs() < 1e-4 {
         Some(LinearDirection::Vertical)
     } else if (a[1] - b[1]).abs() < 1e-4 {
@@ -96,7 +109,7 @@ fn pick_thickness_edge(page: &DrawingPage, view: DimensionView, paper: [f64; 2],
         let a1 = find_anchor(b)?;
         (a0 != a1).then_some(([a0, a1], dir))
     });
-    Some(ThicknessEdgePick { len_mm: model_len, dim: dim_pick })
+    Some(ThicknessEdgePick { len_mm: model_len, segment: [a, b], dim: dim_pick })
 }
 
 fn target_at(page: &DrawingPage, view: DimensionView, paper: [f64; 2], scale: f32) -> LeaderTarget {
@@ -699,6 +712,18 @@ impl LeaderTool {
         self.pending_thickness_dim.is_some()
     }
 
+    /// Paper-space segment of a hovered edge matching sheet thickness (for hover highlight in `T` mode).
+    pub(crate) fn hovered_thickness_edge(&self, page: &DrawingPage, paper: [f64; 2], scale: f32) -> Option<[[f64; 2]; 2]> {
+        if !self.thickness_callout || self.pending_thickness_dim.is_some() || !self.tips.is_empty() {
+            return None;
+        }
+        let sheet_t = page.detected_sheet_thickness_mm()?;
+        let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
+        let view = view_at_with_tolerance(page, paper, tolerance)?;
+        let pick = pick_thickness_edge(page, view, paper, tolerance, Some(sheet_t))?;
+        ((pick.len_mm - sheet_t).abs() <= 0.15 && pick.dim.is_some()).then_some(pick.segment)
+    }
+
     pub(crate) fn thickness_dim_at(&self, placement: [f64; 2]) -> Option<DrawingAnnotation> {
         let (view, anchors, direction) = self.pending_thickness_dim.clone()?;
         Some(DrawingAnnotation::Linear(DrawingDimension {
@@ -728,27 +753,30 @@ impl LeaderTool {
             self.placement = Some(paper);
             return true;
         }
+        let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
         if self.view.is_none() {
-            self.view = view_at(page, paper);
+            self.view = if self.thickness_callout { view_at_with_tolerance(page, paper, tolerance) } else { view_at(page, paper) };
         }
         let Some(view) = self.view else { return false };
         if self.tips.is_empty() || self.add_pointer || shift {
             if self.thickness_callout {
-                let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
-                if let Some(pick) = pick_thickness_edge(page, view, paper, tolerance) {
-                    let Some(sheet_t) = page.detected_sheet_thickness_mm() else { return false };
-                    if (pick.len_mm - sheet_t).abs() <= 0.1
+                let sheet_t = page.detected_sheet_thickness_mm();
+                if let Some(pick) = pick_thickness_edge(page, view, paper, tolerance, sheet_t) {
+                    let Some(sheet_t) = sheet_t else { return false };
+                    if (pick.len_mm - sheet_t).abs() <= 0.15
                         && let Some((anchors, direction)) = pick.dim
                     {
                         self.pending_thickness_dim = Some((view, anchors, direction));
                         return true;
                     }
                     // Clicked a contour edge whose length does NOT equal sheet thickness: reject.
+                    self.view = None;
                     return false;
                 }
                 let inside =
                     page.view_contour_rect(view).is_some_and(|[x, y, w, h]| paper[0] >= x && paper[0] <= x + w && paper[1] >= y && paper[1] <= y + h);
                 if !inside {
+                    self.view = None;
                     return false;
                 }
                 let target = if let Some(geometry) = page.dimension_views.get(&view)

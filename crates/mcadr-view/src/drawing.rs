@@ -7869,6 +7869,12 @@ impl Preview {
             if overlay.is_none()
                 && let Some(tool) = view.leader_tool.as_ref().filter(|tool| tool.sheet_matches(&page.name))
             {
+                if let Some(at) = pointer.or(hover).filter(|&at| paper.contains(at)) {
+                    let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                    if let Some([a, b]) = tool.hovered_thickness_edge(page, local, scale) {
+                        painter.line_segment([point(a), point(b)], Stroke::new(2.5, SELECTED));
+                    }
+                }
                 if tool.has_pending_thickness_dim() {
                     if let Some(at) = pointer.or(hover).filter(|&at| paper.contains(at)) {
                         let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
