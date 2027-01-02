@@ -3661,10 +3661,14 @@ impl DimensionGeometry {
         if !roughness.placement.iter().all(|value| value.is_finite()) {
             return None;
         }
-        let placement = match &roughness.attachment {
-            RoughnessAttachment::DimensionLine { .. } => dimension_point?,
-            _ => roughness.placement,
+        let dimension_target = match &roughness.attachment {
+            RoughnessAttachment::DimensionLine { annotation } => {
+                dimension_point?;
+                Some(*annotation)
+            }
+            _ => None,
         };
+        let placement = roughness.placement;
         let mut designation = roughness.designation.clone();
         match &roughness.attachment {
             RoughnessAttachment::Contour { all_around, .. } | RoughnessAttachment::Surface { all_around, .. } => {
@@ -3698,7 +3702,7 @@ impl DimensionGeometry {
                 }
             }
         };
-        Some(super::ResolvedRoughness { designation, mount, boundary, placement: placement_override })
+        Some(super::ResolvedRoughness { designation, mount, boundary, placement: placement_override, dimension_target })
     }
 
     pub fn targets(&self, direction: LinearDirection) -> impl Iterator<Item = (TopoId, AnchorKind, [[f64; 2]; 2])> + '_ {

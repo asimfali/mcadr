@@ -173,6 +173,38 @@ fn nearest_contour(page: &DrawingPage, view: DimensionView, paper: [f64; 2], sca
 
 fn nearest_dimension(page: &DrawingPage, paper: [f64; 2]) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
+    for hit in page.dimension_hits() {
+        let index = hit.annotation;
+        let Some(annotation) = page.annotations().get(index) else { continue };
+        if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+            continue;
+        }
+        if let Some(strokes) = page.strokes.get(hit.strokes.clone()) {
+            for stroke in strokes {
+                if !matches!(
+                    stroke.element,
+                    mcadr_drawing::sheet::DrawingElement::ExtensionLine | mcadr_drawing::sheet::DrawingElement::DimensionLine
+                ) {
+                    continue;
+                }
+                let mcadr_drawing::pdf::Geometry::Line { from, to } = stroke.geometry else { continue };
+                let dx = to[0] - from[0];
+                let dy = to[1] - from[1];
+                let len_sq = dx * dx + dy * dy;
+                if !(len_sq > 1e-12 && len_sq.is_finite()) {
+                    continue;
+                }
+                let t = (((paper[0] - from[0]) * dx + (paper[1] - from[1]) * dy) / len_sq).clamp(0.0, 1.0);
+                let dist = libm::hypot(paper[0] - (from[0] + t * dx), paper[1] - (from[1] + t * dy));
+                if best.as_ref().is_none_or(|(current, _)| dist < *current) {
+                    best = Some((dist, index));
+                }
+            }
+        }
+    }
+    if let Some((_, index)) = best {
+        return Some(index);
+    }
     for (index, annotation) in page.annotations().iter().enumerate() {
         if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
             continue;
@@ -337,9 +369,9 @@ impl RoughnessTool {
                     attachment: RoughnessAttachment::DimensionLine { annotation },
                     designation,
                     placement: paper,
-                    leader: true,
+                    leader: self.leader,
                     extra_leaders: Vec::new(),
-                    shelf_side: LeaderShelfSide::Auto,
+                    shelf_side: self.shelf_side,
                 })
             }
             RoughnessAttachmentMode::Standalone => {
@@ -886,9 +918,15 @@ mod tests {
         let page = session.drawing_pages().unwrap().0.into_iter().find(|page| page.name == "roughness").unwrap();
         let dimension_index = page.annotations().iter().position(|a| !matches!(a, DrawingAnnotation::Roughness(_))).unwrap();
         tool.mode = RoughnessAttachmentMode::DimensionLine;
-        let on_dimension = tool.click(&page, [rect[0] + 40.0, rect[1] - 15.0], 4.0).expect("dimension-line annotation");
-        assert_eq!(on_dimension.attachment, RoughnessAttachment::DimensionLine { annotation: dimension_index });
-        assert!(on_dimension.leader);
+        tool.leader = false;
+        let on_dimension_direct = tool.click(&page, [rect[0] + 40.0, rect[1] - 15.0], 4.0).expect("direct extension-line annotation");
+        assert_eq!(on_dimension_direct.attachment, RoughnessAttachment::DimensionLine { annotation: dimension_index });
+        assert!(!on_dimension_direct.leader);
+        tool.leader = true;
+        let on_dimension_leader = tool.click(&page, [rect[0] + 40.0, rect[1] - 15.0], 4.0).expect("leader extension-line annotation");
+        assert_eq!(on_dimension_leader.attachment, RoughnessAttachment::DimensionLine { annotation: dimension_index });
+        assert!(on_dimension_leader.leader);
+        tool.leader = false;
 
         // Area attachment collects boundary clicks and finishes with at least two points.
         tool.mode = RoughnessAttachmentMode::Area;

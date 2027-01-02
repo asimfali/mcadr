@@ -121,15 +121,9 @@ pub struct RoughnessDesignation {
 }
 
 impl RoughnessDesignation {
-    /// Canonical display text of all parameter lines (for comparison and tree rows).
-    pub fn parameter_lines(&self, style: RoughnessStyle) -> Vec<String> {
-        let mut lines = Vec::new();
-        if let Some(process) = &self.processing {
-            let text = process.trim();
-            if !text.is_empty() {
-                lines.push(text.to_owned());
-            }
-        }
+    /// Formatted parameter entry lines (drawn under the top bar of the sign, GOST 2.309).
+    pub fn entry_lines(&self, style: RoughnessStyle) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
             let value = entry.value.trim();
             let upper = entry.upper.as_deref().map(str::trim).filter(|v| !v.is_empty());
@@ -146,6 +140,19 @@ impl RoughnessDesignation {
             };
             lines.push(body);
         }
+        lines
+    }
+
+    /// Canonical display text of all parameter lines (for comparison and tree rows).
+    pub fn parameter_lines(&self, style: RoughnessStyle) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(process) = &self.processing {
+            let text = process.trim();
+            if !text.is_empty() {
+                lines.push(text.to_owned());
+            }
+        }
+        lines.extend(self.entry_lines(style));
         lines
     }
 
@@ -202,7 +209,12 @@ pub enum RoughnessMount {
 /// GOST 2.309: the sign turns to the surface (horizontal, inclined or vertical from the left);
 /// the right-hand vertical and downward surfaces use a leader shelf instead.
 pub fn allows_direct_mount(normal: [f64; 2]) -> bool {
-    normal[1] > 0.0 || (normal[1] == 0.0 && normal[0] < 0.0)
+    let len = libm::hypot(normal[0], normal[1]);
+    if !(len > 0.0 && len.is_finite()) {
+        return false;
+    }
+    let (nx, ny) = (normal[0] / len, normal[1] / len);
+    ny > 1e-6 || (ny.abs() <= 1e-6 && nx < 0.0)
 }
 
 /// Default shelf point for a sign moved onto a leader from `tip` from outward `normal`.
@@ -481,8 +493,9 @@ pub fn layout_roughness(
     if !valid {
         return empty_layout(placement);
     }
-    let m = LocalMetrics::new(style, text_style, scale);
-    let above_lines: Vec<String> = designation.parameter_lines(style).into_iter().filter(|line| !line.is_empty()).collect();
+    let mut m = LocalMetrics::new(style, text_style, scale);
+    let processing_line = designation.processing.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let param_lines: Vec<String> = designation.entry_lines(style).into_iter().filter(|line| !line.is_empty()).collect();
     let mut below_lines: Vec<String> = Vec::new();
     if let Some(base_length) = designation.base_length.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         below_lines.push(base_length.to_owned());
@@ -490,9 +503,14 @@ pub fn layout_roughness(
     if let Some(note) = designation.note.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         below_lines.push(note.to_owned());
     }
+    let spacing = m.spacing * m.text_h;
+    if param_lines.len() > 1 {
+        let needed = m.gap + m.text_h + (param_lines.len() - 1) as f64 * spacing + m.gap;
+        m.big_h = m.big_h.max(needed);
+    }
     let tstyle = text_style_for(text_style, m.text_h);
     let measure = |line: &str| face.measure_width_mm(line, m.text_h, tstyle.width_factor);
-    let above_width = above_lines.iter().map(|line| measure(line)).fold(0.0, f64::max);
+    let above_width = processing_line.map(measure).unwrap_or(0.0).max(param_lines.iter().map(|line| measure(line)).fold(0.0, f64::max));
     let below_width = below_lines.iter().map(|line| measure(line)).fold(0.0, f64::max);
     let dir_size = if designation.direction != RoughnessDirection::None { m.text_h } else { 0.0 };
     let dir_gap = if dir_size > 0.0 { 0.5 * m.text_h } else { 0.0 };
@@ -501,8 +519,7 @@ pub fn layout_roughness(
     let paren_width = if paren { measure("(") + 0.3 * m.text_h } else { 0.0 };
     let sx = m.short_x();
     let lx = m.long_x();
-    let spacing = m.spacing * m.text_h;
-    let has_content = !above_lines.is_empty() || !below_lines.is_empty() || dir_size > 0.0;
+    let has_content = processing_line.is_some() || !param_lines.is_empty() || !below_lines.is_empty() || dir_size > 0.0;
     let min_shelf = if style.min_shelf_length_mm.is_finite() { style.min_shelf_length_mm.max(0.0) } else { 0.0 };
 
     let overrun = 0.5 * m.h;
@@ -516,9 +533,9 @@ pub fn layout_roughness(
         RoughnessMount::Direct { apex: support, normal } => {
             let nlen = libm::hypot(normal[0], normal[1]);
             let (nx, ny) = (normal[0] / nlen, normal[1] / nlen);
-            rotation_deg = if nx == 0.0 {
+            rotation_deg = if nx.abs() <= 1e-9 {
                 if ny >= 0.0 { 0.0 } else { 180.0 }
-            } else if ny == 0.0 {
+            } else if ny.abs() <= 1e-9 {
                 if nx < 0.0 { 90.0 } else { -90.0 }
             } else {
                 libm::atan2(-nx, ny).to_degrees()
@@ -650,8 +667,12 @@ pub fn layout_roughness(
         }
     }
     let mut texts = Vec::new();
+    // GOST 2.309: method of treatment sits above the sign's top bar; parameters sit below it.
+    if let Some(process) = processing_line {
+        push_text(style.text_element, process, [text_left, shelf_top_y + m.gap], text_style, m.text_h, face, &mut texts);
+    }
     let mut baseline = first_above_baseline;
-    for line in &above_lines {
+    for line in &param_lines {
         push_text(style.text_element, line, [text_left, baseline], text_style, m.text_h, face, &mut texts);
         baseline -= spacing;
     }
@@ -1214,6 +1235,67 @@ mod tests {
         assert_eq!(leader.texts[0].style.angle_deg, 0.0, "leader shelf text stays horizontal");
         let tips = lines(&leader).into_iter().filter(|[_, b]| *b == placement);
         assert!(tips.count() >= 2, "both leader pointers reach the shelf: {:?}", lines(&leader));
+    }
+
+    #[test]
+    fn processing_sits_above_top_bar_and_multiline_params_expand_long_leg() {
+        let (_store, face) = face();
+        let style = RoughnessStyle::default();
+        let text_style = TextStyle::gost(3.5);
+        let d = RoughnessDesignation {
+            shape: RoughnessShape::MaterialRemoval,
+            entries: vec![
+                RoughnessEntry { parameter: RoughnessParameter::Ra, show_prefix: None, value: "1,6".into(), upper: None },
+                RoughnessEntry { parameter: RoughnessParameter::Rz, show_prefix: None, value: "6,3".into(), upper: None },
+            ],
+            processing: Some("Полировать".into()),
+            ..RoughnessDesignation::default()
+        };
+        let layout = layout_roughness(
+            &d,
+            style,
+            DimensionStyle::default(),
+            [0.0, 0.0],
+            RoughnessMount::Direct { apex: [0.0, 0.0], normal: [0.0, 1.0] },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
+        let top_bar_y = layout.shelf.expect("top bar")[0][1];
+        let process = layout.texts.iter().find(|t| t.text == "Полировать").expect("processing text");
+        let ra = layout.texts.iter().find(|t| t.text == "Ra1,6").expect("Ra text");
+        let rz = layout.texts.iter().find(|t| t.text == "Rz6,3").expect("Rz text");
+        assert!(process.anchor[1] > top_bar_y, "processing must sit above the top bar: {} vs {top_bar_y}", process.anchor[1]);
+        assert!(ra.anchor[1] + ra.style.height_mm < top_bar_y, "first parameter sits below top bar");
+        assert!(rz.anchor[1] > 0.0, "second parameter stays strictly above the apex/surface: {}", rz.anchor[1]);
+        assert!(top_bar_y > 2.0 * 3.5, "long leg grows to fit multiple parameter rows: {top_bar_y}");
+    }
+
+    #[test]
+    fn direct_mount_tolerates_normal_float_noise_and_left_shelf_keeps_sign_upright() {
+        let (_store, face) = face();
+        let style = RoughnessStyle::default();
+        let text_style = TextStyle::gost(3.5);
+        assert!(allows_direct_mount([-1.0, -1e-15]), "tiny negative y noise on a left vertical edge must stay direct");
+        assert!(!allows_direct_mount([1.0, 1e-15]), "tiny positive y noise on a right vertical edge must use a leader");
+
+        let d = designation(RoughnessShape::General, "25");
+        let left_shelf = layout_roughness(
+            &d,
+            style,
+            DimensionStyle::default(),
+            [40.0, 60.0],
+            RoughnessMount::Leader { tips: vec![[55.0, 50.0]], shelf_side: LeaderShelfSide::Left },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
+        let shelf = left_shelf.shelf.expect("left-going shelf");
+        assert!((shelf[1][0] - 40.0).abs() < 1e-9 && shelf[0][0] < 40.0, "shelf extends left from placement");
+        assert_eq!(left_shelf.texts[0].style.angle_deg, 0.0, "text stays upright and horizontal");
+        assert!(left_shelf.texts[0].anchor[0] > left_shelf.apex[0], "sign is not mirrored on a left-going shelf");
     }
 
     #[test]

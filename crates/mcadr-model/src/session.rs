@@ -3733,43 +3733,10 @@ impl Session {
                 self.rebuild();
                 let page = self.drawing_page(sheet)?;
                 let Some(mark) = page.roughness_marks.iter().find(|mark| mark.annotation == target_index) else { break };
-                let conflicts = crate::drawing::roughness_conflicting_dimensions(&page, mark.rect, target_index);
-                if conflicts.is_empty() {
-                    break;
-                }
-                let mark_center = [mark.rect[0] + mark.rect[2] * 0.5, mark.rect[1] + mark.rect[3] * 0.5];
-                let frame = page.sheet.frame;
-                let step = (mark.rect[3] * 0.5).max(2.0);
-                let annotations = page.annotations().to_vec();
+                let mark_rect = mark.rect;
                 let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
                 let dims = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing annotations are missing")?;
-                let mut moved_any = false;
-                for conflict in conflicts {
-                    let Some(entry) = dims.get_mut(conflict) else { continue };
-                    let Ok(mut annotation) = serde_json::from_value::<DrawingAnnotation>(entry.clone()) else { continue };
-                    if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
-                        continue;
-                    }
-                    let old = annotation.placement();
-                    let [vx, vy] = if let Some((_, along)) = page.dimension_line_frame(&annotations[conflict]) {
-                        let normal = [-along[1], along[0]];
-                        let dot = (old[0] - mark_center[0]) * normal[0] + (old[1] - mark_center[1]) * normal[1];
-                        if dot < 0.0 { [-normal[0], -normal[1]] } else { normal }
-                    } else {
-                        let (dx, dy) = (old[0] - mark_center[0], old[1] - mark_center[1]);
-                        let len = libm::hypot(dx, dy);
-                        if len > 0.0 && len.is_finite() { [dx / len, dy / len] } else { [0.0, 1.0] }
-                    };
-                    let mut next = [old[0] + vx * step, old[1] + vy * step];
-                    next[0] = next[0].clamp(frame.x + 1.5, frame.x + frame.w - 1.5);
-                    next[1] = next[1].clamp(frame.y + 1.5, frame.y + frame.h - 1.5);
-                    if next != old {
-                        annotation.set_placement(next);
-                        *entry = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
-                        moved_any = true;
-                    }
-                }
-                if !moved_any {
+                if !crate::drawing::nudge_dimensions_away_from_roughness(&page, mark_rect, target_index, dims)? {
                     break;
                 }
                 self.graph.set_metadata(ix, metadata);

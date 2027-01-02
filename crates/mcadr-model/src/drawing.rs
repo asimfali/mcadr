@@ -329,6 +329,8 @@ pub(crate) struct ResolvedRoughness {
     pub boundary: Vec<[f64; 2]>,
     /// Effective shelf placement when a direct sign had to move onto a leader.
     pub placement: Option<[f64; 2]>,
+    /// Target dimension annotation index for [`RoughnessAttachment::DimensionLine`].
+    pub dimension_target: Option<usize>,
 }
 
 /// A sheet and the vector primitives of its optional drawing views.
@@ -1381,13 +1383,37 @@ impl DrawingPage {
         let rough_style = geometry.roughness;
         let mut roughness_forbidden: Vec<SheetRect> = dynamic_forbidden.iter().copied().chain(layers.reserved_rects.iter().copied()).collect();
         for (resolved, view, placement, annotation, preview) in roughness_items {
-            let effective_placement = resolved.placement.unwrap_or(placement);
+            let mut effective_placement = resolved.placement.unwrap_or(placement);
+            let mut mount = resolved.mount.clone();
+            if let Some(dim_ix) = resolved.dimension_target
+                && let Some((tip, normal)) = project_onto_dimension_extension_line(&overlay, dim_ix, placement)
+            {
+                match &mut mount {
+                    RoughnessMount::Leader { tips, .. } => {
+                        if let Some(first) = tips.first_mut() {
+                            *first = tip;
+                        }
+                        if libm::hypot(effective_placement[0] - tip[0], effective_placement[1] - tip[1]) < 1.0 {
+                            effective_placement = mcadr_drawing::roughness::auto_leader_placement(tip, normal, rough_style, geometry.text_style());
+                        }
+                    }
+                    RoughnessMount::Direct { .. } => {
+                        if mcadr_drawing::roughness::allows_direct_mount(normal) {
+                            mount = RoughnessMount::Direct { apex: tip, normal };
+                        } else {
+                            effective_placement = mcadr_drawing::roughness::auto_leader_placement(tip, normal, rough_style, geometry.text_style());
+                            mount = RoughnessMount::Leader { tips: vec![tip], shelf_side: LeaderShelfSide::Auto };
+                        }
+                    }
+                    RoughnessMount::Standalone => {}
+                }
+            }
             let mut laid = layout_roughness(
                 &resolved.designation,
                 rough_style,
                 geometry.style,
                 effective_placement,
-                resolved.mount.clone(),
+                mount,
                 geometry.roughness_sign_width_mm,
                 geometry.text_style(),
                 face,
@@ -7541,6 +7567,90 @@ pub(crate) fn roughness_conflicting_dimensions(page: &DrawingPage, rect: [f64; 4
         }
     }
     conflicts.into_iter().collect()
+}
+
+/// Nudge dimensions conflicting with a roughness mark rectangle one step away in `dims`.
+///
+/// Returns `Ok(true)` if at least one dimension changed its placement.
+pub(crate) fn nudge_dimensions_away_from_roughness(
+    page: &DrawingPage,
+    mark_rect: [f64; 4],
+    target_index: usize,
+    dims: &mut [serde_json::Value],
+) -> Result<bool, String> {
+    let conflicts = roughness_conflicting_dimensions(page, mark_rect, target_index);
+    if conflicts.is_empty() {
+        return Ok(false);
+    }
+    let mark_center = [mark_rect[0] + mark_rect[2] * 0.5, mark_rect[1] + mark_rect[3] * 0.5];
+    let frame = page.sheet.frame;
+    let step = (mark_rect[3] * 0.5).max(2.0);
+    let annotations = page.annotations();
+    let mut moved_any = false;
+    for conflict in conflicts {
+        let Some(entry) = dims.get_mut(conflict) else { continue };
+        let Ok(mut annotation) = serde_json::from_value::<DrawingAnnotation>(entry.clone()) else { continue };
+        if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+            continue;
+        }
+        let old = annotation.placement();
+        let [vx, vy] = if let Some((_, along)) = annotations.get(conflict).and_then(|a| page.dimension_line_frame(a)) {
+            let normal = [-along[1], along[0]];
+            let dot = (old[0] - mark_center[0]) * normal[0] + (old[1] - mark_center[1]) * normal[1];
+            if dot < 0.0 { [-normal[0], -normal[1]] } else { normal }
+        } else {
+            let (dx, dy) = (old[0] - mark_center[0], old[1] - mark_center[1]);
+            let len = libm::hypot(dx, dy);
+            if len > 0.0 && len.is_finite() { [dx / len, dy / len] } else { [0.0, 1.0] }
+        };
+        let mut next = [old[0] + vx * step, old[1] + vy * step];
+        next[0] = next[0].clamp(frame.x + 1.5, frame.x + frame.w - 1.5);
+        next[1] = next[1].clamp(frame.y + 1.5, frame.y + frame.h - 1.5);
+        if next != old {
+            annotation.set_placement(next);
+            *entry = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+            moved_any = true;
+        }
+    }
+    Ok(moved_any)
+}
+
+/// Project `point` onto the nearest extension line (or fallback dimension line) of `dim_ix`.
+///
+/// Returns `(projected_point, outward_normal)` for GOST 2.309 placement on extension lines (fig. 9–10).
+fn project_onto_dimension_extension_line(overlay: &DimensionOverlay, dim_ix: usize, point: [f64; 2]) -> Option<([f64; 2], [f64; 2])> {
+    let hit = overlay.hits.iter().find(|hit| hit.annotation == dim_ix)?;
+    let strokes = overlay.strokes.get(hit.strokes.clone())?;
+    let mut best_ext: Option<(f64, [f64; 2], [f64; 2])> = None;
+    let mut best_any: Option<(f64, [f64; 2], [f64; 2])> = None;
+    for stroke in strokes {
+        if !matches!(stroke.element, DrawingElement::ExtensionLine | DrawingElement::DimensionLine) {
+            continue;
+        }
+        let Geometry::Line { from, to } = stroke.geometry else { continue };
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        let len_sq = dx * dx + dy * dy;
+        if !(len_sq > 1e-12 && len_sq.is_finite()) {
+            continue;
+        }
+        let t = (((point[0] - from[0]) * dx + (point[1] - from[1]) * dy) / len_sq).clamp(0.0, 1.0);
+        let proj = [from[0] + t * dx, from[1] + t * dy];
+        let dist = libm::hypot(point[0] - proj[0], point[1] - proj[1]);
+        let len = len_sq.sqrt();
+        let tangent = [dx / len, dy / len];
+        let target = if stroke.element == DrawingElement::ExtensionLine { &mut best_ext } else { &mut best_any };
+        if target.as_ref().is_none_or(|(best_d, _, _)| dist < *best_d) {
+            *target = Some((dist, proj, tangent));
+        }
+    }
+    let (_, proj, tangent) = best_ext.or(best_any)?;
+    let mut normal = [-tangent[1], tangent[0]];
+    let side = (point[0] - proj[0]) * normal[0] + (point[1] - proj[1]) * normal[1];
+    if side < -1e-6 || (side.abs() <= 1e-6 && !mcadr_drawing::roughness::allows_direct_mount(normal)) {
+        normal = [-normal[0], -normal[1]];
+    }
+    Some((proj, normal))
 }
 
 fn layout_bbox_public(strokes: &[Stroke<'_>], texts: &[PlacedText], fallback: [f64; 2]) -> SheetRect {
