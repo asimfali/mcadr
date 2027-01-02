@@ -1629,6 +1629,8 @@ pub struct DrawingAutomationSettings {
     pub tt_check_dimension_refs: bool,
     /// Fallback placement chain for roughness signs when direct placement is disallowed or tight (GOST 2.309).
     pub roughness_fallback_order: RoughnessFallbackOrder,
+    /// Flag missing (critical) or duplicate sheet-thickness designations on sheet-metal drawings.
+    pub dim_check_sheet_thickness: bool,
     /// Check overall vs local roughness for duplicate and bracketed exception ambiguity (GOST 2.309).
     pub roughness_check_overall_ambiguity: bool,
     /// Flag local roughness signs whose support binding was lost.
@@ -1687,6 +1689,7 @@ impl Default for DrawingAutomationSettings {
             dim_check_machined_unmachined: true,
             tt_check_dimension_refs: true,
             roughness_fallback_order: RoughnessFallbackOrder::LeaderThenExtensionLine,
+            dim_check_sheet_thickness: true,
             roughness_check_overall_ambiguity: true,
             roughness_check_lost_bindings: true,
             roughness_check_collisions: true,

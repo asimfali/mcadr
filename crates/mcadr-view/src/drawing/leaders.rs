@@ -1,11 +1,11 @@
 //! Interactive leader/note tool and technical requirement editors (ESKD 4.4).
 
-use mcadr_drawing::dimension::{DimensionQualifier, DimensionRole, SurfaceLink};
+use mcadr_drawing::dimension::{DimensionQualifier, DimensionRole, LinearDirection, NumberPlacement, SurfaceLink};
 use mcadr_drawing::leader::{LeaderKind, LeaderShelfSide};
 use mcadr_drawing::sheet::LeaderEnding;
 use mcadr_model::drawing::DrawingPage;
 use mcadr_model::drawing::automation::{BendCollisionTarget, HoleCollisionTarget, NormcontrolIssue, analyze_leaders_and_tt_normcontrol_with_lines};
-use mcadr_model::drawing::dimensions::{Anchor, DimensionView, DrawingAnnotation, LeaderAnnotation, LeaderTarget, LeaderTipSpec};
+use mcadr_model::drawing::dimensions::{Anchor, DimensionView, DrawingAnnotation, DrawingDimension, LeaderAnnotation, LeaderTarget, LeaderTipSpec};
 
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 
@@ -38,6 +38,65 @@ fn view_at(page: &DrawingPage, paper: [f64; 2]) -> Option<DimensionView> {
         }
     }
     best.map(|(_, key)| key).or_else(|| page.views.first().map(|view| view.key()))
+}
+
+fn point_segment_dist(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    if !(len_sq > 1e-12 && len_sq.is_finite()) {
+        return libm::hypot(point[0] - a[0], point[1] - a[1]);
+    }
+    let t = (((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    libm::hypot(point[0] - (a[0] + t * dx), point[1] - (a[1] + t * dy))
+}
+
+struct ThicknessEdgePick {
+    len_mm: f64,
+    dim: Option<([Anchor; 2], LinearDirection)>,
+}
+
+/// If `paper` clicks a straight contour edge on `view`, returns its model length and anchors.
+fn pick_thickness_edge(page: &DrawingPage, view: DimensionView, paper: [f64; 2], tolerance: f64) -> Option<ThicknessEdgePick> {
+    let geometry = page.dimension_views.get(&view)?;
+    let view_scale = page.views.iter().find(|v| v.key() == view).map_or(1.0, |v| v.scale);
+    let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+    for (_, [a, b]) in geometry.straight_targets() {
+        let dist = point_segment_dist(paper, a, b);
+        if dist <= tolerance && best.as_ref().is_none_or(|(best_d, ..)| dist < *best_d) {
+            best = Some((dist, a, b));
+        }
+    }
+    let (_, a, b) = best?;
+    let paper_len = libm::hypot(b[0] - a[0], b[1] - a[1]);
+    let model_len = paper_len * view_scale;
+    let direction = if (a[0] - b[0]).abs() < 1e-4 {
+        Some(LinearDirection::Vertical)
+    } else if (a[1] - b[1]).abs() < 1e-4 {
+        Some(LinearDirection::Horizontal)
+    } else {
+        None
+    };
+    let dim_pick = direction.and_then(|dir| {
+        let axis = usize::from(dir == LinearDirection::Vertical);
+        let other = 1 - axis;
+        let find_anchor = |target_pt: [f64; 2]| -> Option<Anchor> {
+            let mut best_a: Option<(f64, Anchor)> = None;
+            for (id, kind, pts) in geometry.targets(dir) {
+                if (pts[0][axis] - target_pt[axis]).abs() <= 0.15 {
+                    let d = (pts[0][other] - target_pt[other]).abs();
+                    if best_a.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                        best_a = Some((d, Anchor { id: format!("{id:?}"), kind }));
+                    }
+                }
+            }
+            best_a.map(|(_, anchor)| anchor)
+        };
+        let a0 = find_anchor(a)?;
+        let a1 = find_anchor(b)?;
+        (a0 != a1).then_some(([a0, a1], dir))
+    });
+    Some(ThicknessEdgePick { len_mm: model_len, dim: dim_pick })
 }
 
 fn target_at(page: &DrawingPage, view: DimensionView, paper: [f64; 2], scale: f32) -> LeaderTarget {
@@ -547,6 +606,9 @@ pub(crate) struct LeaderTool {
     pub(crate) add_pointer: bool,
     /// Dedicated GOST 2.307 cl. 5.38 sheet-thickness callout mode (`s<t>` + two no-removal signs at 1/3).
     pub(crate) thickness_callout: bool,
+    /// When smart thickness tool (`T`) clicked a contour edge equal to sheet thickness, holds the
+    /// pending linear thickness dimension (`no_removal: true`) waiting for placement click or Space.
+    pub(crate) pending_thickness_dim: Option<(DimensionView, [Anchor; 2], LinearDirection)>,
     inline: TwoRowInlineEditor,
 }
 
@@ -595,6 +657,7 @@ impl LeaderTool {
             ending: None,
             add_pointer: false,
             thickness_callout: false,
+            pending_thickness_dim: None,
             inline: TwoRowInlineEditor::new(String::new(), String::new()),
         }
     }
@@ -628,29 +691,78 @@ impl LeaderTool {
         self.tips.clear();
         self.placement = None;
         self.add_pointer = false;
+        self.pending_thickness_dim = None;
         self.inline = TwoRowInlineEditor::new(String::new(), String::new());
+    }
+
+    pub(crate) fn has_pending_thickness_dim(&self) -> bool {
+        self.pending_thickness_dim.is_some()
+    }
+
+    pub(crate) fn thickness_dim_at(&self, placement: [f64; 2]) -> Option<DrawingAnnotation> {
+        let (view, anchors, direction) = self.pending_thickness_dim.clone()?;
+        Some(DrawingAnnotation::Linear(DrawingDimension {
+            view,
+            anchors,
+            direction,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            no_removal: true,
+            label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            note: None,
+            note_below: None,
+            surface_link: SurfaceLink::Unspecified,
+        }))
     }
 
     pub(crate) fn click(&mut self, page: &DrawingPage, paper: [f64; 2], shift: bool, scale: f32) -> bool {
         if self.sheet_name.is_empty() {
             self.sheet_name = page.name.clone();
         }
+        if self.pending_thickness_dim.is_some() {
+            self.placement = Some(paper);
+            return true;
+        }
         if self.view.is_none() {
             self.view = view_at(page, paper);
         }
         let Some(view) = self.view else { return false };
         if self.tips.is_empty() || self.add_pointer || shift {
-            let target = if self.thickness_callout {
-                if let Some(geometry) = page.dimension_views.get(&view)
+            if self.thickness_callout {
+                let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
+                if let Some(pick) = pick_thickness_edge(page, view, paper, tolerance) {
+                    let Some(sheet_t) = page.detected_sheet_thickness_mm() else { return false };
+                    if (pick.len_mm - sheet_t).abs() <= 0.1
+                        && let Some((anchors, direction)) = pick.dim
+                    {
+                        self.pending_thickness_dim = Some((view, anchors, direction));
+                        return true;
+                    }
+                    // Clicked a contour edge whose length does NOT equal sheet thickness: reject.
+                    return false;
+                }
+                let inside =
+                    page.view_contour_rect(view).is_some_and(|[x, y, w, h]| paper[0] >= x && paper[0] <= x + w && paper[1] >= y && paper[1] <= y + h);
+                if !inside {
+                    return false;
+                }
+                let target = if let Some(geometry) = page.dimension_views.get(&view)
                     && let Some(face_id) = geometry.any_visible_face()
                 {
                     LeaderTarget::Surface { face_id, point: paper }
                 } else {
                     LeaderTarget::Point { point: paper }
-                }
-            } else {
-                target_at(page, view, paper, scale)
-            };
+                };
+                self.tips.push(LeaderTipSpec { target, ending: self.ending, bend: None });
+                self.add_pointer = false;
+                return true;
+            }
+            let target = target_at(page, view, paper, scale);
             self.tips.push(LeaderTipSpec { target, ending: self.ending, bend: None });
             self.add_pointer = false;
             return true;
@@ -708,6 +820,13 @@ impl LeaderTool {
             shelf_side: self.shelf_side,
             thickness_callout: self.thickness_callout,
         })
+    }
+
+    pub(crate) fn preview_drawing_annotation(&self, hover_paper: [f64; 2]) -> Option<DrawingAnnotation> {
+        if self.pending_thickness_dim.is_some() {
+            return self.thickness_dim_at(hover_paper);
+        }
+        self.preview_annotation(hover_paper).map(DrawingAnnotation::Leader)
     }
 
     pub(crate) fn show_inline_editor(
@@ -1114,6 +1233,15 @@ pub(crate) fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> S
                 "Roughness sign { $index } collides with { $target }.",
                 &[("index", &(annotation + 1).to_string()), ("target", &target_text)],
             )
+        }
+        NormcontrolIssue::SheetThicknessMissing { thickness_mm } => lang.f(
+            "drawing-tr-issue-sheet-thickness-missing",
+            "Critical: sheet thickness ({ $thickness }) is not designated on the drawing.",
+            &[("thickness", thickness_mm)],
+        ),
+        NormcontrolIssue::SheetThicknessDuplicate { annotations } => {
+            let list = annotations.iter().map(|i| format!("#{}", i + 1)).collect::<Vec<_>>().join(", ");
+            lang.f("drawing-tr-issue-sheet-thickness-duplicate", "Duplicate sheet thickness designation ({ $list }).", &[("list", &list)])
         }
     }
 }

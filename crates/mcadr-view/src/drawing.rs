@@ -102,6 +102,7 @@ fn normcontrol_issue_annotations(issue: &mcadr_model::drawing::automation::Normc
         | NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation }
         | NormcontrolIssue::RoughnessLostBinding { annotation }
         | NormcontrolIssue::RoughnessCollision { annotation, .. } => vec![*annotation],
+        NormcontrolIssue::SheetThicknessDuplicate { annotations } => annotations.clone(),
         _ => Vec::new(),
     }
 }
@@ -1220,6 +1221,10 @@ impl DrawingView {
         self.roughness_tool.is_some()
     }
 
+    pub(crate) fn thickness_tool_active(&self) -> bool {
+        self.leader_tool.as_ref().is_some_and(|tool| tool.thickness_callout)
+    }
+
     fn clear_active_tools(&mut self) {
         self.leader_editor = None;
         self.dimension_editor = None;
@@ -1253,6 +1258,19 @@ impl DrawingView {
         }
         self.clear_active_tools();
         self.leader_tool = Some(leaders::LeaderTool::new(sheet_name));
+        self.selected_leader = None;
+        self.selected_dimension = None;
+        self.selected_bend_callout = None;
+        self.selected_hole_callout = None;
+    }
+
+    pub(crate) fn toggle_thickness_tool(&mut self, sheet_name: String) {
+        if self.thickness_tool_active() {
+            self.leader_tool = None;
+            return;
+        }
+        self.clear_active_tools();
+        self.leader_tool = Some(leaders::LeaderTool::new_thickness(sheet_name));
         self.selected_leader = None;
         self.selected_dimension = None;
         self.selected_bend_callout = None;
@@ -4714,6 +4732,10 @@ impl Standalone {
         self.view.roughness_tool.is_some()
     }
 
+    pub(crate) fn thickness_tool_active(&self) -> bool {
+        self.view.thickness_tool_active()
+    }
+
     fn selected_sheet_name(&self) -> Option<String> {
         self.doc()
             .and_then(|doc| doc.sheets().get(self.selected_sheet()))
@@ -4730,6 +4752,17 @@ impl Standalone {
         self.cancel_command();
         if let Some(sheet) = self.selected_sheet_name() {
             self.view.toggle_leader_tool(sheet);
+        }
+    }
+
+    pub(crate) fn toggle_thickness_tool(&mut self) {
+        if self.view.thickness_tool_active() {
+            self.view.leader_tool = None;
+            return;
+        }
+        self.cancel_command();
+        if let Some(sheet) = self.selected_sheet_name() {
+            self.view.toggle_thickness_tool(sheet);
         }
     }
 
@@ -7526,13 +7559,34 @@ impl Preview {
             {
                 let shift = ui.input(|i| i.modifiers.shift);
                 if tool.click(page, local, shift, scale) {
-                    if tool.thickness_callout
+                    if tool.has_pending_thickness_dim()
+                        && let Some(placement) = tool.placement()
+                        && let Some(dim) = tool.thickness_dim_at(placement)
+                    {
+                        pick = Some(DrawingAction::AddDimension(page, dim));
+                        tool.reset_current();
+                    } else if tool.thickness_callout
                         && tool.editor_active()
                         && let Some(annotation) = tool.annotation()
                     {
                         pick = Some(DrawingAction::AddLeader(page, annotation));
                         tool.reset_current();
                     }
+                    ui.ctx().request_repaint();
+                }
+            }
+            if let Some(tool) = view.leader_tool.as_mut().filter(|tool| tool.sheet_matches(&page.name) && tool.has_pending_thickness_dim())
+                && !ui.ctx().text_edit_focused()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space) || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                let cursor_local = hover.filter(|&at| paper.contains(at)).map(|at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                let seed = cursor_local.unwrap_or([page.sheet.frame.x + page.sheet.frame.w * 0.5, page.sheet.frame.y + page.sheet.frame.h * 0.5]);
+                if let Some(mut dim) = tool.thickness_dim_at(seed) {
+                    if let Some(standard) = page.smart_placement(&dim, cursor_local, &self.fonts) {
+                        dim.set_placement(standard);
+                    }
+                    pick = Some(DrawingAction::AddDimension(page, dim));
+                    tool.reset_current();
                     ui.ctx().request_repaint();
                 }
             }
@@ -7815,17 +7869,26 @@ impl Preview {
             if overlay.is_none()
                 && let Some(tool) = view.leader_tool.as_ref().filter(|tool| tool.sheet_matches(&page.name))
             {
-                let annotation = tool.annotation().or_else(|| {
-                    let at = pointer.or(hover).filter(|&at| paper.contains(at))?;
-                    let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
-                    tool.preview_annotation(local)
-                });
-                if let Some(mut annotation) = annotation {
-                    if tool.editor_active() {
-                        annotation.text_above.clear();
-                        annotation.text_below.clear();
+                if tool.has_pending_thickness_dim() {
+                    if let Some(at) = pointer.or(hover).filter(|&at| paper.contains(at)) {
+                        let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                        if let Some(dim) = tool.preview_drawing_annotation(local) {
+                            overlay = page.preview_annotation(&dim, &self.fonts);
+                        }
                     }
-                    overlay = page.preview_annotation(&DrawingAnnotation::Leader(annotation), &self.fonts);
+                } else {
+                    let annotation = tool.annotation().or_else(|| {
+                        let at = pointer.or(hover).filter(|&at| paper.contains(at))?;
+                        let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                        tool.preview_annotation(local)
+                    });
+                    if let Some(mut annotation) = annotation {
+                        if tool.editor_active() {
+                            annotation.text_above.clear();
+                            annotation.text_below.clear();
+                        }
+                        overlay = page.preview_annotation(&DrawingAnnotation::Leader(annotation), &self.fonts);
+                    }
                 }
             }
             if overlay.is_none()
@@ -14643,6 +14706,26 @@ mod tests {
         let _ = view;
         for _ in 0..2 {
             session.execute("add_drawing_dimension", &serde_json::json!({"sheet": "drawing", "dimension": dimension})).unwrap();
+        }
+        // Provide sheet thickness so the only normcontrol issue under test is the duplicate dimension.
+        {
+            let p = session.drawing_pages().unwrap().0.remove(0);
+            let face_id = p.dimension_views[&view].any_visible_face().unwrap();
+            let rect = p.view_contour_rect(view).unwrap();
+            session
+                .execute(
+                    "add_drawing_dimension",
+                    &serde_json::json!({
+                        "sheet": "drawing",
+                        "dimension": {
+                            "view": view,
+                            "tips": [{"target": {"kind": "surface", "face_id": face_id, "point": [rect[0] + 20.0, rect[1] + 20.0]}}],
+                            "placement": [rect[0] + rect[2] + 8.0, rect[1] + rect[3] + 8.0],
+                            "thickness_callout": true
+                        }
+                    }),
+                )
+                .unwrap();
         }
         let page = session.drawing_pages().unwrap().0.remove(0);
         let report = mcadr_model::drawing::automation::analyze_leaders_and_tt_normcontrol(&page, &page.automation_settings());

@@ -1464,7 +1464,7 @@ mod tests {
         let session = DrawingSession::open(&path).unwrap();
         let mut preview = crate::drawing::DrawingPreview::default();
         let report = session.check_normcontrol(0, &mut preview, &|_| None).unwrap();
-        assert!(report.is_empty(), "{report:?}");
+        assert!(report.issues.iter().all(|i| matches!(i, crate::drawing::automation::NormcontrolIssue::SheetThicknessMissing { .. })), "{report:?}");
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

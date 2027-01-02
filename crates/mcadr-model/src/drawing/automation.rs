@@ -3632,6 +3632,10 @@ pub enum NormcontrolIssue {
     RoughnessLostBinding { annotation: usize },
     /// A roughness sign or shelf collides with another sheet object.
     RoughnessCollision { annotation: usize, target: RoughnessCollisionTarget },
+    /// Critical: a sheet-metal part has no thickness designation (neither linear dimension nor `s<t>` callout).
+    SheetThicknessMissing { thickness_mm: String },
+    /// Duplicate: sheet thickness is designated more than once (e.g. both linear dimension and `s<t>` callout).
+    SheetThicknessDuplicate { annotations: Vec<usize> },
 }
 
 impl NormcontrolIssue {
@@ -4957,6 +4961,48 @@ fn push_roughness_collision_issues(page: &DrawingPage, issues: &mut Vec<Normcont
     }
 }
 
+fn push_sheet_thickness_issues(page: &DrawingPage, settings: &DrawingAutomationSettings, issues: &mut Vec<NormcontrolIssue>) {
+    if page.views.is_empty() {
+        return;
+    }
+    let Some(body) = page.source_body.as_ref().and_then(|v| v.body()) else { return };
+    let reqs = extract_sheet_requirements(body, settings);
+    let Some(thickness_mm) = reqs.thickness_mm.filter(|t| t.is_finite() && *t > 0.0) else { return };
+    if reqs.bends.is_empty() && thickness_mm > 10.0 {
+        return;
+    }
+    let thickness_req = reqs.items.iter().find(|item| matches!(item.id, RequirementId::SheetThickness { .. }));
+
+    let mut hits: Vec<usize> = Vec::new();
+    for (index, ann) in page.annotations().iter().enumerate() {
+        let is_thickness = match ann {
+            DrawingAnnotation::Leader(leader) => leader.thickness_callout,
+            DrawingAnnotation::Linear(dim) => {
+                if dim.no_removal {
+                    true
+                } else if let Some(item) = thickness_req {
+                    let nominal = linear_annotation_nominal(page, dim);
+                    let id_match =
+                        !item.support_ids.is_empty() && dim.anchors.iter().any(|a| item.support_ids.iter().any(|id| format!("{id:?}") == a.id));
+                    let val_match = nominal.is_some_and(|v| (v - item.nominal).abs() <= 0.1);
+                    (id_match && val_match) || (item.support_ids.is_empty() && val_match)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if is_thickness {
+            hits.push(index);
+        }
+    }
+    if hits.is_empty() {
+        issues.push(NormcontrolIssue::SheetThicknessMissing { thickness_mm: super::dimensions::format_sheet_thickness_label(thickness_mm) });
+    } else if hits.len() > 1 {
+        issues.push(NormcontrolIssue::SheetThicknessDuplicate { annotations: hits });
+    }
+}
+
 pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
     analyze_leaders_and_tt_normcontrol_with_lines(page, settings, &page.technical_requirements)
 }
@@ -5116,6 +5162,9 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
     }
     if settings.tt_check_dimension_refs {
         push_dangling_tt_dimension_refs(page, settings, lines, &mut issues);
+    }
+    if settings.dim_check_sheet_thickness {
+        push_sheet_thickness_issues(page, settings, &mut issues);
     }
     if settings.roughness_check_overall_ambiguity {
         push_roughness_ambiguity_issues(page, &mut issues);

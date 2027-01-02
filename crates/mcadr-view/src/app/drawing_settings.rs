@@ -111,6 +111,7 @@ const AUTOMATION_NORMCONTROL_FIELDS: &[&str] = &[
     "dim_check_duplicates",
     "dim_check_closed_chains",
     "dim_check_machined_unmachined",
+    "dim_check_sheet_thickness",
     "tt_check_dimension_refs",
     "normcontrol_hint_mode",
     "tt_check_letter_links",
@@ -3221,6 +3222,15 @@ impl DrawingSettings {
         if section == DrawingSettingsSection::AutomationNormcontrol {
             ui.strong(i18n.t("drawing-settings-auto-grp-normcontrol", "Norm control checks"));
             show_param_grid("drawing-auto-normcontrol-grid", ui, i18n, |ui| {
+                grid.row(
+                    ui,
+                    "dim_check_sheet_thickness",
+                    i18n.t("drawing-settings-auto-sheet-thickness-check", "Check sheet thickness presence (critical) and duplicates"),
+                    |a| &mut a.dim_check_sheet_thickness,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
                 grid.row(
                     ui,
                     "roughness_check_overall_ambiguity",

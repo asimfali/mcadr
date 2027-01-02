@@ -33,6 +33,9 @@ fn single_view_plate() -> Session {
             "standard": "ESKD", "format": "A3", "orientation": "landscape"
         }),
     );
+    // Legacy normcontrol tests on this synthetic plate deliberately omit thickness; the dedicated
+    // sheet_thickness_normcontrol_flags_missing_and_duplicate test exercises default settings.
+    set_automation_flag(&mut s, "dim_check_sheet_thickness", false);
     s
 }
 
@@ -607,6 +610,9 @@ fn polygon_plate(points: &[[f64; 2]]) -> Session {
             "standard": "ESKD", "format": "A3", "orientation": "landscape"
         }),
     );
+    // Legacy normcontrol tests on this synthetic plate deliberately omit thickness; the dedicated
+    // sheet_thickness_normcontrol_flags_missing_and_duplicate test exercises default settings.
+    set_automation_flag(&mut s, "dim_check_sheet_thickness", false);
     s
 }
 
@@ -1479,4 +1485,59 @@ fn roughness_multileader_shares_one_shelf_between_contours() {
         }
     }
     assert_eq!(arrows, 2, "both contour pointers have their own leader arrow");
+}
+
+#[test]
+fn sheet_thickness_normcontrol_flags_missing_and_duplicate() {
+    use mcadr_model::drawing::automation::analyze_leaders_and_tt_normcontrol;
+
+    let mut s = single_view_plate();
+    let p0 = page(&s);
+    let settings = DrawingAutomationSettings::default();
+    let report0 = analyze_leaders_and_tt_normcontrol(&p0, &settings);
+    assert!(
+        report0.issues.iter().any(|i| matches!(i, NormcontrolIssue::SheetThicknessMissing { .. })),
+        "missing thickness on a sheet plate must raise a critical normcontrol issue: {:?}",
+        report0.issues
+    );
+
+    let view = p0.views[0].key();
+    let face_id = p0.dimension_views[&view].any_visible_face().expect("visible face");
+    let rect = p0.view_contour_rect(view).expect("view rect");
+    let add_s = |s: &mut Session, dx: f64| {
+        run(
+            s,
+            "add_drawing_dimension",
+            json!({
+                "sheet": "drawing",
+                "dimension": {
+                    "view": view,
+                    "tips": [{"target": {"kind": "surface", "face_id": face_id, "point": [rect[0] + 20.0 + dx, rect[1] + 20.0]}}],
+                    "placement": [rect[0] + rect[2] + 8.0, rect[1] + rect[3] + 8.0 + dx],
+                    "thickness_callout": true
+                }
+            }),
+        );
+    };
+
+    add_s(&mut s, 0.0);
+    let p1 = page(&s);
+    let report1 = analyze_leaders_and_tt_normcontrol(&p1, &settings);
+    assert!(
+        !report1
+            .issues
+            .iter()
+            .any(|i| matches!(i, NormcontrolIssue::SheetThicknessMissing { .. } | NormcontrolIssue::SheetThicknessDuplicate { .. })),
+        "one thickness s callout clears missing and has no duplicate: {:?}",
+        report1.issues
+    );
+
+    add_s(&mut s, 10.0);
+    let p2 = page(&s);
+    let report2 = analyze_leaders_and_tt_normcontrol(&p2, &settings);
+    assert!(
+        report2.issues.iter().any(|i| matches!(i, NormcontrolIssue::SheetThicknessDuplicate { annotations } if annotations.len() == 2)),
+        "two thickness designations must raise a duplicate warning: {:?}",
+        report2.issues
+    );
 }

@@ -16806,7 +16806,7 @@ impl Viewer {
                 Act::DrawingDimension => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::dimension_ready);
                 }
-                Act::DrawingLeader | Act::DrawingRoughness => {
+                Act::DrawingLeader | Act::DrawingRoughness | Act::DrawingThickness => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(|drawing| drawing.session().is_some());
                 }
                 Act::DrawingSplit => return true,
@@ -16875,7 +16875,7 @@ impl Viewer {
             Act::DrawingFromModel => self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
             Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload => false,
             Act::DrawingDimension => self.embedded_dimension_ready(),
-            Act::DrawingLeader | Act::DrawingRoughness => {
+            Act::DrawingLeader | Act::DrawingRoughness | Act::DrawingThickness => {
                 self.embedded_preview_result().is_some_and(|result| result.as_ref().as_ref().is_ok_and(|preview| !preview.pages.is_empty()))
             }
             Act::DrawingSplit => self.drawing_present(),
@@ -17005,6 +17005,15 @@ impl Viewer {
                     false
                 }
             }
+            Act::DrawingThickness => {
+                if self.drawing_active() {
+                    self.active_drawing().is_some_and(crate::drawing::Standalone::thickness_tool_active)
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.thickness_tool_active()
+                } else {
+                    false
+                }
+            }
             Act::DrawingViewAuxiliary => {
                 self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Auxiliary))
             }
@@ -17111,6 +17120,15 @@ impl Viewer {
                     }
                 } else if self.embedded_drawing_focused() {
                     self.docs[self.active].drawing_view.toggle_roughness_tool(String::new());
+                }
+            }
+            Act::DrawingThickness => {
+                if self.drawing_active() {
+                    if let Some(drawing) = self.active_drawing_mut() {
+                        drawing.toggle_thickness_tool();
+                    }
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.toggle_thickness_tool(String::new());
                 }
             }
             Act::Save => {
