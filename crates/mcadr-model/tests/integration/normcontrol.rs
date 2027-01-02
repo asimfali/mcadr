@@ -33,9 +33,10 @@ fn single_view_plate() -> Session {
             "standard": "ESKD", "format": "A3", "orientation": "landscape"
         }),
     );
-    // Legacy normcontrol tests on this synthetic plate deliberately omit thickness; the dedicated
-    // sheet_thickness_normcontrol_flags_missing_and_duplicate test exercises default settings.
+    // Legacy normcontrol tests on this synthetic plate deliberately omit thickness and general
+    // tolerance; dedicated tests exercise the default settings for those newer rules.
     set_automation_flag(&mut s, "dim_check_sheet_thickness", false);
+    set_automation_flag(&mut s, "dim_check_general_tolerance", false);
     s
 }
 
@@ -610,9 +611,10 @@ fn polygon_plate(points: &[[f64; 2]]) -> Session {
             "standard": "ESKD", "format": "A3", "orientation": "landscape"
         }),
     );
-    // Legacy normcontrol tests on this synthetic plate deliberately omit thickness; the dedicated
-    // sheet_thickness_normcontrol_flags_missing_and_duplicate test exercises default settings.
+    // Legacy normcontrol tests on this synthetic plate deliberately omit thickness and general
+    // tolerance; dedicated tests exercise the default settings for those newer rules.
     set_automation_flag(&mut s, "dim_check_sheet_thickness", false);
+    set_automation_flag(&mut s, "dim_check_general_tolerance", false);
     s
 }
 

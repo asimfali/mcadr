@@ -1702,6 +1702,7 @@ pub fn synthesize_flat_dimensions(
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x, y: placement[1] - pad_h, w: w.max(20.0), h: pad_h * 2.4 });
@@ -1733,6 +1734,7 @@ pub fn synthesize_flat_dimensions(
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(SheetRect { x: placement[0] - pad_h, y, w: pad_h * 2.4, h: h.max(20.0) });
@@ -1929,6 +1931,7 @@ pub fn synthesize_flat_dimensions(
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         if geom.resolve(&dim).is_some() {
             placed_boxes.push(bbox);
@@ -2792,6 +2795,7 @@ fn build_flange_dimension(
         role: Default::default(),
         qualifier: Default::default(),
         surface_link: Default::default(),
+        tolerance: None,
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -2862,6 +2866,7 @@ fn build_angle_dimension(
                     note_below: None,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 };
                 let Some(resolved) = geom.resolve_angle(&dim) else { continue };
                 if (resolved.sweep_rad - expected).abs().to_degrees() > 0.6 {
@@ -2954,6 +2959,7 @@ fn build_angle_dimension(
                             note_below: None,
                             role: Default::default(),
                             qualifier: Default::default(),
+                            tolerance: None,
                         };
                         let Some(line) = geom.resolve_angle(&dim) else { continue };
                         if (line.sweep_rad.to_degrees() - bend.angle_deg).abs() > 0.6 {
@@ -3038,6 +3044,7 @@ fn build_radius_dimension(
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             };
             if geom.resolve_radius(&dim).is_none() {
                 continue;
@@ -3249,6 +3256,7 @@ fn build_thickness_dimension(
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         if geom.resolve(&dim).is_some() {
             *side_tiers.entry((view, exit.chosen_side)).or_insert(0) += 1;
@@ -3328,6 +3336,7 @@ fn build_thickness_dimension(
         role: Default::default(),
         qualifier: Default::default(),
         surface_link: Default::default(),
+        tolerance: None,
     };
     geom.resolve(&dim)?;
     Some((DrawingAnnotation::Linear(dim), bbox))
@@ -3438,6 +3447,7 @@ fn build_overall_dimension(
         role: Default::default(),
         qualifier: Default::default(),
         surface_link: Default::default(),
+        tolerance: None,
     };
     let resolved = geom.resolve(&dim)?;
     if (resolved.nominal_mm - item.nominal).abs() > 0.35 {
@@ -3545,6 +3555,18 @@ pub enum RoughnessCollisionTarget {
     Table,
 }
 
+/// Why a tolerance field requires numeric deviations in brackets (GOST 2.307-2011, cl. 6.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToleranceFieldNumericReason {
+    /// Nominal size is not in the GOST 6636 normal linear size series (cl. 6.4a).
+    NotNormalSize,
+    /// Field is not provided by GOST 25347 or has no explicit numeric values (cl. 6.4b).
+    NonStandardField,
+    /// Asymmetric field of a marked ledge/shoulder dimension (cl. 6.4c).
+    LedgedAsymmetricField,
+}
+
 /// One deterministic norm-control finding for leaders, notes and technical requirements.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -3612,6 +3634,12 @@ pub enum NormcontrolIssue {
     DanglingFittingAllowanceNote,
     /// A reference or approximate dimension carries limiting deviations (GOST 2.307-2011, 4.13, 4.14а).
     ReferenceOrApproxHasTolerance { annotation: usize },
+    /// A tolerance field needs numeric deviations in brackets (GOST 2.307-2011, cl. 6.4).
+    ToleranceFieldNeedsNumericValues { annotation: usize, field: String, reason: ToleranceFieldNumericReason },
+    /// An angular dimension uses a letter tolerance field instead of numeric deviations (cl. 6.5).
+    AngularDimensionFieldTolerance { annotation: usize },
+    /// Working dimensions lack explicit deviations and no general tolerance record is given (cl. 6.1).
+    MissingGeneralToleranceRecord,
     /// Two non-reference dimensions measure the same geometry (allowed only as a reference repetition).
     DuplicateDimension { first_annotation: usize, second_annotation: usize },
     /// A closed linear dimension chain has no reference link (GOST 2.307-2011, 4.13).
@@ -3863,6 +3891,12 @@ pub fn sync_reference_technical_requirements(page: &DrawingPage, template: &Stan
     }
     if fitting_count > 0 && !style.fitting_allowance_note.trim().is_empty() {
         lines.push(marked_note(&style.fitting_allowance_mark, &style.fitting_allowance_note));
+    }
+    if let Some(general) = &page.general_tolerance {
+        let _ = super::push_unique_requirement(&mut lines, &general.record_text());
+    }
+    for note in &page.tolerance_notes {
+        let _ = super::push_unique_requirement(&mut lines, &note.record_text());
     }
     lines
 }
@@ -4167,6 +4201,9 @@ fn callout_collides_dimension(page: &DrawingPage, rect: SheetRect) -> BTreeSet<u
     for hit in page.dimension_hits() {
         if matches!(annotations.get(hit.annotation), Some(DrawingAnnotation::Leader(_))) {
             continue;
+        }
+        if page.dimension_hit_rect(hit).is_some_and(|text_rect| sheet_rects_overlap(rect, text_rect)) {
+            collided.insert(hit.annotation);
         }
         let Some(strokes) = page.strokes.get(hit.strokes.clone()) else { continue };
         if strokes.iter().any(|stroke| stroke.element == DrawingElement::DimensionLine && stroke_intersects_rect(*stroke, rect)) {
@@ -4902,17 +4939,29 @@ fn push_roughness_collision_issues(page: &DrawingPage, issues: &mut Vec<Normcont
         if contour_hit {
             issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Contour });
         }
+        let mut collided_dimensions = BTreeSet::new();
         for (&dimension_index, label) in &page.dimension_labels {
             if dimension_index == mark.annotation {
                 continue;
             }
             let label_rect = SheetRect { x: label.anchor[0], y: label.anchor[1], w: label.width_mm, h: label.height_mm };
             if sheet_rects_overlap(rect, label_rect) {
-                issues.push(NormcontrolIssue::RoughnessCollision {
-                    annotation: mark.annotation,
-                    target: RoughnessCollisionTarget::Dimension(dimension_index),
-                });
+                collided_dimensions.insert(dimension_index);
             }
+        }
+        for hit in page.dimension_hits() {
+            if hit.annotation == mark.annotation {
+                continue;
+            }
+            if page.dimension_hit_rect(hit).is_some_and(|text_rect| sheet_rects_overlap(rect, text_rect)) {
+                collided_dimensions.insert(hit.annotation);
+            }
+        }
+        for dimension_index in collided_dimensions {
+            issues.push(NormcontrolIssue::RoughnessCollision {
+                annotation: mark.annotation,
+                target: RoughnessCollisionTarget::Dimension(dimension_index),
+            });
         }
         for hit in page.dimension_hits() {
             if hit.annotation == mark.annotation {
@@ -4952,10 +5001,11 @@ fn push_roughness_collision_issues(page: &DrawingPage, issues: &mut Vec<Normcont
                 issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Overall });
             }
         }
-        for table in [page.bend_table_rect, page.hole_table_rect].into_iter().flatten() {
+        for table in [page.bend_table_rect, page.hole_table_rect, page.tolerance_table_rect].into_iter().flatten() {
             let table_rect = SheetRect { x: table[0], y: table[1], w: table[2], h: table[3] };
             if sheet_rects_overlap(rect, table_rect) {
                 issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Table });
+                break;
             }
         }
     }
@@ -5000,6 +5050,83 @@ fn push_sheet_thickness_issues(page: &DrawingPage, settings: &DrawingAutomationS
         issues.push(NormcontrolIssue::SheetThicknessMissing { thickness_mm: super::dimensions::format_sheet_thickness_label(thickness_mm) });
     } else if hits.len() > 1 {
         issues.push(NormcontrolIssue::SheetThicknessDuplicate { annotations: hits });
+    }
+}
+
+fn push_tolerance_field_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    let mut nominals: BTreeMap<usize, f64> = BTreeMap::new();
+    for (placed, annotation) in page.dimensions.dimensions.iter().zip(&page.dimensions.placed_annotations) {
+        if let Some(index) = *annotation
+            && let Some(nominal) = placed.geometry.nominal_mm()
+            && nominal.is_finite()
+        {
+            nominals.insert(index, nominal);
+        }
+    }
+    for (index, annotation) in page.annotations().iter().enumerate() {
+        let Some(tolerance) = annotation.tolerance() else { continue };
+        if matches!(annotation, DrawingAnnotation::Angular(_)) && matches!(tolerance, mcadr_drawing::tolerance::DimensionTolerance::Field { .. }) {
+            issues.push(NormcontrolIssue::AngularDimensionFieldTolerance { annotation: index });
+        }
+        let mcadr_drawing::tolerance::DimensionTolerance::Field { field, show_numeric_in_parens, upper_mm, lower_mm, ledge, .. } = tolerance else {
+            continue;
+        };
+        let field_text = field.trim().to_owned();
+        let nominal = nominals.get(&index).copied();
+        let lookup = nominal.and_then(|nominal| mcadr_drawing::tolerance::lookup_tolerance_field(nominal, &field_text));
+        let resolved_values = match (*upper_mm, *lower_mm) {
+            (Some(upper), Some(lower)) => Some((upper, lower)),
+            (Some(upper), None) => lookup.as_ref().map(|resolved| (upper, resolved.lower_mm)),
+            (None, Some(lower)) => lookup.as_ref().map(|resolved| (resolved.upper_mm, lower)),
+            (None, None) => lookup.as_ref().map(|resolved| (resolved.upper_mm, resolved.lower_mm)),
+        };
+        let shows_numeric = *show_numeric_in_parens && resolved_values.is_some();
+        if let Some(nominal) = nominal
+            && !mcadr_drawing::tolerance::is_gost_6636_normal(nominal)
+            && !shows_numeric
+        {
+            issues.push(NormcontrolIssue::ToleranceFieldNeedsNumericValues {
+                annotation: index,
+                field: field_text.clone(),
+                reason: ToleranceFieldNumericReason::NotNormalSize,
+            });
+        }
+        if !lookup.as_ref().is_some_and(|resolved| resolved.standard_25347) && !shows_numeric {
+            issues.push(NormcontrolIssue::ToleranceFieldNeedsNumericValues {
+                annotation: index,
+                field: field_text.clone(),
+                reason: ToleranceFieldNumericReason::NonStandardField,
+            });
+        }
+        if *ledge && resolved_values.is_some_and(|(upper, lower)| (upper + lower).abs() > 1e-9) && !shows_numeric {
+            issues.push(NormcontrolIssue::ToleranceFieldNeedsNumericValues {
+                annotation: index,
+                field: field_text,
+                reason: ToleranceFieldNumericReason::LedgedAsymmetricField,
+            });
+        }
+    }
+}
+
+fn tt_has_general_tolerance(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let text = line.to_lowercase().replace('ё', "е");
+        text.contains("общие допуски") || text.contains("30893.1")
+    })
+}
+
+fn push_general_tolerance_issues(page: &DrawingPage, lines: &[String], issues: &mut Vec<NormcontrolIssue>) {
+    if page.general_tolerance.is_some() || tt_has_general_tolerance(lines) {
+        return;
+    }
+    let missing_explicit = page.annotations().iter().any(|annotation| {
+        !matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_) | DrawingAnnotation::Slope(_))
+            && annotation.reference() != Some(true)
+            && annotation.qualifier() != Some(mcadr_drawing::dimension::DimensionQualifier::Approximate)
+            && annotation.tolerance().is_none()
+    });
+    if missing_explicit {
+        issues.push(NormcontrolIssue::MissingGeneralToleranceRecord);
     }
 }
 
@@ -5093,7 +5220,7 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
                 continue;
             }
             let text = [annotation.note().unwrap_or(""), annotation.note_below().unwrap_or("")].join(" ");
-            if note_has_tolerance(&text) {
+            if annotation.tolerance().is_some() || note_has_tolerance(&text) {
                 issues.push(NormcontrolIssue::ReferenceOrApproxHasTolerance { annotation: index });
             }
         }
@@ -5174,6 +5301,12 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
     }
     if settings.roughness_check_collisions {
         push_roughness_collision_issues(page, &mut issues);
+    }
+    if settings.dim_check_tolerance_fields {
+        push_tolerance_field_issues(page, &mut issues);
+    }
+    if settings.dim_check_general_tolerance {
+        push_general_tolerance_issues(page, lines, &mut issues);
     }
     let mut active = Vec::new();
     let mut muted = Vec::new();
@@ -5856,6 +5989,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         }));
         page.dimension_labels.insert(
             index,
@@ -6325,6 +6459,7 @@ mod tests {
                 role: Default::default(),
                 qualifier: Default::default(),
                 surface_link: Default::default(),
+                tolerance: None,
             })
         };
         let mut linear_page = hole_table_page(&fonts, serde_json::json!({ (table_key): {"view": "flat"} }));

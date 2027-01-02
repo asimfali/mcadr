@@ -1,0 +1,192 @@
+{
+  "format": "mcadr/1",
+  "parameters": {
+    "h": 90.0,
+    "t": 6.0,
+    "w": 140.0
+  },
+  "features": [
+    {
+      "name": "outline",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [
+          {
+            "point": "m",
+            "type": "fix"
+          },
+          {
+            "line": "bottom",
+            "point": "m",
+            "type": "midpoint"
+          },
+          {
+            "line": "bottom",
+            "type": "horizontal"
+          },
+          {
+            "line": "top",
+            "type": "horizontal"
+          },
+          {
+            "line": "left",
+            "type": "vertical"
+          },
+          {
+            "line": "right",
+            "type": "vertical"
+          },
+          {
+            "points": [
+              "a",
+              "b"
+            ],
+            "type": "horizontal_distance",
+            "value": "w"
+          },
+          {
+            "points": [
+              "a",
+              "d"
+            ],
+            "type": "vertical_distance",
+            "value": "h"
+          }
+        ],
+        "lines": {
+          "bottom": {
+            "from": "a",
+            "to": "b"
+          },
+          "left": {
+            "from": "d",
+            "to": "a"
+          },
+          "right": {
+            "from": "b",
+            "to": "c"
+          },
+          "top": {
+            "from": "c",
+            "to": "d"
+          }
+        },
+        "points": {
+          "a": [
+            0.0,
+            0.0
+          ],
+          "b": [
+            140.0,
+            0.0
+          ],
+          "c": [
+            140.0,
+            90.0
+          ],
+          "d": [
+            0.0,
+            90.0
+          ],
+          "m": [
+            70.0,
+            45.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "outline"
+      ],
+      "name": "plate",
+      "op": "extrude",
+      "z0": 0.0,
+      "z1": "t"
+    },
+    {
+      "face": "a5b6771cb252be4ce5807d72a33abb7c",
+      "inputs": [
+        "plate"
+      ],
+      "name": "holes",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "h1": {
+            "center": "p1",
+            "diameter": 8.0
+          },
+          "h2": {
+            "center": "p2",
+            "diameter": 8.0
+          },
+          "h3": {
+            "center": "p3",
+            "diameter": 8.0
+          },
+          "h4": {
+            "center": "p4",
+            "diameter": 8.0
+          },
+          "h5": {
+            "center": "p5",
+            "diameter": 12.0
+          },
+          "h6": {
+            "center": "p6",
+            "diameter": 12.0
+          },
+          "h7": {
+            "center": "p7",
+            "diameter": 18.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "p1": [
+            16.0,
+            61.0
+          ],
+          "p2": [
+            124.0,
+            61.0
+          ],
+          "p3": [
+            16.0,
+            119.0
+          ],
+          "p4": [
+            124.0,
+            119.0
+          ],
+          "p5": [
+            48.0,
+            90.0
+          ],
+          "p6": [
+            92.0,
+            90.0
+          ],
+          "p7": [
+            70.0,
+            111.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "plate",
+        "holes"
+      ],
+      "mode": "cut",
+      "name": "drilled",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    }
+  ]
+}

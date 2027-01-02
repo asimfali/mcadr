@@ -162,6 +162,38 @@ pub enum DrawingEdit {
         #[serde(default)]
         overall: Option<super::OverallRoughness>,
     },
+    SetDimensionTolerance {
+        index: usize,
+        #[serde(alias = "annotation_index")]
+        annotation: usize,
+        #[serde(default)]
+        tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
+    },
+    SetGeneralTolerance {
+        index: usize,
+        #[serde(default)]
+        tolerance: Option<mcadr_drawing::tolerance::GeneralTolerance>,
+    },
+    SetToleranceTable {
+        index: usize,
+        #[serde(default)]
+        table: Option<super::ToleranceTableConfig>,
+    },
+    MoveToleranceTable {
+        index: usize,
+        #[serde(default)]
+        origin: Option<[f64; 2]>,
+    },
+    SetToleranceZoneBoundaries {
+        index: usize,
+        #[serde(default)]
+        boundaries: Vec<super::ToleranceZoneBoundary>,
+    },
+    SetToleranceNotes {
+        index: usize,
+        #[serde(default)]
+        notes: Vec<super::ToleranceNote>,
+    },
     SetHoleGroupRoughness {
         index: usize,
         key: String,
@@ -360,6 +392,24 @@ pub fn run_drawing_with_settings(command: &DrawingCommand, settings: &super::Dra
             }
             DrawingEdit::SetOverallRoughness { index, overall } => {
                 session.set_overall_roughness(*index, overall.clone())?;
+            }
+            DrawingEdit::SetDimensionTolerance { index, annotation, tolerance } => {
+                session.set_dimension_tolerance(*index, *annotation, tolerance.clone())?;
+            }
+            DrawingEdit::SetGeneralTolerance { index, tolerance } => {
+                session.set_general_tolerance(*index, tolerance.clone())?;
+            }
+            DrawingEdit::SetToleranceTable { index, table } => {
+                session.set_sheet_tolerance_table(*index, table.clone())?;
+            }
+            DrawingEdit::MoveToleranceTable { index, origin } => {
+                session.set_sheet_tolerance_table_origin(*index, *origin)?;
+            }
+            DrawingEdit::SetToleranceZoneBoundaries { index, boundaries } => {
+                session.set_tolerance_zone_boundaries(*index, boundaries.clone())?;
+            }
+            DrawingEdit::SetToleranceNotes { index, notes } => {
+                session.set_tolerance_notes(*index, notes.clone())?;
             }
             DrawingEdit::SetHoleGroupRoughness { index, key, roughness } => {
                 session.set_hole_group_roughness(*index, key, roughness.clone())?;

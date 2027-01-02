@@ -18449,6 +18449,28 @@ impl Viewer {
             Some(crate::drawing::DrawingAction::EditTitleBlock(edit)) => {
                 self.send(Request::EditTitleBlock(edit));
             }
+            Some(crate::drawing::DrawingAction::SetGeneralTolerance(page, tolerance)) => {
+                let params = json!({"sheet": page.name, "tolerance": tolerance});
+                self.send(Request::Command("set_general_tolerance", params));
+            }
+            Some(crate::drawing::DrawingAction::SetToleranceTable(page, table)) => {
+                let params = json!({"sheet": page.name, "table": table});
+                self.send(Request::Command("set_tolerance_table", params));
+            }
+            Some(crate::drawing::DrawingAction::SetToleranceTableOrigin { sheet_index, origin }) => {
+                if let Some(page) = preview.pages.get(sheet_index) {
+                    let params = json!({"sheet": page.name, "origin": origin});
+                    self.send(Request::Command("set_tolerance_table_origin", params));
+                }
+            }
+            Some(crate::drawing::DrawingAction::SetToleranceZoneBoundaries(page, boundaries)) => {
+                let params = json!({"sheet": page.name, "boundaries": boundaries});
+                self.send(Request::Command("set_tolerance_zone_boundaries", params));
+            }
+            Some(crate::drawing::DrawingAction::SetToleranceNotes(page, notes)) => {
+                let params = json!({"sheet": page.name, "notes": notes});
+                self.send(Request::Command("set_tolerance_notes", params));
+            }
             Some(
                 crate::drawing::DrawingAction::SelectSheet(_)
                 | crate::drawing::DrawingAction::SetBendTableOrigin { .. }

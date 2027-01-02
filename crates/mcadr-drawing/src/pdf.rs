@@ -79,7 +79,7 @@ pub struct Page<'a> {
 
 /// A vector primitive with a line weight and an optional dash sequence.
 /// Use alternating painted and unpainted lengths for dashed or dash-dot strokes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stroke<'a> {
     pub element: DrawingElement,
     pub geometry: Geometry,
@@ -91,7 +91,7 @@ pub struct Stroke<'a> {
     pub round_caps: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Geometry {
     /// Closed, filled triangle, such as a dimension arrowhead.
     Triangle {

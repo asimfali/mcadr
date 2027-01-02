@@ -12,6 +12,11 @@ pub const BEND_LS_CALLOUT_KEY: &str = "bend-ls";
 pub const HOLE_TABLE_KEY: &str = "drawing.hole_table";
 pub const HOLE_TABLE_ORIGIN_KEY: &str = "drawing.hole_table_origin";
 pub const HOLE_CALLOUTS_KEY: &str = "drawing.hole_callouts";
+pub const GENERAL_TOLERANCE_KEY: &str = "drawing.general_tolerance";
+pub const TOLERANCE_TABLE_KEY: &str = "drawing.tolerance_table";
+pub const TOLERANCE_TABLE_ORIGIN_KEY: &str = "drawing.tolerance_table_origin";
+pub const TOLERANCE_ZONE_BOUNDARIES_KEY: &str = "drawing.tolerance_zone_boundaries";
+pub const TOLERANCE_NOTES_KEY: &str = "drawing.tolerance_notes";
 
 /// Manual overrides for one callout (bend order, hole callout or the `ЛС (N)` summary).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

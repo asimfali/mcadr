@@ -1092,6 +1092,50 @@ impl RoughnessStyle {
     }
 }
 
+/// Appearance and defaults of limit deviations, fits and general tolerances (GOST 2.307-2011, 6.1-6.12).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToleranceStyle {
+    /// Deviation font height as a fraction of the nominal font height (0.7 by default).
+    pub deviation_font_scale: f64,
+    /// Minimum deviation font height per GOST 2.304, mm (2.5 by default).
+    pub min_deviation_height_mm: f64,
+    /// Display fit fields linearly (`50H11/d11`) instead of a fraction.
+    pub fit_style_linear: bool,
+    /// Show numerical deviations in parentheses after a tolerance field by default (cl. 6.3-6.4).
+    pub default_show_numeric_in_parens: bool,
+    /// Align decimal places of upper/lower deviations with trailing zeros (cl. 6.7).
+    pub trailing_zero_alignment: bool,
+    /// Omit deviations equal to zero (cl. 6.6).
+    pub omit_zero_deviation: bool,
+    /// Default general-tolerance record for technical requirements (cl. 6.1-6.2).
+    pub default_general_tolerance: crate::tolerance::GeneralTolerance,
+}
+
+impl Default for ToleranceStyle {
+    fn default() -> Self {
+        Self {
+            deviation_font_scale: 0.7,
+            min_deviation_height_mm: 2.5,
+            fit_style_linear: false,
+            default_show_numeric_in_parens: false,
+            trailing_zero_alignment: true,
+            omit_zero_deviation: true,
+            default_general_tolerance: crate::tolerance::GeneralTolerance::default(),
+        }
+    }
+}
+
+impl ToleranceStyle {
+    pub fn valid(&self) -> bool {
+        self.deviation_font_scale.is_finite()
+            && (0.3..=1.0).contains(&self.deviation_font_scale)
+            && self.min_deviation_height_mm.is_finite()
+            && (1.0..=10.0).contains(&self.min_deviation_height_mm)
+            && self.default_general_tolerance.is_valid()
+    }
+}
+
 /// Layout mode for the coordinate and summary hole tables (GOST 2.307-2011, fig. 77).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1619,6 +1663,11 @@ pub struct DrawingAutomationSettings {
     pub tt_check_tool_and_fitting_notes: bool,
     /// Flag tolerances on reference or approximate dimensions (GOST 2.307-2011, 4.13/4.14а).
     pub dim_check_approx_no_tolerance: bool,
+    /// Flag tolerance fields that need numeric values in brackets (GOST 2.307-2011, 6.4) and
+    /// angular dimensions with letter fields (6.5).
+    pub dim_check_tolerance_fields: bool,
+    /// Flag working dimensions without explicit deviations when no general tolerance is recorded (6.1).
+    pub dim_check_general_tolerance: bool,
     /// Flag duplicate non-reference dimensions (allowed repeated reference marks excluded).
     pub dim_check_duplicates: bool,
     /// Flag closed linear dimension chains without a reference link (GOST 2.307-2011, 4.13).
@@ -1684,6 +1733,8 @@ impl Default for DrawingAutomationSettings {
             tt_check_all_reference_mode: true,
             tt_check_tool_and_fitting_notes: true,
             dim_check_approx_no_tolerance: true,
+            dim_check_tolerance_fields: true,
+            dim_check_general_tolerance: true,
             dim_check_duplicates: true,
             dim_check_closed_chains: true,
             dim_check_machined_unmachined: true,
@@ -2123,6 +2174,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub roughness: RoughnessStyle,
     #[serde(default)]
+    pub tolerance: ToleranceStyle,
+    #[serde(default)]
     pub hole_table: HoleTableStyle,
     #[serde(default)]
     pub hatch: HatchStyle,
@@ -2196,6 +2249,11 @@ impl StandardTemplate {
             return Err(SheetError::InvalidTemplate(
                 "invalid roughness style: height ratio must be in 1.5..=3, all-around diameter in 4..=5 mm, overall margin in 5..=10 mm, overall scale in 1..=2.5"
                     .into(),
+            ));
+        }
+        if !self.tolerance.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid tolerance style: font scale must be in 0.3..=1, minimum height in 1..=10 mm and the general tolerance must be valid".into(),
             ));
         }
         if !self.hatch.valid() {

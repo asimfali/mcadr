@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::font::{FontFace, TextStyle};
 use crate::pdf::{Geometry, Stroke};
-use crate::sheet::{Align, ChainTightEnd, DimensionArrow, DimensionStyle, DrawingElement, LeaderEnding, LeaderStyle, PlacedText, SheetRect};
+use crate::sheet::{
+    Align, ChainTightEnd, DimensionArrow, DimensionStyle, DrawingElement, LeaderEnding, LeaderStyle, PlacedText, SheetRect, ToleranceStyle,
+};
+use crate::tolerance::{self, DimensionTolerance};
 
 /// Role of a dimension on the drawing (GOST 2.307-2011, 4.11–4.15).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -161,6 +164,7 @@ pub enum LinearMark {
 }
 
 /// A resolved dimension. Positions are in sheet millimetres and the nominal is in model millimetres.
+#[derive(Clone)]
 pub struct LinearDimension {
     pub anchors: [[f64; 2]; 2],
     pub direction: LinearDirection,
@@ -174,9 +178,12 @@ pub struct LinearDimension {
     /// Signed shift of the number centre from the span midpoint along the dimension line, mm.
     pub label_offset: Option<f64>,
     pub number_placement: NumberPlacement,
+    /// Optional limit deviations / tolerance field / fit (GOST 2.307-2011, cl. 6).
+    pub tolerance: Option<DimensionTolerance>,
 }
 
 /// A selected sector between two straight edges, in sheet millimetres and radians.
+#[derive(Clone)]
 pub struct AngularLine {
     pub center: [f64; 2],
     pub radius_mm: f64,
@@ -189,9 +196,11 @@ pub struct AngularLine {
     pub reference: bool,
     pub role: DimensionRole,
     pub qualifier: DimensionQualifier,
+    pub tolerance: Option<DimensionTolerance>,
 }
 
 /// An arc length measured in the model, with both radii expressed on the sheet.
+#[derive(Clone)]
 pub struct ArcLengthLine {
     pub center: [f64; 2],
     pub radius_mm: f64,
@@ -203,6 +212,7 @@ pub struct ArcLengthLine {
     pub reference: bool,
     pub role: DimensionRole,
     pub qualifier: DimensionQualifier,
+    pub tolerance: Option<DimensionTolerance>,
 }
 
 /// How the radius line terminates on the side opposite its arrow.
@@ -246,6 +256,7 @@ impl SpherePrefix {
 }
 
 /// A radius resolved on the sheet, with an exact model nominal.
+#[derive(Clone)]
 pub struct RadiusLine {
     pub center: [f64; 2],
     pub radius_mm: f64,
@@ -259,9 +270,11 @@ pub struct RadiusLine {
     pub reference: bool,
     pub role: DimensionRole,
     pub qualifier: DimensionQualifier,
+    pub tolerance: Option<DimensionTolerance>,
 }
 
 /// Rectangular cross-section callout on a leader shelf (GOST 2.307-2011, cl. 5.58, fig. 79).
+#[derive(Clone)]
 pub struct RectSectionLine {
     pub tip: [f64; 2],
     pub placement: [f64; 2],
@@ -270,9 +283,11 @@ pub struct RectSectionLine {
     pub reference: bool,
     pub role: DimensionRole,
     pub qualifier: DimensionQualifier,
+    pub tolerance: Option<DimensionTolerance>,
 }
 
 /// Equal radii sharing a single horizontal shelf (GOST 2.307-2011, fig. 48).
+#[derive(Clone)]
 pub struct SharedRadiusLine {
     pub tips: Vec<[f64; 2]>,
     pub placement: [f64; 2],
@@ -280,6 +295,7 @@ pub struct SharedRadiusLine {
     pub reference: bool,
     pub role: DimensionRole,
     pub qualifier: DimensionQualifier,
+    pub tolerance: Option<DimensionTolerance>,
 }
 
 /// Variant of diameter dimensioning (GOST 2.307-2011, cl. 5.18a, 5.25, 5.38, 5.51).
@@ -302,6 +318,7 @@ impl DiameterStyle {
 }
 
 /// A diameter resolved on the sheet, with an exact model nominal.
+#[derive(Clone)]
 pub enum DiameterLine {
     Inside {
         center: [f64; 2],
@@ -312,6 +329,7 @@ pub enum DiameterLine {
         reference: bool,
         role: DimensionRole,
         qualifier: DimensionQualifier,
+        tolerance: Option<DimensionTolerance>,
     },
     Outside(LinearDimension),
     Broken {
@@ -323,6 +341,7 @@ pub enum DiameterLine {
         reference: bool,
         role: DimensionRole,
         qualifier: DimensionQualifier,
+        tolerance: Option<DimensionTolerance>,
     },
     Stepped {
         tip: [f64; 2],
@@ -332,6 +351,7 @@ pub enum DiameterLine {
         reference: bool,
         role: DimensionRole,
         qualifier: DimensionQualifier,
+        tolerance: Option<DimensionTolerance>,
     },
 }
 
@@ -413,6 +433,7 @@ pub struct DimensionLine {
     mark: LinearMark,
     reference: bool,
     qualifier: DimensionQualifier,
+    tolerance: Option<DimensionTolerance>,
     ordinate_origin: Option<usize>,
     label_offset: Option<f64>,
     number_placement: NumberPlacement,
@@ -468,6 +489,7 @@ impl LinearDimension {
             mark: self.mark,
             reference: self.reference,
             qualifier: self.qualifier,
+            tolerance: self.tolerance.clone(),
             ordinate_origin: (self.mark == LinearMark::Ordinate).then_some(usize::from(reversed)),
             label_offset: self.label_offset,
             number_placement: self.number_placement,
@@ -527,7 +549,7 @@ impl DimensionLine {
         labels: &DimensionLabelStyle,
     ) -> DimensionNumber {
         let text = dimension_label_text("", style.format_length(value), self.reference, self.qualifier, note, labels);
-        let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let width = tolerance_label_width(&text, self.tolerance.as_ref(), value, text_style, face);
         let mut anchor = self.tips[end];
         let axis = usize::from(self.along[0] != 0.0);
         let gap = style.text_gap(text_style.height_mm);
@@ -560,6 +582,8 @@ impl DimensionLine {
             radial_shelf: None,
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
+            text_tolerance: number_tolerance(self.tolerance.as_ref(), value),
+            tolerance_centered: false,
         }
     }
 
@@ -751,7 +775,7 @@ impl DimensionLine {
         } else {
             dimension_label_text(prefix, style.format_length(nominal_mm), reference, qualifier, note, labels)
         };
-        let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let label_width = tolerance_label_width(&text, self.tolerance.as_ref(), nominal_mm, text_style, face);
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
@@ -827,6 +851,8 @@ impl DimensionLine {
             radial_shelf,
             preferred_offset: label_offset,
             number_placement,
+            text_tolerance: number_tolerance(self.tolerance.as_ref(), nominal_mm),
+            tolerance_centered: true,
         };
         DimensionLayout { number, extension_lines, arrows }
     }
@@ -973,12 +999,20 @@ impl AngularLine {
         }
         let arc = DimensionArc { center, radius_mm, start_rad, sweep_rad };
         let text = dimension_label_text(prefix, angle_text(sweep_rad), self.reference, self.qualifier, note, labels);
-        arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text, extension_lines, arc_side: None }, [true, true])
+        arc.layout(
+            style,
+            width_mm,
+            text_style,
+            face,
+            strokes,
+            CircularNumber { text, extension_lines, arc_side: None, tolerance: self.tolerance.clone(), nominal_mm: 0.0 },
+            [true, true],
+        )
     }
 
     /// The `0°` mark at the start of the common arc of an angular ordinate series (figure 68).
     pub fn zero_number(&self, style: DimensionStyle, text_style: &TextStyle, face: &FontFace) -> DimensionNumber {
-        self.ray_number(self.start_rad, "0°".into(), style, text_style, face)
+        self.ray_number(self.start_rad, "0°".into(), style, text_style, face, None, 0.0)
     }
 
     /// The filled mark at the start of the common dimension arc (GOST 2.307-2011, 5.50, fig. 68).
@@ -987,11 +1021,22 @@ impl AngularLine {
     }
 
     /// A number at the end of the radial extension at `angle`, read along it (figure 68).
-    fn ray_number(&self, angle: f64, text: String, style: DimensionStyle, text_style: &TextStyle, face: &FontFace) -> DimensionNumber {
+    #[allow(clippy::too_many_arguments)]
+    fn ray_number(
+        &self,
+        angle: f64,
+        text: String,
+        style: DimensionStyle,
+        text_style: &TextStyle,
+        face: &FontFace,
+        tolerance: Option<&DimensionTolerance>,
+        nominal_mm: f64,
+    ) -> DimensionNumber {
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
-        let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
-        let [min, max] = face.ink_bounds_mm(&text, text_style).unwrap_or([[0.0; 2], [width, text_style.height_mm]]);
+        let nominal_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let width = tolerance_label_width(&text, tolerance, nominal_mm, text_style, face);
+        let [min, max] = face.ink_bounds_mm(&text, text_style).unwrap_or([[0.0; 2], [nominal_width, text_style.height_mm]]);
         let (sin, cos) = libm::sincos(angle);
         // Keep the baseline in (-90°, 90°]: a leftward or downward ray is read inwards.
         let direction_deg = angle.rem_euclid(std::f64::consts::TAU).to_degrees();
@@ -1032,6 +1077,8 @@ impl AngularLine {
             radial_shelf: None,
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
+            text_tolerance: number_tolerance(tolerance, nominal_mm),
+            tolerance_centered: false,
         }
     }
 
@@ -1050,7 +1097,7 @@ impl AngularLine {
     ) -> DimensionNumber {
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
-        let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let width = tolerance_label_width(&text, self.tolerance.as_ref(), 0.0, text_style, face);
         let tip = circular_point(self.center, angle, self.radius_mm);
         let (sin, _) = libm::sincos(angle);
         let up = if sin >= 0.0 { 1.0 } else { -1.0 };
@@ -1086,6 +1133,8 @@ impl AngularLine {
             radial_shelf: None,
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
+            text_tolerance: number_tolerance(self.tolerance.as_ref(), 0.0),
+            tolerance_centered: false,
         }
     }
 
@@ -1123,8 +1172,15 @@ impl AngularLine {
         // One arrow at the measured ray, pointing along the counting direction. The start
         // mark is a dot with `0°`, never an arrow (figure 68).
         let arrows = if sweep_rad >= 0.0 { [false, true] } else { [true, false] };
-        let mut layout =
-            arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text: String::new(), extension_lines, arc_side: None }, arrows);
+        let mut layout = arc.layout(
+            style,
+            width_mm,
+            text_style,
+            face,
+            strokes,
+            CircularNumber { text: String::new(), extension_lines, arc_side: None, tolerance: None, nominal_mm: 0.0 },
+            arrows,
+        );
         let text = dimension_label_text(prefix, angle_text(sweep.abs()), self.reference, self.qualifier, note, labels);
         let measured = start_rad + sweep_rad;
         let (sin, cos) = libm::sincos(measured);
@@ -1137,7 +1193,7 @@ impl AngularLine {
         layout.number = if reading_deg.abs() > style.shelf_angle_deg + 1e-6 {
             self.shelf_number(measured, text, style, width_mm, text_style, face, strokes)
         } else {
-            self.ray_number(measured, text, style, text_style, face)
+            self.ray_number(measured, text, style, text_style, face, self.tolerance.as_ref(), 0.0)
         };
         layout
     }
@@ -1216,6 +1272,8 @@ impl ArcLengthLine {
                 text: dimension_label_text("", style.format_length(nominal_mm), self.reference, self.qualifier, note, labels),
                 extension_lines: 2 + usize::from(disambiguate),
                 arc_side: Some((radius_mm - source_radius_mm).signum()),
+                tolerance: self.tolerance.clone(),
+                nominal_mm,
             },
             [true, true],
         )
@@ -1263,7 +1321,7 @@ impl RadiusLine {
         let arrow_length = style.arrow_length_mm;
         let text =
             dimension_label_text(&format!("{}R", sphere.as_str()), style.format_length(nominal_mm), self.reference, self.qualifier, note, labels);
-        let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let label_width = tolerance_label_width(&text, self.tolerance.as_ref(), nominal_mm, text_style, face);
         if let Some(tip) = corner {
             let delta = [placement[0] - tip[0], placement[1] - tip[1]];
             let dist = libm::hypot(delta[0], delta[1]);
@@ -1320,6 +1378,8 @@ impl RadiusLine {
                 }),
                 preferred_offset: None,
                 number_placement: NumberPlacement::Auto,
+                text_tolerance: number_tolerance(self.tolerance.as_ref(), nominal_mm),
+                tolerance_centered: true,
             };
             return DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] };
         }
@@ -1437,6 +1497,8 @@ impl RadiusLine {
             }),
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
+            text_tolerance: number_tolerance(self.tolerance.as_ref(), nominal_mm),
+            tolerance_centered: true,
         };
         DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
     }
@@ -1498,7 +1560,7 @@ impl SharedRadiusLine {
         let side_gap = left_over.max(right_over);
         let dot_diameter = leaders.dot_diameter(style.arrow_width_mm);
         let text = dimension_label_text("R", style.format_length(self.nominal_mm), self.reference, self.qualifier, note, labels);
-        let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let label_width = tolerance_label_width(&text, self.tolerance.as_ref(), self.nominal_mm, text_style, face);
         let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
         let y = self.placement[1];
         let left = self.placement[0] - shelf_len / 2.0;
@@ -1554,6 +1616,8 @@ impl SharedRadiusLine {
             radial_shelf: None,
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
+            text_tolerance: number_tolerance(self.tolerance.as_ref(), self.nominal_mm),
+            tolerance_centered: false,
         }
         .with_leaders(leaders);
         DimensionLayout { number, extension_lines: 0, arrows }
@@ -1682,6 +1746,8 @@ impl SlopeLine {
                 radial_shelf: None,
                 preferred_offset: None,
                 number_placement: NumberPlacement::Auto,
+                text_tolerance: None,
+                tolerance_centered: false,
             };
             return Some(DimensionLayout { number, extension_lines: 0, arrows: Vec::new() });
         }
@@ -1694,6 +1760,7 @@ impl SlopeLine {
 }
 
 /// Omitted chamfer with a leader at the restored corner (GOST 2.307-2011, fig. 57).
+#[derive(Clone)]
 pub struct ChamferCallout {
     pub tip: [f64; 2],
     pub placement: [f64; 2],
@@ -1701,6 +1768,7 @@ pub struct ChamferCallout {
     pub reference: bool,
     pub role: DimensionRole,
     pub qualifier: DimensionQualifier,
+    pub tolerance: Option<DimensionTolerance>,
 }
 
 impl ChamferCallout {
@@ -1739,7 +1807,7 @@ impl ChamferCallout {
         labels: &DimensionLabelStyle,
     ) -> DimensionLayout {
         let text = dimension_label_text("", chamfer_text(style, self.leg_mm), self.reference, self.qualifier, note, labels);
-        callout(self.tip, self.placement, text, style, width_mm, text_style, face, strokes)
+        callout_with_tolerance(self.tip, self.placement, text, style, width_mm, text_style, face, strokes, self.tolerance.as_ref(), self.leg_mm)
     }
 }
 
@@ -1784,7 +1852,18 @@ impl RectSectionLine {
     ) -> DimensionLayout {
         let core = format!("{}×{}", style.format_length(self.first_side_mm), style.format_length(self.second_side_mm));
         let text = dimension_label_text("", core, self.reference, self.qualifier, note, labels);
-        callout(self.tip, self.placement, text, style, width_mm, text_style, face, strokes)
+        callout_with_tolerance(
+            self.tip,
+            self.placement,
+            text,
+            style,
+            width_mm,
+            text_style,
+            face,
+            strokes,
+            self.tolerance.as_ref(),
+            self.first_side_mm,
+        )
     }
 }
 
@@ -1799,7 +1878,23 @@ fn callout(
     face: &FontFace,
     strokes: &mut Vec<Stroke<'static>>,
 ) -> DimensionLayout {
-    callout_with_leaders(tip, placement, text, style, LeaderStyle::default(), width_mm, text_style, face, strokes)
+    callout_with_tolerance(tip, placement, text, style, width_mm, text_style, face, strokes, None, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn callout_with_tolerance(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    text: String,
+    style: DimensionStyle,
+    width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+    tolerance: Option<&DimensionTolerance>,
+    nominal_mm: f64,
+) -> DimensionLayout {
+    callout_with_leaders_tolerance(tip, placement, text, style, LeaderStyle::default(), width_mm, text_style, face, strokes, tolerance, nominal_mm)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1814,11 +1909,28 @@ fn leader_shelf(
     face: &FontFace,
     strokes: &mut Vec<Stroke<'static>>,
 ) -> DimensionLayout {
+    leader_shelf_with_tolerance(start, placement, text, style, leaders, width_mm, text_style, face, strokes, None, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn leader_shelf_with_tolerance(
+    start: [f64; 2],
+    placement: [f64; 2],
+    text: String,
+    style: DimensionStyle,
+    leaders: LeaderStyle,
+    width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+    tolerance: Option<&DimensionTolerance>,
+    nominal_mm: f64,
+) -> DimensionLayout {
     let gap = leaders.text_gap(text_style.height_mm);
     let left_over = leaders.shelf_overrun_left(text_style.height_mm);
     let right_over = leaders.shelf_overrun_right(text_style.height_mm);
     let side_gap = left_over.max(right_over);
-    let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+    let label_width = tolerance_label_width(&text, tolerance, nominal_mm, text_style, face);
     let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
     let y = placement[1];
     let knee = [placement[0], y];
@@ -1854,6 +1966,8 @@ fn leader_shelf(
         radial_shelf: None,
         preferred_offset: None,
         number_placement: NumberPlacement::Auto,
+        text_tolerance: number_tolerance(tolerance, nominal_mm),
+        tolerance_centered: false,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines: 0, arrows: Vec::new() }
@@ -1871,6 +1985,23 @@ pub fn callout_with_leaders(
     face: &FontFace,
     strokes: &mut Vec<Stroke<'static>>,
 ) -> DimensionLayout {
+    callout_with_leaders_tolerance(tip, placement, text, style, leaders, width_mm, text_style, face, strokes, None, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn callout_with_leaders_tolerance(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    text: String,
+    style: DimensionStyle,
+    leaders: LeaderStyle,
+    width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+    tolerance: Option<&DimensionTolerance>,
+    nominal_mm: f64,
+) -> DimensionLayout {
     let dx = placement[0] - tip[0];
     let dy = placement[1] - tip[1];
     let len = libm::hypot(dx, dy);
@@ -1884,7 +2015,7 @@ pub fn callout_with_leaders(
         }
         start = drawn.line_start;
     }
-    let mut layout = leader_shelf(start, placement, text, style, leaders, width_mm, text_style, face, strokes);
+    let mut layout = leader_shelf_with_tolerance(start, placement, text, style, leaders, width_mm, text_style, face, strokes, tolerance, nominal_mm);
     layout.arrows = arrows;
     layout
 }
@@ -2013,6 +2144,8 @@ fn layout_holes_outside(
         radial_shelf: None,
         preferred_offset: None,
         number_placement: NumberPlacement::Auto,
+        text_tolerance: None,
+        tolerance_centered: false,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines, arrows }
@@ -2228,6 +2361,10 @@ impl DiameterLine {
     ) -> DimensionLayout {
         let (reference, _role, qualifier) = self.semantics();
         let prefix = format!("{}⌀", sphere.as_str());
+        let self_tolerance: Option<&DimensionTolerance> = match self {
+            Self::Inside { tolerance, .. } | Self::Broken { tolerance, .. } | Self::Stepped { tolerance, .. } => tolerance.as_ref(),
+            Self::Outside(linear) => linear.tolerance.as_ref(),
+        };
         match *self {
             Self::Outside(ref linear) => {
                 if let Some(line) = linear.line() {
@@ -2251,6 +2388,7 @@ impl DiameterLine {
                     reference: linear.reference,
                     role: linear.role,
                     qualifier: linear.qualifier,
+                    tolerance: linear.tolerance.clone(),
                 }
                 .layout_with_note_styled(sphere, note, style, width_mm, text_style, face, strokes, labels)
             }
@@ -2260,7 +2398,7 @@ impl DiameterLine {
                 let arrow_length = style.arrow_length_mm;
                 let tail_len = style.outside_arrow_tail();
                 let text = dimension_label_text(&prefix, style.format_length(nominal_mm), reference, qualifier, note, labels);
-                let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+                let label_width = tolerance_label_width(&text, self_tolerance, nominal_mm, text_style, face);
                 let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
                 let readable = if direction[0] < 0.0 || (direction[0] == 0.0 && direction[1] < 0.0) { -1.0 } else { 1.0 };
                 let along = direction.map(|c| c * readable);
@@ -2355,6 +2493,8 @@ impl DiameterLine {
                     radial_shelf: Some(radial_shelf),
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
                     number_placement: NumberPlacement::Auto,
+                    text_tolerance: number_tolerance(self_tolerance, nominal_mm),
+                    tolerance_centered: true,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows }
             }
@@ -2364,7 +2504,7 @@ impl DiameterLine {
                 let arrow_length = style.arrow_length_mm;
                 let tail_len = style.outside_arrow_tail();
                 let text = dimension_label_text(&prefix, style.format_length(nominal_mm), reference, qualifier, note, labels);
-                let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+                let label_width = tolerance_label_width(&text, self_tolerance, nominal_mm, text_style, face);
                 let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
                 let tip = std::array::from_fn(|i| center[i] + direction[i] * radius_mm);
                 let max_past = if style.broken_past_center_mm.is_some() { radius_mm * 0.9 } else { radius_mm * 0.5 };
@@ -2447,6 +2587,8 @@ impl DiameterLine {
                     radial_shelf: Some(radial_shelf),
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
                     number_placement: NumberPlacement::Auto,
+                    text_tolerance: number_tolerance(self_tolerance, nominal_mm),
+                    tolerance_centered: true,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -2455,7 +2597,7 @@ impl DiameterLine {
                 let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
                 let text = dimension_label_text(&prefix, style.format_length(nominal_mm), reference, qualifier, note, labels);
-                let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+                let label_width = tolerance_label_width(&text, self_tolerance, nominal_mm, text_style, face);
                 let delta = [placement[0] - tip[0], placement[1] - tip[1]];
                 let advance = delta[0] * normal[0] + delta[1] * normal[1];
                 let run = advance.max(arrow_length + label_width + 2.0 * side_gap);
@@ -2493,6 +2635,8 @@ impl DiameterLine {
                     radial_shelf: None,
                     preferred_offset: None,
                     number_placement: NumberPlacement::Auto,
+                    text_tolerance: number_tolerance(self_tolerance, nominal_mm),
+                    tolerance_centered: true,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -2516,6 +2660,8 @@ struct CircularNumber {
     text: String,
     extension_lines: usize,
     arc_side: Option<f64>,
+    tolerance: Option<DimensionTolerance>,
+    nominal_mm: f64,
 }
 
 impl DimensionArc {
@@ -2530,7 +2676,7 @@ impl DimensionArc {
         number: CircularNumber,
         arrows: [bool; 2],
     ) -> DimensionLayout {
-        let CircularNumber { text, extension_lines, arc_side } = number;
+        let CircularNumber { text, extension_lines, arc_side, tolerance, nominal_mm } = number;
         let Self { center, radius_mm, start_rad, sweep_rad } = self;
         let point = |angle, radius| circular_point(center, angle, radius);
         let angles = [start_rad, start_rad + sweep_rad];
@@ -2575,7 +2721,7 @@ impl DimensionArc {
 
         let (sin, cos) = libm::sincos(middle_angle);
         let along = if sin >= 0.0 { [sin, -cos] } else { [-sin, cos] };
-        let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let width = tolerance_label_width(&text, tolerance.as_ref(), nominal_mm, text_style, face);
         let gap = style.text_gap(text_style.height_mm);
         let side_gap = style.text_side_gap(text_style.height_mm);
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
@@ -2618,6 +2764,8 @@ impl DimensionArc {
             radial_shelf: None,
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
+            text_tolerance: number_tolerance(tolerance.as_ref(), nominal_mm),
+            tolerance_centered: true,
         };
         DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
@@ -2786,6 +2934,25 @@ impl DimensionStyle {
     }
 }
 
+#[derive(Clone)]
+struct NumberTolerance {
+    tolerance: DimensionTolerance,
+    style: ToleranceStyle,
+    nominal_mm: f64,
+}
+
+fn number_tolerance(tolerance: Option<&DimensionTolerance>, nominal_mm: f64) -> Option<NumberTolerance> {
+    tolerance.cloned().map(|tolerance| NumberTolerance { tolerance, style: ToleranceStyle::default(), nominal_mm })
+}
+
+fn tolerance_label_width(text: &str, tolerance: Option<&DimensionTolerance>, nominal_mm: f64, text_style: &TextStyle, face: &FontFace) -> f64 {
+    if let Some(tolerance) = tolerance {
+        tolerance::layout_tolerance_block(text, nominal_mm, tolerance, ToleranceStyle::default(), text_style, [0.0, 0.0], face).width_mm
+    } else {
+        face.measure_width_mm(text, text_style.height_mm, text_style.width_factor)
+    }
+}
+
 /// A number ready to place once all non-breakable drawing strokes are known.
 pub struct DimensionNumber {
     rules: NumberRules,
@@ -2803,6 +2970,8 @@ pub struct DimensionNumber {
     radial_shelf: Option<RadialShelf>,
     preferred_offset: Option<f64>,
     number_placement: NumberPlacement,
+    text_tolerance: Option<NumberTolerance>,
+    tolerance_centered: bool,
 }
 
 impl DimensionNumber {
@@ -2812,6 +2981,14 @@ impl DimensionNumber {
 
     pub fn with_leaders(mut self, leaders: LeaderStyle) -> Self {
         self.rules.leaders = leaders;
+        self
+    }
+
+    /// Use the active sheet `ToleranceStyle` for the tolerance block width, height and rendering.
+    pub fn with_tolerance_style(mut self, style: ToleranceStyle) -> Self {
+        if let Some(tolerance) = &mut self.text_tolerance {
+            tolerance.style = style;
+        }
         self
     }
 
@@ -2833,6 +3010,110 @@ impl DimensionNumber {
         annotations: &mut Vec<Stroke<'static>>,
         masks: &mut Vec<SheetClearance>,
     ) -> Option<PlacedText> {
+        self.place_with_output(face, width_mm, frame, solid, forbidden_rects, own_strokes, annotations, masks, None)
+    }
+
+    /// Places the number and appends additional tolerance fragments (deviations, fit numerator
+    /// and denominator, `Ⓜ`) to `texts`. The returned label is the nominal fragment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_with_texts(
+        self,
+        face: &FontFace,
+        width_mm: f64,
+        frame: SheetRect,
+        solid: &[Stroke<'_>],
+        forbidden_rects: &[SheetRect],
+        own_strokes: std::ops::Range<usize>,
+        annotations: &mut Vec<Stroke<'static>>,
+        masks: &mut Vec<SheetClearance>,
+        texts: &mut Vec<PlacedText>,
+    ) -> Option<PlacedText> {
+        self.place_with_output(face, width_mm, frame, solid, forbidden_rects, own_strokes, annotations, masks, Some(texts))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_with_output(
+        mut self,
+        face: &FontFace,
+        width_mm: f64,
+        frame: SheetRect,
+        solid: &[Stroke<'_>],
+        forbidden_rects: &[SheetRect],
+        own_strokes: std::ops::Range<usize>,
+        annotations: &mut Vec<Stroke<'static>>,
+        masks: &mut Vec<SheetClearance>,
+        extra_texts: Option<&mut Vec<PlacedText>>,
+    ) -> Option<PlacedText> {
+        if let Some(tolerance) = &self.text_tolerance {
+            let block = tolerance::layout_tolerance_block_with_stroke(
+                &self.label.text,
+                tolerance.nominal_mm,
+                &tolerance.tolerance,
+                tolerance.style.clone(),
+                &TextStyle { angle_deg: 0.0, ..self.label.style.clone() },
+                [0.0, 0.0],
+                face,
+                0.18,
+                self.label.element,
+            );
+            let old_width = self.label.width_mm;
+            let new_width = block.width_mm;
+            if self.tolerance_centered && new_width.is_finite() && old_width.is_finite() && (new_width - old_width).abs() > 1e-9 {
+                let shift = (old_width - new_width) * 0.5;
+                self.label.anchor[0] += self.along[0] * shift;
+                self.label.anchor[1] += self.along[1] * shift;
+            }
+            if new_width.is_finite() {
+                self.label.width_mm = new_width;
+            }
+        }
+        let text_tolerance = self.text_tolerance.clone();
+        let label = self.place_core(face, width_mm, frame, solid, forbidden_rects, own_strokes, annotations, masks)?;
+        if let Some(tolerance) = text_tolerance {
+            let block = tolerance::layout_tolerance_block_with_stroke(
+                &label.text,
+                tolerance.nominal_mm,
+                &tolerance.tolerance,
+                tolerance.style.clone(),
+                &label.style,
+                label.anchor,
+                face,
+                0.18,
+                label.element,
+            );
+            annotations.extend(block.strokes);
+            if let Some(texts) = extra_texts {
+                texts.extend(block.texts.into_iter().skip(1));
+            }
+        }
+        Some(label)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_core(
+        self,
+        face: &FontFace,
+        width_mm: f64,
+        frame: SheetRect,
+        solid: &[Stroke<'_>],
+        forbidden_rects: &[SheetRect],
+        own_strokes: std::ops::Range<usize>,
+        annotations: &mut Vec<Stroke<'static>>,
+        masks: &mut Vec<SheetClearance>,
+    ) -> Option<PlacedText> {
+        let block_local = self.text_tolerance.as_ref().map(|tolerance| {
+            tolerance::layout_tolerance_block_with_stroke(
+                &self.label.text,
+                tolerance.nominal_mm,
+                &tolerance.tolerance,
+                tolerance.style.clone(),
+                &TextStyle { angle_deg: 0.0, ..self.label.style.clone() },
+                [0.0, 0.0],
+                face,
+                0.18,
+                DrawingElement::DimensionText,
+            )
+        });
         let Self {
             rules,
             mut label,
@@ -2849,6 +3130,8 @@ impl DimensionNumber {
             radial_shelf,
             preferred_offset,
             number_placement,
+            text_tolerance: _,
+            tolerance_centered: _,
         } = self;
         let slanted_linear_shelf = number_placement.is_auto()
             && radial_shelf.is_some()
@@ -2860,8 +3143,25 @@ impl DimensionNumber {
         let attempt_stage = |allowed: &[NumberPlacement]| allowed.contains(&number_placement);
         let gap = rules.gap;
         let side_gap = rules.side_gap;
-        let mut mask = SheetClearance::for_text_padded(&label, face, side_gap / 2.0, gap / 2.0)?;
-        let ink_y_min = face.ink_bounds_mm(&label.text, &label.style).map_or(0.0, |[min, _]| min[1]);
+        let pad_x = side_gap / 2.0;
+        let pad_y = gap / 2.0;
+        let mut mask = if let Some(block) = &block_local {
+            let (sin, cos) = libm::sincos(label.style.angle_deg.to_radians());
+            SheetClearance {
+                anchor: label.anchor,
+                sin,
+                cos,
+                bounds: [
+                    [block.local_bounds[0][0] - pad_x, block.local_bounds[0][1] - pad_y],
+                    [block.local_bounds[1][0] + pad_x, block.local_bounds[1][1] + pad_y],
+                ],
+            }
+        } else {
+            SheetClearance::for_text_padded(&label, face, pad_x, pad_y)?
+        };
+        let ink_y_min = block_local
+            .as_ref()
+            .map_or_else(|| face.ink_bounds_mm(&label.text, &label.style).map_or(0.0, |[min, _]| min[1]), |block| block.local_bounds[0][1]);
         let arc = arc_mark.then(|| {
             let half_sweep = std::f64::consts::FRAC_PI_6;
             let radius_mm = label.width_mm.min(label.style.height_mm);
@@ -2894,6 +3194,9 @@ impl DimensionNumber {
             for (coordinate, normal) in label.anchor.iter_mut().zip(normal) {
                 *coordinate += normal * (baseline_gap - gap);
             }
+        }
+        if block_local.is_some() {
+            mask.anchor = label.anchor;
         }
         let mut spans = Vec::new();
         let forbidden_masks: Vec<_> = forbidden_rects.iter().copied().map(SheetClearance::from_rect).collect();
@@ -4051,6 +4354,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         check(large, 5, "5 отв. ⌀8", [20.0, 10.0], false);
         let small = DiameterLine::Inside {
@@ -4062,6 +4366,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         check(small, 6, "6 отв. ⌀4", [20.0, -10.0], true);
     }
@@ -4082,6 +4387,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let (_, label) = layout(dimension);
         let leaders = LeaderStyle::default();
@@ -4113,6 +4419,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let (_, label) = layout(dimension);
         assert_eq!(label.text, "40*");
@@ -4128,6 +4435,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
         let text = TextStyle::gost_regular(3.5);
@@ -4144,6 +4452,7 @@ mod tests {
             reference: true,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } = angular.layout(DimensionStyle::default(), 0.35, &text, face, &mut strokes);
@@ -4175,6 +4484,7 @@ mod tests {
                     role: Default::default(),
                     qualifier: Default::default(),
                     reference: false,
+                    tolerance: None,
                 };
                 let mut strokes = Vec::new();
                 let layout = line.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4234,6 +4544,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = line.layout_with_note(Some("**"), DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4261,6 +4572,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = line.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4294,6 +4606,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = line.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4361,11 +4674,12 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
             dimension.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &style, face, &mut strokes);
-        let original = layout(LinearDimension { ..dimension }).1.anchor;
+        let original = layout(LinearDimension { ..dimension.clone() }).1.anchor;
         let line = |x| line_stroke([x, 15.0], [x, 45.0], 0.35);
         let contour = [line(30.0)];
         let own_end = strokes.len();
@@ -4404,6 +4718,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let line = base.line().unwrap();
         let tip = line.tips[1];
@@ -4422,7 +4737,7 @@ mod tests {
         assert_eq!(shelf_from, knee);
         assert!((shelf_from[1] - shelf_to[1]).abs() < 1e-9);
 
-        let continuation = LinearDimension { number_placement: NumberPlacement::Continuation, ..base };
+        let continuation = LinearDimension { number_placement: NumberPlacement::Continuation, ..base.clone() };
         let line = continuation.line().unwrap();
         let mut strokes = Vec::new();
         let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
@@ -4431,7 +4746,7 @@ mod tests {
         assert!((label.style.angle_deg - libm::atan2(along[1], along[0]).to_degrees()).abs() < 1e-9, "explicit continuation stays along the line");
         assert_eq!(strokes.len(), own_end + 1, "explicit continuation adds only the straight continuation");
 
-        let leader = LinearDimension { number_placement: NumberPlacement::Leader, ..base };
+        let leader = LinearDimension { number_placement: NumberPlacement::Leader, ..base.clone() };
         let line = leader.line().unwrap();
         let mut strokes = Vec::new();
         let layout = line.layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text, face, &mut strokes);
@@ -4458,6 +4773,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = line.layout(SpherePrefix::None, DimensionStyle::default(), 0.35, &text, face, &mut strokes);
@@ -4499,6 +4815,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let line = dimension.line().unwrap();
         let mut strokes = Vec::new();
@@ -4534,6 +4851,7 @@ mod tests {
                 number_placement: NumberPlacement::Auto,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             });
             let bases: Vec<_> = strokes
                 .iter()
@@ -4559,6 +4877,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         assert_eq!(label.text, "12,34");
         assert_eq!(label.style.angle_deg, 90.0);
@@ -4590,6 +4909,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         assert_eq!(label.text, "1234,56");
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -4614,6 +4934,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         assert_eq!(label.style.angle_deg, 0.0);
     }
@@ -4631,6 +4952,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         assert_eq!(strokes.len(), 5);
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -4650,6 +4972,7 @@ mod tests {
                 number_placement: NumberPlacement::Auto,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             });
             assert_eq!(label.text, "40");
             assert_eq!(label.style.height_mm, 3.5);
@@ -4681,6 +5004,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = inclined.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4728,6 +5052,7 @@ mod tests {
                 role: Default::default(),
                 qualifier: Default::default(),
                 reference: false,
+                tolerance: None,
             };
             let mut strokes = Vec::new();
             let layout = shared.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4755,6 +5080,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = inside.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4774,6 +5100,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = continued.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4796,6 +5123,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = small.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4828,6 +5156,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = inside.layout(SpherePrefix::None, dimension_style, 0.25, &style, face, &mut strokes);
@@ -4864,6 +5193,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = broken.layout(SpherePrefix::None, dimension_style, 0.25, &style, face, &mut strokes);
@@ -4901,6 +5231,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = small.layout(SpherePrefix::None, dimension_style, 0.25, &style, face, &mut strokes);
@@ -4947,6 +5278,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = broken.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4966,6 +5298,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = broken_diag.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -4989,6 +5322,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = stepped.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -5016,6 +5350,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = vec![line_stroke([0.0, 12.0], [20.0, 12.0], 0.25)];
         let own_start = strokes.len();
@@ -5049,6 +5384,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let layout = dim.line().unwrap().layout_with_prefix(
             "2×10=",
@@ -5088,6 +5424,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let layout = dim.line().unwrap().layout_with_prefix(
             "2×10=",
@@ -5140,6 +5477,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let layout = dim.line().unwrap().layout_with_prefix(
             "2×10=",
@@ -5250,6 +5588,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = sphere_r.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -5267,6 +5606,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         let mut strokes = Vec::new();
         let layout = sphere_d.layout(SpherePrefix::Word, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -5284,6 +5624,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = square.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -5298,6 +5639,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = rect_ab.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -5312,6 +5654,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = rect_ba.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -5340,6 +5683,7 @@ mod tests {
                 number_placement: NumberPlacement::Auto,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             };
             let mut strokes = Vec::new();
             let layout = dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
@@ -5360,6 +5704,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let style = DimensionStyle {
             extension_gap_mm: 1.0,
@@ -5392,6 +5737,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = shared.layout_with_leaders(DimensionStyle::default(), leaders, 0.25, &text_style, face, &mut strokes);
@@ -5413,6 +5759,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let _ = broken.layout(
@@ -5452,6 +5799,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         let mut strokes = Vec::new();
         let layout = vertical.layout_holes_with_leaders(8, style, leaders, 0.25, &text_style, face, &mut strokes);
@@ -5481,6 +5829,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         let mut strokes = Vec::new();
         let layout = horizontal.layout_holes_with_leaders(8, style, leaders, 0.25, &text_style, face, &mut strokes);
@@ -5601,6 +5950,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let (_, centered) = layout(dimension);
         let shifted = LinearDimension {
@@ -5614,6 +5964,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let (_, moved) = layout(shifted);
         assert!((moved.anchor[0] - centered.anchor[0] - 6.0).abs() < 1e-9, "centered {:?}, moved {:?}", centered.anchor, moved.anchor);
@@ -5638,6 +5989,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -5671,6 +6023,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
 
         // (1) The number fits on the dimension line: no continuation or shelf is added.
@@ -5737,6 +6090,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -5774,6 +6128,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
 
         // (1) Fits along the radial line inside the arc.
@@ -5820,6 +6175,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = dimension.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
@@ -5853,6 +6209,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -5891,6 +6248,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             reference: false,
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let layout = radius.layout(DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
@@ -5921,6 +6279,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let style = DimensionStyle::default();
@@ -5962,6 +6321,7 @@ mod tests {
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -5994,6 +6354,7 @@ mod tests {
             qualifier: DimensionQualifier::Approximate,
             label_offset: None,
             number_placement: NumberPlacement::Auto,
+            tolerance: None,
         };
         let line = linear.line().unwrap();
         assert_eq!(
@@ -6011,6 +6372,7 @@ mod tests {
             reference: false,
             role: DimensionRole::Working,
             qualifier: DimensionQualifier::Approximate,
+            tolerance: None,
         };
         assert_eq!(label(angular.layout_with_prefix_and_note_styled("", None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈45°");
 
@@ -6025,6 +6387,7 @@ mod tests {
             reference: false,
             role: DimensionRole::Working,
             qualifier: DimensionQualifier::Approximate,
+            tolerance: None,
         };
         assert_eq!(label(arc.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈25");
 
@@ -6040,6 +6403,7 @@ mod tests {
             reference: false,
             role: DimensionRole::Working,
             qualifier: DimensionQualifier::Approximate,
+            tolerance: None,
         };
         assert_eq!(label(radius.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈R10");
 
@@ -6052,6 +6416,7 @@ mod tests {
             reference: false,
             role: DimensionRole::Working,
             qualifier: DimensionQualifier::Approximate,
+            tolerance: None,
         };
         assert_eq!(
             label(diameter.layout_with_note_styled(SpherePrefix::None, None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)),
@@ -6065,6 +6430,7 @@ mod tests {
             reference: false,
             role: DimensionRole::Working,
             qualifier: DimensionQualifier::Approximate,
+            tolerance: None,
         };
         assert_eq!(label(chamfer.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈2×45°");
 
@@ -6076,6 +6442,7 @@ mod tests {
             reference: false,
             role: DimensionRole::Working,
             qualifier: DimensionQualifier::Approximate,
+            tolerance: None,
         };
         assert_eq!(label(rect.layout_with_note_styled(None, dim_style, 0.35, &text_style, face, &mut strokes, &marks)), "≈10×20");
 
@@ -6094,7 +6461,7 @@ mod tests {
             assert!(slope_text.contains('≈') && slope_text.contains("1:20"), "slope approximate qualifier: {slope_text}");
         }
 
-        let reference = LinearDimension { reference: true, qualifier: DimensionQualifier::None, ..linear };
+        let reference = LinearDimension { reference: true, qualifier: DimensionQualifier::None, ..linear.clone() };
         assert_eq!(
             label(reference.line().unwrap().layout_with_note_styled(
                 None,
@@ -6123,7 +6490,7 @@ mod tests {
             )),
             "25"
         );
-        let tool = LinearDimension { qualifier: DimensionQualifier::ToolControlled, ..linear };
+        let tool = LinearDimension { qualifier: DimensionQualifier::ToolControlled, ..linear.clone() };
         assert_eq!(
             label(tool.line().unwrap().layout_with_note_styled(
                 None,
@@ -6137,7 +6504,7 @@ mod tests {
             )),
             "25*"
         );
-        let fitting = LinearDimension { qualifier: DimensionQualifier::FittingAllowance, ..linear };
+        let fitting = LinearDimension { qualifier: DimensionQualifier::FittingAllowance, ..linear.clone() };
         assert_eq!(
             label(fitting.line().unwrap().layout_with_note_styled(
                 None,
@@ -6182,5 +6549,278 @@ mod tests {
             assert_eq!(encoded, name);
             assert_eq!(serde_json::from_str::<SurfaceLink>(&encoded).unwrap(), link);
         }
+    }
+}
+
+#[cfg(test)]
+mod tolerance_integration_tests {
+    use super::*;
+    use crate::font::FontStore;
+    use crate::sheet::{SheetLayout, TableTemplate, ToleranceStyle};
+    use crate::tolerance::{AngularDeviation, AngularUnit, FitDisplayMode, FitPart, LimitBound};
+    use std::collections::BTreeMap;
+
+    fn fonts() -> FontStore {
+        FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap()
+    }
+
+    fn linear(nominal_mm: f64, tolerance: Option<DimensionTolerance>) -> LinearDimension {
+        LinearDimension {
+            anchors: [[0.0, 0.0], [50.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, 12.0],
+            nominal_mm,
+            mark: LinearMark::Plain,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            label_offset: None,
+            number_placement: NumberPlacement::Auto,
+            tolerance,
+        }
+    }
+
+    #[test]
+    fn linear_without_tolerance_stays_identical_and_with_tolerance_adds_block() {
+        let fonts = fonts();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let plain = linear(50.0, None);
+        let mut strokes = Vec::new();
+        let layout = plain.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text_style, face, &mut strokes);
+        assert_eq!(layout.number.label.text, "50");
+        let plain_width = layout.number.label.width_mm;
+        assert!((plain_width - face.measure_width_mm("50", 3.5, 1.0)).abs() < 1e-12);
+        let mut masks = Vec::new();
+        let mut texts = Vec::new();
+        let mut marks = strokes.clone();
+        let label = layout.number.place_with_texts(face, 0.35, frame, &[], &[], 0..usize::MAX, &mut marks, &mut masks, &mut texts).unwrap();
+        assert_eq!(label.text, "50");
+        assert!(texts.is_empty(), "no extra tolerance fragments without tolerance");
+
+        let with = linear(
+            50.0,
+            Some(DimensionTolerance::Field {
+                field: "H11".into(),
+                show_numeric_in_parens: true,
+                letter_nominal: false,
+                upper_mm: None,
+                lower_mm: None,
+                ledge: false,
+                dependent_mmc: false,
+            }),
+        );
+        let mut strokes2 = Vec::new();
+        let layout2 = with.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text_style, face, &mut strokes2);
+        assert_eq!(layout2.number.label.text, "50");
+        assert!(layout2.number.label.width_mm > plain_width);
+        let mut masks2 = Vec::new();
+        let mut texts2 = Vec::new();
+        let mut marks2 = strokes2.clone();
+        let label2 = layout2.number.place_with_texts(face, 0.35, frame, &[], &[], 0..usize::MAX, &mut marks2, &mut masks2, &mut texts2).unwrap();
+        assert_eq!(label2.text, "50");
+        let combined: String = std::iter::once(label2.text.as_str()).chain(texts2.iter().map(|t| t.text.as_str())).collect();
+        assert!(combined.contains("H11"));
+        assert!(combined.contains("+0,16"));
+        assert_eq!(texts2.iter().filter(|t| !t.text.is_empty()).count(), 2);
+        assert_eq!(masks2.len(), 1);
+        assert!(masks2[0].bounds_rect().w > plain_width);
+    }
+
+    #[test]
+    fn narrow_linear_tolerance_goes_to_shelf_and_avoids_forbidden_rect() {
+        let fonts = fonts();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let mut dim = linear(5.0, Some(DimensionTolerance::Limits { upper_mm: 0.025, lower_mm: -0.015, dependent_mmc: false }));
+        dim.anchors = [[0.0, 0.0], [5.0, 0.0]];
+        let mut strokes = Vec::new();
+        let layout = dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text_style, face, &mut strokes);
+        assert!(layout.number.label.width_mm > 5.0, "block wider than the dimension span");
+        let before = strokes.len();
+        let forbidden = [SheetRect { x: 1.0, y: 10.0, w: 4.0, h: 4.0 }];
+        let mut masks = Vec::new();
+        let mut texts = Vec::new();
+        let label = layout.number.place_with_texts(face, 0.35, frame, &[], &forbidden, 0..usize::MAX, &mut strokes, &mut masks, &mut texts).unwrap();
+        assert_eq!(label.text, "5");
+        assert!(texts.len() >= 2, "two-level deviations placed with the number");
+        assert!(strokes.len() > before, "shelf/leader strokes added for the widened block");
+        assert!(!masks.is_empty());
+    }
+
+    #[test]
+    fn angular_radius_diameter_chamfer_and_arc_support_tolerance() {
+        let fonts = fonts();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let place = |number: DimensionNumber, strokes: &mut Vec<Stroke<'static>>| -> (PlacedText, Vec<PlacedText>) {
+            let mut texts = Vec::new();
+            let label = number.place_with_texts(face, 0.25, frame, &[], &[], 0..usize::MAX, strokes, &mut Vec::new(), &mut texts).unwrap();
+            (label, texts)
+        };
+
+        let angular = AngularLine {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            start_rad: 0.0,
+            sweep_rad: std::f64::consts::FRAC_PI_4,
+            extensions_from: [0.0, 0.0],
+            from_zero: false,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            tolerance: Some(DimensionTolerance::Angular {
+                symmetric: Some(AngularDeviation::new(30.0, AngularUnit::Minute)),
+                upper: None,
+                lower: None,
+                dependent_mmc: false,
+            }),
+        };
+        let mut strokes = Vec::new();
+        let layout = angular.layout(DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
+        assert_eq!(layout.number.label.text, "45°");
+        let (label, extra) = place(layout.number, &mut strokes);
+        assert_eq!(label.text, "45°");
+        assert!(extra.iter().any(|t| t.text == "±30′"));
+
+        let radius = RadiusLine {
+            center: [0.0, 0.0],
+            radius_mm: 10.0,
+            direction: [1.0, 0.0],
+            placement: [5.0, 1.0],
+            nominal_mm: 10.0,
+            line_style: RadiusStyle::Short,
+            corner: None,
+            sphere: SpherePrefix::None,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            tolerance: Some(DimensionTolerance::Limits { upper_mm: 0.1, lower_mm: -0.1, dependent_mmc: false }),
+        };
+        let mut strokes = Vec::new();
+        let layout = radius.layout(DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
+        assert_eq!(layout.number.label.text, "R10");
+        let (label, extra) = place(layout.number, &mut strokes);
+        assert_eq!(label.text, "R10");
+        assert!(extra.iter().any(|t| t.text == "±0,1"));
+
+        let diameter = DiameterLine::Inside {
+            center: [0.0, 0.0],
+            radius_mm: 15.0,
+            direction: [1.0, 0.0],
+            placement: [5.0, 2.0],
+            nominal_mm: 30.0,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            tolerance: Some(DimensionTolerance::Limits { upper_mm: 0.05, lower_mm: 0.0, dependent_mmc: false }),
+        };
+        let mut strokes = Vec::new();
+        let layout = diameter.layout(SpherePrefix::None, DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
+        assert!(layout.number.label.text.starts_with('⌀'));
+        let (_, extra) = place(layout.number, &mut strokes);
+        assert!(extra.iter().any(|t| t.text == "+0,05"));
+
+        let chamfer = ChamferCallout {
+            tip: [0.0, 0.0],
+            placement: [15.0, 12.0],
+            leg_mm: 2.0,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            tolerance: Some(DimensionTolerance::Symmetric { value_mm: 0.1, dependent_mmc: false }),
+        };
+        let mut strokes = Vec::new();
+        let layout = chamfer.layout(DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
+        assert_eq!(layout.number.label.text, "2×45°");
+        let (_, extra) = place(layout.number, &mut strokes);
+        assert!(extra.iter().any(|t| t.text == "±0,1"));
+
+        let arc = ArcLengthLine {
+            center: [0.0, 0.0],
+            radius_mm: 20.0,
+            source_radius_mm: 20.0,
+            start_rad: 0.0,
+            sweep_rad: 0.5,
+            nominal_mm: 10.0,
+            concentric: false,
+            reference: false,
+            role: DimensionRole::Working,
+            qualifier: DimensionQualifier::None,
+            tolerance: Some(DimensionTolerance::LimitBound { bound: LimitBound::Max, dependent_mmc: false }),
+        };
+        let mut strokes = Vec::new();
+        let layout = arc.layout(DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
+        assert_eq!(layout.number.label.text, "10");
+        let (_, extra) = place(layout.number, &mut strokes);
+        assert!(extra.iter().any(|t| t.text.trim() == "max"));
+    }
+
+    #[test]
+    fn fit_block_places_with_fraction_and_exports_pdf() {
+        let fonts = fonts();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: 0.0, y: 0.0, w: 210.0, h: 297.0 };
+        let dim = LinearDimension {
+            tolerance: Some(DimensionTolerance::Fit {
+                hole: FitPart::field("H11"),
+                shaft: FitPart::field("d11"),
+                mode: FitDisplayMode::FractionFields,
+                dependent_mmc: true,
+            }),
+            placement: [0.0, 40.0],
+            anchors: [[20.0, 0.0], [70.0, 0.0]],
+            ..linear(50.0, None)
+        };
+        let mut strokes = Vec::new();
+        let layout = dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.35, &text_style, face, &mut strokes);
+        let mut texts = Vec::new();
+        let label = layout.number.place_with_texts(face, 0.35, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new(), &mut texts).unwrap();
+        assert_eq!(label.text, "50");
+        let combined: String = std::iter::once(label.text.as_str()).chain(texts.iter().map(|t| t.text.as_str())).collect();
+        assert!(combined.contains("H11") && combined.contains("d11") && combined.ends_with('Ⓜ'));
+        assert!(strokes.iter().any(|stroke| matches!(stroke.geometry, Geometry::Line { .. })));
+        let mut sheet_texts = vec![label];
+        sheet_texts.extend(texts);
+        let sheet = SheetLayout {
+            pdf: Default::default(),
+            colors: BTreeMap::new(),
+            format: "A4".into(),
+            size_mm: [210.0, 297.0],
+            origin_x_mm: 0.0,
+            frame,
+            lines: Vec::new(),
+            texts: sheet_texts,
+            hash: [0; 32],
+        };
+        let _ =
+            TableTemplate { columns_mm: vec![], rows_mm: vec![], header_rows: 0, auto_merge: false, thin_h: vec![], thin_v: vec![], cells: vec![] };
+        let pdf = crate::pdf::export(&[crate::pdf::Page { sheet: &sheet, strokes: &strokes }], &fonts).unwrap();
+        assert!(String::from_utf8_lossy(&pdf[..4]) == "%PDF");
+        let again = crate::pdf::export(&[crate::pdf::Page { sheet: &sheet, strokes: &strokes }], &fonts).unwrap();
+        assert_eq!(pdf, again);
+        let _ = ToleranceStyle::default();
+    }
+
+    #[test]
+    fn tolerance_style_defaults_without_breaking_existing_standard_json() {
+        let style: ToleranceStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(style, ToleranceStyle::default());
+        assert_eq!(style.deviation_font_scale, 0.7);
+        assert_eq!(style.min_deviation_height_mm, 2.5);
+        assert!(!style.fit_style_linear);
+        assert!(!style.default_show_numeric_in_parens);
+        assert!(style.trailing_zero_alignment);
+        assert!(style.omit_zero_deviation);
+        assert_eq!(style.default_general_tolerance.record_text(), "Общие допуски по ГОСТ 30893.1: H14, h14, ±IT14/2");
+        assert!(style.valid());
+        let invalid = ToleranceStyle { deviation_font_scale: 0.1, ..style.clone() };
+        assert!(!invalid.valid());
+        assert!(serde_json::from_str::<ToleranceStyle>(r#"{"deviation_font_scale":0.5}"#).unwrap().valid());
+        assert!(serde_json::from_str::<ToleranceStyle>(r#"{"bogus":true}"#).is_err());
     }
 }

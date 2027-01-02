@@ -2740,6 +2740,213 @@ impl DrawingSession {
         })
     }
 
+    /// Set or clear structured limit deviations / tolerance field / fit of one dimension annotation.
+    pub fn set_dimension_tolerance(
+        &mut self,
+        sheet_index: usize,
+        annotation_index: usize,
+        tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
+    ) -> Result<(), String> {
+        if let Some(tolerance) = &tolerance
+            && !tolerance.is_valid()
+        {
+            return Err("invalid dimension tolerance".into());
+        }
+        use super::dimensions::METADATA_KEY;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata = sheet.get_mut("metadata").and_then(Value::as_object_mut).ok_or("sheet metadata is missing")?;
+            let annotations = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing annotations are missing")?;
+            let entry =
+                annotations.get_mut(annotation_index).ok_or_else(|| format!("drawing annotation index {annotation_index} is out of range"))?;
+            let mut annotation: super::dimensions::DrawingAnnotation =
+                serde_json::from_value(entry.clone()).map_err(|e| format!("invalid drawing annotation: {e}"))?;
+            if !annotation.set_tolerance(tolerance) {
+                return Err("this annotation does not support limit deviations".into());
+            }
+            *entry = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Set or clear the general tolerance record of sheet `sheet_index` and keep its technical
+    /// requirements item in sync without duplicates.
+    pub fn set_general_tolerance(&mut self, sheet_index: usize, tolerance: Option<mcadr_drawing::tolerance::GeneralTolerance>) -> Result<(), String> {
+        if let Some(tolerance) = &tolerance
+            && !tolerance.is_valid()
+        {
+            return Err("invalid general tolerance".into());
+        }
+        use super::dimensions::TECHNICAL_REQUIREMENTS_KEY;
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                sheet.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            let old_record = metadata
+                .get(super::GENERAL_TOLERANCE_KEY)
+                .cloned()
+                .map(serde_json::from_value::<Option<mcadr_drawing::tolerance::GeneralTolerance>>)
+                .transpose()
+                .map_err(|e| format!("invalid general tolerance: {e}"))?
+                .flatten()
+                .map(|general| general.record_text());
+            let mut lines: Vec<String> = metadata
+                .get(TECHNICAL_REQUIREMENTS_KEY)
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid technical requirements: {e}"))?
+                .unwrap_or_default();
+            if let Some(old_record) = &old_record {
+                let normalize = |line: &str| line.trim().trim_end_matches('.').trim().to_lowercase();
+                let old_key = normalize(old_record);
+                lines.retain(|line| normalize(line) != old_key);
+            }
+            match &tolerance {
+                Some(general) => {
+                    metadata.insert(super::GENERAL_TOLERANCE_KEY.into(), serde_json::to_value(general).map_err(|e| e.to_string())?);
+                    let record = general.record_text();
+                    let normalize = |line: &str| line.trim().trim_end_matches('.').trim().to_lowercase();
+                    let key = normalize(&record);
+                    if !lines.iter().any(|line| normalize(line) == key) {
+                        lines.push(record);
+                    }
+                }
+                None => {
+                    metadata.remove(super::GENERAL_TOLERANCE_KEY);
+                }
+            }
+            if lines.is_empty() {
+                metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
+            } else {
+                metadata.insert(TECHNICAL_REQUIREMENTS_KEY.into(), serde_json::to_value(lines).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
+    /// Set or remove (`None`) the limit-deviation table configuration of sheet `sheet_index`.
+    pub fn set_sheet_tolerance_table(&mut self, sheet_index: usize, table: Option<super::ToleranceTableConfig>) -> Result<(), String> {
+        if let Some(table) = &table
+            && !table.is_valid()
+        {
+            return Err("tolerance table origin must be finite".into());
+        }
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            match table {
+                Some(table) => {
+                    metadata.insert(super::TOLERANCE_TABLE_KEY.into(), serde_json::to_value(&table).map_err(|e| e.to_string())?);
+                }
+                None => {
+                    metadata.remove(super::TOLERANCE_TABLE_KEY);
+                    metadata.remove(super::TOLERANCE_TABLE_ORIGIN_KEY);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Override the tolerance table bottom-left origin in sheet mm (`None` restores automatic placement).
+    pub fn set_sheet_tolerance_table_origin(&mut self, sheet_index: usize, origin: Option<[f64; 2]>) -> Result<(), String> {
+        if let Some(origin) = origin
+            && !origin.iter().all(|value| value.is_finite())
+        {
+            return Err("tolerance table origin must be finite".into());
+        }
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            match origin {
+                Some(origin) => {
+                    metadata.insert(super::TOLERANCE_TABLE_ORIGIN_KEY.into(), serde_json::to_value(origin).map_err(|e| e.to_string())?);
+                    if !metadata.contains_key(super::TOLERANCE_TABLE_KEY) {
+                        metadata.insert(
+                            super::TOLERANCE_TABLE_KEY.into(),
+                            serde_json::to_value(super::ToleranceTableConfig::default()).map_err(|e| e.to_string())?,
+                        );
+                    }
+                }
+                None => {
+                    metadata.remove(super::TOLERANCE_TABLE_ORIGIN_KEY);
+                    if let Some(config) = metadata.get_mut(super::TOLERANCE_TABLE_KEY).and_then(Value::as_object_mut) {
+                        config.remove("origin");
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Replace all zone boundaries between surface portions with different deviations (cl. 6.9).
+    pub fn set_tolerance_zone_boundaries(&mut self, sheet_index: usize, boundaries: Vec<super::ToleranceZoneBoundary>) -> Result<(), String> {
+        if let Some(boundary) = boundaries.iter().find(|boundary| !boundary.is_valid()) {
+            return Err(format!("invalid tolerance zone boundary at {:?}", boundary.points));
+        }
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            if boundaries.is_empty() {
+                metadata.remove(super::TOLERANCE_ZONE_BOUNDARIES_KEY);
+            } else {
+                metadata.insert(super::TOLERANCE_ZONE_BOUNDARIES_KEY.into(), serde_json::to_value(&boundaries).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
+    /// Replace technical-requirement tolerance notes (scatter, accumulated error, hole axes, cl. 6.10/6.12).
+    pub fn set_tolerance_notes(&mut self, sheet_index: usize, notes: Vec<super::ToleranceNote>) -> Result<(), String> {
+        if notes.iter().any(|note| !note.is_valid()) {
+            return Err("tolerance note text must not be empty".into());
+        }
+        use super::dimensions::TECHNICAL_REQUIREMENTS_KEY;
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            let old_notes: Vec<super::ToleranceNote> = metadata
+                .get(super::TOLERANCE_NOTES_KEY)
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid tolerance notes: {e}"))?
+                .unwrap_or_default();
+            let mut lines: Vec<String> = metadata
+                .get(TECHNICAL_REQUIREMENTS_KEY)
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid technical requirements: {e}"))?
+                .unwrap_or_default();
+            let normalize = |line: &str| line.trim().trim_end_matches('.').trim().to_lowercase();
+            let old_keys: std::collections::BTreeSet<String> = old_notes.iter().map(|note| normalize(&note.record_text())).collect();
+            lines.retain(|line| !old_keys.contains(&normalize(line)));
+            for note in &notes {
+                let record = note.record_text();
+                let key = normalize(&record);
+                if !lines.iter().any(|line| normalize(line) == key) {
+                    lines.push(record);
+                }
+            }
+            if notes.is_empty() {
+                metadata.remove(super::TOLERANCE_NOTES_KEY);
+            } else {
+                metadata.insert(super::TOLERANCE_NOTES_KEY.into(), serde_json::to_value(&notes).map_err(|e| e.to_string())?);
+            }
+            if lines.is_empty() {
+                metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
+            } else {
+                metadata.insert(TECHNICAL_REQUIREMENTS_KEY.into(), serde_json::to_value(lines).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
     /// Switch all-reference sheet mode on standalone sheet `index`.
     pub fn set_all_dimensions_reference(&mut self, sheet_index: usize, enabled: bool) -> Result<(), String> {
         use super::dimensions::ALL_DIMENSIONS_REFERENCE_KEY;

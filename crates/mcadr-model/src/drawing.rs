@@ -47,7 +47,10 @@ pub use automation::{
 mod command;
 pub mod deletion;
 pub mod dimensions;
-pub use dimensions::{OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment};
+pub use dimensions::{
+    OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment, ToleranceNote, ToleranceNoteKind, ToleranceTableConfig,
+    ToleranceZoneBoundary,
+};
 mod document;
 pub mod linked_properties;
 pub mod numbering;
@@ -87,8 +90,9 @@ use dimensions::{
     MUTED_NORMCONTROL_ISSUES_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY, chain_ends, clip_segment_to_circle, stagger_sides,
 };
 pub use linked::{
-    BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, CalloutOverride, HOLE_CALLOUTS_KEY,
-    HOLE_ROUGHNESS_KEY, HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, OVERALL_ROUGHNESS_KEY, TABLE_KEY, bend_callout_overrides_value,
+    BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, CalloutOverride, GENERAL_TOLERANCE_KEY,
+    HOLE_CALLOUTS_KEY, HOLE_ROUGHNESS_KEY, HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, OVERALL_ROUGHNESS_KEY, TABLE_KEY,
+    TOLERANCE_NOTES_KEY, TOLERANCE_TABLE_KEY, TOLERANCE_TABLE_ORIGIN_KEY, TOLERANCE_ZONE_BOUNDARIES_KEY, bend_callout_overrides_value,
     callout_overrides_value, hole_callout_key, parse_bend_callout_overrides, parse_callout_overrides,
 };
 pub use linked::{
@@ -98,6 +102,7 @@ pub use mcadr_drawing::pdf::PdfOverrides;
 use mcadr_drawing::sheet::{
     TableTemplate, append_table, append_table_above_title_block, append_table_at, layout_table_pages, substitute_placeholders, title_block_width_mm,
 };
+use mcadr_drawing::tolerance::{DimensionTolerance, GeneralTolerance, ToleranceTableRow, tolerance_table_template};
 pub(crate) use standard::changes as standard_changes;
 pub use standard::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 pub const STANDARD_KEY: &str = "drawing_standard";
@@ -395,6 +400,22 @@ pub struct DrawingPage {
     pub overall_roughness_placement: Option<[f64; 2]>,
     /// Per-group roughness designations configured on the sheet.
     pub hole_roughness: BTreeMap<String, RoughnessDesignation>,
+    /// General tolerance record of the sheet (GOST 2.307-2011, 6.1-6.2).
+    pub general_tolerance: Option<GeneralTolerance>,
+    /// Limit-deviation table configuration when the table is shown (table 2).
+    pub tolerance_table_config: Option<ToleranceTableConfig>,
+    pub tolerance_table_shown: bool,
+    pub tolerance_table_rect: Option<[f64; 4]>,
+    /// Unique dimension sizes with tolerance fields rendered in the table.
+    pub tolerance_table_rows: Vec<ToleranceTableRow>,
+    /// Zone boundaries between surface portions with different deviations (cl. 6.9).
+    pub tolerance_zone_boundaries: Vec<ToleranceZoneBoundary>,
+    /// Technical-requirement tolerance notes (cl. 6.10, 6.12).
+    pub tolerance_notes: Vec<ToleranceNote>,
+    /// Ink rectangle of the generated general-tolerance TT item, for D520 selection/highlight.
+    pub general_tolerance_rect: Option<[f64; 4]>,
+    /// Ink rectangles of technical-requirement tolerance notes keyed by `tolerance_notes` index.
+    pub tolerance_note_rects: BTreeMap<usize, [f64; 4]>,
     /// Placed local roughness marks of this layout (for norm-control and the UI).
     pub roughness_marks: Vec<PlacedRoughnessMark>,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
@@ -473,6 +494,7 @@ struct DimensionLayers {
     tech_req_texts: std::ops::Range<usize>,
     bend_table_texts: std::ops::Range<usize>,
     hole_table_texts: std::ops::Range<usize>,
+    tolerance_table_texts: std::ops::Range<usize>,
     texts_at: usize,
     blocked: Vec<[f64; 2]>,
     reserved_rects: Vec<SheetRect>,
@@ -501,6 +523,25 @@ enum PlacedGeometry {
     Slope(SlopeLine, SlopeFormat),
     Leader(LeaderCallout),
     Roughness(ResolvedRoughness),
+}
+
+impl PlacedGeometry {
+    fn nominal_mm(&self) -> Option<f64> {
+        match self {
+            Self::Linear(line, _) => Some(line.nominal_mm),
+            Self::ArcLength(line) => Some(line.nominal_mm),
+            Self::Radius(line) => Some(line.nominal_mm),
+            Self::SharedRadius(line) => Some(line.nominal_mm),
+            Self::Diameter(line, _, _) => match line {
+                DiameterLine::Inside { nominal_mm, .. } | DiameterLine::Broken { nominal_mm, .. } | DiameterLine::Stepped { nominal_mm, .. } => {
+                    Some(*nominal_mm)
+                }
+                DiameterLine::Outside(line) => Some(line.nominal_mm),
+            },
+            Self::Chamfer(_, callout) => Some(callout.leg_mm),
+            Self::Angular(..) | Self::RectSection(_) | Self::Slope(..) | Self::Leader(_) | Self::Roughness(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -557,6 +598,11 @@ impl DrawingPage {
     /// Drawing automation settings carried by the view geometries of this sheet.
     pub fn automation_settings(&self) -> mcadr_drawing::sheet::DrawingAutomationSettings {
         self.dimension_views.values().next().map(|geometry| geometry.automation.clone()).unwrap_or_default()
+    }
+
+    /// Exact nominal in model millimetres of a resolved dimension annotation, when available.
+    pub fn annotation_nominal_mm(&self, annotation: &DrawingAnnotation) -> Option<f64> {
+        self.resolve_annotation(annotation).and_then(|placed| placed.geometry.nominal_mm())
     }
 
     pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
@@ -712,7 +758,12 @@ impl DrawingPage {
         self.dimensions.annotations
     }
     // Restore only an unbroken bevel between two axis-aligned contour segments.
-    fn omitted_chamfer(&self, view: DimensionView, line: LinearDimension) -> Option<PlacedGeometry> {
+    fn omitted_chamfer(
+        &self,
+        view: DimensionView,
+        line: LinearDimension,
+        tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
+    ) -> Option<PlacedGeometry> {
         let [a, b] = line.anchors;
         let (_, range) = self.dimensions.contour_views.iter().find(|(v, _)| *v == view)?;
         let mut bevel = None;
@@ -765,6 +816,7 @@ impl DrawingPage {
                 reference: line.reference,
                 role: line.role,
                 qualifier: line.qualifier,
+                tolerance,
             },
         ))
     }
@@ -853,7 +905,7 @@ impl DrawingPage {
             DrawingAnnotation::Linear(dimension) => PlacedGeometry::Linear(anchors.resolve(dimension)?, anchors.corner_guides(dimension)),
             DrawingAnnotation::Chamfer(d) => {
                 let line = anchors.resolve_chamfer(d)?;
-                if d.omitted { self.omitted_chamfer(view, line)? } else { PlacedGeometry::Linear(line, [None; 2]) }
+                if d.omitted { self.omitted_chamfer(view, line, d.tolerance.clone())? } else { PlacedGeometry::Linear(line, [None; 2]) }
             }
             DrawingAnnotation::Angular(dimension) => {
                 PlacedGeometry::Angular(anchors.resolve_angle(dimension)?, dimension.from_zero.then(|| dimension.edges[0].clone()))
@@ -1280,7 +1332,8 @@ impl DrawingPage {
         for (number, placement, preview, annotation, own_strokes, other_views, note_below) in placement_items {
             let shelf = overlay.strokes.len();
             let own_start = own_strokes.start;
-            if let Some(label) = number.with_leaders(geometry.leaders).place(
+            let mut tolerance_texts = Vec::new();
+            if let Some(label) = number.with_leaders(geometry.leaders).place_with_texts(
                 face,
                 geometry.width_mm(),
                 self.sheet.frame,
@@ -1289,6 +1342,7 @@ impl DrawingPage {
                 own_strokes,
                 &mut overlay.strokes,
                 &mut masks,
+                &mut tolerance_texts,
             ) {
                 let below = mcadr_drawing::dimension::below_note_texts(&label, note_below.as_deref(), face, geometry.leaders);
                 let text = overlay.texts.len();
@@ -1296,12 +1350,21 @@ impl DrawingPage {
                     overlay.preview_shelf = shelf..overlay.strokes.len();
                     overlay.preview_text = Some(text);
                 } else if let Some(annotation) = annotation {
-                    overlay.hits.push(DimensionHit { annotation, text, text_end: text + 1 + below.len(), strokes: own_start..overlay.strokes.len() });
+                    overlay.hits.push(DimensionHit {
+                        annotation,
+                        text,
+                        text_end: text + 1 + tolerance_texts.len() + below.len(),
+                        strokes: own_start..overlay.strokes.len(),
+                    });
+                }
+                if !tolerance_texts.is_empty() {
+                    masks.extend(text_clearances(&tolerance_texts, face));
                 }
                 if !below.is_empty() {
                     masks.extend(text_clearances(&below, face));
                 }
                 overlay.texts.push(label);
+                overlay.texts.extend(tolerance_texts);
                 overlay.texts.extend(below);
             } else {
                 overlay.blocked.push(placement);
@@ -1879,6 +1942,50 @@ impl DrawingPage {
         &self.dimensions.hits
     }
 
+    /// Paper-space material (hatch) regions of one section view, for zone boundary clipping
+    /// and tests (GOST 2.307-2011, cl. 6.9).
+    pub fn hatch_regions_for_view(&self, view: DimensionView) -> Vec<HatchRegion> {
+        view_hatch_regions_for_zone(self, view)
+    }
+
+    /// Axis-aligned ink rectangle of all texts belonging to a dimension hit, including the
+    /// tolerance/fit block fragments (deviations, brackets, `Ⓜ`, limit bound).
+    pub fn dimension_hit_rect(&self, hit: &DimensionHit) -> Option<SheetRect> {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for text_index in hit.texts() {
+            let Some(label) = self.sheet.texts.get(text_index) else { continue };
+            let [x0, y0, x1, y1] = placed_text_rect(label);
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+        }
+        min_x.is_finite().then_some(SheetRect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y })
+    }
+
+    /// Union ink rectangle of all placed texts of one annotation, or `None` if it has no placed text.
+    pub fn annotation_text_rect(&self, annotation: usize) -> Option<SheetRect> {
+        let mut rect: Option<SheetRect> = None;
+        for hit in self.dimension_hits().iter().filter(|hit| hit.annotation == annotation) {
+            if let Some(next) = self.dimension_hit_rect(hit) {
+                rect = Some(match rect {
+                    None => next,
+                    Some(current) => {
+                        let min_x = current.x.min(next.x);
+                        let min_y = current.y.min(next.y);
+                        let max_x = (current.x + current.w).max(next.x + next.w);
+                        let max_y = (current.y + current.h).max(next.y + next.h);
+                        SheetRect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }
+                    }
+                });
+            }
+        }
+        rect
+    }
+
     /// Midpoint of the dimension line tips and its along unit vector, for linear-like dimensions.
     pub fn dimension_line_frame(&self, annotation: &DrawingAnnotation) -> Option<([f64; 2], [f64; 2])> {
         let line = match self.resolve_annotation(annotation)? {
@@ -2297,6 +2404,53 @@ fn layout_sources(
             .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
             .transpose()?
             .unwrap_or_default();
+        let general_tolerance: Option<GeneralTolerance> = node
+            .metadata
+            .get(GENERAL_TOLERANCE_KEY)
+            .map(|value| serde_json::from_value::<Option<GeneralTolerance>>(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .flatten();
+        if let Some(general) = &general_tolerance
+            && !general.is_valid()
+        {
+            return Err(format!("sheet `{}`: invalid general tolerance", node.name));
+        }
+        let mut tolerance_table_config: Option<ToleranceTableConfig> = node
+            .metadata
+            .get(TOLERANCE_TABLE_KEY)
+            .map(|value| serde_json::from_value::<Option<ToleranceTableConfig>>(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .flatten();
+        if let Some(origin) = node.metadata.get(TOLERANCE_TABLE_ORIGIN_KEY).and_then(Value::as_array).filter(|arr| arr.len() == 2).and_then(|arr| {
+            let x = arr[0].as_f64()?;
+            let y = arr[1].as_f64()?;
+            (x.is_finite() && y.is_finite()).then_some([x, y])
+        }) {
+            tolerance_table_config.get_or_insert_with(ToleranceTableConfig::default).origin = Some(origin);
+        }
+        if let Some(config) = &tolerance_table_config
+            && !config.is_valid()
+        {
+            return Err(format!("sheet `{}`: invalid tolerance table configuration", node.name));
+        }
+        let tolerance_zone_boundaries: Vec<ToleranceZoneBoundary> = node
+            .metadata
+            .get(TOLERANCE_ZONE_BOUNDARIES_KEY)
+            .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(boundary) = tolerance_zone_boundaries.iter().find(|boundary| !boundary.is_valid()) {
+            return Err(format!("sheet `{}`: invalid tolerance zone boundary at {:?}", node.name, boundary.points));
+        }
+        let tolerance_notes: Vec<ToleranceNote> = node
+            .metadata
+            .get(TOLERANCE_NOTES_KEY)
+            .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .unwrap_or_default();
+        if tolerance_notes.iter().any(|note| !note.is_valid()) {
+            return Err(format!("sheet `{}`: tolerance note text must not be empty", node.name));
+        }
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let label_style = view_text_style(template);
         let label_margin = 2. * label_style.height_mm;
@@ -2351,6 +2505,15 @@ fn layout_sources(
             overall_roughness_rect: None,
             overall_roughness_placement: None,
             hole_roughness: BTreeMap::new(),
+            general_tolerance: None,
+            tolerance_table_config: None,
+            tolerance_table_shown: false,
+            tolerance_table_rect: None,
+            tolerance_table_rows: Vec::new(),
+            tolerance_zone_boundaries: Vec::new(),
+            tolerance_notes: Vec::new(),
+            general_tolerance_rect: None,
+            tolerance_note_rects: BTreeMap::new(),
             roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
@@ -2377,6 +2540,10 @@ fn layout_sources(
             title_block_model_source: prop_ctx.and_then(|c| c.model_source.clone()),
             dimensioned_arcs: BTreeSet::new(),
         };
+        page.general_tolerance = general_tolerance;
+        page.tolerance_table_config = tolerance_table_config;
+        page.tolerance_zone_boundaries = tolerance_zone_boundaries;
+        page.tolerance_notes = tolerance_notes;
         page.overall_roughness = overall_roughness;
         page.hole_roughness = hole_roughness;
         let (previous, drawing_source) = match node.inputs.as_slice() {
@@ -2857,6 +3024,23 @@ fn layout_sources(
             }
         }
         page.dimensions.annotations = dimensions;
+        let mut tolerance_table_rect: Option<SheetRect> = None;
+        if let Some(config) = page.tolerance_table_config.clone() {
+            let rows = collect_tolerance_table_rows(&page);
+            if !rows.is_empty() {
+                let table = tolerance_table_template(&rows, template.tolerance.clone());
+                let text_start = page.sheet.texts.len();
+                if let Some(rect) =
+                    place_tolerance_table(&mut page, template, &spec, &table, &props, fonts, config.origin, bend_table_rect, hole_table_rect)
+                {
+                    page.tolerance_table_shown = true;
+                    page.tolerance_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
+                    page.tolerance_table_rows = rows;
+                    page.dimensions.tolerance_table_texts = text_start..page.sheet.texts.len();
+                    tolerance_table_rect = Some(rect);
+                }
+            }
+        }
         let req_style = view_text_style(template);
         let req_face = fonts.resolve_style(&req_style).map_err(|e| e.to_string())?;
         let mut requirements: Vec<_> = page.technical_requirements.iter().map(|s| substitute_placeholders(s, &props)).collect();
@@ -2882,15 +3066,34 @@ fn layout_sources(
                 requirements.push(ref_style.reference_note_plural.clone());
             }
         }
+        let mut general_requirement_index = None;
+        if let Some(general) = &page.general_tolerance {
+            let record = general.record_text();
+            general_requirement_index = push_unique_requirement(&mut requirements, &record);
+        }
+        let mut note_requirement_indices = Vec::with_capacity(page.tolerance_notes.len());
+        for note in &page.tolerance_notes {
+            let record = note.record_text();
+            note_requirement_indices.push(push_unique_requirement(&mut requirements, &record));
+        }
         let req_x_min = page.sheet.frame.x + page.sheet.frame.w - title_width_mm;
         let req_x_max = page.sheet.frame.x + page.sheet.frame.w;
         let mut req_base_y = area.y;
-        for r in page.dimensions.reserved_rects.iter().copied().chain(bend_table_rect).chain(hole_table_rect) {
+        for r in page.dimensions.reserved_rects.iter().copied().chain(bend_table_rect).chain(hole_table_rect).chain(tolerance_table_rect) {
             if r.x < req_x_max && r.x + r.w > req_x_min && r.y <= req_base_y + 20.0 {
                 req_base_y = req_base_y.max(r.y + r.h + 2.0);
             }
         }
         let req_layout = layout_technical_requirements_detailed(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
+        let item_rects = requirement_item_rects(&requirements, &req_layout.texts);
+        page.general_tolerance_rect = general_requirement_index.and_then(|index| item_rects.get(index).copied().flatten());
+        page.tolerance_note_rects = note_requirement_indices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(note_index, item_index)| {
+                item_index.and_then(|index| item_rects.get(index).copied().flatten()).map(|rect| (note_index, rect))
+            })
+            .collect();
         let req_start = page.sheet.texts.len();
         page.sheet.append_texts(req_layout.texts);
         page.tech_req_rects = req_layout.column_rects;
@@ -2934,6 +3137,8 @@ fn layout_sources(
         let hatch_start = page.strokes.len();
         push_flat_strokes(&mut page, hatch_strokes);
         page.dimensions.hatch = hatch_start..page.strokes.len();
+        let zone_strokes = tolerance_zone_strokes(&page, template);
+        push_flat_strokes(&mut page, zone_strokes);
         let section_mark_strokes: Vec<Stroke<'static>> =
             page.views.iter().filter_map(|view| page.section_marks.get(&view.key())).flat_map(|mark| mark.strokes.iter().copied()).collect();
         push_flat_strokes(&mut page, section_mark_strokes);
@@ -10465,6 +10670,7 @@ fn layout_flat(
                     number_placement: NumberPlacement::Auto,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 },
                 LinearDimension {
                     anchors: [bottom, top],
@@ -10477,6 +10683,7 @@ fn layout_flat(
                     number_placement: NumberPlacement::Auto,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 },
             ]
             .map(|dimension| PlacedDimension {
@@ -10551,6 +10758,7 @@ fn layout_flat(
                         number_placement: NumberPlacement::Auto,
                         role: Default::default(),
                         qualifier: Default::default(),
+                        tolerance: None,
                     },
                     [None; 2],
                 ),
@@ -11911,6 +12119,236 @@ fn place_hole_table(
     None
 }
 
+fn requirement_key(line: &str) -> String {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index > 0 && index < bytes.len() && matches!(bytes[index], b'.' | b')') {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+    }
+    trimmed[index..].trim().trim_end_matches('.').trim().to_lowercase()
+}
+
+fn push_unique_requirement(lines: &mut Vec<String>, text: &str) -> Option<usize> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let key = requirement_key(text);
+    if let Some(index) = lines.iter().position(|line| requirement_key(line) == key) {
+        return Some(index);
+    }
+    lines.push(text.to_owned());
+    Some(lines.len() - 1)
+}
+
+/// Maps each technical-requirement input item to the paper rectangle of all wrapped lines
+/// produced for it by `layout_technical_requirements_detailed` (GOST 2.316).
+fn requirement_item_rects(requirements: &[String], texts: &[PlacedText]) -> Vec<Option<[f64; 4]>> {
+    let items: Vec<&str> = requirements.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
+    let single = items.len() == 1;
+    let formatted: Vec<String> =
+        items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                if single || item.starts_with(|c: char| c.is_ascii_digit() || c == '*') {
+                    (*item).to_owned()
+                } else {
+                    format!("{} {item}", index + 1)
+                }
+            })
+            .collect();
+    let mut out = vec![None; items.len()];
+    let mut cursor = 0usize;
+    for (index, item) in formatted.iter().enumerate() {
+        let start = cursor;
+        let mut remaining = item.as_str();
+        while cursor < texts.len() {
+            let Some(rest) = remaining.strip_prefix(texts[cursor].text.as_str()) else { break };
+            remaining = rest.trim_start();
+            cursor += 1;
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        if cursor > start {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for text in &texts[start..cursor] {
+                let [x0, y0, x1, y1] = placed_text_rect(text);
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+            }
+            if min_x.is_finite() && min_y.is_finite() {
+                out[index] = Some([min_x, min_y, max_x - min_x, max_y - min_y]);
+            }
+        }
+    }
+    out
+}
+
+fn collect_tolerance_table_rows(page: &DrawingPage) -> Vec<ToleranceTableRow> {
+    let mut rows: BTreeMap<(u64, String, String), ToleranceTableRow> = BTreeMap::new();
+    for (placed, annotation) in page.dimensions.dimensions.iter().zip(&page.dimensions.placed_annotations) {
+        let Some(index) = *annotation else { continue };
+        let Some(annotation) = page.dimensions.annotations.get(index) else { continue };
+        let Some(tolerance) = annotation.tolerance() else { continue };
+        let DimensionTolerance::Field { field, .. } = tolerance else { continue };
+        let Some(nominal_mm) = placed.geometry.nominal_mm() else { continue };
+        if !nominal_mm.is_finite() {
+            continue;
+        }
+        let prefix = match annotation {
+            DrawingAnnotation::Diameter(_) => "⌀",
+            DrawingAnnotation::Radius(_) => "R",
+            _ => "",
+        };
+        let size = format!("{prefix}{}{}", mcadr_bends::format_gost_number(nominal_mm), field.trim());
+        let key = (coordinate_key(nominal_mm), size.clone(), serde_json::to_string(tolerance).unwrap_or_default());
+        rows.entry(key).or_insert_with(|| ToleranceTableRow::new(size, nominal_mm, tolerance.clone()));
+    }
+    rows.into_values().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_tolerance_table(
+    page: &mut DrawingPage,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    table: &TableTemplate,
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+    custom_origin: Option<[f64; 2]>,
+    bend_table_rect: Option<SheetRect>,
+    hole_table_rect: Option<SheetRect>,
+) -> Option<SheetRect> {
+    let frame = page.sheet.frame;
+    let table_w = table.total_width_mm();
+    let table_h = table.total_height_mm();
+    let symbols = BTreeMap::new();
+    if let Some(origin) = custom_origin {
+        return append_table_at_with_symbols(&mut page.sheet, template, spec, table, origin, props, fonts, &symbols).ok();
+    }
+    let area = view_area(template, spec, frame);
+    let tb = title_block_rect(template, spec, frame);
+    let y_bottom = tb.map_or(frame.y, |rect| rect.y + rect.h);
+    let x_left = frame.x + frame.w - table_w;
+    let mut origin_y = y_bottom;
+    for avoid in [bend_table_rect, hole_table_rect].into_iter().flatten() {
+        let default_box = [x_left, origin_y, x_left + table_w, origin_y + table_h];
+        let avoid_box = [avoid.x, avoid.y, avoid.x + avoid.w, avoid.y + avoid.h];
+        if rects_overlap(default_box, avoid_box) {
+            origin_y = origin_y.max(avoid.y + avoid.h + 2.0);
+        }
+    }
+    let fits_default = x_left >= frame.x - 1e-6 && origin_y + table_h <= frame.y + frame.h + 1e-6;
+    if fits_default && let Ok(rect) = append_table_at_with_symbols(&mut page.sheet, template, spec, table, [x_left, origin_y], props, fonts, &symbols)
+    {
+        return Some(rect);
+    }
+    if table_w <= area.w + 1e-6 && table_h <= area.h + 1e-6 {
+        let fallback = [area.x, area.y + area.h - table_h];
+        if let Ok(rect) = append_table_at_with_symbols(&mut page.sheet, template, spec, table, fallback, props, fonts, &symbols) {
+            return Some(rect);
+        }
+    }
+    None
+}
+
+fn subtract_hatch_region_from_segment(segment: [Vec2; 2], region: &HatchRegion) -> Vec<[Vec2; 2]> {
+    let outer: Vec<Vec2> = region.outer.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
+    if outer.len() < 3 || segment[0] == segment[1] {
+        return vec![segment];
+    }
+    let mut outside = clip_segment_outside_polygon(segment[0], segment[1], &outer);
+    let mut inside = clip_segment_to_polygon(segment[0], segment[1], &outer);
+    for hole in &region.holes {
+        let hole_poly: Vec<Vec2> = hole.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
+        if hole_poly.len() < 3 {
+            continue;
+        }
+        let mut next_inside = Vec::new();
+        for piece in inside {
+            next_inside.extend(clip_segment_outside_polygon(piece[0], piece[1], &hole_poly));
+            outside.extend(clip_segment_to_polygon(piece[0], piece[1], &hole_poly));
+        }
+        inside = next_inside;
+    }
+    let _ = inside;
+    outside
+}
+
+fn view_hatch_regions_for_zone(page: &DrawingPage, view_key: DimensionView) -> Vec<HatchRegion> {
+    let Some((_, preview)) = page.sections.iter().find(|(key, _)| **key == view_key) else { return Vec::new() };
+    let Some(view) = page.views.iter().find(|view| view.key() == view_key) else { return Vec::new() };
+    if let Some(break_cells) = page.section_break_cells.get(&view_key) {
+        let mut regions = Vec::new();
+        for (polys_local, cell_transform) in break_cells {
+            let _ = polys_local;
+            regions.extend(preview.material_regions().iter().map(|region| HatchRegion {
+                outer: region.outer.iter().map(|&p| cell_transform.paper(p.into())).collect(),
+                holes: region.holes.iter().map(|h| h.iter().map(|&p| cell_transform.paper(p.into())).collect()).collect(),
+            }));
+        }
+        return regions;
+    }
+    if let Some(detail) = &view.detail {
+        let transform = ViewTransform::affine(view.origin, [detail.center[0] - detail.radius, detail.center[1] - detail.radius], view.scale);
+        return preview
+            .material_regions()
+            .iter()
+            .map(|region| HatchRegion {
+                outer: region.outer.iter().map(|&p| transform.paper(p.into())).collect(),
+                holes: region.holes.iter().map(|h| h.iter().map(|&p| transform.paper(p.into())).collect()).collect(),
+            })
+            .collect();
+    }
+    preview.hatch_regions(view)
+}
+
+fn tolerance_zone_strokes(page: &DrawingPage, template: &StandardTemplate) -> Vec<Stroke<'static>> {
+    if page.tolerance_zone_boundaries.is_empty() {
+        return Vec::new();
+    }
+    let thin = template.resolved_layer(DrawingElement::Thin);
+    let mut cache: BTreeMap<DimensionView, Vec<HatchRegion>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for boundary in &page.tolerance_zone_boundaries {
+        let regions = cache.entry(boundary.view).or_insert_with(|| view_hatch_regions_for_zone(page, boundary.view));
+        for pair in boundary.points.windows(2) {
+            let mut pieces = vec![[Vec2::new(pair[0][0], pair[0][1]), Vec2::new(pair[1][0], pair[1][1])]];
+            for region in regions.iter() {
+                pieces = pieces.into_iter().flat_map(|piece| subtract_hatch_region_from_segment(piece, region)).collect();
+            }
+            for [from, to] in pieces {
+                if from == to {
+                    continue;
+                }
+                out.push(Stroke {
+                    element: DrawingElement::Thin,
+                    geometry: Geometry::Line { from: [from.x, from.y], to: [to.x, to.y] },
+                    width_mm: thin.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: false,
+                });
+            }
+        }
+    }
+    out
+}
+
 const HOLE_SYMBOL_MIN_SIZE_MM: f64 = 2.5;
 const HOLE_CENTER_MARK_EXTENT_MM: f64 = 1.5;
 const HOLE_DESIGNATION_PAD_MM: f64 = 0.8;
@@ -13190,6 +13628,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let set = |graph: &mut Graph, dimensions: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), dimensions)]));
@@ -13271,6 +13710,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let set = |graph: &mut Graph, dims: &[DrawingDimension]| {
             let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dims).unwrap())]);
@@ -13366,6 +13806,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let set = |graph: &mut Graph, dimensions: &[DrawingDimension]| {
             let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dimensions).unwrap())]);
@@ -13491,6 +13932,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let preview = page.preview_dimension(&dimension, &fonts).unwrap();
         assert!(preview.can_place(page));
@@ -14090,6 +14532,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let resolved = geometry.resolve(&dimension).expect("height dimension between section contour lines resolves");
         assert!((resolved.nominal_mm - height).abs() < 1e-9, "{} != {height}", resolved.nominal_mm);
@@ -15397,6 +15840,7 @@ mod tests {
                     role: Default::default(),
                     qualifier: Default::default(),
                     surface_link: Default::default(),
+                    tolerance: None,
                 };
                 if geometry.resolve(&candidate).is_some() {
                     dimension = Some(candidate);
@@ -16090,6 +16534,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let first = dimension(DimensionView::Front, [143., 267.]);
         let second = dimension(DimensionView::Instance(17), [148., 159.]);
@@ -16227,6 +16672,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             };
             let fraction = if n == 12 { 1. / 24. } else { 1. / 12. };
             let (sin, cos) = libm::sincos(fraction * std::f64::consts::TAU);
@@ -16245,6 +16691,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             };
             assert_eq!(
                 geometry.resolve_diameter(&diameter).map(|line| match line {
@@ -16273,6 +16720,7 @@ mod tests {
                     note_below: None,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 }));
             }
             model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):dimensions});
@@ -16381,6 +16829,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let [x, y] = centers[0].2[0];
         let [right, _] = centers[2].2[0];
@@ -16399,6 +16848,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let overall = linear(2, 0, [x + 30., y - 27.]);
         assert_eq!(geometry.grid_pitch(&overall), Some((2, 30.)));
@@ -16485,6 +16935,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         let dimension = DrawingDimension {
             view,
@@ -16502,6 +16953,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         assert_eq!(geometry.grid_pitch(&dimension), Some((2, 14.)));
         model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):[diameter,dimension]});
@@ -16615,6 +17067,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             })
         };
         model["features"][2]["metadata"] = json!({(METADATA_KEY):[
@@ -16719,6 +17172,7 @@ mod tests {
                 note_below: None,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             })
         };
         let diameter = DiameterDimension {
@@ -16735,6 +17189,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):[
             diameter,
@@ -16865,6 +17320,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             })
         };
         model["features"][2]["metadata"] = json!({(METADATA_KEY):[
@@ -16917,6 +17373,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             })
         };
         let linear = |geometry: &dimensions::DimensionGeometry, a: [f64; 2], b: [f64; 2], direction: LinearDirection| {
@@ -16938,6 +17395,7 @@ mod tests {
                 role: Default::default(),
                 qualifier: Default::default(),
                 surface_link: Default::default(),
+                tolerance: None,
             }
         };
 
@@ -17174,6 +17632,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         assert_eq!(geometry.resolve(&dimension).unwrap().nominal_mm, flat.size.x);
         assert!(geometry.corner_guides(&dimension)[0].is_some());
@@ -17188,6 +17647,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let resolved = geometry.resolve_arc_length(&arc).unwrap();
         assert_eq!(radius_mm, 1.0);
@@ -17205,6 +17665,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let radius = geometry.resolve_radius(&radius).unwrap();
         assert_eq!(radius.nominal_mm, 2.0);
@@ -17255,6 +17716,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let initial = geometry.resolve(&dimension).unwrap();
         assert_eq!(initial.nominal_mm, 2.0);
@@ -17305,6 +17767,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         dimension.placement[1] += 10.0;
         let line = geometry.resolve_arc_length(&dimension).unwrap();
@@ -17389,6 +17852,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let line = geometry.resolve_radius(&dimension).unwrap();
         let [x, y] = line.direction;
@@ -17461,6 +17925,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let line = geometry.resolve_radius(&radius).unwrap();
         radius.placement = std::array::from_fn(|i| line.center[i] + 25.0 * line.direction[i]);
@@ -17573,6 +18038,7 @@ mod tests {
                     role: Default::default(),
                     qualifier: Default::default(),
                     surface_link: Default::default(),
+                    tolerance: None,
                 })
             };
             let horizontal = linear(Horizontal, [x - 8., y - 13.]);
@@ -17589,6 +18055,7 @@ mod tests {
                     note_below: None,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 })
             };
             let (annotations, param, new, labels) = match reference {
@@ -17658,6 +18125,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let outer = sector(0, 90, 31.0);
         for (start, expected) in [(15, "60°"), (0, "75°")] {
@@ -17721,6 +18189,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let line = geometry.resolve_angle(&dimension).unwrap();
         assert_eq!(line.sweep_rad.to_degrees(), 45.0);
@@ -17779,6 +18248,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let original = top.resolve(&dimension).unwrap();
         assert!(original.nominal_mm > 0.0 && original.nominal_mm < 40.0);
@@ -18106,6 +18576,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         for &(placement, expected, rotation) in cases {
             dim.set_placement(placement);
@@ -18163,6 +18634,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             };
             let [x, y] = g.resolve_radius(&radius).unwrap().center;
             radius.placement = [x + 24., y + 8.];
@@ -18298,6 +18770,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         dim_graph.set_metadata(dim_graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::json!([dim]))]));
         let broken_eval = Evaluator::default().evaluate(&dim_graph);
@@ -18358,6 +18831,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         graph.set_metadata(graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
 
@@ -18429,6 +18903,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let nominal = geometry.resolve(&dimension).unwrap().nominal_mm;
         let bends: Vec<_> = geometry.targets(LinearDirection::Vertical).filter(|(_, kind, _)| *kind == AnchorKind::Bend).collect();
@@ -18448,6 +18923,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         assert!(geometry.resolve(&bend_dimension).unwrap().nominal_mm > 0.0);
         let initial_texts = pages[1].sheet.texts.len();
@@ -18755,6 +19231,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let shared = RadiusDimension {
             view,
@@ -18769,6 +19246,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         session.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": single})).unwrap();
         session.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": shared})).unwrap();
@@ -18811,6 +19289,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         assert!(g_unequal.resolve_shared_radius(&bad_shared).is_none());
 
@@ -18891,6 +19370,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let broken = DiameterDimension {
             view: DimensionView::Left,
@@ -18906,6 +19386,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let collinear_hole = DiameterDimension {
             view: DimensionView::Left,
@@ -18921,6 +19402,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
 
         // Front view: grouped longitudinal cylinders (3 unique steps: ⌀82, ⌀72, ⌀55).
@@ -18949,6 +19431,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             };
             if let Some(DiameterLine::Stepped { nominal_mm, .. }) = front.resolve_diameter(&probe) {
                 unique_cyls.push((*id, nominal_mm));
@@ -18971,6 +19454,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let outside = DiameterDimension {
             view: DimensionView::Front,
@@ -18986,6 +19470,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         // Cross-view, out-of-frame, and stamp-overlap rejections.
         let cross_view = DiameterDimension {
@@ -19002,6 +19487,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let out_of_frame = DiameterDimension {
             view: DimensionView::Front,
@@ -19017,6 +19503,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let stamp_overlap = DiameterDimension {
             view: DimensionView::Front,
@@ -19032,6 +19519,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         for (label, bad) in [("cross-view", cross_view), ("out-of-frame", out_of_frame), ("stamp-overlap", stamp_overlap)] {
             let preview = page.preview_annotation(&DrawingAnnotation::Diameter(bad), &fonts).unwrap();
@@ -19115,6 +19603,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
         let placement = page.smart_placement(&dimension, None, &fonts).expect("smart placement over the central hole");
         let mut placed = dimension.clone();
@@ -19166,6 +19655,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let front = &ball_pages[0].dimension_views[&DimensionView::Front];
         let (sphere_f_id, Geometry::Arc { center: fc, radius_mm: fr, .. }) =
@@ -19187,6 +19677,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_r})).unwrap();
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_d})).unwrap();
@@ -19237,6 +19728,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
 
         // Rectangular section 60×40 (bottom edge -> below) and 40×60 (right edge -> right) on Top view.
@@ -19272,6 +19764,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let rect_40_60 = RectSectionDimension {
             view: DimensionView::Top,
@@ -19283,6 +19776,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
 
         s_rect.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": square_dim})).unwrap();
@@ -19578,6 +20072,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let set = |graph: &mut Graph, values: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
@@ -19648,6 +20143,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let set = |graph: &mut Graph, values: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
@@ -19686,6 +20182,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
         let annotated = pages(&graph);
@@ -19722,6 +20219,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let set = |graph: &mut Graph, values: Value| {
             graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
@@ -19771,6 +20269,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         session
             .execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": dimension(centers[1].clone(), centers[0].clone(), chain)}))
@@ -19869,6 +20368,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         for (index, distance) in [(3, 12.), (4, 22.)] {
             add(&mut s1, json!(offset(centers[index].clone(), distance)));
@@ -19904,6 +20404,7 @@ mod tests {
                 role: Default::default(),
                 qualifier: Default::default(),
                 surface_link: Default::default(),
+                tolerance: None,
             }),
         );
         let (done1, _) = s1.drawing_pages().unwrap();
@@ -19935,6 +20436,7 @@ mod tests {
             note_below: None,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         for measured in [30.0, 60.0, 90.0] {
             add(&mut s2, json!(member(measured)));
@@ -19969,6 +20471,7 @@ mod tests {
                 role: Default::default(),
                 qualifier: Default::default(),
                 surface_link: Default::default(),
+                tolerance: None,
             };
             add(&mut s3, json!(plain(centers[1].clone(), centers[0].clone(), chain)));
             add(&mut s3, json!(plain(centers[2].clone(), centers[1].clone(), chain)));
@@ -21101,6 +21604,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let ann_json = serde_json::to_value(&dim).unwrap();
         let with_dim = flange_model_with_section(10.0, 8, 0.0, Some(ann_json.clone()));
@@ -21289,6 +21793,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             };
             if let Some(DiameterLine::Broken { nominal_mm, .. }) = geom.resolve_diameter(&probe) {
                 unique_cyls.push((id, nominal_mm));
@@ -21314,6 +21819,7 @@ mod tests {
                     reference: false,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 })
                 .unwrap(),
             );
@@ -21455,6 +21961,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         })
         .unwrap();
         let build_with_dim = |views: Value, diameter: f64| {
@@ -21783,6 +22290,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         })
         .unwrap();
         let page = build(cropped_views.clone(), json!([dim]));
@@ -22044,6 +22552,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         })
         .unwrap();
 
@@ -22765,6 +23274,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         });
         let (circle_id, center, radius) = geom
             .diameter_targets(DiameterStyle::Outside)
@@ -22788,6 +23298,7 @@ mod tests {
             reference: false,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         });
 
         // Empty / whitespace-only notes normalize to None and omit the JSON key.
@@ -23047,6 +23558,15 @@ mod tests {
             overall_roughness_rect: None,
             overall_roughness_placement: None,
             hole_roughness: BTreeMap::new(),
+            general_tolerance: None,
+            tolerance_table_config: None,
+            tolerance_table_shown: false,
+            tolerance_table_rect: None,
+            tolerance_table_rows: Vec::new(),
+            tolerance_zone_boundaries: Vec::new(),
+            tolerance_notes: Vec::new(),
+            general_tolerance_rect: None,
+            tolerance_note_rects: BTreeMap::new(),
             roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
@@ -24196,6 +24716,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let mut first = linear([
             Anchor { id: format!("{left_edge:?}"), kind: AnchorKind::Edge },
