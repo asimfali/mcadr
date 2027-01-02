@@ -104,6 +104,9 @@ pub struct DrawingDimension {
     pub note_below: Option<String>,
     #[serde(default, skip_serializing_if = "SurfaceLink::is_unspecified")]
     pub surface_link: SurfaceLink,
+    /// Limit deviations, tolerance field or fit (GOST 2.307-2011, cl. 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -126,6 +129,9 @@ pub struct AngularDimension {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_below: Option<String>,
+    /// Limit deviations, tolerance field or fit (GOST 2.307-2011, cl. 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -145,6 +151,9 @@ pub struct ArcLengthDimension {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_below: Option<String>,
+    /// Limit deviations, tolerance field or fit (GOST 2.307-2011, cl. 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -179,6 +188,9 @@ pub struct RadiusDimension {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_below: Option<String>,
+    /// Limit deviations, tolerance field or fit (GOST 2.307-2011, cl. 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -208,6 +220,9 @@ pub struct DiameterDimension {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_below: Option<String>,
+    /// Limit deviations, tolerance field or fit (GOST 2.307-2011, cl. 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
 }
 
 /// Circular track used to rotate a radius/diameter dimension about its arc or circle.
@@ -269,6 +284,9 @@ pub struct RectSectionDimension {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_below: Option<String>,
+    /// Limit deviations, tolerance field or fit (GOST 2.307-2011, cl. 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -290,6 +308,9 @@ pub struct ChamferDimension {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_below: Option<String>,
+    /// Limit deviations, tolerance field or fit (GOST 2.307-2011, cl. 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -475,6 +496,102 @@ impl OverallRoughness {
     }
 }
 
+/// Optional limit-deviation table on a sheet (GOST 2.307-2011, table 2).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToleranceTableConfig {
+    /// Manual top-left origin on the sheet; `None` places the table above the title block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[f64; 2]>,
+}
+
+impl ToleranceTableConfig {
+    pub fn is_valid(&self) -> bool {
+        self.origin.is_none_or(|origin| origin.iter().all(|value| value.is_finite()))
+    }
+}
+
+/// Boundary between surface zones with different limit deviations at one nominal size
+/// (GOST 2.307-2011, cl. 6.9, figures 86-87). Drawn as a thin solid polyline; the part
+/// inside hatched material is omitted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToleranceZoneBoundary {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    /// Sheet-local paper coordinates of the boundary polyline.
+    pub points: Vec<[f64; 2]>,
+    /// Optional tolerance designation of the zone (kept for the zone annotation/norm control).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl ToleranceZoneBoundary {
+    pub fn is_valid(&self) -> bool {
+        self.points.len() >= 2
+            && self.points.iter().flatten().all(|value| value.is_finite())
+            && self.tolerance.as_ref().is_none_or(mcadr_drawing::tolerance::DimensionTolerance::is_valid)
+    }
+}
+
+/// Purpose of a tolerance note in technical requirements (GOST 2.307-2011, cl. 6.10 and 6.12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToleranceNoteKind {
+    /// Unspecified technical-requirement note, e.g. an accumulated-error wording.
+    #[default]
+    General,
+    /// Limit on the scatter of equal features within one part tolerance field (cl. 6.10, fig. 88a).
+    Scatter,
+    /// Limit on accumulated error between repeated features (cl. 6.10, fig. 88b).
+    AccumulatedError,
+    /// Coordinate deviation of hole axes (cl. 6.12, figures 90-92); Stage 8 positional frames
+    /// can reference the same note through its stable text and `dependent_mmc` flag.
+    CoordinateAxis,
+}
+
+/// Technical-requirement note for scatter, accumulated error or coordinate hole-axis deviations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToleranceNote {
+    #[serde(default)]
+    pub kind: ToleranceNoteKind,
+    pub text: String,
+    /// Independent (dependent) tolerance sign Ⓜ for coordinate hole-axis deviations (cl. 6.12).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dependent_mmc: bool,
+}
+
+impl ToleranceNote {
+    pub fn new(kind: ToleranceNoteKind, text: impl Into<String>) -> Self {
+        Self { kind, text: text.into(), dependent_mmc: false }
+    }
+
+    pub fn scatter(text: impl Into<String>) -> Self {
+        Self::new(ToleranceNoteKind::Scatter, text)
+    }
+
+    pub fn accumulated_error(text: impl Into<String>) -> Self {
+        Self::new(ToleranceNoteKind::AccumulatedError, text)
+    }
+
+    pub fn coordinate_axis(text: impl Into<String>, dependent_mmc: bool) -> Self {
+        Self { kind: ToleranceNoteKind::CoordinateAxis, text: text.into(), dependent_mmc }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+
+    /// Technical-requirement line; a dependent hole-axis note carries the Ⓜ sign.
+    pub fn record_text(&self) -> String {
+        let text = self.text.trim();
+        if self.dependent_mmc { if text.ends_with('Ⓜ') { text.to_owned() } else { format!("{text} Ⓜ") } } else { text.to_owned() }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DrawingAnnotation {
@@ -549,6 +666,41 @@ impl DrawingAnnotation {
             Self::Slope(dimension) => dimension.reference = reference,
             Self::Leader(_) | Self::Roughness(_) => {}
         }
+    }
+
+    /// Structured limit deviations / tolerance field / fit of dimension annotations.
+    pub fn tolerance(&self) -> Option<&mcadr_drawing::tolerance::DimensionTolerance> {
+        match self {
+            Self::Linear(dimension) => dimension.tolerance.as_ref(),
+            Self::Angular(dimension) => dimension.tolerance.as_ref(),
+            Self::ArcLength(dimension) => dimension.tolerance.as_ref(),
+            Self::Radius(dimension) => dimension.tolerance.as_ref(),
+            Self::Diameter(dimension) => dimension.tolerance.as_ref(),
+            Self::RectSection(dimension) => dimension.tolerance.as_ref(),
+            Self::Chamfer(dimension) => dimension.tolerance.as_ref(),
+            Self::Slope(_) | Self::Leader(_) | Self::Roughness(_) => None,
+        }
+    }
+
+    pub fn supports_tolerance(&self) -> bool {
+        matches!(
+            self,
+            Self::Linear(_) | Self::Angular(_) | Self::ArcLength(_) | Self::Radius(_) | Self::Diameter(_) | Self::RectSection(_) | Self::Chamfer(_)
+        )
+    }
+
+    pub fn set_tolerance(&mut self, tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>) -> bool {
+        match self {
+            Self::Linear(dimension) => dimension.tolerance = tolerance,
+            Self::Angular(dimension) => dimension.tolerance = tolerance,
+            Self::ArcLength(dimension) => dimension.tolerance = tolerance,
+            Self::Radius(dimension) => dimension.tolerance = tolerance,
+            Self::Diameter(dimension) => dimension.tolerance = tolerance,
+            Self::RectSection(dimension) => dimension.tolerance = tolerance,
+            Self::Chamfer(dimension) => dimension.tolerance = tolerance,
+            Self::Slope(_) | Self::Leader(_) | Self::Roughness(_) => return false,
+        }
+        true
     }
 
     pub fn role(&self) -> Option<DimensionRole> {
@@ -1982,6 +2134,7 @@ pub struct DimensionGeometry {
     pub(super) smart: SmartDimensionRules,
     pub(super) leaders: LeaderStyle,
     pub(super) roughness: mcadr_drawing::sheet::RoughnessStyle,
+    pub(super) tolerance_style: mcadr_drawing::sheet::ToleranceStyle,
     pub(super) roughness_sign_width_mm: f64,
     pub(super) automation: DrawingAutomationSettings,
     pub(super) reference_dim: ReferenceDimStyle,
@@ -2192,6 +2345,7 @@ impl DimensionGeometry {
             smart: template.smart_dimensions,
             leaders: template.leaders,
             roughness: template.roughness,
+            tolerance_style: template.tolerance.clone(),
             roughness_sign_width_mm: template.resolved_layer(template.roughness.sign_element).width_mm,
             automation: template.automation.clone(),
             reference_dim: template.reference_dim.clone(),
@@ -2433,6 +2587,7 @@ impl DimensionGeometry {
             smart: template.smart_dimensions,
             leaders: template.leaders,
             roughness: template.roughness,
+            tolerance_style: template.tolerance.clone(),
             roughness_sign_width_mm: template.resolved_layer(template.roughness.sign_element).width_mm,
             automation: template.automation.clone(),
             reference_dim: template.reference_dim.clone(),
@@ -2493,6 +2648,7 @@ impl DimensionGeometry {
             smart: template.smart_dimensions,
             leaders: template.leaders,
             roughness: template.roughness,
+            tolerance_style: template.tolerance.clone(),
             roughness_sign_width_mm: template.resolved_layer(template.roughness.sign_element).width_mm,
             automation: template.automation.clone(),
             reference_dim: template.reference_dim.clone(),
@@ -2513,6 +2669,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             roughness: self.roughness,
+            tolerance_style: self.tolerance_style.clone(),
             roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
@@ -2533,6 +2690,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             roughness: self.roughness,
+            tolerance_style: self.tolerance_style.clone(),
             roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
@@ -2553,6 +2711,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             roughness: self.roughness,
+            tolerance_style: self.tolerance_style.clone(),
             roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
@@ -2573,6 +2732,7 @@ impl DimensionGeometry {
             smart: self.smart,
             leaders: self.leaders,
             roughness: self.roughness,
+            tolerance_style: self.tolerance_style.clone(),
             roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
@@ -2586,6 +2746,11 @@ impl DimensionGeometry {
 
     pub fn text_style(&self) -> &TextStyle {
         &self.text_style
+    }
+
+    pub(super) fn with_number_tolerance(&self, mut layout: DimensionLayout) -> DimensionLayout {
+        layout.number = layout.number.with_tolerance_style(self.tolerance_style.clone());
+        layout
     }
 
     pub(super) fn straight_edges_map(&self) -> &BTreeMap<TopoId, ProjectedStraightEdge> {
@@ -2715,7 +2880,7 @@ impl DimensionGeometry {
             line.layout_with_note_styled(note, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2736,7 +2901,7 @@ impl DimensionGeometry {
             line.layout_with_prefix_and_note_styled("", note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2751,7 +2916,7 @@ impl DimensionGeometry {
         let start = strokes.len();
         let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     pub fn arc_targets(&self) -> impl Iterator<Item = (TopoId, Geometry)> + '_ {
@@ -2810,7 +2975,7 @@ impl DimensionGeometry {
                 reference: dimension.reference,
                 role: dimension.role,
                 qualifier: dimension.qualifier,
-                tolerance: None,
+                tolerance: dimension.tolerance.clone(),
             });
         }
         let arc = self.data.arcs.get(&id)?;
@@ -2835,7 +3000,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
-            tolerance: None,
+            tolerance: dimension.tolerance.clone(),
         })
     }
 
@@ -2851,7 +3016,7 @@ impl DimensionGeometry {
         let start = strokes.len();
         let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2867,7 +3032,7 @@ impl DimensionGeometry {
         let layout =
             line.layout_with_leaders_and_note_styled(note, self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2898,7 +3063,7 @@ impl DimensionGeometry {
             line.layout_with_note_styled(sphere, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)
         };
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2914,7 +3079,7 @@ impl DimensionGeometry {
         let start = strokes.len();
         let layout = line.layout_with_note_styled(format, note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels)?;
         self.apply_dimension_layers(&mut strokes[start..]);
-        Some(layout)
+        Some(self.with_number_tolerance(layout))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2929,7 +3094,7 @@ impl DimensionGeometry {
         let start = strokes.len();
         let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2944,7 +3109,7 @@ impl DimensionGeometry {
         let start = strokes.len();
         let layout = line.layout_with_note_styled(note, self.style, self.dim_line.width_mm, &self.text_style, face, strokes, labels);
         self.apply_dimension_layers(&mut strokes[start..]);
-        layout
+        self.with_number_tolerance(layout)
     }
 
     /// Selects a ray through the visible portion nearest the pointer.
@@ -3064,7 +3229,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
-            tolerance: None,
+            tolerance: dimension.tolerance.clone(),
         })
     }
 
@@ -3098,7 +3263,7 @@ impl DimensionGeometry {
                 reference: dimension.reference,
                 role: dimension.role,
                 qualifier: dimension.qualifier,
-                tolerance: None,
+                tolerance: dimension.tolerance.clone(),
             });
         }
         let arc = self.data.arcs.get(&id)?;
@@ -3129,7 +3294,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
-            tolerance: None,
+            tolerance: dimension.tolerance.clone(),
         })
     }
 
@@ -3261,7 +3426,7 @@ impl DimensionGeometry {
                         reference: dimension.reference,
                         role: dimension.role,
                         qualifier: dimension.qualifier,
-                        tolerance: None,
+                        tolerance: dimension.tolerance.clone(),
                     });
                 }
                 if dimension.diameter_style == DiameterStyle::Holes
@@ -3291,7 +3456,7 @@ impl DimensionGeometry {
                         qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
                         number_placement: NumberPlacement::Auto,
-                        tolerance: None,
+                        tolerance: dimension.tolerance.clone(),
                     }));
                 }
                 None
@@ -3330,7 +3495,7 @@ impl DimensionGeometry {
                         qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
                         number_placement: NumberPlacement::Auto,
-                        tolerance: None,
+                        tolerance: dimension.tolerance.clone(),
                     }));
                 }
                 let cyl = self.data.cylinders.get(&id)?;
@@ -3358,7 +3523,7 @@ impl DimensionGeometry {
                     qualifier: dimension.qualifier,
                     label_offset: dimension.label_offset,
                     number_placement: NumberPlacement::Auto,
-                    tolerance: None,
+                    tolerance: dimension.tolerance.clone(),
                 }))
             }
             DiameterStyle::Broken => {
@@ -3377,7 +3542,7 @@ impl DimensionGeometry {
                         reference: dimension.reference,
                         role: dimension.role,
                         qualifier: dimension.qualifier,
-                        tolerance: None,
+                        tolerance: dimension.tolerance.clone(),
                     });
                 }
                 if let Some(arc) = self.data.arcs.get(&id) {
@@ -3403,7 +3568,7 @@ impl DimensionGeometry {
                         reference: dimension.reference,
                         role: dimension.role,
                         qualifier: dimension.qualifier,
-                        tolerance: None,
+                        tolerance: dimension.tolerance.clone(),
                     });
                 }
                 let cyl = self.data.cylinders.get(&id)?;
@@ -3427,7 +3592,7 @@ impl DimensionGeometry {
                     reference: dimension.reference,
                     role: dimension.role,
                     qualifier: dimension.qualifier,
-                    tolerance: None,
+                    tolerance: dimension.tolerance.clone(),
                 })
             }
             DiameterStyle::Stepped => {
@@ -3458,7 +3623,7 @@ impl DimensionGeometry {
                     reference: dimension.reference,
                     role: dimension.role,
                     qualifier: dimension.qualifier,
-                    tolerance: None,
+                    tolerance: dimension.tolerance.clone(),
                 })
             }
         }
@@ -3891,7 +4056,7 @@ impl DimensionGeometry {
                 reference: dimension.reference,
                 role: dimension.role,
                 qualifier: dimension.qualifier,
-                tolerance: None,
+                tolerance: dimension.tolerance.clone(),
             });
         }
         let rays = angular_rays(&edges);
@@ -3913,7 +4078,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
-            tolerance: None,
+            tolerance: dimension.tolerance.clone(),
         })
     }
 
@@ -4373,7 +4538,7 @@ impl DimensionGeometry {
             qualifier: dimension.qualifier,
             label_offset: dimension.label_offset,
             number_placement: dimension.number_placement,
-            tolerance: None,
+            tolerance: dimension.tolerance.clone(),
         })
     }
 
@@ -4431,7 +4596,7 @@ impl DimensionGeometry {
             qualifier: dimension.qualifier,
             label_offset: None,
             number_placement: NumberPlacement::Auto,
-            tolerance: None,
+            tolerance: dimension.tolerance.clone(),
         })
     }
 
@@ -4569,7 +4734,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
-            tolerance: None,
+            tolerance: dimension.tolerance.clone(),
         })
     }
 
@@ -5230,6 +5395,7 @@ mod hole_pattern_tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let resolved = geom.resolve(&dim).expect("edge-to-bend linear dimension on flat must resolve");
         assert!(resolved.nominal_mm > 0.0);
@@ -5302,6 +5468,7 @@ mod curve_rotation_tests {
             qualifier: DimensionQualifier::None,
             note: None,
             note_below: None,
+            tolerance: None,
         })
     }
 

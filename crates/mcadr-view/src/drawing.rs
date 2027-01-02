@@ -1370,6 +1370,7 @@ enum HoleAction {
     SetOrigin { page_index: usize, origin: Option<[f64; 2]> },
 }
 
+#[allow(clippy::large_enum_variant)] // Dimension annotations carry structured tolerance blocks.
 pub(crate) enum DrawingAction<'a> {
     Create(Box<mcadr_model::drawing::DrawingView>),
     Views(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
@@ -11304,6 +11305,7 @@ mod tests {
                 reference: false,
                 role: Default::default(),
                 qualifier: Default::default(),
+                tolerance: None,
             });
             (page.name.clone(), dim, center)
         };
@@ -14685,6 +14687,16 @@ mod tests {
                 &serde_json::json!({
                     "name": "drawing", "op": "drawing_sheet", "inputs": ["plate"],
                     "standard": "ESKD", "format": "A3", "orientation": "landscape"
+                }),
+            )
+            .unwrap();
+        // Provide a general tolerance record so the only normcontrol issue under test is the duplicate.
+        session
+            .execute(
+                "edit_metadata",
+                &serde_json::json!({
+                    "name": "drawing", "target": "feature",
+                    "set": {"drawing.general_tolerance": {"kind": "by_class", "class": "m"}}
                 }),
             )
             .unwrap();

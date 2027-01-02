@@ -742,6 +742,7 @@ impl LeaderTool {
             note: None,
             note_below: None,
             surface_link: SurfaceLink::Unspecified,
+            tolerance: None,
         }))
     }
 
@@ -1178,6 +1179,35 @@ pub(crate) fn normcontrol_issue_text(lang: &I18n, issue: &NormcontrolIssue) -> S
             "Reference or approximate dimension { $index } must not carry limiting deviations.",
             &[("index", &(annotation + 1).to_string())],
         ),
+        NormcontrolIssue::ToleranceFieldNeedsNumericValues { annotation, field, reason } => {
+            let reason_text = match reason {
+                mcadr_model::drawing::automation::ToleranceFieldNumericReason::NotNormalSize => {
+                    lang.t("drawing-tr-issue-tolerance-not-normal-size", "nominal is outside GOST 6636 normal sizes")
+                }
+                mcadr_model::drawing::automation::ToleranceFieldNumericReason::NonStandardField => {
+                    lang.t("drawing-tr-issue-tolerance-nonstandard-field", "field is not in GOST 25347")
+                }
+                mcadr_model::drawing::automation::ToleranceFieldNumericReason::LedgedAsymmetricField => {
+                    lang.t("drawing-tr-issue-tolerance-ledge-field", "asymmetric field on a ledge dimension")
+                }
+            };
+            lang.f(
+                "drawing-tr-issue-tolerance-field-numeric",
+                "Dimension { $index } field { $field } requires numeric deviations in brackets ({ $reason }).",
+                &[("index", &(annotation + 1).to_string()), ("field", field), ("reason", reason_text)],
+            )
+        }
+        NormcontrolIssue::AngularDimensionFieldTolerance { annotation } => lang.f(
+            "drawing-tr-issue-angular-tolerance-field",
+            "Angular dimension { $index } must use numeric deviations, not a letter tolerance field.",
+            &[("index", &(annotation + 1).to_string())],
+        ),
+        NormcontrolIssue::MissingGeneralToleranceRecord => lang
+            .t(
+                "drawing-tr-issue-missing-general-tolerance",
+                "Working dimensions lack explicit deviations and no general tolerance record is given (GOST 2.307-2011, 6.1).",
+            )
+            .to_owned(),
         NormcontrolIssue::DuplicateDimension { first_annotation, second_annotation } => lang.f(
             "drawing-tr-issue-duplicate-dimension",
             "Dimensions { $first } and { $second } duplicate the same geometry.",

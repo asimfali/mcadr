@@ -520,6 +520,12 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
         "remove_annotation",
         "set_overall_roughness",
         "set_hole_group_roughness",
+        "set_dimension_tolerance",
+        "set_general_tolerance",
+        "set_tolerance_table",
+        "move_tolerance_table",
+        "set_tolerance_zone_boundaries",
+        "set_tolerance_notes",
         "move_bend_callout",
         "reset_bend_callout",
         "set_bend_callout_note",
@@ -539,7 +545,17 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
     assert!(drawing_command["description"].as_str().unwrap().contains("move_bend_callout"), "{drawing_command}");
     assert!(drawing_command["description"].as_str().unwrap().contains("move_hole_callout"), "{drawing_command}");
     assert!(drawing_command["description"].as_str().unwrap().contains("show_all_hole_callouts"), "{drawing_command}");
-    for op in ["add_roughness", "set_overall_roughness", "set_hole_group_roughness", "remove_annotation"] {
+    for op in [
+        "add_roughness",
+        "set_overall_roughness",
+        "set_hole_group_roughness",
+        "remove_annotation",
+        "set_dimension_tolerance",
+        "set_general_tolerance",
+        "set_tolerance_table",
+        "set_tolerance_zone_boundaries",
+        "set_tolerance_notes",
+    ] {
         assert!(drawing_command["description"].as_str().unwrap().contains(op), "description missing `{op}`: {drawing_command}");
     }
     let commands = tool(&mut s, "list_commands", json!({})).1;
@@ -655,6 +671,109 @@ fn drawing_command_applies_roughness_metadata_and_exports_pdf() {
     assert_eq!(metadata["drawing.overall_roughness"]["scope"], json!("part_of_surfaces"));
     assert_eq!(metadata["drawing.overall_roughness"]["designation"]["entries"][0]["parameter"], json!("rz"));
     assert_eq!(metadata["drawing.hole_roughness"]["dia-10"]["shape"], json!("no_material_removal"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn drawing_command_sets_tolerances_general_record_table_and_exports_deterministic_pdf() {
+    let dir = std::env::temp_dir().join(format!("mcadr-mcp-tolerances-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
+    for name in ["a.json", "b.json", "example.drawing.json"] {
+        std::fs::copy(fixtures.join(name), dir.join(name)).unwrap();
+    }
+    let drawing = dir.join("example.drawing.json");
+    let pdf = dir.join("tolerances.pdf");
+    let pdf_again = dir.join("tolerances-again.pdf");
+    let edits = json!([
+        {
+            "op": "set_dimension_tolerance",
+            "index": 1,
+            "annotation": 0,
+            "tolerance": {"kind": "field", "field": "H7", "show_numeric_in_parens": true}
+        },
+        {"op": "set_general_tolerance", "index": 1, "tolerance": {"kind": "by_class", "class": "m"}},
+        {"op": "set_tolerance_table", "index": 1, "table": {}},
+        {"op": "move_tolerance_table", "index": 1, "origin": [170.0, 80.0]},
+        {
+            "op": "set_tolerance_zone_boundaries",
+            "index": 1,
+            "boundaries": [{"view": {"instance": 1}, "points": [[80.0, 180.0], [80.0, 220.0]]}]
+        },
+        {
+            "op": "set_tolerance_notes",
+            "index": 1,
+            "notes": [{"kind": "scatter", "text": "Разность размеров 0,1 мм."}]
+        }
+    ]);
+    let mut s = Server::default();
+    let before = tool(&mut s, "inspect_model", json!({})).1;
+    let (err, result) = tool(
+        &mut s,
+        "execute",
+        json!({"command": "drawing", "params": {
+            "path": drawing,
+            "edits": edits,
+            "save": true,
+            "pdf": pdf,
+            "monochrome": true,
+            "thin_lines": false
+        }}),
+    );
+    assert!(!err, "{result}");
+    assert_eq!(result["saved"], json!(true));
+    assert_eq!(result["pages"], json!(2));
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+    assert_eq!(tool(&mut s, "inspect_model", json!({})).1, before, "drawing command changed the model");
+
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&drawing).unwrap()).unwrap();
+    let metadata = &saved["sheets"][1]["metadata"];
+    assert_eq!(metadata["drawing.dimensions"][0]["tolerance"]["kind"], json!("field"));
+    assert_eq!(metadata["drawing.dimensions"][0]["tolerance"]["field"], json!("H7"));
+    assert_eq!(metadata["drawing.general_tolerance"]["kind"], json!("by_class"));
+    assert_eq!(metadata["drawing.general_tolerance"]["class"], json!("m"));
+    assert_eq!(metadata["drawing.tolerance_table"], json!({}));
+    assert_eq!(metadata["drawing.tolerance_table_origin"], json!([170.0, 80.0]));
+    assert_eq!(metadata["drawing.tolerance_zone_boundaries"][0]["view"], json!({"instance": 1}));
+    assert_eq!(metadata["drawing.tolerance_notes"][0]["kind"], json!("scatter"));
+    let tt = metadata["drawing.technical_requirements"].to_string();
+    assert!(tt.contains("Общие допуски по ГОСТ 30893.1 — m"), "{tt}");
+    assert!(tt.contains("Разность размеров 0,1 мм."), "{tt}");
+
+    // Clearing tolerance and table works too.
+    let (err, cleared) = tool(
+        &mut s,
+        "execute",
+        json!({"command": "drawing", "params": {
+            "path": drawing,
+            "edits": [
+                {"op": "set_dimension_tolerance", "index": 1, "annotation": 0, "tolerance": null},
+                {"op": "set_tolerance_table", "index": 1, "table": null},
+                {"op": "set_general_tolerance", "index": 1, "tolerance": null},
+                {"op": "set_tolerance_zone_boundaries", "index": 1, "boundaries": []},
+                {"op": "set_tolerance_notes", "index": 1, "notes": []}
+            ],
+            "save": true
+        }}),
+    );
+    assert!(!err, "{cleared}");
+    let cleared: Value = serde_json::from_str(&std::fs::read_to_string(&drawing).unwrap()).unwrap();
+    let metadata = &cleared["sheets"][1]["metadata"];
+    assert!(metadata["drawing.dimensions"][0].get("tolerance").is_none());
+    assert!(metadata.get("drawing.general_tolerance").is_none());
+    assert!(metadata.get("drawing.tolerance_table").is_none());
+    assert!(metadata.get("drawing.tolerance_table_origin").is_none());
+    assert!(metadata.get("drawing.tolerance_zone_boundaries").is_none());
+    assert!(metadata.get("drawing.tolerance_notes").is_none());
+
+    // Re-apply and export twice: the PDF bytes are deterministic.
+    let (err, result) = tool(&mut s, "execute", json!({"command": "drawing", "params": {"path": drawing, "edits": edits, "save": true, "pdf": pdf}}));
+    assert!(!err, "{result}");
+    let (err, result) =
+        tool(&mut s, "execute", json!({"command": "drawing", "params": {"path": drawing, "edits": [], "save": false, "pdf": pdf_again}}));
+    assert!(!err, "{result}");
+    assert_eq!(std::fs::read(&pdf).unwrap(), std::fs::read(&pdf_again).unwrap(), "PDF export is not deterministic");
     let _ = std::fs::remove_dir_all(dir);
 }
 

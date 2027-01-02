@@ -1663,6 +1663,11 @@ pub struct DrawingAutomationSettings {
     pub tt_check_tool_and_fitting_notes: bool,
     /// Flag tolerances on reference or approximate dimensions (GOST 2.307-2011, 4.13/4.14а).
     pub dim_check_approx_no_tolerance: bool,
+    /// Flag tolerance fields that need numeric values in brackets (GOST 2.307-2011, 6.4) and
+    /// angular dimensions with letter fields (6.5).
+    pub dim_check_tolerance_fields: bool,
+    /// Flag working dimensions without explicit deviations when no general tolerance is recorded (6.1).
+    pub dim_check_general_tolerance: bool,
     /// Flag duplicate non-reference dimensions (allowed repeated reference marks excluded).
     pub dim_check_duplicates: bool,
     /// Flag closed linear dimension chains without a reference link (GOST 2.307-2011, 4.13).
@@ -1728,6 +1733,8 @@ impl Default for DrawingAutomationSettings {
             tt_check_all_reference_mode: true,
             tt_check_tool_and_fitting_notes: true,
             dim_check_approx_no_tolerance: true,
+            dim_check_tolerance_fields: true,
+            dim_check_general_tolerance: true,
             dim_check_duplicates: true,
             dim_check_closed_chains: true,
             dim_check_machined_unmachined: true,

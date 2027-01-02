@@ -7,6 +7,11 @@
 - Цепочка размещения и толщина `s`: настраиваемая `roughness_fallback_order` (полка выноски → продолжение контура вверх на выносной линии с обходом размеров); привязка к выносным линиям размеров (рис. 9–10); выноска толщины `s<толщина>` с точкой на поверхности и двумя динамическими знаками «без удаления слоя материала» на 1/3 наклонного участка от полки (`LeaderCallout::thickness_no_removal`), автосоздание при одном плоском виде.
 - Модель, нормоконтроль и окно: `RoughnessAnnotation`, `OverallRoughness`, колонка шероховатости в таблице отверстий рис. 77, команды JSON/MCP, D520, клавиши **R** (шероховатость), **N** (мультивыноска), **T** (умная толщина: ребро = толщина → размер `no_removal` по 2-му клику/`Пробел`, внутри детали → выноска `s`). Нормоконтроль: неоднозначность общей/локальной шероховатости, потеря привязки, коллизии, критическое отсутствие и дубль толщины листа (`dim_check_sheet_thickness`).
 
+**Этап 7.2 ЕСКД «Предельные отклонения и посадки» (ветка `feat/eskd-stage7-size-tolerances`, план [status/ESKD/07-size-tolerances.md](status/ESKD/07-size-tolerances.md), D526):**
+- Ядро/модель: `DimensionTolerance` во всех 7 видах размеров (через `DrawingAnnotation`), `ToleranceStyle` из `StandardTemplate` в `DimensionGeometry`, `place_with_texts` выводит скобки/дроби/`Ⓜ`/`max`/`min` в лист, bbox и коллизии; поле `ledge` для п. 6.4в.
+- Лист: `general_tolerance` синхронизируется в ТТ без дублей (таблица 1); автотаблица отклонений (таблица 2) из уникальных размеров с полями допусков; участки п. 6.9 тонкой линией с вырезанием заштрихованных `HatchRegion`; заметки п. 6.10/6.12 (`ToleranceNote`, `Ⓜ`).
+- Нормоконтроль: `dim_check_tolerance_fields` (пп. 6.4, 6.5), `dim_check_general_tolerance` (п. 6.1), структурные отклонения в 4.13/4.14; команды `drawing` (`set_dimension_tolerance`, `set_general_tolerance`, `set_tolerance_table`, `move_tolerance_table`, `set_tolerance_zone_boundaries`, `set_tolerance_notes`), MCP-тест и `examples/tolerances_demo.json`.
+
 **Оптимизация CI (ветка `ci/optimize-linux-test-builds`, `3c78291`, план [status/ci.md](status/ci.md)):**
 - Rolling target+Cargo-кэш: `actions/cache` с ключом на `github.sha` и `restore-keys` по профилю/тулчейну; `main` сохраняет свежий снимок, PR восстанавливает последний. Переходный `Swatinem/rust-cache` только засевает первый прогон старым кэшем.
 - Обёртка `.github/scripts/test-rustc.rs` общая для Windows и Linux, понижает `opt-level` только тестовых целей ядра (включая `mcadr-trace`); локально `mcadr-ops --no-run`: 136,8 → 66,8 с.
@@ -18,7 +23,7 @@
 ## Следующий шаг
 
 - **CI:** собрать 2–3 замера на реальных PR/`main` для медиан; при желании сократить сохранение Windows-кэша (~200 с на `main`), затем doc-tests (~5,8 с) и `lint --offline/--locked`; переходный `Swatinem` можно убрать после обновления main-кэша.
-- **ЕСКД:** этапы 3.4–3.5, 5 и план этапа 9 влиты (#478, #480, #482); **Этап 6 Шероховатость** принят автором (PR из `feat/eskd-stage6-roughness`), следующий — **Этап 7** ([07-size-tolerances.md](status/ESKD/07-size-tolerances.md)) или остаток Этапа 3.
+- **ЕСКД:** этапы 3.4–3.5, 5, 6 и план этапа 9 влиты; **Этап 7.1–7.2** в ветке `feat/eskd-stage7-size-tolerances`, дальше — приёмка и слияние, затем остаток Этапа 3/8.
 - **CAM-ядро ([план](status/cam-concept.md)):** этапы 1–2 влиты; ждём ответ из цеха по входу для HSG.
 - **Сборки, `PLM` и `RBAC` ([концепция](status/assemblies-concept.md)):** детальная проработка этапа `A1`.
 
@@ -28,7 +33,7 @@
 
 ## Проверки
 
-- Для этапа 6: полный `scripts/check.sh` зелёный (fmt, clippy `-D warnings`, все тесты воркспейса, doc-тесты, детерминизм 1/4/16 потоков); ручная приёмка в Windows пройдена на `9b648648`.
+- Для этапа 7.2: полный `scripts/check.sh` (fmt, clippy `-D warnings`, тесты воркспейса, детерминизм); OCP-проверка STEP пропускается без OCP.
 
 ## Не трогать
 

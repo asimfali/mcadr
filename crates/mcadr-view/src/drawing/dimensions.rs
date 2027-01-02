@@ -1106,6 +1106,7 @@ impl DimensionTool {
             reference: self.reference,
             role: self.role,
             qualifier: self.qualifier,
+            tolerance: None,
         })
     }
 
@@ -1132,6 +1133,7 @@ impl DimensionTool {
             reference: self.reference,
             role: self.role,
             qualifier: self.qualifier,
+            tolerance: None,
         })
     }
 
@@ -1235,6 +1237,7 @@ impl DimensionTool {
             note: None,
             note_below: None,
             surface_link: Default::default(),
+            tolerance: None,
         }))
     }
 
@@ -1260,6 +1263,7 @@ impl DimensionTool {
                     note: None,
                     note_below: None,
                     surface_link: Default::default(),
+                    tolerance: None,
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
@@ -1275,6 +1279,7 @@ impl DimensionTool {
                     qualifier: self.qualifier,
                     note: None,
                     note_below: None,
+                    tolerance: None,
                 }))
             }
             (Mode::Chamfer, Target::Edge(id), None) => Some(DrawingAnnotation::Chamfer(ChamferDimension {
@@ -1287,6 +1292,7 @@ impl DimensionTool {
                 qualifier: self.qualifier,
                 note: None,
                 note_below: None,
+                tolerance: None,
             })),
             (Mode::ArcLength, Target::Arc(id), None) => Some(DrawingAnnotation::ArcLength(ArcLengthDimension {
                 view,
@@ -1297,6 +1303,7 @@ impl DimensionTool {
                 qualifier: self.qualifier,
                 note: None,
                 note_below: None,
+                tolerance: None,
             })),
             _ => None,
         }
@@ -1781,6 +1788,7 @@ impl DimensionTool {
                     qualifier: self.qualifier,
                     note: None,
                     note_below: None,
+                    tolerance: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -1818,6 +1826,7 @@ impl DimensionTool {
                     qualifier: self.qualifier,
                     note: None,
                     note_below: None,
+                    tolerance: None,
                 });
                 return Some(Placement { dimension, confirmed: clicked, standard_placement: false });
             }
@@ -3140,6 +3149,7 @@ mod tests {
             role: Default::default(),
             qualifier: Default::default(),
             surface_link: Default::default(),
+            tolerance: None,
         };
         let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
 

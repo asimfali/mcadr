@@ -2069,6 +2069,10 @@ pub enum DimensionTolerance {
         upper_mm: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lower_mm: Option<f64>,
+        /// Dimension of a ledge/shoulder (GOST 2.307-2011, cl. 6.4c): an asymmetric field
+        /// then always requires its numeric deviations in parentheses.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ledge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dependent_mmc: bool,
     },
@@ -3724,6 +3728,7 @@ mod tests {
                 upper_mm: None,
                 lower_mm: None,
                 dependent_mmc: false,
+                ledge: false,
             },
             style.clone(),
             &base_style(),
@@ -3743,6 +3748,7 @@ mod tests {
                 upper_mm: None,
                 lower_mm: None,
                 dependent_mmc: false,
+                ledge: false,
             },
             style.clone(),
             &base_style(),
@@ -3761,6 +3767,7 @@ mod tests {
                 upper_mm: None,
                 lower_mm: None,
                 dependent_mmc: false,
+                ledge: false,
             },
             style.clone(),
             &base_style(),
@@ -3957,6 +3964,7 @@ mod tests {
                     upper_mm: None,
                     lower_mm: None,
                     dependent_mmc: false,
+                    ledge: false,
                 },
             ),
             ToleranceTableRow::new(
@@ -3969,6 +3977,7 @@ mod tests {
                     upper_mm: None,
                     lower_mm: None,
                     dependent_mmc: false,
+                    ledge: false,
                 },
             ),
             ToleranceTableRow::new("60", 60.0, DimensionTolerance::Limits { upper_mm: 0.19, lower_mm: -0.04, dependent_mmc: false }),

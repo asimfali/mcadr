@@ -583,6 +583,7 @@ impl DimensionLine {
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
             text_tolerance: number_tolerance(self.tolerance.as_ref(), value),
+            tolerance_centered: false,
         }
     }
 
@@ -851,6 +852,7 @@ impl DimensionLine {
             preferred_offset: label_offset,
             number_placement,
             text_tolerance: number_tolerance(self.tolerance.as_ref(), nominal_mm),
+            tolerance_centered: true,
         };
         DimensionLayout { number, extension_lines, arrows }
     }
@@ -1076,6 +1078,7 @@ impl AngularLine {
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
             text_tolerance: number_tolerance(tolerance, nominal_mm),
+            tolerance_centered: false,
         }
     }
 
@@ -1131,6 +1134,7 @@ impl AngularLine {
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
             text_tolerance: number_tolerance(self.tolerance.as_ref(), 0.0),
+            tolerance_centered: false,
         }
     }
 
@@ -1375,6 +1379,7 @@ impl RadiusLine {
                 preferred_offset: None,
                 number_placement: NumberPlacement::Auto,
                 text_tolerance: number_tolerance(self.tolerance.as_ref(), nominal_mm),
+                tolerance_centered: true,
             };
             return DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] };
         }
@@ -1493,6 +1498,7 @@ impl RadiusLine {
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
             text_tolerance: number_tolerance(self.tolerance.as_ref(), nominal_mm),
+            tolerance_centered: true,
         };
         DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
     }
@@ -1611,6 +1617,7 @@ impl SharedRadiusLine {
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
             text_tolerance: number_tolerance(self.tolerance.as_ref(), self.nominal_mm),
+            tolerance_centered: false,
         }
         .with_leaders(leaders);
         DimensionLayout { number, extension_lines: 0, arrows }
@@ -1740,6 +1747,7 @@ impl SlopeLine {
                 preferred_offset: None,
                 number_placement: NumberPlacement::Auto,
                 text_tolerance: None,
+                tolerance_centered: false,
             };
             return Some(DimensionLayout { number, extension_lines: 0, arrows: Vec::new() });
         }
@@ -1959,6 +1967,7 @@ fn leader_shelf_with_tolerance(
         preferred_offset: None,
         number_placement: NumberPlacement::Auto,
         text_tolerance: number_tolerance(tolerance, nominal_mm),
+        tolerance_centered: false,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines: 0, arrows: Vec::new() }
@@ -2136,6 +2145,7 @@ fn layout_holes_outside(
         preferred_offset: None,
         number_placement: NumberPlacement::Auto,
         text_tolerance: None,
+        tolerance_centered: false,
     }
     .with_leaders(leaders);
     DimensionLayout { number, extension_lines, arrows }
@@ -2484,6 +2494,7 @@ impl DiameterLine {
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
                     number_placement: NumberPlacement::Auto,
                     text_tolerance: number_tolerance(self_tolerance, nominal_mm),
+                    tolerance_centered: true,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows }
             }
@@ -2577,6 +2588,7 @@ impl DiameterLine {
                     preferred_offset: continuation_only.then_some(f64::INFINITY),
                     number_placement: NumberPlacement::Auto,
                     text_tolerance: number_tolerance(self_tolerance, nominal_mm),
+                    tolerance_centered: true,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -2624,6 +2636,7 @@ impl DiameterLine {
                     preferred_offset: None,
                     number_placement: NumberPlacement::Auto,
                     text_tolerance: number_tolerance(self_tolerance, nominal_mm),
+                    tolerance_centered: true,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -2752,6 +2765,7 @@ impl DimensionArc {
             preferred_offset: None,
             number_placement: NumberPlacement::Auto,
             text_tolerance: number_tolerance(tolerance.as_ref(), nominal_mm),
+            tolerance_centered: true,
         };
         DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
@@ -2957,6 +2971,7 @@ pub struct DimensionNumber {
     preferred_offset: Option<f64>,
     number_placement: NumberPlacement,
     text_tolerance: Option<NumberTolerance>,
+    tolerance_centered: bool,
 }
 
 impl DimensionNumber {
@@ -2966,6 +2981,14 @@ impl DimensionNumber {
 
     pub fn with_leaders(mut self, leaders: LeaderStyle) -> Self {
         self.rules.leaders = leaders;
+        self
+    }
+
+    /// Use the active sheet `ToleranceStyle` for the tolerance block width, height and rendering.
+    pub fn with_tolerance_style(mut self, style: ToleranceStyle) -> Self {
+        if let Some(tolerance) = &mut self.text_tolerance {
+            tolerance.style = style;
+        }
         self
     }
 
@@ -3010,7 +3033,7 @@ impl DimensionNumber {
 
     #[allow(clippy::too_many_arguments)]
     fn place_with_output(
-        self,
+        mut self,
         face: &FontFace,
         width_mm: f64,
         frame: SheetRect,
@@ -3021,6 +3044,29 @@ impl DimensionNumber {
         masks: &mut Vec<SheetClearance>,
         extra_texts: Option<&mut Vec<PlacedText>>,
     ) -> Option<PlacedText> {
+        if let Some(tolerance) = &self.text_tolerance {
+            let block = tolerance::layout_tolerance_block_with_stroke(
+                &self.label.text,
+                tolerance.nominal_mm,
+                &tolerance.tolerance,
+                tolerance.style.clone(),
+                &TextStyle { angle_deg: 0.0, ..self.label.style.clone() },
+                [0.0, 0.0],
+                face,
+                0.18,
+                self.label.element,
+            );
+            let old_width = self.label.width_mm;
+            let new_width = block.width_mm;
+            if self.tolerance_centered && new_width.is_finite() && old_width.is_finite() && (new_width - old_width).abs() > 1e-9 {
+                let shift = (old_width - new_width) * 0.5;
+                self.label.anchor[0] += self.along[0] * shift;
+                self.label.anchor[1] += self.along[1] * shift;
+            }
+            if new_width.is_finite() {
+                self.label.width_mm = new_width;
+            }
+        }
         let text_tolerance = self.text_tolerance.clone();
         let label = self.place_core(face, width_mm, frame, solid, forbidden_rects, own_strokes, annotations, masks)?;
         if let Some(tolerance) = text_tolerance {
@@ -3085,6 +3131,7 @@ impl DimensionNumber {
             preferred_offset,
             number_placement,
             text_tolerance: _,
+            tolerance_centered: _,
         } = self;
         let slanted_linear_shelf = number_placement.is_auto()
             && radial_shelf.is_some()
@@ -6560,6 +6607,7 @@ mod tolerance_integration_tests {
                 letter_nominal: false,
                 upper_mm: None,
                 lower_mm: None,
+                ledge: false,
                 dependent_mmc: false,
             }),
         );

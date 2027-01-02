@@ -379,7 +379,7 @@ const COMMANDS: &[Command] = &[
         name: "drawing",
         description: "Work on an existing standalone drawing file without touching the model or its history: apply sheet `edits` in order \
                       (`rename_sheet`, `add_sheet`, `remove_sheet`, `update_sheet_format`, `update_sheet_standard`, `project_view`, \
-                      `orient_view`, `rename_section`, `add_leader`, `add_roughness`, `remove_annotation`, `set_overall_roughness`, `set_hole_group_roughness`, `move_bend_callout`, `reset_bend_callout`, `set_bend_callout_note`, \
+                      `orient_view`, `rename_section`, `add_leader`, `add_roughness`, `remove_annotation`, `set_overall_roughness`, `set_hole_group_roughness`, `set_dimension_tolerance`, `set_general_tolerance`, `set_tolerance_table`, `move_tolerance_table`, `set_tolerance_zone_boundaries`, `set_tolerance_notes`, `move_bend_callout`, `reset_bend_callout`, `set_bend_callout_note`, \
                       `set_bend_callout_hidden`, `show_all_bend_callouts`, `set_hole_table`, `move_hole_table`, `move_hole_callout`, \
                       `reset_hole_callout`, `set_hole_callout_note`, `set_hole_callout_hidden`, `show_all_hole_callouts`, `set_dimension_semantics`, `set_all_dimensions_reference`, `sync_reference_technical_requirements`, `mute_normcontrol_issue`, `clear_muted_normcontrol_issues`, `index` from 0), optionally `save` it back, and optionally export `pdf` with \
                       `monochrome`/`thin_lines` overrides. Edits are not written unless `save` is true; PDF of unsaved edits is refused. \
