@@ -223,8 +223,8 @@ pub fn auto_leader_placement(tip: [f64; 2], normal: [f64; 2], style: RoughnessSt
     let len = libm::hypot(normal[0], normal[1]);
     let (nx, ny) = if len > 0.0 && len.is_finite() { (normal[0] / len, normal[1] / len) } else { (1.0, 0.0) };
     let tangent = [-ny, nx];
-    let along_normal = m.big_h + 0.5 * m.text_h;
-    let along_tangent = m.big_h + 1.5 * m.text_h;
+    let along_normal = (m.big_h * 0.75).max(4.5);
+    let along_tangent = (m.big_h * 1.1).max(6.0);
     [tip[0] + nx * along_normal + tangent[0] * along_tangent, tip[1] + ny * along_normal + tangent[1] * along_tangent]
 }
 
@@ -1233,7 +1233,10 @@ mod tests {
             1.0,
         );
         assert_eq!(leader.texts[0].style.angle_deg, 0.0, "leader shelf text stays horizontal");
-        let tips = lines(&leader).into_iter().filter(|[_, b]| *b == placement);
+        let shelf = leader.shelf.expect("leader shelf");
+        let tips = lines(&leader).into_iter().filter(|[a, b]| {
+            (a[1] - b[1]).abs() > 1e-6 && (b[1] - shelf[0][1]).abs() < 1e-9 && b[0] >= shelf[0][0] - 1e-9 && b[0] <= shelf[1][0] + 1e-9
+        });
         assert!(tips.count() >= 2, "both leader pointers reach the shelf: {:?}", lines(&leader));
     }
 

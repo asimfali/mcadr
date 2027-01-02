@@ -171,6 +171,29 @@ fn nearest_contour(page: &DrawingPage, view: DimensionView, paper: [f64; 2], sca
     None
 }
 
+fn nearest_extension_line(page: &DrawingPage, paper: [f64; 2], tolerance: f64) -> Option<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for hit in page.dimension_hits() {
+        let index = hit.annotation;
+        let Some(annotation) = page.annotations().get(index) else { continue };
+        if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+            continue;
+        }
+        let Some(strokes) = page.strokes.get(hit.strokes.clone()) else { continue };
+        for stroke in strokes {
+            if stroke.element != mcadr_drawing::sheet::DrawingElement::ExtensionLine {
+                continue;
+            }
+            let mcadr_drawing::pdf::Geometry::Line { from, to } = stroke.geometry else { continue };
+            let (dist, _) = point_segment_distance(paper, from, to);
+            if dist <= tolerance && best.as_ref().is_none_or(|(current, _)| dist < *current) {
+                best = Some((dist, index));
+            }
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
 fn nearest_dimension(page: &DrawingPage, paper: [f64; 2]) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
     for hit in page.dimension_hits() {
@@ -324,6 +347,25 @@ impl RoughnessTool {
                 None
             }
             RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround => {
+                if self.mode == RoughnessAttachmentMode::Contour
+                    && let Some(annotation) = nearest_extension_line(page, paper, tolerance)
+                    && view_at(page, paper, tolerance)
+                        .and_then(|v| nearest_contour(page, v, paper, scale))
+                        .is_none_or(|picked| matches!(picked.attachment, RoughnessAttachment::Surface { .. }))
+                    && let Some(target_view) = page.annotations().get(annotation).map(DrawingAnnotation::view)
+                {
+                    let mut designation = self.designation.clone();
+                    designation.all_around = false;
+                    return Some(RoughnessAnnotation {
+                        view: target_view,
+                        attachment: RoughnessAttachment::DimensionLine { annotation },
+                        designation,
+                        placement: paper,
+                        leader: self.leader,
+                        extra_leaders: Vec::new(),
+                        shelf_side: self.shelf_side,
+                    });
+                }
                 let view = view_at(page, paper, tolerance)?;
                 let picked = nearest_contour(page, view, paper, scale)?;
                 let mut attachment = picked.attachment;

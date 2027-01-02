@@ -1413,12 +1413,85 @@ impl DrawingPage {
                 rough_style,
                 geometry.style,
                 effective_placement,
-                mount,
+                mount.clone(),
                 geometry.roughness_sign_width_mm,
                 geometry.text_style(),
                 face,
                 1.0,
             );
+            let frame = self.sheet.frame;
+            let fits_frame = |bbox: SheetRect| {
+                bbox.x >= frame.x && bbox.y >= frame.y && bbox.x + bbox.w <= frame.x + frame.w && bbox.y + bbox.h <= frame.y + frame.h
+            };
+            if !fits_frame(laid.bbox) {
+                // Keep roughness signs near a sheet border (e.g. a right vertical edge close to the
+                // frame) inside the frame by flipping the shelf side or nudging the leader shelf
+                // instead of dropping the sign as blocked (`?`).
+                let mut retry_mount = match &mount {
+                    RoughnessMount::Leader { tips, .. } => {
+                        let flipped = if laid.bbox.x + laid.bbox.w > frame.x + frame.w {
+                            LeaderShelfSide::Left
+                        } else if laid.bbox.x < frame.x {
+                            LeaderShelfSide::Right
+                        } else {
+                            LeaderShelfSide::Auto
+                        };
+                        Some(RoughnessMount::Leader { tips: tips.clone(), shelf_side: flipped })
+                    }
+                    RoughnessMount::Direct { apex, normal } => {
+                        effective_placement = mcadr_drawing::roughness::auto_leader_placement(*apex, *normal, rough_style, geometry.text_style());
+                        Some(RoughnessMount::Leader { tips: vec![*apex], shelf_side: LeaderShelfSide::Auto })
+                    }
+                    RoughnessMount::Standalone => None,
+                };
+                if let Some(candidate_mount) = retry_mount.take() {
+                    let mut candidate = layout_roughness(
+                        &resolved.designation,
+                        rough_style,
+                        geometry.style,
+                        effective_placement,
+                        candidate_mount.clone(),
+                        geometry.roughness_sign_width_mm,
+                        geometry.text_style(),
+                        face,
+                        1.0,
+                    );
+                    if !fits_frame(candidate.bbox) {
+                        let margin = 1.0;
+                        let dx = if candidate.bbox.x + candidate.bbox.w > frame.x + frame.w - margin {
+                            (frame.x + frame.w - margin) - (candidate.bbox.x + candidate.bbox.w)
+                        } else if candidate.bbox.x < frame.x + margin {
+                            (frame.x + margin) - candidate.bbox.x
+                        } else {
+                            0.0
+                        };
+                        let dy = if candidate.bbox.y + candidate.bbox.h > frame.y + frame.h - margin {
+                            (frame.y + frame.h - margin) - (candidate.bbox.y + candidate.bbox.h)
+                        } else if candidate.bbox.y < frame.y + margin {
+                            (frame.y + margin) - candidate.bbox.y
+                        } else {
+                            0.0
+                        };
+                        if dx != 0.0 || dy != 0.0 {
+                            let shifted = [effective_placement[0] + dx, effective_placement[1] + dy];
+                            candidate = layout_roughness(
+                                &resolved.designation,
+                                rough_style,
+                                geometry.style,
+                                shifted,
+                                candidate_mount,
+                                geometry.roughness_sign_width_mm,
+                                geometry.text_style(),
+                                face,
+                                1.0,
+                            );
+                        }
+                    }
+                    if fits_frame(candidate.bbox) {
+                        laid = candidate;
+                    }
+                }
+            }
             if !resolved.boundary.is_empty() {
                 let closed = resolved.boundary.len() >= 3;
                 let mut edges: Vec<[[f64; 2]; 2]> = Vec::new();
