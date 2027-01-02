@@ -4,15 +4,9 @@
 
 **Этап 6 ЕСКД «Шероховатость» (влит, принят 2027-01-01):** `mcadr-drawing::roughness` (знак ГОСТ 2.309, поворот по нормали, общая/местная шероховатость), `RoughnessAnnotation`, таблица отверстий, `dim_check_sheet_thickness`, клавиши R/N/T; план [06-roughness.md](status/ESKD/06-roughness.md).
 
-**Этап 7.2 ЕСКД «Предельные отклонения и посадки» (ветка `feat/eskd-stage7-size-tolerances`, план [status/ESKD/07-size-tolerances.md](status/ESKD/07-size-tolerances.md), D526):**
-- Ядро/модель: `DimensionTolerance` во всех 7 видах размеров (через `DrawingAnnotation`), `ToleranceStyle` из `StandardTemplate` в `DimensionGeometry`, `place_with_texts` выводит скобки/дроби/`Ⓜ`/`max`/`min` в лист, bbox и коллизии; поле `ledge` для п. 6.4в.
-- Лист: `general_tolerance` синхронизируется в ТТ без дублей (таблица 1); автотаблица отклонений (таблица 2) из уникальных размеров с полями допусков; участки п. 6.9 тонкой линией с вырезанием заштрихованных `HatchRegion`; заметки п. 6.10/6.12 (`ToleranceNote`, `Ⓜ`).
-- Нормоконтроль: `dim_check_tolerance_fields` (пп. 6.4, 6.5), `dim_check_general_tolerance` (п. 6.1), структурные отклонения в 4.13/4.14; команды `drawing` (`set_dimension_tolerance`, `set_general_tolerance`, `set_tolerance_table`, `move_tolerance_table`, `set_tolerance_zone_boundaries`, `set_tolerance_notes`), MCP-тест и `examples/tolerances_demo.mdw` (деталь `tolerances_demo.json`).
-
-**Этап 7.3 ЕСКД «UI-редактор допусков и посадок» (та же ветка, D527, D520):**
-- `crates/mcadr-view/src/drawing/tolerance.rs`: секция «Допуск и посадка» в inline-редакторе размера (режимы Нет/±/предельные/угловые/поле/посадка/предельный, lookup и override поля, расчёт зазора/натяга и Ⓜ, валидация) и окно общей записи (квалитеты/класс ГОСТ 30893.1/свой текст, синхронизация ТТ).
-- D520: общая запись из панели/дерева, таблица 2 (кнопка добавления/удаления, узел дерева, синхронное выделение, drag/сброс, двойной клик редактор, Del + Undo/Redo), узлы и Del + Undo/Redo для `ToleranceZoneBoundary`/`ToleranceNote`, подсветка на листе.
-- Настройки: раздел «Допуски (ГОСТ 2.307)» со всеми полями `ToleranceStyle`, наследованием/сбросом/фильтром и живым образцом; новые флаги нормоконтроля; оконные тесты `dimension_tolerance_editor_*`, `general_tolerance_editor_*`, `tolerance_table_tree_*`, `tolerance_zone_and_note_*`, `tolerance_settings_*`; локализация `ru.ftl`; `overlay` стандартов заменяет tagged-enum при смене вида.
+**Этап 7 ЕСКД «Предельные отклонения и посадки» (ветка `feat/eskd-stage7-size-tolerances`, план [status/ESKD/07-size-tolerances.md](status/ESKD/07-size-tolerances.md), D526–D527, принят автором 2027-01-02):**
+- Ядро и модель (`7.1–7.2`): `mcadr-drawing::tolerance` (таблицы ISO 286 / ГОСТ 25346, 25347, 30893.1, 6636, расчёт зазора/натяга, 2D-раскладка пп. 6.1–6.12 и табл. 2), `ToleranceStyle` в `StandardTemplate`, `DimensionTolerance` во всех 7 видах размеров через `place_with_texts`, `general_tolerance` с синхронизацией ТТ (табл. 1), автотаблица отклонений (табл. 2), границы участков `ToleranceZoneBoundary` с вырезанием штриховки (рис. 86–87), заметки `ToleranceNote` (пп. 6.10/6.12, `Ⓜ`), нормоконтроль пп. 4.13/4.14, 6.1, 6.4, 6.5 и коллизии с шероховатостью, команды JSON/MCP и контрольный лист `examples/tolerances_demo.json`.
+- Окно и настройки (`7.3`, D520): `crates/mcadr-view/src/drawing/tolerance.rs` — секция «Допуск и посадка» в редакторе размера (все режимы, lookup/override поля, расчёт зазора/натяга, `Ⓜ`, Undo/Redo) и окно общей записи; полный D520 для таблицы 2, общей записи, `ToleranceZoneBoundary` и `ToleranceNote` (дерево, выделение, drag, двойной клик, `Del` + Undo/Redo); раздел настроек «Допуски (ГОСТ 2.307)» с наследованием/сбросом/фильтром/предпросмотром, флаги нормоконтроля, локализация `ru.ftl`, 5 оконных тестов; фикс `overlay` tagged-enum в наследуемых стандартах.
 
 **Оптимизация CI (ветка `ci/optimize-linux-test-builds`, `3c78291`, план [status/ci.md](status/ci.md)):**
 - Rolling target+Cargo-кэш: `actions/cache` с ключом на `github.sha` и `restore-keys` по профилю/тулчейну; `main` сохраняет свежий снимок, PR восстанавливает последний. Переходный `Swatinem/rust-cache` только засевает первый прогон старым кэшем.
@@ -25,7 +19,7 @@
 ## Следующий шаг
 
 - **CI:** собрать 2–3 замера на реальных PR/`main` для медиан; при желании сократить сохранение Windows-кэша (~200 с на `main`), затем doc-tests (~5,8 с) и `lint --offline/--locked`; переходный `Swatinem` можно убрать после обновления main-кэша.
-- **ЕСКД:** этапы 3.4–3.5, 5, 6 и план этапа 9 влиты; **Этап 7.1–7.3** в ветке `feat/eskd-stage7-size-tolerances`, дальше — приёмка и слияние, затем остаток Этапа 3/8.
+- **ЕСКД:** этапы 3.4–3.5, 5, 6 и план этапа 9 влиты; **Этап 7** принят автором (PR из `feat/eskd-stage7-size-tolerances`), дальше — Этап 8 ([08-symbols.md](status/ESKD/08-symbols.md)) или остаток Этапа 3.
 - **CAM-ядро ([план](status/cam-concept.md)):** этапы 1–2 влиты; ждём ответ из цеха по входу для HSG.
 - **Сборки, `PLM` и `RBAC` ([концепция](status/assemblies-concept.md)):** детальная проработка этапа `A1`.
 
