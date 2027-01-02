@@ -13,7 +13,11 @@
       "orientation": "landscape",
       "title_block": "form1",
       "properties": {
-        "title": "Предельные отклонения и посадки (ГОСТ 2.307-2011)"
+        "designation": "МЦАДР.003.001",
+        "title": "Предельные отклонения и посадки (ГОСТ 2.307-2011)",
+        "material": "Сталь 08пс ГОСТ 16523-97",
+        "organization": "MCADR",
+        "scale": "1:1"
       },
       "metadata": {
         "drawing.dimensions": [
@@ -197,7 +201,7 @@
             ],
             "direction": "vertical",
             "placement": [
-              390.0,
+              378.0,
               218.0
             ],
             "tolerance": {
@@ -220,8 +224,8 @@
               "3750fee5adb7ef3f95f6027fb4eef149"
             ],
             "placement": [
-              95.0,
-              95.0
+              45.0,
+              55.0
             ],
             "tolerance": {
               "kind": "angular",
@@ -275,11 +279,11 @@
           {
             "points": [
               [
-                150.0,
+                174.0,
                 70.0
               ],
               [
-                150.0,
+                174.0,
                 168.0
               ]
             ],
