@@ -21,6 +21,7 @@ use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
 use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderObstacles, LeaderShelfSide, LeaderTip};
 use mcadr_drawing::pdf::{Geometry, Stroke};
+use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessMount, layout_roughness};
 #[cfg(test)]
 use mcadr_drawing::sheet::layout_sheet;
 use mcadr_drawing::sheet::{
@@ -46,6 +47,7 @@ pub use automation::{
 mod command;
 pub mod deletion;
 pub mod dimensions;
+pub use dimensions::{OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment};
 mod document;
 pub mod linked_properties;
 pub mod numbering;
@@ -86,8 +88,8 @@ use dimensions::{
 };
 pub use linked::{
     BEND_CALLOUTS_KEY, BEND_LS_CALLOUT_KEY, BEND_TABLE_KEY, BEND_TABLE_ORIGIN_KEY, BendCalloutOverride, CalloutOverride, HOLE_CALLOUTS_KEY,
-    HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, TABLE_KEY, bend_callout_overrides_value, callout_overrides_value, hole_callout_key,
-    parse_bend_callout_overrides, parse_callout_overrides,
+    HOLE_ROUGHNESS_KEY, HOLE_TABLE_KEY, HOLE_TABLE_ORIGIN_KEY, HoleTableConfig, OVERALL_ROUGHNESS_KEY, TABLE_KEY, bend_callout_overrides_value,
+    callout_overrides_value, hole_callout_key, parse_bend_callout_overrides, parse_callout_overrides,
 };
 pub use linked::{
     LinkedTable, TableRow, TableSource, bend_rows_from_resolved, bend_rows_from_resolved_with_angle_mode, bend_table_to_drawing_template,
@@ -275,6 +277,8 @@ pub struct HoleTableRowInfo {
     pub note: Option<String>,
     /// Stable hole callout keys belonging to this row (one for coordinate mode).
     pub hole_keys: Vec<String>,
+    /// Roughness designation of the hole group (GOST 2.307-2011, fig. 77 column).
+    pub roughness: Option<RoughnessDesignation>,
 }
 
 /// One placed coordinate or summary hole callout.
@@ -300,6 +304,37 @@ pub struct PlacedHoleCallout {
     pub diameter_text: String,
     /// Symbol size in sheet millimetres for sign callouts; zero for text callouts.
     pub symbol_size: f64,
+}
+
+/// One placed local roughness designation (GOST 2.309).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedRoughnessMark {
+    /// Source annotation index on the sheet; `None` is not used for local marks.
+    pub annotation: usize,
+    pub view: DimensionView,
+    /// Bounding box `[x, y, w, h]` in sheet millimetres.
+    pub rect: [f64; 4],
+    pub designation: RoughnessDesignation,
+    pub apex: [f64; 2],
+    pub placement: [f64; 2],
+    /// Apex touches the support directly (intentional contact with the contour).
+    pub direct: bool,
+}
+
+/// Resolved roughness annotation support.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedRoughness {
+    pub designation: RoughnessDesignation,
+    pub mount: RoughnessMount,
+    pub boundary: Vec<[f64; 2]>,
+    /// Effective shelf placement when a direct sign had to move onto a leader.
+    pub placement: Option<[f64; 2]>,
+    /// Target dimension annotation index for [`RoughnessAttachment::DimensionLine`].
+    pub dimension_target: Option<usize>,
+    /// Contour edge endpoints and outward normal for fallback placement (leader / extension line).
+    pub support_segment: Option<([[f64; 2]; 2], [f64; 2])>,
+    /// True when the solver may choose between leader and contour extension line.
+    pub auto_fallback: bool,
 }
 
 /// A sheet and the vector primitives of its optional drawing views.
@@ -351,6 +386,17 @@ pub struct DrawingPage {
     pub hole_callouts: Vec<PlacedHoleCallout>,
     pub hole_table_datum_lost: bool,
     pub hole_table_config: Option<HoleTableConfig>,
+    /// Overall roughness in the top-right corner of the sheet.
+    pub overall_roughness: Option<OverallRoughness>,
+    /// Effective bracketed exception designation of the overall roughness, if any.
+    pub overall_roughness_exception: Option<RoughnessDesignation>,
+    /// Placed rectangle and shelf anchor of the overall roughness block.
+    pub overall_roughness_rect: Option<[f64; 4]>,
+    pub overall_roughness_placement: Option<[f64; 2]>,
+    /// Per-group roughness designations configured on the sheet.
+    pub hole_roughness: BTreeMap<String, RoughnessDesignation>,
+    /// Placed local roughness marks of this layout (for norm-control and the UI).
+    pub roughness_marks: Vec<PlacedRoughnessMark>,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
     pub hatch: HatchStyle,
     /// Section designation style of the sheet standard, reused by draft previews on screen.
@@ -454,6 +500,7 @@ enum PlacedGeometry {
     RectSection(RectSectionLine),
     Slope(SlopeLine, SlopeFormat),
     Leader(LeaderCallout),
+    Roughness(ResolvedRoughness),
 }
 
 #[derive(Clone, Debug)]
@@ -487,6 +534,10 @@ pub struct DimensionOverlay {
     preview_strokes: std::ops::Range<usize>,
     preview_shelf: std::ops::Range<usize>,
     preview_text: Option<usize>,
+    roughness_marks: Vec<PlacedRoughnessMark>,
+    overall_roughness_rect: Option<[f64; 4]>,
+    overall_roughness_placement: Option<[f64; 2]>,
+    overall_roughness_exception: Option<RoughnessDesignation>,
 }
 
 impl DimensionOverlay {
@@ -510,6 +561,11 @@ impl DrawingPage {
 
     pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
         self.dimensions.lost_indices.iter().map(|&index| &self.dimensions.annotations[index])
+    }
+
+    /// Source annotation indices whose geometry no longer resolves on this sheet.
+    pub fn lost_dimension_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.dimensions.lost_indices.iter().copied()
     }
 
     /// Detected active symmetry axes on the sheet (paper millimetres) for a given view.
@@ -713,6 +769,83 @@ impl DrawingPage {
         ))
     }
 
+    /// Sheet thickness (mm) inferred from the page's source body, if it is a sheet/plate part.
+    pub fn detected_sheet_thickness_mm(&self) -> Option<f64> {
+        let body = self.source_body.as_ref()?.body()?;
+        let reqs = automation::extract_sheet_requirements(body, &mcadr_drawing::sheet::DrawingAutomationSettings::default());
+        reqs.thickness_mm
+    }
+
+    /// Outward paper-space normal of a contour anchor on `view` (away from the material).
+    pub fn roughness_contour_normal(&self, view: DimensionView, anchor: &dimensions::Anchor) -> Option<[f64; 2]> {
+        let geometry = self.dimension_views.get(&view)?;
+        self.contour_outward_normal(view, geometry, anchor)
+    }
+
+    /// Default leader shelf point for a roughness sign moved off a surface along `normal`.
+    pub fn roughness_auto_leader_placement(&self, view: DimensionView, tip: [f64; 2], normal: [f64; 2]) -> Option<[f64; 2]> {
+        let geometry = self.dimension_views.get(&view)?;
+        Some(mcadr_drawing::roughness::auto_leader_placement(tip, normal, geometry.roughness, geometry.text_style()))
+    }
+
+    fn contour_outward_normal(&self, view: DimensionView, geometry: &dimensions::DimensionGeometry, anchor: &dimensions::Anchor) -> Option<[f64; 2]> {
+        let [a, b] = geometry.anchor_segment_paper(anchor)?;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = libm::hypot(dx, dy);
+        if !(len > 0.0 && len.is_finite()) {
+            return None;
+        }
+        let tangent = [dx / len, dy / len];
+        if let Some(normal) = self.body_edge_outward_normal(view, anchor, tangent) {
+            return Some(normal);
+        }
+        // Fallback for generated section/flat geometry: perpendicular away from the view centre.
+        let [x, y, w, h] = self.view_contour_rect(view)?;
+        let center = [x + w * 0.5, y + h * 0.5];
+        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let mut normal = [-tangent[1], tangent[0]];
+        let side = (mid[0] - center[0]) * normal[0] + (mid[1] - center[1]) * normal[1];
+        if side < 0.0 || (side == 0.0 && normal[0] > 0.0) {
+            normal = [-normal[0], -normal[1]];
+        }
+        Some(normal)
+    }
+
+    fn body_edge_outward_normal(&self, view: DimensionView, anchor: &dimensions::Anchor, tangent: [f64; 2]) -> Option<[f64; 2]> {
+        let body = self.source_body.as_ref()?.body()?;
+        let id = TopoId::parse(&anchor.id)?;
+        let edge = body.edges().get(body.edges().binary_search_by_key(&id, |edge| edge.id).ok()?)?;
+        let half = body.half_edges().get(edge.half as usize)?;
+        let twin = body.half_edges().get(half.twin as usize)?;
+        let p0 = body.point(half.origin);
+        let p1 = body.point(twin.origin);
+        let mid = mcadr_math::Vec3::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5, (p0.z + p1.z) * 0.5);
+        let frame = self.view_frames.get(&view)?;
+        let (right, up) = (frame[0], frame[1]);
+        let mut faces = Vec::new();
+        for h in [half, twin] {
+            let face = body.loops().get(h.loop_ix as usize)?.face;
+            if !faces.contains(&face) {
+                faces.push(face);
+            }
+        }
+        let mut sum = [0.0_f64; 2];
+        for face in faces {
+            let surface = &body.faces().get(face as usize)?.surface;
+            let normal = surface.normal_at(mid);
+            let mut nx = normal.dot(right);
+            let mut ny = normal.dot(up);
+            let along = nx * tangent[0] + ny * tangent[1];
+            nx -= along * tangent[0];
+            ny -= along * tangent[1];
+            sum[0] += nx;
+            sum[1] += ny;
+        }
+        let len = libm::hypot(sum[0], sum[1]);
+        (len > 0.0 && len.is_finite()).then_some([sum[0] / len, sum[1] / len])
+    }
+
     fn resolve_annotation(&self, dimension: &DrawingAnnotation) -> Option<PlacedDimension> {
         let view = dimension.view();
         let anchors = self.dimension_views.get(&view)?;
@@ -743,7 +876,26 @@ impl DrawingPage {
             }
             DrawingAnnotation::Slope(d) => PlacedGeometry::Slope(anchors.resolve_slope(d)?, d.format),
             DrawingAnnotation::RectSection(dimension) => PlacedGeometry::RectSection(anchors.resolve_rect_section(dimension)?),
-            DrawingAnnotation::Leader(leader) => PlacedGeometry::Leader(anchors.resolve_leader(leader)?),
+            DrawingAnnotation::Leader(leader) => PlacedGeometry::Leader(anchors.resolve_leader(leader, self.detected_sheet_thickness_mm())?),
+            DrawingAnnotation::Roughness(roughness) => {
+                let dimension_point = match &roughness.attachment {
+                    RoughnessAttachment::DimensionLine { annotation } => {
+                        let target = self.dimensions.annotations.get(*annotation)?;
+                        if matches!(target, DrawingAnnotation::Roughness(_) | DrawingAnnotation::Leader(_)) {
+                            return None;
+                        }
+                        Some(target.placement())
+                    }
+                    _ => None,
+                };
+                let (outward, support_segment) = match &roughness.attachment {
+                    RoughnessAttachment::Contour { anchor, .. } => {
+                        (self.contour_outward_normal(view, anchors, anchor), anchors.anchor_segment_paper(anchor))
+                    }
+                    _ => (None, None),
+                };
+                PlacedGeometry::Roughness(anchors.resolve_roughness(roughness, dimension_point, outward, support_segment)?)
+            }
         };
         let grid_pitch = if let DrawingAnnotation::Linear(d) = dimension { anchors.grid_pitch(d) } else { None };
         let angular_pitch = if let DrawingAnnotation::Angular(d) = dimension { anchors.angular_pitch(d) } else { None };
@@ -879,7 +1031,8 @@ impl DrawingPage {
                 | PlacedGeometry::Slope(..)
                 | PlacedGeometry::Chamfer(..)
                 | PlacedGeometry::RectSection(_)
-                | PlacedGeometry::Leader(_) => None,
+                | PlacedGeometry::Leader(_)
+                | PlacedGeometry::Roughness(_) => None,
             })
             .collect();
         let (indices, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
@@ -934,6 +1087,7 @@ impl DrawingPage {
         let mut strokes = Vec::new();
         let mut numbers = Vec::with_capacity(dimensions.len());
         let mut leader_items = Vec::new();
+        let mut roughness_items = Vec::new();
         for (index, &(placed, annotation, is_preview)) in dimensions.iter().enumerate() {
             let start = strokes.len();
             let mut zero = None;
@@ -942,6 +1096,10 @@ impl DrawingPage {
             let mut zero_mark = false;
             if let PlacedGeometry::Leader(callout) = &placed.geometry {
                 leader_items.push((callout.clone(), placed.view, placed.placement, annotation, is_preview));
+                continue;
+            }
+            if let PlacedGeometry::Roughness(resolved) = &placed.geometry {
+                roughness_items.push((resolved.clone(), placed.view, placed.placement, annotation, is_preview));
                 continue;
             }
             let (layout, guide_count) = match &placed.geometry {
@@ -1038,7 +1196,7 @@ impl DrawingPage {
                 }
                 PlacedGeometry::Chamfer(_, line) => (geometry.layout_chamfer(line, placed.note.as_deref(), face, &mut strokes, &mark_style), 0),
                 PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, placed.note.as_deref(), face, &mut strokes, &mark_style), 0),
-                PlacedGeometry::Leader(_) => continue,
+                PlacedGeometry::Leader(_) | PlacedGeometry::Roughness(_) => continue,
             };
             let forbidden_rects: Vec<SheetRect> =
                 view_bounds.iter().filter(|&(&v, _)| v != placed.view).map(|(_, &r)| r).chain(layers.reserved_rects.iter().copied()).collect();
@@ -1233,6 +1391,276 @@ impl DrawingPage {
                     existing_lines.push([from, to]);
                 }
             }
+        }
+        // Local roughness signs are placed after leaders so they see all text masks.
+        let rough_style = geometry.roughness;
+        let mut roughness_forbidden: Vec<SheetRect> = dynamic_forbidden.iter().copied().chain(layers.reserved_rects.iter().copied()).collect();
+        for (resolved, view, placement, annotation, preview) in roughness_items {
+            let mut effective_placement = resolved.placement.unwrap_or(placement);
+            let mut mount = resolved.mount.clone();
+            if let Some(dim_ix) = resolved.dimension_target
+                && let Some((tip, normal)) = project_onto_dimension_extension_line(&overlay, dim_ix, placement)
+            {
+                match &mut mount {
+                    RoughnessMount::Leader { tips, .. } => {
+                        if let Some(first) = tips.first_mut() {
+                            *first = tip;
+                        }
+                        if libm::hypot(effective_placement[0] - tip[0], effective_placement[1] - tip[1]) < 1.0 {
+                            effective_placement = mcadr_drawing::roughness::auto_leader_placement(tip, normal, rough_style, geometry.text_style());
+                        }
+                    }
+                    RoughnessMount::Direct { .. } => {
+                        if mcadr_drawing::roughness::allows_direct_mount(normal) {
+                            mount = RoughnessMount::Direct { apex: tip, normal };
+                        } else {
+                            effective_placement = mcadr_drawing::roughness::auto_leader_placement(tip, normal, rough_style, geometry.text_style());
+                            mount = RoughnessMount::Leader { tips: vec![tip], shelf_side: LeaderShelfSide::Auto };
+                        }
+                    }
+                    RoughnessMount::Standalone => {}
+                }
+            }
+            let view_rect = view_bounds.get(&view).copied();
+            let mut laid = if resolved.auto_fallback
+                && let Some((segment, normal)) = resolved.support_segment
+                && !mcadr_drawing::roughness::allows_direct_mount(normal)
+            {
+                let tip = match &mount {
+                    RoughnessMount::Leader { tips, .. } => tips.first().copied().unwrap_or(placement),
+                    RoughnessMount::Direct { apex, .. } => *apex,
+                    RoughnessMount::Standalone => placement,
+                };
+                place_roughness_fallback_chain(
+                    &resolved.designation,
+                    rough_style,
+                    geometry.style,
+                    geometry.automation.roughness_fallback_order,
+                    tip,
+                    segment,
+                    normal,
+                    geometry.roughness_sign_width_mm,
+                    geometry.width_mm(),
+                    geometry.text_style(),
+                    face,
+                    self.sheet.frame,
+                    view_rect,
+                    &roughness_forbidden,
+                    &overlay.strokes,
+                )
+                .unwrap_or_else(|| {
+                    layout_roughness(
+                        &resolved.designation,
+                        rough_style,
+                        geometry.style,
+                        effective_placement,
+                        mount.clone(),
+                        geometry.roughness_sign_width_mm,
+                        geometry.text_style(),
+                        face,
+                        1.0,
+                    )
+                })
+            } else {
+                let mut laid = layout_roughness(
+                    &resolved.designation,
+                    rough_style,
+                    geometry.style,
+                    effective_placement,
+                    mount.clone(),
+                    geometry.roughness_sign_width_mm,
+                    geometry.text_style(),
+                    face,
+                    1.0,
+                );
+                let frame = self.sheet.frame;
+                let fits_frame = |bbox: SheetRect| {
+                    bbox.x >= frame.x && bbox.y >= frame.y && bbox.x + bbox.w <= frame.x + frame.w && bbox.y + bbox.h <= frame.y + frame.h
+                };
+                if !fits_frame(laid.bbox)
+                    && resolved.auto_fallback
+                    && let Some((segment, normal)) = resolved.support_segment
+                {
+                    let tip = match &mount {
+                        RoughnessMount::Direct { apex, .. } => *apex,
+                        RoughnessMount::Leader { tips, .. } => tips.first().copied().unwrap_or(placement),
+                        RoughnessMount::Standalone => placement,
+                    };
+                    if let Some(alt) = place_roughness_fallback_chain(
+                        &resolved.designation,
+                        rough_style,
+                        geometry.style,
+                        geometry.automation.roughness_fallback_order,
+                        tip,
+                        segment,
+                        normal,
+                        geometry.roughness_sign_width_mm,
+                        geometry.width_mm(),
+                        geometry.text_style(),
+                        face,
+                        frame,
+                        view_rect,
+                        &roughness_forbidden,
+                        &overlay.strokes,
+                    ) {
+                        laid = alt;
+                    }
+                }
+                laid
+            };
+            if !resolved.boundary.is_empty() {
+                let closed = resolved.boundary.len() >= 3;
+                let mut edges: Vec<[[f64; 2]; 2]> = Vec::new();
+                for pair in resolved.boundary.windows(2) {
+                    edges.push([pair[0], pair[1]]);
+                }
+                if closed {
+                    edges.push([resolved.boundary[resolved.boundary.len() - 1], resolved.boundary[0]]);
+                }
+                for [from, to] in edges {
+                    laid.strokes.insert(
+                        0,
+                        Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Line { from, to },
+                            width_mm: geometry.width_mm(),
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: false,
+                        },
+                    );
+                }
+                laid.bbox = layout_bbox_public(&laid.strokes, &laid.texts, laid.placement);
+            }
+            let bbox = laid.bbox;
+            let inside = bbox.x >= self.sheet.frame.x
+                && bbox.y >= self.sheet.frame.y
+                && bbox.x + bbox.w <= self.sheet.frame.x + self.sheet.frame.w
+                && bbox.y + bbox.h <= self.sheet.frame.y + self.sheet.frame.h;
+            if !inside {
+                overlay.blocked.push(placement);
+                continue;
+            }
+            let start = overlay.strokes.len();
+            let stroke_count = laid.strokes.len();
+            overlay.strokes.extend_from_slice(&laid.strokes);
+            let first_text = overlay.texts.len();
+            let text_count = laid.texts.len();
+            let overlay_range = start..start + stroke_count;
+            if preview {
+                overlay.preview_strokes = overlay_range.clone();
+                if text_count > 0 {
+                    overlay.preview_text = Some(first_text);
+                }
+            } else if let Some(annotation) = annotation {
+                overlay.hits.push(DimensionHit { annotation, text: first_text, text_end: first_text + text_count, strokes: overlay_range.clone() });
+            }
+            if let Some(annotation) = annotation {
+                overlay.roughness_marks.push(PlacedRoughnessMark {
+                    annotation,
+                    view,
+                    rect: [bbox.x, bbox.y, bbox.w, bbox.h],
+                    designation: resolved.designation.clone(),
+                    apex: laid.apex,
+                    placement: laid.placement,
+                    direct: matches!(&resolved.mount, RoughnessMount::Direct { .. }),
+                });
+            }
+            if text_count > 0 {
+                masks.extend(text_clearances(&laid.texts, face));
+                for text in &laid.texts {
+                    roughness_forbidden.push(SheetRect { x: text.anchor[0], y: text.anchor[1], w: text.width_mm, h: text.style.height_mm });
+                }
+            }
+            roughness_forbidden.push(SheetRect { x: bbox.x, y: bbox.y, w: bbox.w, h: bbox.h });
+            overlay.texts.extend(laid.texts);
+        }
+        // Overall roughness in the top-right corner (only on the full layout).
+        if extra.is_none()
+            && skip_annotation.is_none()
+            && let Some(overall) = &self.overall_roughness
+        {
+            let local: Vec<RoughnessDesignation> = overlay.roughness_marks.iter().map(|mark| mark.designation.clone()).collect();
+            let exception = overall.effective_exception(&local);
+            let mut main_designation = overall.designation.clone();
+            if overall.scope == OverallRoughnessScope::PartOfSurfaces {
+                main_designation.parenthesized = true;
+            }
+            let main = layout_roughness(
+                &main_designation,
+                rough_style,
+                geometry.style,
+                [0.0, 0.0],
+                RoughnessMount::Direct { apex: [0.0, 0.0], normal: [0.0, 1.0] },
+                geometry.roughness_sign_width_mm,
+                geometry.text_style(),
+                face,
+                rough_style.overall_scale,
+            );
+            let mut strokes = main.strokes.clone();
+            let mut texts = main.texts.clone();
+            let mut bbox = main.bbox;
+            if let Some(exception) = &exception {
+                let gap = geometry.text_style().height_mm * rough_style.overall_scale * 1.2;
+                let laid = layout_roughness(
+                    exception,
+                    rough_style,
+                    geometry.style,
+                    [bbox.x + bbox.w + gap, main.apex[1]],
+                    RoughnessMount::Direct { apex: [bbox.x + bbox.w + gap, main.apex[1]], normal: [0.0, 1.0] },
+                    geometry.roughness_sign_width_mm,
+                    geometry.text_style(),
+                    face,
+                    rough_style.overall_scale,
+                );
+                strokes.extend(laid.strokes.iter().copied());
+                texts.extend(laid.texts.iter().cloned());
+                let right = bbox.x + bbox.w;
+                let laid_right = laid.bbox.x + laid.bbox.w;
+                let lo_x = bbox.x.min(laid.bbox.x);
+                let lo_y = bbox.y.min(laid.bbox.y);
+                let hi_x = right.max(laid_right);
+                let hi_y = (bbox.y + bbox.h).max(laid.bbox.y + laid.bbox.h);
+                bbox = SheetRect { x: lo_x, y: lo_y, w: hi_x - lo_x, h: hi_y - lo_y };
+            }
+            let frame = self.sheet.frame;
+            let margin = if rough_style.overall_margin_mm.is_finite() { rough_style.overall_margin_mm.clamp(5.0, 10.0) } else { 8.0 };
+            let delta = match overall.placement {
+                Some(target) => [target[0], target[1]],
+                None => [frame.x + frame.w - margin - (bbox.x + bbox.w), frame.y + frame.h - margin - (bbox.y + bbox.h)],
+            };
+            let translate_stroke = |stroke: &mut Stroke<'static>| match &mut stroke.geometry {
+                Geometry::Line { from, to } => {
+                    from[0] += delta[0];
+                    from[1] += delta[1];
+                    to[0] += delta[0];
+                    to[1] += delta[1];
+                }
+                Geometry::Arc { center, .. } => {
+                    center[0] += delta[0];
+                    center[1] += delta[1];
+                }
+                Geometry::Triangle { points } => {
+                    for point in points {
+                        point[0] += delta[0];
+                        point[1] += delta[1];
+                    }
+                }
+            };
+            for stroke in &mut strokes {
+                translate_stroke(stroke);
+            }
+            for text in &mut texts {
+                text.anchor[0] += delta[0];
+                text.anchor[1] += delta[1];
+            }
+            let rect = [bbox.x + delta[0], bbox.y + delta[1], bbox.w, bbox.h];
+            let anchor = [main.placement[0] + delta[0], main.placement[1] + delta[1]];
+            overlay.strokes.extend(strokes);
+            overlay.texts.extend(texts);
+            overlay.overall_roughness_rect = Some(rect);
+            overlay.overall_roughness_placement = Some(anchor);
+            overlay.overall_roughness_exception = exception;
         }
         for &(stroke, source) in &layers.masked_lines {
             break_centerline(stroke, &masks, &mut spans, |fragment| overlay.masked_lines.push((fragment, source)));
@@ -1857,6 +2285,18 @@ fn layout_sources(
             .unwrap_or_default()
             .into_iter()
             .collect();
+        let overall_roughness: Option<OverallRoughness> = node
+            .metadata
+            .get(OVERALL_ROUGHNESS_KEY)
+            .map(|value| serde_json::from_value::<Option<OverallRoughness>>(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .flatten();
+        let hole_roughness: BTreeMap<String, RoughnessDesignation> = node
+            .metadata
+            .get(HOLE_ROUGHNESS_KEY)
+            .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .unwrap_or_default();
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let label_style = view_text_style(template);
         let label_margin = 2. * label_style.height_mm;
@@ -1906,6 +2346,12 @@ fn layout_sources(
             hole_callouts: Vec::new(),
             hole_table_datum_lost: false,
             hole_table_config: None,
+            overall_roughness: None,
+            overall_roughness_exception: None,
+            overall_roughness_rect: None,
+            overall_roughness_placement: None,
+            hole_roughness: BTreeMap::new(),
+            roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,
@@ -1931,6 +2377,8 @@ fn layout_sources(
             title_block_model_source: prop_ctx.and_then(|c| c.model_source.clone()),
             dimensioned_arcs: BTreeSet::new(),
         };
+        page.overall_roughness = overall_roughness;
+        page.hole_roughness = hole_roughness;
         let (previous, drawing_source) = match node.inputs.as_slice() {
             [] => (None, None),
             [first] if matches!(graph.nodes()[*first as usize].op, Op::DrawingSheet { .. }) => (Some(*first), None),
@@ -2275,6 +2723,13 @@ fn layout_sources(
                 page.hole_table_view = Some(config.view);
                 page.hole_table_mode = Some(mode);
                 page.hole_table_rows = build.rows;
+                for row in &mut page.hole_table_rows {
+                    row.roughness = page
+                        .hole_roughness
+                        .get(&row.key)
+                        .cloned()
+                        .or_else(|| row.hole_keys.iter().find_map(|key| page.hole_roughness.get(key).cloned()));
+                }
                 page.hole_table_config = Some(config.clone());
                 page.hole_table_datum_lost = build.datum_lost;
                 let custom_origin = node.metadata.get(HOLE_TABLE_ORIGIN_KEY).and_then(Value::as_array).filter(|arr| arr.len() == 2).and_then(|arr| {
@@ -2288,6 +2743,37 @@ fn layout_sources(
                 {
                     page.hole_table_shown = true;
                     page.hole_table_rect = Some([rect.x, rect.y, rect.w, rect.h]);
+                    let marker_mode = config.marker.unwrap_or(style.hole_summary_marker);
+                    if mode == HoleTableMode::Summary && marker_mode == HoleSummaryMarker::Symbol && build.table.columns_mm.len() >= 4 {
+                        let table_style = view_text_style(template);
+                        if let Ok(table_face) = fonts.resolve_style(&table_style) {
+                            let thin_mm = template.resolved_layer(DrawingElement::Thin).width_mm;
+                            let col_x = rect.x + build.table.columns_mm[..3].iter().sum::<f64>();
+                            let col_w = build.table.columns_mm[3];
+                            let mut top = rect.y + rect.h;
+                            let mut rough_texts: Vec<PlacedText> = Vec::new();
+                            for (row_index, row) in page.hole_table_rows.iter().enumerate() {
+                                let row_h = build.table.rows_mm.get(1 + row_index).copied().unwrap_or(6.0);
+                                let cell_rect = SheetRect { x: col_x, y: top - row_h, w: col_w, h: row_h };
+                                top -= row_h;
+                                let Some(designation) = row.roughness.as_ref() else { continue };
+                                let laid = mcadr_drawing::roughness::layout_roughness_centered(
+                                    designation,
+                                    template.roughness,
+                                    template.dimensions,
+                                    cell_rect,
+                                    thin_mm,
+                                    &table_style,
+                                    table_face,
+                                );
+                                hole_axis_strokes.extend(laid.strokes);
+                                rough_texts.extend(laid.texts);
+                            }
+                            if !rough_texts.is_empty() {
+                                page.sheet.append_texts(rough_texts);
+                            }
+                        }
+                    }
                     page.dimensions.hole_table_texts = table_text_start..page.sheet.texts.len();
                     hole_table_rect = Some(rect);
                     if style.hole_show_datum_axes && mode == HoleTableMode::Coordinate {
@@ -2350,6 +2836,7 @@ fn layout_sources(
             }
         }
         let area = page.view_area;
+        page.dimensions.annotations = dimensions.clone();
         for (index, dimension) in dimensions.iter().enumerate() {
             if let DrawingAnnotation::Radius(radius) = dimension {
                 if let Some(id) = TopoId::parse(&radius.arc) {
@@ -2409,8 +2896,25 @@ fn layout_sources(
         page.tech_req_rects = req_layout.column_rects;
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
         page.dimensions.texts_at = page.sheet.texts.len();
-        let DimensionOverlay { strokes, texts, contour, contour_sources, view_ranges, masked_lines, hits, blocked, .. } =
-            page.layout_dimension_layers(None, None, fonts)?;
+        let DimensionOverlay {
+            strokes,
+            texts,
+            contour,
+            contour_sources,
+            view_ranges,
+            masked_lines,
+            hits,
+            blocked,
+            roughness_marks,
+            overall_roughness_rect,
+            overall_roughness_placement,
+            overall_roughness_exception,
+            ..
+        } = page.layout_dimension_layers(None, None, fonts)?;
+        page.roughness_marks = roughness_marks;
+        page.overall_roughness_rect = overall_roughness_rect;
+        page.overall_roughness_placement = overall_roughness_placement;
+        page.overall_roughness_exception = overall_roughness_exception;
         let legend = std::mem::take(&mut page.strokes);
         page.strokes = contour;
         page.sources = contour_sources;
@@ -7106,6 +7610,419 @@ impl ProjectionPreview {
     }
 }
 
+/// Sheet annotations (dimensions) whose geometry intersects the roughness mark rectangle.
+pub(crate) fn roughness_conflicting_dimensions(page: &DrawingPage, rect: [f64; 4], skip: usize) -> Vec<usize> {
+    let overlaps = |a: [f64; 4], b: [f64; 4]| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+    let mut conflicts = BTreeSet::new();
+    for (&index, label) in &page.dimension_labels {
+        if index == skip {
+            continue;
+        }
+        let label_rect = [label.anchor[0], label.anchor[1], label.width_mm, label.height_mm];
+        if overlaps(rect, label_rect) {
+            conflicts.insert(index);
+        }
+    }
+    let sheet_rect = SheetRect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] };
+    for hit in page.dimension_hits() {
+        let index = hit.annotation;
+        if index == skip {
+            continue;
+        }
+        let Some(annotation) = page.annotations().get(index) else { continue };
+        if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+            continue;
+        }
+        let mut collide = false;
+        for text_index in hit.texts() {
+            if let Some(text) = page.sheet.texts.get(text_index) {
+                let text_rect = [text.anchor[0], text.anchor[1], text.width_mm, text.style.height_mm];
+                if overlaps(rect, text_rect) {
+                    collide = true;
+                    break;
+                }
+            }
+        }
+        if !collide
+            && page.strokes.get(hit.strokes.clone()).is_some_and(|strokes| {
+                strokes.iter().any(|stroke| {
+                    stroke.element != DrawingElement::ExtensionLine && mcadr_drawing::dimension::stroke_intersects_rect(*stroke, sheet_rect)
+                })
+            })
+        {
+            collide = true;
+        }
+        if collide {
+            conflicts.insert(index);
+        }
+    }
+    conflicts.into_iter().collect()
+}
+
+/// Nudge dimensions conflicting with a roughness mark rectangle using smart placement rules:
+/// 1. First move outward from the view contour past `mark_rect` (e.g. upward above a roughness sign
+///    on a vertical extension line, keeping extension lines continuous per GOST 2.309 fig. 10).
+/// 2. Only if outward placement does not fit inside the sheet frame, move to the opposite side of
+///    the view on the next free tier beyond existing dimensions.
+///
+/// Returns `Ok(true)` if at least one dimension changed its placement.
+pub(crate) fn nudge_dimensions_away_from_roughness(
+    page: &DrawingPage,
+    mark_rect: [f64; 4],
+    target_index: usize,
+    dims: &mut [serde_json::Value],
+) -> Result<bool, String> {
+    let conflicts = roughness_conflicting_dimensions(page, mark_rect, target_index);
+    if conflicts.is_empty() {
+        return Ok(false);
+    }
+    let mark_corners = [
+        [mark_rect[0], mark_rect[1]],
+        [mark_rect[0] + mark_rect[2], mark_rect[1]],
+        [mark_rect[0] + mark_rect[2], mark_rect[1] + mark_rect[3]],
+        [mark_rect[0], mark_rect[1] + mark_rect[3]],
+    ];
+    let mark_center = [mark_rect[0] + mark_rect[2] * 0.5, mark_rect[1] + mark_rect[3] * 0.5];
+    let frame = page.sheet.frame;
+    let annotations = page.annotations();
+    let mut moved_any = false;
+    for conflict in conflicts {
+        let Some(entry) = dims.get_mut(conflict) else { continue };
+        let Ok(mut annotation) = serde_json::from_value::<DrawingAnnotation>(entry.clone()) else { continue };
+        if matches!(annotation, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+            continue;
+        }
+        let view = annotation.view();
+        let geometry = page.dimension_views.get(&view);
+        let spacing = geometry.map_or(7.0, |g| g.style.spacing_mm.max(4.0));
+        let first_offset = geometry.map_or(10.0, |g| g.style.first_offset_mm.max(7.0));
+        let text_h = geometry.map_or(3.5, |g| g.text_style().height_mm.max(2.5));
+        let frame_pad = text_h + 2.5;
+        let fits = |p: [f64; 2]| {
+            p[0] >= frame.x + frame_pad
+                && p[0] <= frame.x + frame.w - frame_pad
+                && p[1] >= frame.y + frame_pad
+                && p[1] <= frame.y + frame.h - frame_pad
+        };
+        let old = annotation.placement();
+        let view_rect = page.view_contour_rect(view);
+        let view_center = view_rect.map(|[vx, vy, vw, vh]| [vx + vw * 0.5, vy + vh * 0.5]);
+
+        // Unit normal perpendicular to the dimension line, oriented outward from the view contour.
+        let outward = if let Some((_, along)) = annotations.get(conflict).and_then(|a| page.dimension_line_frame(a)) {
+            let mut n = [-along[1], along[0]];
+            let ref_pt = view_center.unwrap_or(mark_center);
+            let dot = (old[0] - ref_pt[0]) * n[0] + (old[1] - ref_pt[1]) * n[1];
+            if dot < 0.0 || (dot == 0.0 && n[1] < 0.0) {
+                n = [-n[0], -n[1]];
+            }
+            n
+        } else {
+            let ref_pt = view_center.unwrap_or(mark_center);
+            let (dx, dy) = (old[0] - ref_pt[0], old[1] - ref_pt[1]);
+            let len = libm::hypot(dx, dy);
+            if len > 0.0 && len.is_finite() { [dx / len, dy / len] } else { [0.0, 1.0] }
+        };
+
+        // Step 1: Try moving outward past the roughness mark (e.g. upward above Ra6,3).
+        let old_proj = old[0] * outward[0] + old[1] * outward[1];
+        let mark_far = mark_corners.iter().map(|c| c[0] * outward[0] + c[1] * outward[1]).fold(f64::NEG_INFINITY, f64::max);
+        let desired_proj = (mark_far + 3.0).max(old_proj + spacing * 0.5);
+        let outward_delta = desired_proj - old_proj;
+        let outward_pos = [old[0] + outward[0] * outward_delta, old[1] + outward[1] * outward_delta];
+
+        let mut next = if fits(outward_pos) {
+            outward_pos
+        } else if let Some([vx, vy, vw, vh]) = view_rect {
+            // Step 2: Outward doesn't fit inside frame — place on the opposite side of the view
+            // on the next free tier beyond existing dimensions.
+            let opp = [-outward[0], -outward[1]];
+            let vc = [vx + vw * 0.5, vy + vh * 0.5];
+            let vc_proj = vc[0] * opp[0] + vc[1] * opp[1];
+            let view_corners = [[vx, vy], [vx + vw, vy], [vx + vw, vy + vh], [vx, vy + vh]];
+            let view_far = view_corners.iter().map(|c| c[0] * opp[0] + c[1] * opp[1]).fold(f64::NEG_INFINITY, f64::max);
+            let mut tier_proj = view_far + first_offset;
+            for (other_ix, other) in annotations.iter().enumerate() {
+                if other_ix == conflict || other_ix == target_index || other.view() != view {
+                    continue;
+                }
+                if matches!(other, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_)) {
+                    continue;
+                }
+                let p = other.placement();
+                let p_proj = p[0] * opp[0] + p[1] * opp[1];
+                if p_proj > vc_proj {
+                    tier_proj = tier_proj.max(p_proj + spacing);
+                }
+            }
+            let old_opp = old[0] * opp[0] + old[1] * opp[1];
+            let delta = tier_proj - old_opp;
+            [old[0] + opp[0] * delta, old[1] + opp[1] * delta]
+        } else {
+            outward_pos
+        };
+
+        next[0] = next[0].clamp(frame.x + 1.5, frame.x + frame.w - 1.5);
+        next[1] = next[1].clamp(frame.y + 1.5, frame.y + frame.h - 1.5);
+        if next != old {
+            annotation.set_placement(next);
+            *entry = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+            moved_any = true;
+        }
+    }
+    Ok(moved_any)
+}
+
+/// Deterministic fallback placement chain for contour roughness signs (GOST 2.309 fig. 9–10, D519).
+///
+/// Evaluates candidate positions in the order configured by `order` (outward leader shelf vs
+/// contour extension line beyond the part), verifying sheet frame bounds, part contour clearance,
+/// and obstacle masks. Never flips a leader shelf inward across the part contour.
+#[allow(clippy::too_many_arguments)]
+fn place_roughness_fallback_chain(
+    designation: &mcadr_drawing::roughness::RoughnessDesignation,
+    rough_style: mcadr_drawing::sheet::RoughnessStyle,
+    dim_style: mcadr_drawing::sheet::DimensionStyle,
+    order: mcadr_drawing::sheet::RoughnessFallbackOrder,
+    tip: [f64; 2],
+    segment: [[f64; 2]; 2],
+    normal: [f64; 2],
+    sign_width_mm: f64,
+    ext_width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    frame: SheetRect,
+    view_rect: Option<SheetRect>,
+    forbidden: &[SheetRect],
+    existing_strokes: &[Stroke<'_>],
+) -> Option<mcadr_drawing::roughness::RoughnessLayout> {
+    use mcadr_drawing::sheet::RoughnessFallbackOrder;
+
+    let margin = 1.0;
+    let fits_frame = |bbox: SheetRect| {
+        bbox.x >= frame.x + margin
+            && bbox.y >= frame.y + margin
+            && bbox.x + bbox.w <= frame.x + frame.w - margin
+            && bbox.y + bbox.h <= frame.y + frame.h - margin
+    };
+    let rects_overlap = |a: SheetRect, b: SheetRect| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    let clear_of_view = |bbox: SheetRect| {
+        view_rect.is_none_or(|vr| {
+            let inset = 0.5;
+            let inner = SheetRect { x: vr.x + inset, y: vr.y + inset, w: (vr.w - 2.0 * inset).max(0.0), h: (vr.h - 2.0 * inset).max(0.0) };
+            !rects_overlap(bbox, inner)
+        })
+    };
+    let clear_of_obstacles = |bbox: SheetRect| {
+        forbidden.iter().all(|&rect| !rects_overlap(bbox, rect))
+            && existing_strokes
+                .iter()
+                .all(|stroke| stroke.element == DrawingElement::ExtensionLine || !mcadr_drawing::dimension::stroke_intersects_rect(*stroke, bbox))
+    };
+
+    let try_leader = || -> Option<(mcadr_drawing::roughness::RoughnessLayout, bool)> {
+        let shelf_side = if normal[0] > 0.1 {
+            LeaderShelfSide::Right
+        } else if normal[0] < -0.1 {
+            LeaderShelfSide::Left
+        } else {
+            LeaderShelfSide::Auto
+        };
+        let base = mcadr_drawing::roughness::auto_leader_placement(tip, normal, rough_style, text_style);
+        let mut fallback_inside: Option<mcadr_drawing::roughness::RoughnessLayout> = None;
+        for shift_y in [0.0, 6.0, -6.0, 12.0] {
+            let candidate_pos = [base[0], base[1] + shift_y];
+            let candidate = layout_roughness(
+                designation,
+                rough_style,
+                dim_style,
+                candidate_pos,
+                RoughnessMount::Leader { tips: vec![tip], shelf_side },
+                sign_width_mm,
+                text_style,
+                face,
+                1.0,
+            );
+            if fits_frame(candidate.bbox) && clear_of_view(candidate.bbox) {
+                if clear_of_obstacles(candidate.bbox) {
+                    return Some((candidate, true));
+                }
+                if fallback_inside.is_none() {
+                    fallback_inside = Some(candidate);
+                }
+            }
+        }
+        fallback_inside.map(|layout| (layout, false))
+    };
+
+    let try_extension_line = || -> Option<(mcadr_drawing::roughness::RoughnessLayout, bool)> {
+        let [a, b] = segment;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = libm::hypot(dx, dy);
+        if !(len > 1e-6 && len.is_finite()) {
+            return None;
+        }
+        let vertical = dx.abs() <= dy.abs();
+        let continuations: [([f64; 2], [f64; 2], [f64; 2]); 2] = if vertical {
+            let (top, bot) = if a[1] >= b[1] { (a, b) } else { (b, a) };
+            let up_dir = [(top[0] - bot[0]) / len, (top[1] - bot[1]) / len];
+            let down_dir = [-up_dir[0], -up_dir[1]];
+            let sign_normal = [-1.0, 0.0];
+            [(top, up_dir, sign_normal), (bot, down_dir, sign_normal)]
+        } else {
+            let (right, left) = if a[0] >= b[0] { (a, b) } else { (b, a) };
+            let right_dir = [(right[0] - left[0]) / len, (right[1] - left[1]) / len];
+            let left_dir = [-right_dir[0], -right_dir[1]];
+            let sign_normal = [0.0, 1.0];
+            [(right, right_dir, sign_normal), (left, left_dir, sign_normal)]
+        };
+        let mut fallback_inside: Option<mcadr_drawing::roughness::RoughnessLayout> = None;
+        for (end, dir, sign_normal) in continuations {
+            for offset in [6.0, 10.0, 14.0, 18.0, 22.0, 28.0, 34.0] {
+                let apex = [end[0] + dir[0] * offset, end[1] + dir[1] * offset];
+                let mut candidate = layout_roughness(
+                    designation,
+                    rough_style,
+                    dim_style,
+                    apex,
+                    RoughnessMount::Direct { apex, normal: sign_normal },
+                    sign_width_mm,
+                    text_style,
+                    face,
+                    1.0,
+                );
+                let sign_bbox = candidate.bbox;
+                let corners = [
+                    [sign_bbox.x, sign_bbox.y],
+                    [sign_bbox.x + sign_bbox.w, sign_bbox.y],
+                    [sign_bbox.x + sign_bbox.w, sign_bbox.y + sign_bbox.h],
+                    [sign_bbox.x, sign_bbox.y + sign_bbox.h],
+                ];
+                let max_proj = corners.iter().map(|p| (p[0] - end[0]) * dir[0] + (p[1] - end[1]) * dir[1]).fold(offset, f64::max);
+                let ext_end = [end[0] + dir[0] * (max_proj + 2.0), end[1] + dir[1] * (max_proj + 2.0)];
+                candidate.strokes.insert(
+                    0,
+                    Stroke {
+                        element: DrawingElement::ExtensionLine,
+                        geometry: Geometry::Line { from: end, to: ext_end },
+                        width_mm: ext_width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: false,
+                    },
+                );
+                let ext_inside = ext_end[0] >= frame.x + margin
+                    && ext_end[0] <= frame.x + frame.w - margin
+                    && ext_end[1] >= frame.y + margin
+                    && ext_end[1] <= frame.y + frame.h - margin;
+                if fits_frame(sign_bbox) && ext_inside && clear_of_view(sign_bbox) {
+                    if clear_of_obstacles(sign_bbox) {
+                        return Some((candidate, true));
+                    }
+                    if fallback_inside.is_none() {
+                        fallback_inside = Some(candidate);
+                    }
+                }
+            }
+        }
+        fallback_inside.map(|layout| (layout, false))
+    };
+
+    let steps: &[u8] = match order {
+        RoughnessFallbackOrder::LeaderThenExtensionLine => &[0, 1],
+        RoughnessFallbackOrder::ExtensionLineThenLeader => &[1, 0],
+        RoughnessFallbackOrder::LeaderOnly => &[0],
+        RoughnessFallbackOrder::ExtensionLineOnly => &[1],
+    };
+    let mut best_fallback: Option<mcadr_drawing::roughness::RoughnessLayout> = None;
+    for &step in steps {
+        let result = if step == 0 { try_leader() } else { try_extension_line() };
+        if let Some((layout, clear)) = result {
+            if clear {
+                return Some(layout);
+            }
+            if best_fallback.is_none() {
+                best_fallback = Some(layout);
+            }
+        }
+    }
+    best_fallback
+}
+
+/// Project `point` onto the nearest extension line (or fallback dimension line) of `dim_ix`.
+///
+/// Returns `(projected_point, outward_normal)` for GOST 2.309 placement on extension lines (fig. 9–10).
+fn project_onto_dimension_extension_line(overlay: &DimensionOverlay, dim_ix: usize, point: [f64; 2]) -> Option<([f64; 2], [f64; 2])> {
+    let hit = overlay.hits.iter().find(|hit| hit.annotation == dim_ix)?;
+    let strokes = overlay.strokes.get(hit.strokes.clone())?;
+    let mut best_ext: Option<(f64, [f64; 2], [f64; 2])> = None;
+    let mut best_any: Option<(f64, [f64; 2], [f64; 2])> = None;
+    for stroke in strokes {
+        if !matches!(stroke.element, DrawingElement::ExtensionLine | DrawingElement::DimensionLine) {
+            continue;
+        }
+        let Geometry::Line { from, to } = stroke.geometry else { continue };
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        let len_sq = dx * dx + dy * dy;
+        if !(len_sq > 1e-12 && len_sq.is_finite()) {
+            continue;
+        }
+        let t = (((point[0] - from[0]) * dx + (point[1] - from[1]) * dy) / len_sq).clamp(0.0, 1.0);
+        let proj = [from[0] + t * dx, from[1] + t * dy];
+        let dist = libm::hypot(point[0] - proj[0], point[1] - proj[1]);
+        let len = len_sq.sqrt();
+        let tangent = [dx / len, dy / len];
+        let target = if stroke.element == DrawingElement::ExtensionLine { &mut best_ext } else { &mut best_any };
+        if target.as_ref().is_none_or(|(best_d, _, _)| dist < *best_d) {
+            *target = Some((dist, proj, tangent));
+        }
+    }
+    let (_, proj, tangent) = best_ext.or(best_any)?;
+    let mut normal = [-tangent[1], tangent[0]];
+    let side = (point[0] - proj[0]) * normal[0] + (point[1] - proj[1]) * normal[1];
+    if side < -1e-6 || (side.abs() <= 1e-6 && !mcadr_drawing::roughness::allows_direct_mount(normal)) {
+        normal = [-normal[0], -normal[1]];
+    }
+    Some((proj, normal))
+}
+
+fn layout_bbox_public(strokes: &[Stroke<'_>], texts: &[PlacedText], fallback: [f64; 2]) -> SheetRect {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    let mut include = |point: [f64; 2]| {
+        if point.iter().all(|value| value.is_finite()) {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(point[axis]);
+                hi[axis] = hi[axis].max(point[axis]);
+            }
+        }
+    };
+    for stroke in strokes {
+        match stroke.geometry {
+            Geometry::Line { from, to } => {
+                include(from);
+                include(to);
+            }
+            Geometry::Arc { center, radius_mm, .. } => {
+                include([center[0] - radius_mm, center[1] - radius_mm]);
+                include([center[0] + radius_mm, center[1] + radius_mm]);
+            }
+            Geometry::Triangle { points } => points.into_iter().for_each(&mut include),
+        }
+    }
+    for text in texts {
+        include(text.anchor);
+        include([text.anchor[0] + text.width_mm, text.anchor[1] + text.style.height_mm]);
+    }
+    if lo[0].is_finite() && hi[0].is_finite() && lo[1].is_finite() && hi[1].is_finite() {
+        SheetRect { x: lo[0], y: lo[1], w: hi[0] - lo[0], h: hi[1] - lo[1] }
+    } else {
+        SheetRect { x: fallback[0], y: fallback[1], w: 0.0, h: 0.0 }
+    }
+}
+
 fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
@@ -10415,6 +11332,7 @@ fn emit_text_callout(
             kind: LeaderKind::Note,
             text_above: vec![text.to_owned()],
             text_below: vec![note.to_owned()],
+            thickness_no_removal: false,
         };
         let layout = callout.layout(dim_style, leaders, dim_line_width, style, face);
         strokes.extend(layout.strokes);
@@ -10850,6 +11768,7 @@ fn build_hole_table(
                     count: 1,
                     note: entry.note.clone(),
                     hole_keys: vec![entry.key.clone()],
+                    roughness: None,
                 });
                 table_rows.push(vec![
                     number.to_string(),
@@ -10922,6 +11841,7 @@ fn build_hole_table(
                     count: u32::try_from(holes.len()).unwrap_or(u32::MAX),
                     note: note.clone(),
                     hole_keys: holes.iter().map(|hole| hole.key.clone()).collect(),
+                    roughness: None,
                 });
                 if let Some(symbol) = symbol {
                     symbols.insert((1 + group_index, 0), symbol);
@@ -22122,6 +23042,12 @@ mod tests {
             hole_callouts: Vec::new(),
             hole_table_datum_lost: false,
             hole_table_config: None,
+            overall_roughness: None,
+            overall_roughness_exception: None,
+            overall_roughness_rect: None,
+            overall_roughness_placement: None,
+            hole_roughness: BTreeMap::new(),
+            roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
             thick_line_mm: template.strokes_mm.thick,

@@ -10,7 +10,11 @@ use mcadr_brep::TopoId;
 use mcadr_drawing::dimension::NumberPlacement;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
-use mcadr_model::drawing::dimensions::{CurveRotation, DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
+use mcadr_drawing::roughness::RoughnessDesignation;
+use mcadr_model::drawing::dimensions::{
+    CurveRotation, DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, OverallRoughness, RoughnessAnnotation, RoughnessAttachment,
+    TECHNICAL_REQUIREMENTS_KEY,
+};
 use mcadr_model::drawing::{
     BEND_LS_CALLOUT_KEY, BreakAxis, CropSide, DimensionOverlay, DrawingPage, HoleTableConfig, LocalSection, PartBreak, PlacedBendCallout,
     PlacedHoleCallout, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
@@ -25,6 +29,7 @@ mod creation;
 mod dimensions;
 mod leaders;
 mod placement;
+mod roughness;
 mod sketch_view;
 mod smart_dimension;
 mod smart_view;
@@ -93,6 +98,11 @@ fn normcontrol_issue_annotations(issue: &mcadr_model::drawing::automation::Normc
         NormcontrolIssue::HoleDuplicateDimension { annotation, .. } => vec![*annotation],
         NormcontrolIssue::BendCalloutCollision { target: BendCollisionTarget::Dimension(index), .. } => vec![*index],
         NormcontrolIssue::HoleCalloutCollision { target: HoleCollisionTarget::Dimension(index), .. } => vec![*index],
+        NormcontrolIssue::RoughnessDuplicateOverall { annotation }
+        | NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation }
+        | NormcontrolIssue::RoughnessLostBinding { annotation }
+        | NormcontrolIssue::RoughnessCollision { annotation, .. } => vec![*annotation],
+        NormcontrolIssue::SheetThicknessDuplicate { annotations } => annotations.clone(),
         _ => Vec::new(),
     }
 }
@@ -269,6 +279,12 @@ impl DimensionDrag {
         };
         let [x, y] = candidate.placement();
         candidate.set_placement([x + displacement[0], y + displacement[1]]);
+        if displacement != [0.0, 0.0]
+            && let DrawingAnnotation::Roughness(roughness) = &mut candidate
+            && !matches!(roughness.attachment, RoughnessAttachment::Standalone)
+        {
+            roughness.leader = true;
+        }
         if self.shift
             && let Some(along) = self.along
         {
@@ -330,6 +346,13 @@ impl HoleCalloutDrag {
     fn placement(&self) -> [f64; 2] {
         [self.callout.placement[0] + self.delta[0], self.callout.placement[1] + self.delta[1]]
     }
+}
+
+struct OverallRoughnessDrag {
+    page: usize,
+    start: [f64; 2],
+    base_placement: [f64; 2],
+    delta: [f64; 2],
 }
 
 struct FlatDrag {
@@ -708,6 +731,7 @@ enum LabelHit {
     HoleCallout { page_index: usize, key: String },
     BendTable { page_index: usize },
     HoleTable { page_index: usize },
+    OverallRoughness { page_index: usize },
     TechnicalRequirements { page_index: usize },
 }
 
@@ -824,6 +848,10 @@ fn open_dimension_editor(view: &mut DrawingView, page: &DrawingPage, page_index:
         open_leader_editor(view, page, page_index, dim_index);
         return;
     }
+    if matches!(original, DrawingAnnotation::Roughness(_)) {
+        open_roughness_editor(view, page, page_index, dim_index);
+        return;
+    }
     let nominal = page
         .dimension_label(dim_index)
         .map(|mark| strip_trailing_note(&mark.text, original.note()))
@@ -852,11 +880,12 @@ pub(crate) enum DrawingSelectionMode {
     Views,
     Dimensions,
     Leaders,
+    Roughness,
     Tables,
 }
 
 impl DrawingSelectionMode {
-    pub(crate) const ALL: [Self; 5] = [Self::All, Self::Views, Self::Dimensions, Self::Leaders, Self::Tables];
+    pub(crate) const ALL: [Self; 6] = [Self::All, Self::Views, Self::Dimensions, Self::Leaders, Self::Roughness, Self::Tables];
 
     pub(crate) fn allows_views(self) -> bool {
         matches!(self, Self::All | Self::Views)
@@ -868,6 +897,10 @@ impl DrawingSelectionMode {
 
     pub(crate) fn allows_leaders(self) -> bool {
         matches!(self, Self::All | Self::Leaders)
+    }
+
+    pub(crate) fn allows_roughness(self) -> bool {
+        matches!(self, Self::All | Self::Roughness)
     }
 
     pub(crate) fn allows_tables(self) -> bool {
@@ -888,6 +921,41 @@ fn open_leader_editor(view: &mut DrawingView, page: &DrawingPage, page_index: us
     view.highlighted_view_label = None;
     view.label_context_menu = None;
     view.leader_editor = Some(editor);
+}
+
+fn open_roughness_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize, index: usize) {
+    let Some(annotation) = page.annotations().get(index) else { return };
+    let Some(editor) = roughness::RoughnessEditor::open(page_index, index, annotation) else { return };
+    view.selected_dimension = Some((page_index, index));
+    view.selected_leader = None;
+    view.selected_view = None;
+    view.selected_requirements = None;
+    view.selected_table = None;
+    view.selected_bend_callout = None;
+    view.selected_hole_callout = None;
+    view.selected_overall_roughness = None;
+    view.highlighted_view_label = None;
+    view.label_context_menu = None;
+    view.roughness_editor = Some(editor);
+}
+
+fn open_overall_roughness_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize) {
+    view.selected_overall_roughness = Some(page_index);
+    view.selected_view = None;
+    view.selected_dimension = None;
+    view.selected_leader = None;
+    view.selected_requirements = None;
+    view.selected_table = None;
+    view.selected_bend_callout = None;
+    view.selected_hole_callout = None;
+    view.highlighted_view_label = None;
+    view.label_context_menu = None;
+    view.overall_roughness_editor = Some(roughness::OverallRoughnessEditor::open(page_index, page));
+}
+
+fn open_hole_roughness_editor(view: &mut DrawingView, page_index: usize, key: String, current: Option<RoughnessDesignation>) {
+    view.label_context_menu = None;
+    view.hole_roughness_editor = Some(roughness::HoleGroupRoughnessEditor::open(page_index, key, current));
 }
 
 fn open_requirements_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize, viewport: Option<Rect>) {
@@ -1001,6 +1069,12 @@ pub(crate) struct DrawingView {
     leader_tool: Option<leaders::LeaderTool>,
     leader_editor: Option<leaders::LeaderEditor>,
     dimension_editor: Option<leaders::DimensionEditor>,
+    roughness_editor: Option<roughness::RoughnessEditor>,
+    overall_roughness_editor: Option<roughness::OverallRoughnessEditor>,
+    hole_roughness_editor: Option<roughness::HoleGroupRoughnessEditor>,
+    roughness_tool: Option<roughness::RoughnessTool>,
+    selected_overall_roughness: Option<usize>,
+    overall_roughness_drag: Option<OverallRoughnessDrag>,
     requirements_editor: Option<leaders::RequirementsEditor>,
     last_viewport: Option<Rect>,
     highlighted_view_label: Option<(usize, DimensionView)>,
@@ -1080,6 +1154,21 @@ impl DrawingView {
         self.selected_dimension
     }
 
+    #[cfg(test)]
+    pub(crate) fn selected_overall_roughness(&self) -> Option<usize> {
+        self.selected_overall_roughness
+    }
+
+    #[cfg(test)]
+    pub(crate) fn roughness_editor_open(&self) -> bool {
+        self.roughness_editor.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overall_roughness_editor_open(&self) -> bool {
+        self.overall_roughness_editor.is_some()
+    }
+
     pub(crate) fn selected_dimension_annotation(&self) -> Option<(usize, usize)> {
         self.selected_dimension
     }
@@ -1128,12 +1217,20 @@ impl DrawingView {
         self.leader_tool.is_some()
     }
 
-    pub(crate) fn toggle_leader_tool(&mut self, sheet_name: String) {
-        if self.leader_tool.take().is_some() {
-            return;
-        }
+    pub(crate) fn roughness_tool_active(&self) -> bool {
+        self.roughness_tool.is_some()
+    }
+
+    pub(crate) fn thickness_tool_active(&self) -> bool {
+        self.leader_tool.as_ref().is_some_and(|tool| tool.thickness_callout)
+    }
+
+    fn clear_active_tools(&mut self) {
         self.leader_editor = None;
         self.dimension_editor = None;
+        self.roughness_editor = None;
+        self.roughness_tool = None;
+        self.leader_tool = None;
         self.inline_note_edit = None;
         self.label_context_menu = None;
         self.dimension = None;
@@ -1152,9 +1249,44 @@ impl DrawingView {
         self.break_drag = None;
         self.detail_shelf_drag = None;
         self.view_callout_drag = None;
+    }
+
+    pub(crate) fn toggle_leader_tool(&mut self, sheet_name: String) {
+        if self.leader_tool.is_some() {
+            self.leader_tool = None;
+            return;
+        }
+        self.clear_active_tools();
         self.leader_tool = Some(leaders::LeaderTool::new(sheet_name));
         self.selected_leader = None;
         self.selected_dimension = None;
+        self.selected_bend_callout = None;
+        self.selected_hole_callout = None;
+    }
+
+    pub(crate) fn toggle_thickness_tool(&mut self, sheet_name: String) {
+        if self.thickness_tool_active() {
+            self.leader_tool = None;
+            return;
+        }
+        self.clear_active_tools();
+        self.leader_tool = Some(leaders::LeaderTool::new_thickness(sheet_name));
+        self.selected_leader = None;
+        self.selected_dimension = None;
+        self.selected_bend_callout = None;
+        self.selected_hole_callout = None;
+    }
+
+    pub(crate) fn toggle_roughness_tool(&mut self, sheet_name: String) {
+        if self.roughness_tool.is_some() {
+            self.roughness_tool = None;
+            return;
+        }
+        self.clear_active_tools();
+        self.roughness_tool = Some(roughness::RoughnessTool::new(sheet_name));
+        self.selected_leader = None;
+        self.selected_dimension = None;
+        self.selected_overall_roughness = None;
         self.selected_bend_callout = None;
         self.selected_hole_callout = None;
     }
@@ -1206,6 +1338,10 @@ impl DrawingView {
             || self.requirements_editor.is_some()
             || self.leader_editor.is_some()
             || self.dimension_editor.is_some()
+            || self.roughness_editor.is_some()
+            || self.overall_roughness_editor.is_some()
+            || self.hole_roughness_editor.is_some()
+            || self.roughness_tool.is_some()
             || self.hole_table_editor_open()
             || self.hole_datum_pick.is_some()
             || self.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active)
@@ -1242,6 +1378,9 @@ pub(crate) enum DrawingAction<'a> {
     SelectSheet(&'a DrawingPage),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
     AddLeader(&'a DrawingPage, LeaderAnnotation),
+    AddRoughness(&'a DrawingPage, RoughnessAnnotation),
+    SetOverallRoughness(&'a DrawingPage, Option<OverallRoughness>),
+    SetHoleGroupRoughness(&'a DrawingPage, String, Option<RoughnessDesignation>),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     SetTechnicalRequirements(&'a DrawingPage, Vec<String>),
     SetAllDimensionsReference(&'a DrawingPage, bool),
@@ -1640,6 +1779,8 @@ struct SheetRow {
     views: Vec<ViewRow>,
     dimensions: Vec<DimensionRow>,
     leaders: Vec<DimensionRow>,
+    roughness: Vec<DimensionRow>,
+    overall_roughness: bool,
     bend_callouts: Vec<BendCalloutRow>,
     hole_callouts: Vec<HoleCalloutRow>,
     tables: Vec<DimensionRow>,
@@ -1819,9 +1960,14 @@ fn preview_layout(page: &DrawingPage, lang: &crate::i18n::I18n) -> Vec<ViewEntry
         .collect()
 }
 
-fn annotation_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &crate::i18n::I18n) -> (Vec<DimensionRow>, Vec<DimensionRow>) {
+fn annotation_rows(
+    metadata: Option<&Value>,
+    page: Option<&DrawingPage>,
+    lang: &crate::i18n::I18n,
+) -> (Vec<DimensionRow>, Vec<DimensionRow>, Vec<DimensionRow>) {
     let mut dimensions = Vec::new();
     let mut leaders = Vec::new();
+    let mut roughness_rows = Vec::new();
     let entries = metadata.and_then(|metadata| metadata.get(METADATA_KEY)).and_then(Value::as_array);
     for (index, value) in entries.into_iter().flatten().enumerate() {
         let Ok(annotation) = DrawingAnnotation::deserialize(value) else {
@@ -1843,6 +1989,16 @@ fn annotation_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &
                 &[("index", &(index + 1).to_string()), ("text", text), ("view", &view)],
             );
             leaders.push(DimensionRow { index, label });
+            continue;
+        }
+        if let DrawingAnnotation::Roughness(roughness) = &annotation {
+            let summary = roughness::designation_summary(&roughness.designation, mcadr_drawing::sheet::RoughnessStyle::default());
+            let label = lang.f(
+                "drawing-roughness-row",
+                "{ $index }: Roughness “{ $summary }” ({ $view })",
+                &[("index", &(index + 1).to_string()), ("summary", &summary), ("view", &view)],
+            );
+            roughness_rows.push(DimensionRow { index, label });
             continue;
         }
         let kind = dimensions::annotation_label(lang, &annotation);
@@ -1876,7 +2032,7 @@ fn annotation_rows(metadata: Option<&Value>, page: Option<&DrawingPage>, lang: &
         };
         dimensions.push(DimensionRow { index, label });
     }
-    (dimensions, leaders)
+    (dimensions, leaders, roughness_rows)
 }
 
 #[cfg(test)]
@@ -2936,6 +3092,10 @@ impl Standalone {
             || self.view.view_tool.is_some()
             || self.view.smart_view.is_some()
             || self.view.leader_tool.is_some()
+            || self.view.roughness_tool.is_some()
+            || self.view.roughness_editor.is_some()
+            || self.view.overall_roughness_editor.is_some()
+            || self.view.hole_roughness_editor.is_some()
     }
 
     pub(crate) fn cancel_command(&mut self) {
@@ -2964,6 +3124,11 @@ impl Standalone {
         self.view.label_context_menu = None;
         self.view.leader_editor = None;
         self.view.dimension_editor = None;
+        self.view.roughness_tool = None;
+        self.view.roughness_editor = None;
+        self.view.overall_roughness_editor = None;
+        self.view.hole_roughness_editor = None;
+        self.view.overall_roughness_drag = None;
         if let Some(editor) = self.view.title_block_editor.take()
             && let Some((center, scale)) = editor.prev_canvas()
         {
@@ -3038,6 +3203,7 @@ impl Standalone {
         let selected_modifier = self.view.selected_modifier;
         let selected_dimension = self.view.selected_dimension;
         let selected_leader = self.view.selected_leader;
+        let selected_overall_roughness = self.view.selected_overall_roughness;
         let selected_requirements = self.view.selected_requirements;
         let selected_table = self.view.selected_table;
         let selected_bend_callout = self.view.selected_bend_callout.clone();
@@ -3055,6 +3221,10 @@ impl Standalone {
         let mut dim_double_click = None;
         let mut leader_click = None;
         let mut leader_double_click = None;
+        let mut roughness_click = None;
+        let mut roughness_double_click = None;
+        let mut overall_roughness_click = None;
+        let mut overall_roughness_double_click = None;
         let mut req_click = None;
         let mut req_double_click = None;
         let mut table_click = None;
@@ -3169,6 +3339,29 @@ impl Standalone {
                                 leader_double_click = Some((index, row.page_index, leader.index));
                             } else if resp.clicked() {
                                 leader_click = Some((index, row.page_index, leader.index));
+                            }
+                        }
+                    }
+                    if !row.roughness.is_empty() || row.overall_roughness {
+                        let count = row.roughness.len() + usize::from(row.overall_roughness);
+                        ui.label(format!("{}: {}", lang.t("drawing-roughness-group", "Roughness"), count));
+                        for item in &row.roughness {
+                            let on = row.page_index.is_some_and(|page| selected_dimension == Some((page, item.index)));
+                            let resp = selectable_wrapped(ui, on, &item.label);
+                            if resp.double_clicked() {
+                                roughness_double_click = Some((index, row.page_index, item.index));
+                            } else if resp.clicked() {
+                                roughness_click = Some((index, row.page_index, item.index));
+                            }
+                        }
+                        if row.overall_roughness {
+                            let label = lang.t("drawing-roughness-overall-row", "Overall roughness (top-right corner)");
+                            let on = row.page_index.is_some_and(|page| selected_overall_roughness == Some(page));
+                            let resp = selectable_wrapped(ui, on, label);
+                            if resp.double_clicked() {
+                                overall_roughness_double_click = Some((index, row.page_index));
+                            } else if resp.clicked() {
+                                overall_roughness_click = Some((index, row.page_index));
                             }
                         }
                     }
@@ -3312,6 +3505,7 @@ impl Standalone {
             self.view.selected_modifier = None;
             self.view.selected_dimension = None;
             self.view.selected_leader = None;
+            self.view.selected_overall_roughness = None;
             self.view.selected_requirements = None;
             self.view.selected_table = None;
             self.view.selected_bend_callout = None;
@@ -3449,6 +3643,52 @@ impl Standalone {
                     .and_then(|d| d.preview.pages.get(pi))
             {
                 open_leader_editor(&mut self.view, page, pi, annotation_index);
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, annotation_index)) = roughness_click.or(roughness_double_click) {
+            let open_editor = roughness_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_overall_roughness = None;
+            self.view.selected_dimension = page_index.map(|page| (page, annotation_index));
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(page) = self
+                    .replacement
+                    .as_ref()
+                    .map(|r| &r.drawing)
+                    .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                    .and_then(|d| d.preview.pages.get(pi))
+            {
+                open_roughness_editor(&mut self.view, page, pi, annotation_index);
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index)) = overall_roughness_click.or(overall_roughness_double_click) {
+            let open_editor = overall_roughness_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_overall_roughness = page_index;
+            if open_editor && let Some(pi) = page_index {
+                self.open_overall_roughness_editor_at(pi);
             }
             self.rename = None;
         }
@@ -3949,6 +4189,13 @@ impl Standalone {
         let mut toggle_all_reference = None;
         let mut sync_reference = false;
         let mut normcontrol_action: Option<NormcontrolUiAction> = None;
+        let mut start_roughness = false;
+        let mut open_overall_roughness = false;
+        let mut finish_roughness_area = false;
+        let mut reset_roughness_area = false;
+        let mut hole_roughness_edit: Option<(String, Option<RoughnessDesignation>)> = None;
+        let hole_roughness_rows = page_index.and_then(|index| self.pages().get(index)).map(roughness::hole_roughness_rows).unwrap_or_default();
+        let has_hole_roughness = page_index.and_then(|index| self.pages().get(index)).is_some_and(roughness::has_hole_roughness_column);
 
         ui.group(|ui| {
             ui.strong(lang.t("drawing-tables-group", "Tables"));
@@ -3978,17 +4225,31 @@ impl Standalone {
 
         ui.separator();
         let mut arm_pointer = false;
+        let mut start_thickness_callout = false;
         ui.group(|ui| {
             ui.strong(lang.t("drawing-leaders-group", "Leaders & notes"));
             ui.horizontal_wrapped(|ui| {
                 let leader_label = lang.t("drawing-leader-tool-button", "Leader / note");
-                let on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
+                let on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && !tool.thickness_callout);
                 if crate::icons::tile(ui, leader_label, leader_label, on, true, |p, c, colour| {
                     crate::icons::paint(p, c, crate::icons::Icon::Dimension, colour)
                 })
                 .clicked()
                 {
                     start_leader = true;
+                }
+                let thickness_label = lang.t("drawing-thickness-callout-button", "Thickness (s)");
+                let thickness_hint = lang.t(
+                    "drawing-thickness-callout-hint",
+                    "Sheet thickness callout s<t> with dot on surface and GOST 2.309 no-removal signs on both sides at 1/3 of the leader",
+                );
+                let thickness_on = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && tool.thickness_callout);
+                if crate::icons::tile(ui, thickness_label, thickness_hint, thickness_on, true, |p, c, colour| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Dimension, colour)
+                })
+                .clicked()
+                {
+                    start_thickness_callout = true;
                 }
                 let tr_label = lang.t("drawing-tr-editor-button", "Technical requirements");
                 if crate::icons::tile(ui, tr_label, tr_label, self.view.requirements_editor.is_some(), true, |p, c, colour| {
@@ -4062,6 +4323,88 @@ impl Standalone {
             }
         });
 
+        ui.group(|ui| {
+            ui.strong(lang.t("drawing-roughness-group", "Roughness (GOST 2.309)"));
+            ui.horizontal_wrapped(|ui| {
+                let roughness_label = lang.t("drawing-roughness-tool-button", "Roughness");
+                let on = self.view.roughness_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
+                if crate::icons::tile(ui, roughness_label, roughness_label, on, true, |p, c, colour| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Dimension, colour)
+                })
+                .clicked()
+                {
+                    start_roughness = true;
+                }
+                let overall_label = lang.t("drawing-roughness-overall-button", "Overall roughness");
+                if crate::icons::tile(ui, overall_label, overall_label, self.view.overall_roughness_editor.is_some(), true, |p, c, colour| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Edit, colour)
+                })
+                .clicked()
+                {
+                    open_overall_roughness = true;
+                }
+            });
+            if let Some(tool) = self.view.roughness_tool.as_mut().filter(|tool| tool.sheet_matches(&page_name)) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(lang.t("drawing-roughness-attachment", "Attachment"));
+                    egui::ComboBox::from_id_salt("roughness-tool-mode").selected_text(tool.mode.label(lang)).show_ui(ui, |ui| {
+                        for mode in roughness::RoughnessAttachmentMode::ALL {
+                            if ui.selectable_value(&mut tool.mode, mode, mode.label(lang)).changed() {
+                                tool.reset_area();
+                            }
+                        }
+                    });
+                    if matches!(tool.mode, roughness::RoughnessAttachmentMode::Contour | roughness::RoughnessAttachmentMode::AllAround) {
+                        ui.checkbox(&mut tool.leader, lang.t("drawing-roughness-leader", "On a leader shelf"));
+                        if ui
+                            .add(egui::Button::selectable(
+                                tool.add_pointer || tool.collecting,
+                                lang.t("drawing-roughness-add-pointer", "Add leader pointer (N)"),
+                            ))
+                            .clicked()
+                        {
+                            tool.arm_add_pointer();
+                        }
+                        if tool.pointer_count() > 0 {
+                            ui.weak(lang.f("drawing-roughness-pointers", "{ $n } pointer(s)", &[("n", &tool.pointer_count().to_string())]));
+                        }
+                    }
+                });
+                roughness::edit_designation_ui(ui, lang, &mut tool.designation, "roughness-tool", false);
+                if tool.mode == roughness::RoughnessAttachmentMode::Area {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(format!("{}: {}", lang.t("drawing-roughness-area-points", "Area boundary points"), tool.area_points.len()));
+                        if ui
+                            .add_enabled(tool.area_points.len() >= 2, egui::Button::new(lang.t("drawing-roughness-area-finish", "Finish area")))
+                            .clicked()
+                        {
+                            finish_roughness_area = true;
+                        }
+                        if ui
+                            .add_enabled(!tool.area_points.is_empty(), egui::Button::new(lang.t("drawing-roughness-area-reset", "Reset points")))
+                            .clicked()
+                        {
+                            reset_roughness_area = true;
+                        }
+                    });
+                }
+                ui.weak(lang.t("drawing-roughness-tool-hint", "Click the sheet to place the sign; drag places it on a shelf"));
+            }
+            if has_hole_roughness && !hole_roughness_rows.is_empty() {
+                ui.label(lang.t("drawing-roughness-hole-groups", "Hole group roughness"));
+                for (key, label, current) in &hole_roughness_rows {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(label);
+                        let text = current.as_ref().map(|d| roughness::designation_summary(d, mcadr_drawing::sheet::RoughnessStyle::default()));
+                        let button_text = text.unwrap_or_else(|| lang.t("drawing-roughness-set", "Set").to_owned());
+                        if ui.small_button(button_text).clicked() {
+                            hole_roughness_edit = Some((key.clone(), current.clone()));
+                        }
+                    });
+                }
+            }
+        });
+
         if let Some(page) = page_index.and_then(|index| self.pages().get(index)) {
             let selected_annotation = self.view.selected_dimension.filter(|(page, _)| Some(*page) == page_index).map(|(_, index)| index);
             normcontrol_action = normcontrol_panel(ui, lang, page, selected_annotation);
@@ -4114,7 +4457,7 @@ impl Standalone {
             tool.add_pointer = true;
         }
         if start_leader {
-            let active = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
+            let active = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && !tool.thickness_callout);
             if active {
                 self.view.leader_tool = None;
             } else {
@@ -4126,11 +4469,64 @@ impl Standalone {
                 self.view.selected_hole_callout = None;
             }
         }
+        if start_thickness_callout {
+            let active = self.view.leader_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name) && tool.thickness_callout);
+            if active {
+                self.view.leader_tool = None;
+            } else {
+                self.cancel_command();
+                self.view.leader_tool = Some(leaders::LeaderTool::new_thickness(page_name.clone()));
+                self.view.selected_leader = None;
+                self.view.selected_dimension = None;
+                self.view.selected_bend_callout = None;
+                self.view.selected_hole_callout = None;
+            }
+        }
         if open_requirements
             && self.view.requirements_editor.is_none()
             && let Some(index) = page_index
         {
             self.open_requirements_editor_at(index);
+        }
+        if start_roughness {
+            let active = self.view.roughness_tool.as_ref().is_some_and(|tool| tool.sheet_matches(&page_name));
+            if active {
+                self.view.roughness_tool = None;
+            } else {
+                self.cancel_command();
+                self.view.roughness_tool = Some(roughness::RoughnessTool::new(page_name.clone()));
+                self.view.selected_leader = None;
+                self.view.selected_dimension = None;
+                self.view.selected_overall_roughness = None;
+                self.view.selected_bend_callout = None;
+                self.view.selected_hole_callout = None;
+            }
+        }
+        if reset_roughness_area && let Some(tool) = self.view.roughness_tool.as_mut() {
+            tool.reset_area();
+        }
+        if open_overall_roughness && let Some(index) = page_index {
+            self.open_overall_roughness_editor_at(index);
+        }
+        if finish_roughness_area {
+            let mut tool = self.view.roughness_tool.take();
+            let annotation = tool.as_mut().and_then(|tool| {
+                let page = self.pages().iter().find(|page| page.name == page_name)?;
+                tool.finish_area(page)
+            });
+            self.view.roughness_tool = tool;
+            if let Some(annotation) = annotation {
+                let sources = sources();
+                if let Err(error) = self.add_roughness(&page_name, annotation, sources) {
+                    self.error = Some(error);
+                }
+            }
+        }
+        if let Some((key, current)) = hole_roughness_edit
+            && let Some(page_index) = page_index
+        {
+            self.cancel_command();
+            open_hole_roughness_editor(&mut self.view, page_index, key, current);
         }
     }
 
@@ -4332,20 +4728,52 @@ impl Standalone {
         self.view.leader_tool.is_some()
     }
 
+    pub(crate) fn roughness_tool_active(&self) -> bool {
+        self.view.roughness_tool.is_some()
+    }
+
+    pub(crate) fn thickness_tool_active(&self) -> bool {
+        self.view.thickness_tool_active()
+    }
+
+    fn selected_sheet_name(&self) -> Option<String> {
+        self.doc()
+            .and_then(|doc| doc.sheets().get(self.selected_sheet()))
+            .and_then(|sheet| sheet.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
     pub(crate) fn toggle_leader_tool(&mut self) {
         if self.view.leader_tool.is_some() {
             self.view.leader_tool = None;
             return;
         }
         self.cancel_command();
-        let sheet = self
-            .doc()
-            .and_then(|doc| doc.sheets().get(self.selected_sheet()))
-            .and_then(|sheet| sheet.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if let Some(sheet) = sheet {
+        if let Some(sheet) = self.selected_sheet_name() {
             self.view.toggle_leader_tool(sheet);
+        }
+    }
+
+    pub(crate) fn toggle_thickness_tool(&mut self) {
+        if self.view.thickness_tool_active() {
+            self.view.leader_tool = None;
+            return;
+        }
+        self.cancel_command();
+        if let Some(sheet) = self.selected_sheet_name() {
+            self.view.toggle_thickness_tool(sheet);
+        }
+    }
+
+    pub(crate) fn toggle_roughness_tool(&mut self) {
+        if self.view.roughness_tool.is_some() {
+            self.view.roughness_tool = None;
+            return;
+        }
+        self.cancel_command();
+        if let Some(sheet) = self.selected_sheet_name() {
+            self.view.toggle_roughness_tool(sheet);
         }
     }
 
@@ -4378,6 +4806,39 @@ impl Standalone {
             }
         }
         result
+    }
+
+    pub(crate) fn add_roughness(&mut self, sheet_name: &str, roughness: RoughnessAnnotation, sources: OpenModels) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        let new_index = self.pages().iter().find(|page| page.name == sheet_name).map_or(0, |page| page.annotations().len());
+        let mut preview = DrawingPreview::default();
+        let flat_display = self.flat_display;
+        preview.set_flat_bend_line_types(flat_display.bend_up.as_line_type(), flat_display.bend_down.as_line_type());
+        let result = self.session_edit(|session| session.add_roughness(index, roughness.clone(), &mut preview, &|path| sources.lookup(path)));
+        if result.is_ok() {
+            self.selected_sheet = index;
+            if let Some(page_index) = self.pages().iter().position(|page| page.name == sheet_name) {
+                self.view.selected_dimension = Some((page_index, new_index));
+                self.view.selected_leader = None;
+                self.view.selected_overall_roughness = None;
+                self.view.selected_view = None;
+                self.view.selected_requirements = None;
+                self.view.selected_table = None;
+                self.view.selected_bend_callout = None;
+                self.view.selected_hole_callout = None;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn set_overall_roughness(&mut self, sheet_name: &str, overall: Option<OverallRoughness>) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_overall_roughness(index, overall))
+    }
+
+    pub(crate) fn set_hole_group_roughness(&mut self, sheet_name: &str, key: &str, roughness: Option<RoughnessDesignation>) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_hole_group_roughness(index, key, roughness))
     }
 
     pub(crate) fn set_technical_requirements(&mut self, sheet_name: &str, lines: Vec<String>) -> Result<(), String> {
@@ -4417,6 +4878,17 @@ impl Standalone {
     pub(crate) fn remove_annotation(&mut self, sheet_name: &str, annotation: &DrawingAnnotation) -> Result<(), String> {
         let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
         self.session_edit(|session| session.remove_annotation(index, annotation))
+    }
+
+    fn open_overall_roughness_editor_at(&mut self, page_index: usize) {
+        self.cancel_command();
+        let pages = match &self.replacement {
+            Some(replacement) => Some(&replacement.drawing.preview.pages),
+            None => self.loaded.as_ref().and_then(|loaded| loaded.as_ref().ok()).map(|drawing| &drawing.preview.pages),
+        };
+        if let Some(page) = pages.and_then(|pages| pages.get(page_index)) {
+            open_overall_roughness_editor(&mut self.view, page, page_index);
+        }
     }
 
     fn open_requirements_editor_at(&mut self, page_index: usize) {
@@ -4470,7 +4942,7 @@ impl Standalone {
         let key = dimension.view();
         let page = self.pages().iter().position(|p| p.name == name && p.dimension_views.contains_key(&key)).ok_or("missing drawing view")?;
         let previous_value = serde_json::to_value(previous).map_err(|e| e.to_string())?;
-        let previous_index = matches!(dimension, DrawingAnnotation::Leader(_))
+        let previous_index = matches!(dimension, DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_))
             .then(|| {
                 self.pages().get(page).and_then(|p| {
                     p.annotations().iter().position(|annotation| serde_json::to_value(annotation).ok().as_ref() == Some(&previous_value))
@@ -4513,6 +4985,13 @@ impl Standalone {
             self.view.selected_view = None;
             self.view.selected_bend_callout = None;
             self.view.selected_hole_callout = None;
+        } else if matches!(dimension, DrawingAnnotation::Roughness(_)) {
+            self.view.selected_dimension = previous_index.map(|idx| (page, idx));
+            self.view.selected_leader = None;
+            self.view.selected_view = None;
+            self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
+            self.view.selected_overall_roughness = None;
         } else {
             self.view.selected_view = Some((page, key));
             self.view.selected_bend_callout = None;
@@ -4824,6 +5303,8 @@ impl Standalone {
         self.view.selected_table = None;
         self.view.selected_bend_callout = None;
         self.view.selected_hole_callout = None;
+        self.view.selected_overall_roughness = None;
+        self.view.overall_roughness_drag = None;
         self.view.bend_callout_drag = None;
         self.view.hole_callout_drag = None;
         self.view.table_drag = None;
@@ -4852,7 +5333,7 @@ impl Standalone {
                     Some(views) => nested_views(metadata_layout(views, page, lang)),
                     None => page.map_or_else(Vec::new, |page| nested_views(preview_layout(page, lang))),
                 };
-                let (dimensions, leaders) = annotation_rows(metadata, page, lang);
+                let (dimensions, leaders, roughness) = annotation_rows(metadata, page, lang);
                 let bend_callouts = page.map_or_else(Vec::new, |page| {
                     page.bend_callouts
                         .iter()
@@ -4898,6 +5379,8 @@ impl Standalone {
                     views,
                     dimensions,
                     leaders,
+                    roughness,
+                    overall_roughness: page.is_some_and(|page| page.overall_roughness.is_some()),
                     bend_callouts,
                     hole_callouts,
                     tables,
@@ -4914,6 +5397,7 @@ impl Standalone {
             .map(|(page, _)| page)
             .or_else(|| self.view.selected_dimension.map(|(page, _)| page))
             .or_else(|| self.view.selected_leader.map(|(page, _)| page))
+            .or(self.view.selected_overall_roughness)
             .or_else(|| self.view.selected_bend_callout().map(|(page, _)| page))
             .or_else(|| self.view.selected_hole_callout().map(|(page, _)| page))
             .or(self.view.selected_requirements)
@@ -4993,6 +5477,10 @@ impl Standalone {
             || self.view.leader_tool.is_some()
             || self.view.leader_editor.is_some()
             || self.view.dimension_editor.is_some()
+            || self.view.roughness_tool.is_some()
+            || self.view.roughness_editor.is_some()
+            || self.view.overall_roughness_editor.is_some()
+            || self.view.hole_roughness_editor.is_some()
             || self.view.requirements_editor.is_some()
             || self.view.bend_table_editor.is_some()
             || self.view.hole_table_editor.is_some()
@@ -5025,6 +5513,18 @@ impl Standalone {
             }
             self.view.selected_leader = None;
             self.view.selected_dimension = None;
+            return;
+        }
+        if let Some(page_index) = self.view.selected_overall_roughness {
+            if !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                return;
+            }
+            if let Some(page_name) = self.pages().get(page_index).map(|page| page.name.clone())
+                && let Err(error) = self.set_overall_roughness(&page_name, None)
+            {
+                self.error = Some(error);
+            }
+            self.view.selected_overall_roughness = None;
             return;
         }
         if let Some(page_index) = self.view.selected_requirements {
@@ -5486,6 +5986,9 @@ impl Standalone {
             || self.view.requirements_editor.is_some()
             || self.view.leader_editor.is_some()
             || self.view.dimension_editor.is_some()
+            || self.view.roughness_editor.is_some()
+            || self.view.overall_roughness_editor.is_some()
+            || self.view.hole_roughness_editor.is_some()
             || self.view.leader_tool.is_some();
         if !editing_title_block {
             self.view.handle_smart_keys(ui);
@@ -5540,6 +6043,21 @@ impl Standalone {
                 } else if let Some(DrawingAction::AddLeader(page, leader)) = action {
                     let name = page.name.clone();
                     if let Err(error) = self.add_leader(&name, leader, sources()) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::AddRoughness(page, roughness)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.add_roughness(&name, roughness, sources()) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SetOverallRoughness(page, overall)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_overall_roughness(&name, overall) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SetHoleGroupRoughness(page, key, roughness)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_hole_group_roughness(&name, &key, roughness) {
                         self.error = Some(error);
                     }
                 } else if let Some(DrawingAction::MoveDimension(page, previous, dimension)) = action {
@@ -5772,6 +6290,13 @@ impl Preview {
             if !page_area(rect, paper).contains(pos) {
                 continue;
             }
+            let local = view.canvas.local(rect, pos, [page.sheet.origin_x_mm, 0.0]);
+            if let Some(hit) = roughness::roughness_hit(page, local) {
+                return Some(match hit {
+                    roughness::RoughnessHit::Local(index) => LabelHit::Dimension { page_index: index, dim_index: index },
+                    roughness::RoughnessHit::Overall => LabelHit::OverallRoughness { page_index: index },
+                });
+            }
             for (&view_key, label) in &page.view_labels {
                 if view_label_screen_rect(label, &point).expand(3.0).contains(pos) {
                     return Some(LabelHit::View { page_index: index, view_key });
@@ -5854,6 +6379,10 @@ impl Preview {
             view.leader_tool = None;
             ui.ctx().request_repaint();
         }
+        if view.roughness_tool.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.roughness_tool = None;
+            ui.ctx().request_repaint();
+        }
         if (view.fragment_place.is_some() || view.sketch_place.is_some()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.fragment_place = None;
             view.sketch_place = None;
@@ -5905,7 +6434,15 @@ impl Preview {
         let editing_tt = view.requirements_editor.is_some();
         let leader_tool_active = view.leader_tool.is_some();
         let editing_leader_tool = view.leader_tool.as_ref().is_some_and(leaders::LeaderTool::editor_active);
-        let editing_overlay = editing_tb || editing_tt || editing_leader_tool || view.leader_editor.is_some() || view.dimension_editor.is_some();
+        let roughness_tool_active = view.roughness_tool.is_some();
+        let editing_overlay = editing_tb
+            || editing_tt
+            || editing_leader_tool
+            || view.leader_editor.is_some()
+            || view.dimension_editor.is_some()
+            || view.roughness_editor.is_some()
+            || view.overall_roughness_editor.is_some()
+            || view.hole_roughness_editor.is_some();
         if leader_tool_active
             && !editing_overlay
             && !ui.ctx().text_edit_focused()
@@ -5915,12 +6452,22 @@ impl Preview {
             tool.add_pointer = true;
             ui.ctx().request_repaint();
         }
+        if roughness_tool_active
+            && !editing_overlay
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::N))
+            && let Some(tool) = view.roughness_tool.as_mut()
+        {
+            tool.arm_add_pointer();
+            ui.ctx().request_repaint();
+        }
         let command_active = editing_overlay
             || view.dimension.is_some()
             || view.creation.is_some()
             || view_tool_active
             || smart_view_active
             || leader_tool_active
+            || roughness_tool_active
             || view.placement.is_some()
             || view.fragment_place.is_some()
             || view.sketch_place.is_some()
@@ -5931,11 +6478,14 @@ impl Preview {
         // anywhere over the sheet (even when another widget consumed the canvas response) and
         // hit-test the actual placed text lines as well as their column rectangles.
         let pointer_double_clicked = ui.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary));
-        let double_click_tt_pos =
-            (!editing_overlay && !leader_tool_active && !datum_pick_was_active && (response.double_clicked() || pointer_double_clicked))
-                .then(|| response.interact_pointer_pos().or_else(|| ui.input(|input| input.pointer.interact_pos())).or(latest_pointer))
-                .flatten()
-                .filter(|pos| rect.contains(*pos));
+        let double_click_tt_pos = (!editing_overlay
+            && !leader_tool_active
+            && !roughness_tool_active
+            && !datum_pick_was_active
+            && (response.double_clicked() || pointer_double_clicked))
+            .then(|| response.interact_pointer_pos().or_else(|| ui.input(|input| input.pointer.interact_pos())).or(latest_pointer))
+            .flatten()
+            .filter(|pos| rect.contains(*pos));
         let double_click_tt = double_click_tt_pos.and_then(|pos| self.hit_technical_requirements_at(view, rect, pos));
         let double_click_tb = if double_click_tt.is_none() {
             double_click_pos.and_then(|pos| self.hit_title_block_at(view, rect, pos).map(|idx| (idx, pos)))
@@ -6036,6 +6586,8 @@ impl Preview {
             view.selected_table = None;
             view.selected_bend_callout = None;
             view.selected_hole_callout = None;
+            view.selected_overall_roughness = None;
+            view.overall_roughness_drag = None;
             view.highlighted_view_label = None;
             view.selected_edge = None;
             view.section_offset = None;
@@ -6112,6 +6664,12 @@ impl Preview {
                         ui.ctx().request_repaint();
                     }
                 }
+                LabelHit::OverallRoughness { page_index } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        open_overall_roughness_editor(view, page, page_index);
+                        ui.ctx().request_repaint();
+                    }
+                }
                 LabelHit::TechnicalRequirements { page_index } => {
                     if let Some(page) = self.pages.get(page_index) {
                         open_requirements_editor(view, page, page_index, Some(rect));
@@ -6120,11 +6678,18 @@ impl Preview {
                 }
             }
         } else if let Some((page_index, annotation_index)) = double_click_annotation {
-            if let Some(page) = self.pages.get(page_index)
-                && matches!(page.annotations().get(annotation_index), Some(DrawingAnnotation::Leader(_)))
-            {
-                open_leader_editor(view, page, page_index, annotation_index);
-                ui.ctx().request_repaint();
+            if let Some(page) = self.pages.get(page_index) {
+                match page.annotations().get(annotation_index) {
+                    Some(DrawingAnnotation::Leader(_)) => {
+                        open_leader_editor(view, page, page_index, annotation_index);
+                        ui.ctx().request_repaint();
+                    }
+                    Some(DrawingAnnotation::Roughness(_)) => {
+                        open_roughness_editor(view, page, page_index, annotation_index);
+                        ui.ctx().request_repaint();
+                    }
+                    _ => {}
+                }
             }
         } else if let Some((page_index, view_key, axis, start, end)) = double_click_break {
             if view.selected_view != Some((page_index, view_key)) {
@@ -6182,6 +6747,7 @@ impl Preview {
             && view.title_block_editor.is_none()
             && view.requirements_editor.is_none()
             && view.leader_tool.is_none()
+            && view.roughness_tool.is_none()
             && view.creation.is_none()
             && view.dimension.is_none()
             && view.placement.is_none()
@@ -6263,9 +6829,54 @@ impl Preview {
                     }
                 }
                 let local = view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]);
+                if matches!(roughness::roughness_hit(page, local), Some(roughness::RoughnessHit::Overall)) && view.selection_mode.allows_roughness() {
+                    let selected = view.selected_overall_roughness == Some(index);
+                    if !selected {
+                        view.selected_view = None;
+                        view.selected_break = None;
+                        view.selected_modifier = None;
+                        view.selected_edge = None;
+                        view.highlighted_view_label = None;
+                        view.selected_dimension = None;
+                        view.selected_leader = None;
+                        view.selected_requirements = None;
+                        view.selected_table = None;
+                        view.selected_bend_callout = None;
+                        view.selected_hole_callout = None;
+                        view.selected_overall_roughness = Some(index);
+                        view.move_drag = None;
+                        view.dimension_drag = None;
+                        view.overall_roughness_drag = None;
+                        ui.ctx().request_repaint();
+                        break;
+                    }
+                    if let Some(page) = self.pages.get(index)
+                        && let Some(placement) = page.overall_roughness_placement
+                    {
+                        view.overall_roughness_drag =
+                            Some(OverallRoughnessDrag { page: index, start: local, base_placement: placement, delta: [0.0, 0.0] });
+                        view.move_drag = None;
+                        view.dimension_drag = None;
+                        view.flat_drag = None;
+                        view.break_drag = None;
+                        view.table_drag = None;
+                        view.bend_callout_drag = None;
+                        view.hole_callout_drag = None;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        break;
+                    }
+                }
                 if let Some(hit) = dimension_hit(page, local, &point, view.canvas.scale as f32) {
-                    let is_leader = matches!(page.annotations().get(hit.annotation), Some(DrawingAnnotation::Leader(_)));
-                    let allowed = if is_leader { view.selection_mode.allows_leaders() } else { view.selection_mode.allows_dimensions() };
+                    let annotation_kind = page.annotations().get(hit.annotation);
+                    let is_leader = matches!(annotation_kind, Some(DrawingAnnotation::Leader(_)));
+                    let is_roughness = matches!(annotation_kind, Some(DrawingAnnotation::Roughness(_)));
+                    let allowed = if is_leader {
+                        view.selection_mode.allows_leaders()
+                    } else if is_roughness {
+                        view.selection_mode.allows_roughness()
+                    } else {
+                        view.selection_mode.allows_dimensions()
+                    };
                     if allowed {
                         let selected = if is_leader {
                             view.selected_leader == Some((index, hit.annotation))
@@ -6284,6 +6895,7 @@ impl Preview {
                             view.selected_table = None;
                             view.selected_bend_callout = None;
                             view.selected_hole_callout = None;
+                            view.selected_overall_roughness = None;
                             if is_leader {
                                 view.selected_dimension = None;
                                 view.selected_leader = Some((index, hit.annotation));
@@ -6335,6 +6947,7 @@ impl Preview {
                         view.break_drag = None;
                         view.bend_callout_drag = None;
                         view.hole_callout_drag = None;
+                        view.selected_overall_roughness = None;
                         break;
                     }
                 }
@@ -6710,6 +7323,30 @@ impl Preview {
                 }
             }
         }
+        if let Some(drag) = view.overall_roughness_drag.as_mut()
+            && response.dragged_by(egui::PointerButton::Primary)
+            && let Some(at) = latest_pointer
+            && let Some(page) = self.pages.get(drag.page)
+        {
+            let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+            drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.overall_roughness_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+            }
+            if libm::hypot(drag.delta[0], drag.delta[1]) > 0.1
+                && let Some(page) = self.pages.get(drag.page)
+                && let Some(overall) = page.overall_roughness.clone()
+            {
+                let mut next = overall;
+                next.placement = Some([drag.base_placement[0] + drag.delta[0], drag.base_placement[1] + drag.delta[1]]);
+                pick = Some(DrawingAction::SetOverallRoughness(page, Some(next)));
+            }
+        }
         if view.bend_callout_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
             let page_index = view.bend_callout_drag.as_ref().map(|drag| drag.page);
             if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
@@ -6897,6 +7534,7 @@ impl Preview {
                     && !placing_fragment
                     && !smart_view_active
                     && view.leader_tool.is_none()
+                    && view.roughness_tool.is_none()
                     && (!view_tool_active || view.selected_view.is_none())
             });
             if placing_fragment
@@ -6921,8 +7559,45 @@ impl Preview {
             {
                 let shift = ui.input(|i| i.modifiers.shift);
                 if tool.click(page, local, shift, scale) {
+                    if tool.has_pending_thickness_dim()
+                        && let Some(placement) = tool.placement()
+                        && let Some(dim) = tool.thickness_dim_at(placement)
+                    {
+                        pick = Some(DrawingAction::AddDimension(page, dim));
+                        tool.reset_current();
+                    } else if tool.thickness_callout
+                        && tool.editor_active()
+                        && let Some(annotation) = tool.annotation()
+                    {
+                        pick = Some(DrawingAction::AddLeader(page, annotation));
+                        tool.reset_current();
+                    }
                     ui.ctx().request_repaint();
                 }
+            }
+            if let Some(tool) = view.leader_tool.as_mut().filter(|tool| tool.sheet_matches(&page.name) && tool.has_pending_thickness_dim())
+                && !ui.ctx().text_edit_focused()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space) || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                let cursor_local = hover.filter(|&at| paper.contains(at)).map(|at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                let seed = cursor_local.unwrap_or([page.sheet.frame.x + page.sheet.frame.w * 0.5, page.sheet.frame.y + page.sheet.frame.h * 0.5]);
+                if let Some(mut dim) = tool.thickness_dim_at(seed) {
+                    if let Some(standard) = page.smart_placement(&dim, cursor_local, &self.fonts) {
+                        dim.set_placement(standard);
+                    }
+                    pick = Some(DrawingAction::AddDimension(page, dim));
+                    tool.reset_current();
+                    ui.ctx().request_repaint();
+                }
+            }
+            if let Some(local) = tool_click_local
+                && view.roughness_editor.is_none()
+                && let Some(tool) = view.roughness_tool.as_mut().filter(|tool| tool.sheet_matches(&page.name))
+            {
+                if let Some(annotation) = tool.click(page, local, scale) {
+                    pick = Some(DrawingAction::AddRoughness(page, annotation));
+                }
+                ui.ctx().request_repaint();
             }
             let mut hit_view = false;
             let mut hit_break = false;
@@ -6955,9 +7630,28 @@ impl Preview {
                 && let Some(at) = select_pointer
             {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
-                if let Some(hit) = dimension_hit(page, local, &point, scale) {
+                if matches!(roughness::roughness_hit(page, local), Some(roughness::RoughnessHit::Overall)) && selection_mode.allows_roughness() {
+                    hit_annotation = true;
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
+                    view.selected_overall_roughness = Some(index);
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    ui.ctx().request_repaint();
+                }
+                if !hit_annotation && let Some(hit) = dimension_hit(page, local, &point, scale) {
                     let allowed = match page.annotations().get(hit.annotation) {
                         Some(DrawingAnnotation::Leader(_)) => selection_mode.allows_leaders(),
+                        Some(DrawingAnnotation::Roughness(_)) => selection_mode.allows_roughness(),
                         _ => selection_mode.allows_dimensions(),
                     };
                     if allowed {
@@ -6971,6 +7665,7 @@ impl Preview {
                         view.selected_table = None;
                         view.selected_bend_callout = None;
                         view.selected_hole_callout = None;
+                        view.selected_overall_roughness = None;
                         match page.annotations().get(hit.annotation) {
                             Some(DrawingAnnotation::Leader(_)) => {
                                 view.selected_dimension = None;
@@ -7174,17 +7869,42 @@ impl Preview {
             if overlay.is_none()
                 && let Some(tool) = view.leader_tool.as_ref().filter(|tool| tool.sheet_matches(&page.name))
             {
-                let annotation = tool.annotation().or_else(|| {
-                    let at = pointer.or(hover).filter(|&at| paper.contains(at))?;
+                if let Some(at) = pointer.or(hover).filter(|&at| paper.contains(at)) {
                     let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
-                    tool.preview_annotation(local)
-                });
-                if let Some(mut annotation) = annotation {
-                    if tool.editor_active() {
-                        annotation.text_above.clear();
-                        annotation.text_below.clear();
+                    if let Some([a, b]) = tool.hovered_thickness_edge(page, local, scale) {
+                        painter.line_segment([point(a), point(b)], Stroke::new(2.5, SELECTED));
                     }
-                    overlay = page.preview_annotation(&DrawingAnnotation::Leader(annotation), &self.fonts);
+                }
+                if tool.has_pending_thickness_dim() {
+                    if let Some(at) = pointer.or(hover).filter(|&at| paper.contains(at)) {
+                        let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                        if let Some(dim) = tool.preview_drawing_annotation(local) {
+                            overlay = page.preview_annotation(&dim, &self.fonts);
+                        }
+                    }
+                } else {
+                    let annotation = tool.annotation().or_else(|| {
+                        let at = pointer.or(hover).filter(|&at| paper.contains(at))?;
+                        let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                        tool.preview_annotation(local)
+                    });
+                    if let Some(mut annotation) = annotation {
+                        if tool.editor_active() {
+                            annotation.text_above.clear();
+                            annotation.text_below.clear();
+                        }
+                        overlay = page.preview_annotation(&DrawingAnnotation::Leader(annotation), &self.fonts);
+                    }
+                }
+            }
+            if overlay.is_none()
+                && view.roughness_editor.is_none()
+                && let Some(tool) = view.roughness_tool.as_ref().filter(|tool| tool.sheet_matches(&page.name))
+                && let Some(at) = pointer.or(hover).filter(|&at| paper.contains(at))
+            {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                if let Some(annotation) = tool.preview_annotation(page, local, scale) {
+                    overlay = page.preview_annotation(&DrawingAnnotation::Roughness(annotation), &self.fonts);
                 }
             }
             let select_pointer = if hit_annotation { None } else { select_pointer };
@@ -7501,6 +8221,19 @@ impl Preview {
                 let label_rect = dimension_label_screen_rect(page, annotation_index, label, &point).expand(2.5);
                 painter.rect_stroke(label_rect, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
             }
+            if let Some((selected_page, annotation_index)) = view.selected_dimension
+                && selected_page == index
+                && let Some(mark) = page.roughness_marks.iter().find(|mark| mark.annotation == annotation_index)
+            {
+                let rect = paper_rect_screen(mark.rect, point).expand(2.5);
+                painter.rect_stroke(rect, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
+            if view.selected_overall_roughness == Some(index)
+                && let Some(rect) = page.overall_roughness_rect
+            {
+                let rect = paper_rect_screen(rect, point).expand(2.5);
+                painter.rect_stroke(rect, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
             if view.selected_requirements == Some(index) {
                 for rect in &page.tech_req_rects {
                     let r = paper_rect_screen([rect.x, rect.y, rect.w, rect.h], point).expand(2.0);
@@ -7702,6 +8435,20 @@ impl Preview {
                                 }
                                 if ui.button(lang.t("drawing-hole-table-delete", "Delete hole table")).clicked() {
                                     pending_hole = Some(HoleAction::SetTable { page_index: *page_index, table: None, select: false });
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::OverallRoughness { page_index } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        open_overall_roughness_editor(view, page, *page_index);
+                                    }
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-roughness-clear", "Clear")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        pick = Some(DrawingAction::SetOverallRoughness(page, None));
+                                    }
                                     close_menu = true;
                                 }
                             }
@@ -7985,6 +8732,41 @@ impl Preview {
                     }
                 }
                 leaders::DimensionEditorOutcome::Cancel => {}
+            }
+        }
+        if let Some(mut editor) = view.roughness_editor.take()
+            && let Some(page) = self.pages.get(editor.page_index)
+        {
+            match editor.show(ui, lang) {
+                roughness::RoughnessEditorOutcome::Continue => view.roughness_editor = Some(editor),
+                roughness::RoughnessEditorOutcome::Commit(updated) => {
+                    if serde_json::to_value(&updated).ok() != serde_json::to_value(&editor.original).ok() {
+                        pick = Some(DrawingAction::MoveDimension(page, editor.original.clone(), updated));
+                    }
+                }
+                roughness::RoughnessEditorOutcome::Cancel => {}
+            }
+        }
+        if let Some(mut editor) = view.overall_roughness_editor.take()
+            && let Some(page) = self.pages.get(editor.page_index)
+        {
+            match editor.show(ui, lang) {
+                roughness::OverallRoughnessEditorOutcome::Continue => view.overall_roughness_editor = Some(editor),
+                roughness::OverallRoughnessEditorOutcome::Commit(overall) => {
+                    pick = Some(DrawingAction::SetOverallRoughness(page, overall));
+                }
+                roughness::OverallRoughnessEditorOutcome::Cancel => {}
+            }
+        }
+        if let Some(mut editor) = view.hole_roughness_editor.take()
+            && let Some(page) = self.pages.get(editor.page_index)
+        {
+            match editor.show(ui, lang) {
+                roughness::HoleGroupRoughnessEditorOutcome::Continue => view.hole_roughness_editor = Some(editor),
+                roughness::HoleGroupRoughnessEditorOutcome::Commit(key, designation) => {
+                    pick = Some(DrawingAction::SetHoleGroupRoughness(page, key, designation));
+                }
+                roughness::HoleGroupRoughnessEditorOutcome::Cancel => {}
             }
         }
         if let Some(mut editor) = view.requirements_editor.take()
@@ -10400,6 +11182,7 @@ mod tests {
             text_below: vec!["Низ".into()],
             placement: [frame.x + 55.0, frame.y + frame.h - 40.0],
             shelf_side: mcadr_drawing::leader::LeaderShelfSide::Right,
+            thickness_callout: false,
         }
     }
 
@@ -11278,6 +12061,7 @@ mod tests {
                 text_below: Vec::new(),
                 placement,
                 shelf_side: mcadr_drawing::leader::LeaderShelfSide::Right,
+                thickness_callout: false,
             };
             (page.name.clone(), view, origin, [w, h], leader)
         };
@@ -13839,7 +14623,7 @@ mod tests {
                 "surface_link": "machined_to_unmachined"
             }
         ]});
-        let (rows, leaders) = annotation_rows(Some(&metadata), None, &lang);
+        let (rows, leaders, _) = annotation_rows(Some(&metadata), None, &lang);
         assert!(leaders.is_empty());
         assert_eq!(rows.len(), 1);
         assert!(rows[0].label.contains("*"), "{}", rows[0].label);
@@ -13929,6 +14713,26 @@ mod tests {
         for _ in 0..2 {
             session.execute("add_drawing_dimension", &serde_json::json!({"sheet": "drawing", "dimension": dimension})).unwrap();
         }
+        // Provide sheet thickness so the only normcontrol issue under test is the duplicate dimension.
+        {
+            let p = session.drawing_pages().unwrap().0.remove(0);
+            let face_id = p.dimension_views[&view].any_visible_face().unwrap();
+            let rect = p.view_contour_rect(view).unwrap();
+            session
+                .execute(
+                    "add_drawing_dimension",
+                    &serde_json::json!({
+                        "sheet": "drawing",
+                        "dimension": {
+                            "view": view,
+                            "tips": [{"target": {"kind": "surface", "face_id": face_id, "point": [rect[0] + 20.0, rect[1] + 20.0]}}],
+                            "placement": [rect[0] + rect[2] + 8.0, rect[1] + rect[3] + 8.0],
+                            "thickness_callout": true
+                        }
+                    }),
+                )
+                .unwrap();
+        }
         let page = session.drawing_pages().unwrap().0.remove(0);
         let report = mcadr_model::drawing::automation::analyze_leaders_and_tt_normcontrol(&page, &page.automation_settings());
         assert_eq!(report.issues.len(), 1, "{report:?}");
@@ -13969,5 +14773,303 @@ mod tests {
         h.get_by_label("Показать скрытые (1)").click();
         h.run();
         assert_eq!(h.state().last_action, Some(NormcontrolUiAction::ClearMuted));
+    }
+
+    fn roughness_test_annotation(page: &DrawingPage) -> (String, RoughnessAnnotation) {
+        use mcadr_drawing::dimension::LinearDirection;
+        use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessEntry, RoughnessParameter, RoughnessShape};
+        use mcadr_model::drawing::dimensions::{RoughnessAnnotation, RoughnessAttachment};
+        let view = page.views[0].key();
+        let geometry = &page.dimension_views[&view];
+        let (id, kind, points) =
+            geometry.targets(LinearDirection::Horizontal).find(|(_, _, points)| points[0].iter().all(|v| v.is_finite())).expect("contour anchor");
+        let anchor = mcadr_model::drawing::dimensions::Anchor { id: format!("{id:?}"), kind };
+        let designation = RoughnessDesignation {
+            shape: RoughnessShape::MaterialRemoval,
+            entries: vec![RoughnessEntry { parameter: RoughnessParameter::Ra, show_prefix: None, value: "6,3".into(), upper: None }],
+            processing: Some("Точить".into()),
+            ..Default::default()
+        };
+        let annotation = RoughnessAnnotation {
+            view,
+            attachment: RoughnessAttachment::Contour { anchor, all_around: false, point: None },
+            designation,
+            placement: points[0],
+            leader: false,
+            extra_leaders: Vec::new(),
+            shelf_side: mcadr_drawing::leader::LeaderShelfSide::Auto,
+        };
+        (page.name.clone(), annotation)
+    }
+
+    #[test]
+    fn roughness_tool_places_on_top_edge_in_canvas() {
+        use mcadr_model::drawing::dimensions::AnchorKind;
+        let (dir, path) = make_sheet_flange_drawing("roughness-tool-canvas", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let sheet = drawing.pages()[0].name.clone();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let (top_point, dim, dim_y) = {
+            let page = &drawing.pages()[0];
+            let view = page.views[0].key();
+            let geometry = &page.dimension_views[&view];
+            let mut edges: Vec<_> = geometry.straight_targets().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9).map(|(_, [a, b])| [a, b]).collect();
+            edges.sort_by(|a, b| a[0][1].total_cmp(&b[0][1]));
+            let top = *edges.last().expect("top horizontal edge");
+            let point = [f64::midpoint(top[0][0], top[1][0]), top[0][1]];
+            let targets: Vec<_> = geometry.targets(mcadr_drawing::dimension::LinearDirection::Horizontal).collect();
+            let (first, second) = targets
+                .iter()
+                .enumerate()
+                .find_map(|(i, (id_a, kind_a, points_a))| {
+                    targets.iter().skip(i + 1).find_map(|(id_b, kind_b, points_b)| {
+                        ((points_a[0][0] - points_b[0][0]).abs() > 10.0).then_some(((*id_a, *kind_a), (*id_b, *kind_b)))
+                    })
+                })
+                .expect("two distinct anchors");
+            let anchor = |(id, kind): (mcadr_brep::TopoId, AnchorKind)| serde_json::json!({"id": format!("{id:?}"), "kind": kind});
+            let y = point[1] + 4.0;
+            let dim: DrawingAnnotation = serde_json::from_value(serde_json::json!({
+                "view": view,
+                "anchors": [anchor(first), anchor(second)],
+                "direction": "horizontal",
+                "placement": [point[0], y]
+            }))
+            .unwrap();
+            (point, dim, y)
+        };
+        drawing.add_dimension(&sheet, dim).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen_pos = drawing.view.canvas.screen(screen, [top_point[0] + drawing.pages()[0].sheet.origin_x_mm, top_point[1]]);
+        drawing.view.roughness_tool = Some(roughness::RoughnessTool::new(sheet));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(screen_pos));
+        wait_for_preview(&mut drawing);
+        let page = &drawing.pages()[0];
+        assert_eq!(page.annotations().len(), 2, "a click on the top edge places a roughness sign");
+        assert!(matches!(page.annotations()[1], DrawingAnnotation::Roughness(_)));
+        assert_eq!(page.roughness_marks.len(), 1, "the placed sign is laid out on the sheet");
+        let mark = &page.roughness_marks[0];
+        assert!((mark.apex[1] - top_point[1]).abs() < 1.0, "apex touches the top contour: {:?} vs {top_point:?}", mark.apex);
+        let moved = page.annotations()[0].placement();
+        assert!(moved[1] > dim_y + 0.5, "dimension in the way is shifted away: {:?} -> {moved:?}", [top_point[0], dim_y]);
+        let _ = dir;
+    }
+
+    #[test]
+    fn roughness_d520_select_drag_double_click_delete_undo_and_tree() {
+        let (dir, path) = make_sheet_flange_drawing("roughness-ui", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let (sheet, annotation) = roughness_test_annotation(&drawing.pages()[0]);
+        drawing.add_roughness(&sheet, annotation, OpenModels::default()).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.pages()[0].roughness_marks.len(), 1);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let mark_center_screen = |drawing: &Standalone| {
+            let page = &drawing.pages()[0];
+            let mark = &page.roughness_marks[0];
+            let center = [mark.rect[0] + mark.rect[2] * 0.5, mark.rect[1] + mark.rect[3] * 0.5];
+            drawing.view.canvas.screen(screen, [center[0] + page.sheet.origin_x_mm, center[1]])
+        };
+        // Selection mode filters roughness separately.
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Dimensions);
+        let pos_dimensions = mark_center_screen(&drawing);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos_dimensions));
+        assert_eq!(drawing.view.selected_dimension(), None, "Dimensions mode must not pick a roughness sign");
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::Roughness);
+        let pos_roughness = mark_center_screen(&drawing);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos_roughness));
+        assert_eq!(drawing.view.selected_dimension(), Some((0, 0)), "Roughness mode picks the local sign");
+        drawing.set_drawing_selection_mode(DrawingSelectionMode::All);
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        assert_eq!(drawing.view.selected_dimension(), Some((0, 0)), "roughness selection persists");
+        let before = drawing.pages()[0].annotations()[0].placement();
+        let start = mark_center_screen(&drawing);
+        let target = start + Vec2::new(18.0, 12.0);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(target)]);
+        assert!(drawing.view.dimension_drag.is_some(), "dragging selected roughness starts a drag");
+        assert!(drawing.view.dimension_drag.as_ref().is_some_and(|drag| drag.delta != [0.0, 0.0]), "drag moves");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let DrawingAnnotation::Roughness(moved) = drawing.pages()[0].annotations()[0].clone() else { panic!("expected roughness") };
+        assert_ne!(moved.placement, before, "dragging saves the manual placement");
+        assert!(moved.leader, "dragging a direct sign moves it onto a leader shelf");
+
+        // Double click opens the editor; Ctrl+Enter commits an edit.
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        let pos = mark_center_screen(&drawing);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert!(drawing.view.roughness_editor_open(), "double click on a roughness sign opens its editor");
+        if let Some(editor) = drawing.view.roughness_editor.as_mut() {
+            editor.draft.designation.entries[0].value = "3,2".into();
+        }
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Enter, egui::Modifiers::CTRL)]);
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.view.roughness_editor_open(), "Ctrl+Enter closes the roughness editor");
+        let DrawingAnnotation::Roughness(edited) = drawing.pages()[0].annotations()[0].clone() else { panic!("expected roughness") };
+        assert_eq!(edited.designation.entries[0].value, "3,2");
+        assert!(drawing.pages()[0].sheet.texts.iter().any(|text| text.text == "Ra3,2"));
+
+        // Delete removes the selected sign; Undo/Redo restore and remove it again.
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        let pos = mark_center_screen(&drawing);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_dimension(), Some((0, 0)));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].annotations().is_empty(), "Delete removes the roughness sign");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.pages()[0].annotations().len(), 1, "Undo restores the roughness sign");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].annotations().is_empty(), "Redo removes it again");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+
+        // Tree shows the roughness node and selects the sign.
+        use egui_kittest::kittest::Queryable;
+        let lang = crate::i18n::I18n::of("ru");
+        let mut tree = egui_kittest::Harness::builder()
+            .with_size([420.0, 700.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        tree.run();
+        assert!(tree.query_by_label("Шероховатость: 1").is_some());
+        let _ = dir;
+    }
+
+    #[test]
+    fn overall_roughness_d520_select_drag_double_click_and_delete() {
+        use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessEntry, RoughnessParameter};
+        use mcadr_model::drawing::dimensions::{OverallRoughness, OverallRoughnessScope};
+        let (dir, path) = make_sheet_flange_drawing("roughness-overall-ui", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let sheet = drawing.pages()[0].name.clone();
+        let overall = OverallRoughness {
+            designation: RoughnessDesignation {
+                entries: vec![RoughnessEntry { parameter: RoughnessParameter::Ra, show_prefix: None, value: "6,3".into(), upper: None }],
+                ..Default::default()
+            },
+            scope: OverallRoughnessScope::AllSurfaces,
+            exception: None,
+            auto_exception: false,
+            placement: None,
+        };
+        drawing.set_overall_roughness(&sheet, Some(overall)).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let rect = drawing.pages()[0].overall_roughness_rect.expect("overall roughness placed in the corner");
+        let frame = drawing.pages()[0].sheet.frame;
+        assert!(rect[0] > frame.x + frame.w * 0.6 && rect[1] > frame.y + frame.h * 0.6, "top-right corner: {rect:?}");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let center_screen = |drawing: &Standalone| {
+            let page = &drawing.pages()[0];
+            let rect = page.overall_roughness_rect.unwrap();
+            let center = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
+            drawing.view.canvas.screen(screen, [center[0] + page.sheet.origin_x_mm, center[1]])
+        };
+        let pos = center_screen(&drawing);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_overall_roughness(), Some(0), "clicking the corner sign selects the overall roughness");
+        let before = drawing.pages()[0].overall_roughness_placement;
+        let target = pos + Vec2::new(-24.0, 18.0);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(target)]);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let page = &drawing.pages()[0];
+        assert!(page.overall_roughness.as_ref().and_then(|o| o.placement).is_some(), "drag saves manual placement");
+        assert_ne!(page.overall_roughness_placement, before, "overall roughness moves on drag");
+        // Double click opens the overall editor.
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        let pos = center_screen(&drawing);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert!(drawing.view.overall_roughness_editor_open(), "double click opens overall roughness editor");
+        run_drawing_events(&mut drawing, &ctx, screen, vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(!drawing.view.overall_roughness_editor_open());
+        // Delete clears the overall sign with Undo/Redo.
+        for _ in 0..16 {
+            run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        }
+        let pos = center_screen(&drawing);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(pos));
+        assert_eq!(drawing.view.selected_overall_roughness(), Some(0));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].overall_roughness.is_none(), "Delete clears the overall roughness");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].overall_roughness.is_some(), "Undo restores the overall roughness");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].overall_roughness.is_none(), "Redo clears it again");
+        let _ = dir;
     }
 }

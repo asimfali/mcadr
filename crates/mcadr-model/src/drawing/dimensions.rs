@@ -12,6 +12,7 @@ use mcadr_drawing::dimension::{
 use mcadr_drawing::font::{FontFace, TextStyle};
 use mcadr_drawing::leader::{LeaderCallout, LeaderKind, LeaderShelfSide, LeaderTip};
 use mcadr_drawing::pdf::{Geometry, Stroke};
+use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessMount};
 use mcadr_drawing::sheet::{
     DimensionStyle, DrawingAutomationSettings, DrawingElement, LeaderEnding, LeaderStyle, ReferenceDimStyle, ResolvedLayer, SmartDimensionRules,
     StandardTemplate,
@@ -355,6 +356,123 @@ pub struct LeaderAnnotation {
     pub placement: [f64; 2],
     #[serde(default)]
     pub shelf_side: LeaderShelfSide,
+    /// Sheet-thickness callout (`s<t>`, GOST 2.307 cl. 5.38) with GOST 2.309 "no material removal"
+    /// signs on both sides at 1/3 of the inclined leader from the shelf.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thickness_callout: bool,
+}
+
+/// Format a sheet-thickness callout label per GOST 2.307 cl. 5.38 (`s0,4`, `s2`, `s1,5`).
+pub fn format_sheet_thickness_label(thickness_mm: f64) -> String {
+    let rounded = (thickness_mm * 100.0).round() / 100.0;
+    let formatted = format!("{rounded:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    format!("s{}", trimmed.replace('.', ","))
+}
+
+/// Support a roughness sign attaches to (GOST 2.309).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoughnessAttachment {
+    /// A topology anchor (contour vertex, edge, arc, face) of the view.
+    Contour {
+        anchor: Anchor,
+        /// The sign carries the `all_around` circle (closed contour).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_around: bool,
+        /// Fixed support point on the contour (paper mm), e.g. where the engineer clicked
+        /// an edge; `None` projects `placement` onto the anchor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 2]>,
+    },
+    /// A visible body face, with its sheet-local attachment point.
+    Surface {
+        face_id: String,
+        point: [f64; 2],
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_around: bool,
+    },
+    /// The dimension line of another annotation on the same sheet (by annotation index).
+    DimensionLine { annotation: usize },
+    /// A hole circle; the sign is drawn on a leader shelf pointing at the hole edge
+    /// (GOST 2.309: roughness of a hole surface goes on the leader shelf).
+    Hole { id: String },
+    /// A delimited area of a face; the sign refers to the area between its boundaries.
+    Area {
+        face_id: String,
+        boundary: Vec<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 2]>,
+    },
+    /// Independent horizontal shelf without a support.
+    Standalone,
+}
+
+/// A local surface roughness designation on a view (GOST 2.309, D502).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoughnessAnnotation {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub attachment: RoughnessAttachment,
+    #[serde(default)]
+    pub designation: RoughnessDesignation,
+    /// Sheet millimetres: shelf anchor when `leader` is true, apex fallback otherwise.
+    pub placement: [f64; 2],
+    /// Draw the sign on a horizontal shelf at `placement` joined to the support by a leader.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leader: bool,
+    /// Additional supports sharing the same leader shelf (multi-leader).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_leaders: Vec<RoughnessAttachment>,
+    #[serde(default)]
+    pub shelf_side: LeaderShelfSide,
+}
+
+/// Strictness of an overall roughness designation in the sheet corner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OverallRoughnessScope {
+    /// All surfaces of the part share the roughness unless marked locally.
+    #[default]
+    AllSurfaces,
+    /// The roughness applies only to the surfaces marked locally; the corner sign is bracketed.
+    PartOfSurfaces,
+}
+
+/// Overall roughness in the top-right corner of the sheet (GOST 2.309, cl. 2.3-2.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverallRoughness {
+    pub designation: RoughnessDesignation,
+    #[serde(default)]
+    pub scope: OverallRoughnessScope,
+    /// Bracketed exception sign beside the main sign (local exceptions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception: Option<RoughnessDesignation>,
+    /// Derive the bracketed exception sign automatically from the local roughness signs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_exception: bool,
+    /// Manual shelf anchor of the overall sign; `None` keeps the top-right frame corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<[f64; 2]>,
+}
+
+impl OverallRoughness {
+    /// Effective bracketed exception designation: explicit, or automatic from local signs.
+    pub fn effective_exception(&self, local_designations: &[RoughnessDesignation]) -> Option<RoughnessDesignation> {
+        if let Some(exception) = &self.exception {
+            return Some(RoughnessDesignation { parenthesized: true, ..exception.clone() });
+        }
+        if !self.auto_exception {
+            return None;
+        }
+        let main_key = self.designation.semantic_key();
+        let mut distinct: Vec<&RoughnessDesignation> =
+            local_designations.iter().filter(|designation| designation.semantic_key() != main_key).collect();
+        distinct.sort_by_key(|a| a.semantic_key());
+        distinct.first().map(|designation| RoughnessDesignation { parenthesized: true, ..(*designation).clone() })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -369,6 +487,7 @@ pub enum DrawingAnnotation {
     Chamfer(ChamferDimension),
     Slope(SlopeDimension),
     Leader(LeaderAnnotation),
+    Roughness(RoughnessAnnotation),
 }
 
 impl DrawingAnnotation {
@@ -383,6 +502,7 @@ impl DrawingAnnotation {
             Self::Chamfer(dimension) => dimension.view,
             Self::Slope(dimension) => dimension.view,
             Self::Leader(dimension) => dimension.view,
+            Self::Roughness(dimension) => dimension.view,
         }
     }
 
@@ -397,6 +517,7 @@ impl DrawingAnnotation {
             Self::Chamfer(dimension) => dimension.placement,
             Self::Slope(dimension) => dimension.placement,
             Self::Leader(dimension) => dimension.placement,
+            Self::Roughness(dimension) => dimension.placement,
         }
     }
 
@@ -411,6 +532,7 @@ impl DrawingAnnotation {
             Self::Chamfer(dimension) => dimension.placement = placement,
             Self::Slope(dimension) => dimension.placement = placement,
             Self::Leader(dimension) => dimension.placement = placement,
+            Self::Roughness(dimension) => dimension.placement = placement,
         }
     }
 
@@ -425,7 +547,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.reference = reference,
             Self::Chamfer(dimension) => dimension.reference = reference,
             Self::Slope(dimension) => dimension.reference = reference,
-            Self::Leader(_) => {}
+            Self::Leader(_) | Self::Roughness(_) => {}
         }
     }
 
@@ -439,7 +561,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => Some(dimension.role),
             Self::Chamfer(dimension) => Some(dimension.role),
             Self::Slope(dimension) => Some(dimension.role),
-            Self::Leader(_) => None,
+            Self::Leader(_) | Self::Roughness(_) => None,
         }
     }
 
@@ -453,7 +575,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.role = role,
             Self::Chamfer(dimension) => dimension.role = role,
             Self::Slope(dimension) => dimension.role = role,
-            Self::Leader(_) => {}
+            Self::Leader(_) | Self::Roughness(_) => {}
         }
     }
 
@@ -467,7 +589,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => Some(dimension.qualifier),
             Self::Chamfer(dimension) => Some(dimension.qualifier),
             Self::Slope(dimension) => Some(dimension.qualifier),
-            Self::Leader(_) => None,
+            Self::Leader(_) | Self::Roughness(_) => None,
         }
     }
 
@@ -481,7 +603,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.qualifier = qualifier,
             Self::Chamfer(dimension) => dimension.qualifier = qualifier,
             Self::Slope(dimension) => dimension.qualifier = qualifier,
-            Self::Leader(_) => {}
+            Self::Leader(_) | Self::Roughness(_) => {}
         }
     }
 
@@ -545,7 +667,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.note.as_deref(),
             Self::Chamfer(dimension) => dimension.note.as_deref(),
             Self::Slope(dimension) => dimension.note.as_deref(),
-            Self::Leader(_) => None,
+            Self::Leader(_) | Self::Roughness(_) => None,
         };
         raw.map(str::trim).filter(|s| !s.is_empty())
     }
@@ -565,7 +687,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.note = normalized,
             Self::Chamfer(dimension) => dimension.note = normalized,
             Self::Slope(dimension) => dimension.note = normalized,
-            Self::Leader(_) => {}
+            Self::Leader(_) | Self::Roughness(_) => {}
         }
         updated
     }
@@ -581,7 +703,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.note_below.as_deref(),
             Self::Chamfer(dimension) => dimension.note_below.as_deref(),
             Self::Slope(dimension) => dimension.note_below.as_deref(),
-            Self::Leader(_) => None,
+            Self::Leader(_) | Self::Roughness(_) => None,
         };
         raw.map(str::trim).filter(|s| !s.is_empty())
     }
@@ -600,7 +722,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.note_below = normalized,
             Self::Chamfer(dimension) => dimension.note_below = normalized,
             Self::Slope(dimension) => dimension.note_below = normalized,
-            Self::Leader(_) => {}
+            Self::Leader(_) | Self::Roughness(_) => {}
         }
     }
 
@@ -621,7 +743,7 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => Some(dimension.reference),
             Self::Chamfer(dimension) => Some(dimension.reference),
             Self::Slope(dimension) => Some(dimension.reference),
-            Self::Leader(_) => None,
+            Self::Leader(_) | Self::Roughness(_) => None,
         }
     }
 }
@@ -1859,6 +1981,8 @@ pub struct DimensionGeometry {
     pub(super) style: DimensionStyle,
     pub(super) smart: SmartDimensionRules,
     pub(super) leaders: LeaderStyle,
+    pub(super) roughness: mcadr_drawing::sheet::RoughnessStyle,
+    pub(super) roughness_sign_width_mm: f64,
     pub(super) automation: DrawingAutomationSettings,
     pub(super) reference_dim: ReferenceDimStyle,
     dim_line: ResolvedLayer,
@@ -1866,6 +1990,12 @@ pub struct DimensionGeometry {
     ext_line: ResolvedLayer,
     centerline: ResolvedLayer,
     text_style: TextStyle,
+}
+
+struct ResolvedRoughnessTarget {
+    point: Option<[f64; 2]>,
+    boundary: Vec<[f64; 2]>,
+    force_leader: bool,
 }
 
 impl DimensionGeometry {
@@ -2061,6 +2191,8 @@ impl DimensionGeometry {
             style: template.dimensions,
             smart: template.smart_dimensions,
             leaders: template.leaders,
+            roughness: template.roughness,
+            roughness_sign_width_mm: template.resolved_layer(template.roughness.sign_element).width_mm,
             automation: template.automation.clone(),
             reference_dim: template.reference_dim.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
@@ -2300,6 +2432,8 @@ impl DimensionGeometry {
             style: template.dimensions,
             smart: template.smart_dimensions,
             leaders: template.leaders,
+            roughness: template.roughness,
+            roughness_sign_width_mm: template.resolved_layer(template.roughness.sign_element).width_mm,
             automation: template.automation.clone(),
             reference_dim: template.reference_dim.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
@@ -2358,6 +2492,8 @@ impl DimensionGeometry {
             style: template.dimensions,
             smart: template.smart_dimensions,
             leaders: template.leaders,
+            roughness: template.roughness,
+            roughness_sign_width_mm: template.resolved_layer(template.roughness.sign_element).width_mm,
             automation: template.automation.clone(),
             reference_dim: template.reference_dim.clone(),
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
@@ -2376,6 +2512,8 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            roughness: self.roughness,
+            roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
@@ -2394,6 +2532,8 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            roughness: self.roughness,
+            roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
@@ -2412,6 +2552,8 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            roughness: self.roughness,
+            roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
@@ -2430,6 +2572,8 @@ impl DimensionGeometry {
             style: self.style,
             smart: self.smart,
             leaders: self.leaders,
+            roughness: self.roughness,
+            roughness_sign_width_mm: self.roughness_sign_width_mm,
             automation: self.automation.clone(),
             reference_dim: self.reference_dim.clone(),
             dim_line: self.dim_line,
@@ -3391,7 +3535,24 @@ impl DimensionGeometry {
         Some(points[0])
     }
 
-    fn leader_target_point(&self, target: &LeaderTarget, placement: [f64; 2]) -> Option<[f64; 2]> {
+    /// Sheet-space endpoints of the straight support behind a contour anchor.
+    pub(super) fn anchor_segment_paper(&self, anchor: &Anchor) -> Option<[[f64; 2]; 2]> {
+        let id = TopoId::parse(&anchor.id)?;
+        if let Some(edge) = self.data.straight_edges.get(&id) {
+            let points = edge.endpoints.map(|point| self.transform.paper([point.x, point.y]));
+            if points[0] != points[1] {
+                return Some(points);
+            }
+        }
+        let points = self.data.targets.get(&(id, anchor.kind))?.map(|point| self.transform.paper(point));
+        if points[0] != points[1] {
+            return Some(points);
+        }
+        let edge = self.data.straight_edges.get(&id)?;
+        Some(edge.endpoints.map(|point| self.transform.paper([point.x, point.y])))
+    }
+
+    pub(super) fn leader_target_point(&self, target: &LeaderTarget, placement: [f64; 2]) -> Option<[f64; 2]> {
         match target {
             LeaderTarget::Contour { anchor } => {
                 let points = self.data.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
@@ -3429,7 +3590,7 @@ impl DimensionGeometry {
         }
     }
 
-    pub(super) fn resolve_leader(&self, leader: &LeaderAnnotation) -> Option<LeaderCallout> {
+    pub(super) fn resolve_leader(&self, leader: &LeaderAnnotation, sheet_thickness_mm: Option<f64>) -> Option<LeaderCallout> {
         if leader.tips.is_empty() || !leader.placement.iter().all(|value| value.is_finite()) {
             return None;
         }
@@ -3439,15 +3600,145 @@ impl DimensionGeometry {
                 return None;
             }
             let point = self.leader_target_point(&spec.target, leader.placement)?;
-            tips.push(LeaderTip { point, ending: self.leader_ending(&spec.target, spec.ending), bend: spec.bend });
+            let ending =
+                if leader.thickness_callout && spec.ending.is_none() { LeaderEnding::Dot } else { self.leader_ending(&spec.target, spec.ending) };
+            tips.push(LeaderTip { point, ending, bend: spec.bend });
         }
+        let text_above = if leader.thickness_callout {
+            if let Some(t) = sheet_thickness_mm.filter(|t| t.is_finite() && *t > 0.0) {
+                vec![format_sheet_thickness_label(t)]
+            } else if !leader.text_above.is_empty() {
+                leader.text_above.clone()
+            } else {
+                vec!["s".into()]
+            }
+        } else {
+            leader.text_above.clone()
+        };
         Some(LeaderCallout {
             tips,
             placement: leader.placement,
             shelf_side: leader.shelf_side,
             kind: leader.kind,
-            text_above: leader.text_above.clone(),
+            text_above,
             text_below: leader.text_below.clone(),
+            thickness_no_removal: leader.thickness_callout,
+        })
+    }
+
+    /// Resolve one roughness support into its point, area boundary and forced-leader flag.
+    fn resolve_roughness_target(&self, attachment: &RoughnessAttachment, placement: [f64; 2]) -> Option<ResolvedRoughnessTarget> {
+        match attachment {
+            RoughnessAttachment::Contour { anchor, point, .. } => {
+                let projected = self.leader_target_point(&LeaderTarget::Contour { anchor: anchor.clone() }, placement)?;
+                let point = point.filter(|point| point.iter().all(|value| value.is_finite())).unwrap_or(projected);
+                Some(ResolvedRoughnessTarget { point: Some(point), boundary: Vec::new(), force_leader: false })
+            }
+            RoughnessAttachment::Surface { face_id, point, .. } => {
+                let point = self.leader_target_point(&LeaderTarget::Surface { face_id: face_id.clone(), point: *point }, placement)?;
+                Some(ResolvedRoughnessTarget { point: Some(point), boundary: Vec::new(), force_leader: false })
+            }
+            RoughnessAttachment::DimensionLine { .. } => {
+                Some(ResolvedRoughnessTarget { point: Some(placement), boundary: Vec::new(), force_leader: false })
+            }
+            RoughnessAttachment::Hole { id } => {
+                let hole_id = TopoId::parse(id)?;
+                if !self.data.hole_circles.contains(&hole_id) {
+                    return None;
+                }
+                let circle = self.data.projected_circles.get(&hole_id)?;
+                let center = self.transform.paper(circle.center.into());
+                let radius_mm = circle.radius / self.transform.scale;
+                if !radius_mm.is_finite() || radius_mm <= 0.0 {
+                    return None;
+                }
+                let dx = placement[0] - center[0];
+                let dy = placement[1] - center[1];
+                let len = libm::hypot(dx, dy);
+                let (ux, uy) = if len > 0.0 && len.is_finite() { (dx / len, dy / len) } else { (1.0, 0.0) };
+                let point = [center[0] + ux * radius_mm, center[1] + uy * radius_mm];
+                Some(ResolvedRoughnessTarget { point: Some(point), boundary: Vec::new(), force_leader: true })
+            }
+            RoughnessAttachment::Area { face_id, boundary, point } => {
+                if boundary.len() < 2 || boundary.iter().flatten().any(|value| !value.is_finite()) {
+                    return None;
+                }
+                let tip = match point {
+                    Some(point) if point.iter().all(|value| value.is_finite()) => {
+                        TopoId::parse(face_id).filter(|id| self.data.faces.contains(id))?;
+                        *point
+                    }
+                    Some(_) => return None,
+                    None => mcadr_drawing::roughness::nearest_point_on_polyline(boundary, placement)?,
+                };
+                Some(ResolvedRoughnessTarget { point: Some(tip), boundary: boundary.clone(), force_leader: false })
+            }
+            RoughnessAttachment::Standalone => Some(ResolvedRoughnessTarget { point: None, boundary: Vec::new(), force_leader: false }),
+        }
+    }
+
+    /// Resolve a local roughness annotation's support into a render mount.
+    pub(super) fn resolve_roughness(
+        &self,
+        roughness: &RoughnessAnnotation,
+        dimension_point: Option<[f64; 2]>,
+        outward_normal: Option<[f64; 2]>,
+        support_segment: Option<[[f64; 2]; 2]>,
+    ) -> Option<super::ResolvedRoughness> {
+        if !roughness.placement.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let dimension_target = match &roughness.attachment {
+            RoughnessAttachment::DimensionLine { annotation } => {
+                dimension_point?;
+                Some(*annotation)
+            }
+            _ => None,
+        };
+        let placement = roughness.placement;
+        let mut designation = roughness.designation.clone();
+        match &roughness.attachment {
+            RoughnessAttachment::Contour { all_around, .. } | RoughnessAttachment::Surface { all_around, .. } => {
+                designation.all_around |= *all_around;
+            }
+            _ => {}
+        }
+        let target = self.resolve_roughness_target(&roughness.attachment, placement)?;
+        let (support, boundary, force_leader) = (target.point, target.boundary, target.force_leader);
+        let mut extra_tips = Vec::with_capacity(roughness.extra_leaders.len());
+        for extra in &roughness.extra_leaders {
+            extra_tips.push(self.resolve_roughness_target(extra, roughness.placement)?.point?);
+        }
+        let leader_requested = roughness.leader || force_leader || !extra_tips.is_empty();
+        let mut placement_override = None;
+        let mount = match support {
+            None => RoughnessMount::Standalone,
+            Some(point) if leader_requested => {
+                let mut tips = Vec::with_capacity(1 + extra_tips.len());
+                tips.push(point);
+                tips.extend(extra_tips);
+                RoughnessMount::Leader { tips, shelf_side: roughness.shelf_side }
+            }
+            Some(point) => {
+                let normal = outward_normal.unwrap_or([0.0, 1.0]);
+                if mcadr_drawing::roughness::allows_direct_mount(normal) {
+                    RoughnessMount::Direct { apex: point, normal }
+                } else {
+                    placement_override = Some(mcadr_drawing::roughness::auto_leader_placement(point, normal, self.roughness, self.text_style()));
+                    RoughnessMount::Leader { tips: vec![point], shelf_side: roughness.shelf_side }
+                }
+            }
+        };
+        let auto_fallback = !leader_requested && matches!(roughness.attachment, RoughnessAttachment::Contour { .. });
+        let support_segment = support_segment.zip(outward_normal);
+        Some(super::ResolvedRoughness {
+            designation,
+            mount,
+            boundary,
+            placement: placement_override,
+            dimension_target,
+            support_segment,
+            auto_fallback,
         })
     }
 
@@ -3638,7 +3929,11 @@ impl DimensionGeometry {
                     self.smart_chamfer_placements(dimension, cursor, first, spacing, max_level, &mut out);
                 }
             }
-            DrawingAnnotation::ArcLength(_) | DrawingAnnotation::RectSection(_) | DrawingAnnotation::Slope(_) | DrawingAnnotation::Leader(_) => {}
+            DrawingAnnotation::ArcLength(_)
+            | DrawingAnnotation::RectSection(_)
+            | DrawingAnnotation::Slope(_)
+            | DrawingAnnotation::Leader(_)
+            | DrawingAnnotation::Roughness(_) => {}
         }
         out
     }
@@ -4652,6 +4947,22 @@ pub(super) fn analyze_part_break_impact(
                     TopoId::parse(face_id).is_some_and(|id| unbroken.faces.contains(&id) && !clipped.faces.contains(&id))
                 }
                 LeaderTarget::Point { .. } => false,
+            }),
+            DrawingAnnotation::Roughness(d) => std::iter::once(&d.attachment).chain(d.extra_leaders.iter()).any(|attachment| match attachment {
+                RoughnessAttachment::Contour { anchor, .. } => {
+                    let Some(id) = TopoId::parse(&anchor.id) else { return false };
+                    match anchor.kind {
+                        AnchorKind::Edge | AnchorKind::Bend => unbroken.straight_edges.contains_key(&id) && !clipped.straight_edges.contains_key(&id),
+                        _ => unbroken.targets.contains_key(&(id, anchor.kind)) && !clipped.targets.contains_key(&(id, anchor.kind)),
+                    }
+                }
+                RoughnessAttachment::Surface { face_id, .. } | RoughnessAttachment::Area { face_id, .. } => {
+                    TopoId::parse(face_id).is_some_and(|id| unbroken.faces.contains(&id) && !clipped.faces.contains(&id))
+                }
+                RoughnessAttachment::Hole { id } => {
+                    TopoId::parse(id).is_some_and(|id| unbroken.projected_circles.contains_key(&id) && !clipped.projected_circles.contains_key(&id))
+                }
+                RoughnessAttachment::DimensionLine { .. } | RoughnessAttachment::Standalone => false,
             }),
         })
         .count();

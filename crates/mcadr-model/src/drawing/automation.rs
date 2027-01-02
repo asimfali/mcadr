@@ -625,6 +625,13 @@ pub fn analyze_existing_coverage(reqs: &SheetRequirements, page: &DrawingPage, s
                     }
                 }
             }
+            DrawingAnnotation::Leader(leader) if leader.thickness_callout => {
+                for item in &reqs.items {
+                    if let RequirementId::SheetThickness { .. } = item.id {
+                        record(item.id);
+                    }
+                }
+            }
             DrawingAnnotation::Angular(ang) => {
                 for item in &reqs.items {
                     if let RequirementId::BendAngle { .. } = item.id {
@@ -1013,6 +1020,45 @@ pub fn synthesize_sheet_bend_dimensions(body: &Body, page: &DrawingPage, templat
             }
             occupied.push(bbox);
             added.push(ann);
+        }
+    }
+
+    // If sheet thickness could not be placed as a linear dimension (e.g. single flat view with no
+    // edge view), synthesize a GOST 2.307 cl. 5.38 `s<t>` leader callout with two "no material
+    // removal" signs at 1/3 of the inclined leader from the shelf.
+    let thickness_already_added = added
+        .iter()
+        .any(|ann| matches!(ann, DrawingAnnotation::Linear(d) if d.no_removal) || matches!(ann, DrawingAnnotation::Leader(l) if l.thickness_callout));
+    if template.automation.auto_thickness_dim && !thickness_already_added {
+        let frame = page.sheet.frame;
+        for item in &analysis.requirements.items {
+            if let RequirementId::SheetThickness { .. } = item.id
+                && !analysis.coverage.covered.contains_key(&item.id)
+                && let Some((&view, occ)) = analysis.occupancy.views.iter().next()
+                && let Some(geom) = page.dimension_views.get(&view)
+                && let Some(face_id) = geom.any_visible_face()
+            {
+                let vr = occ.rect;
+                let tip = [vr.x + vr.w * 0.72, vr.y + vr.h * 0.72];
+                let placement = [(vr.x + vr.w + 8.0).min(frame.x + frame.w - 22.0), (vr.y + vr.h + 8.0).min(frame.y + frame.h - 10.0)];
+                let ann = DrawingAnnotation::Leader(super::dimensions::LeaderAnnotation {
+                    view,
+                    tips: vec![super::dimensions::LeaderTipSpec {
+                        target: super::dimensions::LeaderTarget::Surface { face_id, point: tip },
+                        ending: Some(mcadr_drawing::sheet::LeaderEnding::Dot),
+                        bend: None,
+                    }],
+                    kind: mcadr_drawing::leader::LeaderKind::Note,
+                    text_above: vec![super::dimensions::format_sheet_thickness_label(item.nominal)],
+                    text_below: Vec::new(),
+                    placement,
+                    shelf_side: mcadr_drawing::leader::LeaderShelfSide::Auto,
+                    thickness_callout: true,
+                });
+                if page.dimension_resolves(&ann) {
+                    added.push(ann);
+                }
+            }
         }
     }
 
@@ -3487,6 +3533,18 @@ pub enum HoleCollisionTarget {
     HoleTable,
 }
 
+/// What a roughness sign or shelf collides with on the sheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoughnessCollisionTarget {
+    Contour,
+    Dimension(usize),
+    Annotation(usize),
+    Roughness(usize),
+    Overall,
+    Table,
+}
+
 /// One deterministic norm-control finding for leaders, notes and technical requirements.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -3562,6 +3620,22 @@ pub enum NormcontrolIssue {
     MachinedUnmachinedMultipleLinks { direction: LinearDirection, annotations: Vec<usize> },
     /// A technical-requirement line references a dimension value absent from the sheet.
     DanglingTtDimensionRef { value: String, line_index: usize },
+    /// A local roughness sign repeats the overall roughness of all surfaces.
+    RoughnessDuplicateOverall { annotation: usize },
+    /// A local roughness differs from the overall sign without a bracketed exception at the corner.
+    RoughnessLocalWithoutExceptionBracket { annotation: usize },
+    /// The overall sign has a bracketed exception but no local sign carries it.
+    RoughnessExceptionWithoutLocal,
+    /// The overall roughness is marked for part of surfaces but no local sign marks them.
+    RoughnessPartOfSurfacesWithoutLocal,
+    /// A local roughness sign lost its support binding and is shown unresolved.
+    RoughnessLostBinding { annotation: usize },
+    /// A roughness sign or shelf collides with another sheet object.
+    RoughnessCollision { annotation: usize, target: RoughnessCollisionTarget },
+    /// Critical: a sheet-metal part has no thickness designation (neither linear dimension nor `s<t>` callout).
+    SheetThicknessMissing { thickness_mm: String },
+    /// Duplicate: sheet thickness is designated more than once (e.g. both linear dimension and `s<t>` callout).
+    SheetThicknessDuplicate { annotations: Vec<usize> },
 }
 
 impl NormcontrolIssue {
@@ -4368,7 +4442,7 @@ fn dimension_geometry_keys(page: &DrawingPage, annotation: &DrawingAnnotation) -
         }
         DrawingAnnotation::Chamfer(dim) => vec![format!("chamfer:{}", dim.chamfer_edge)],
         DrawingAnnotation::Slope(dim) => vec![format!("slope:{}", dim.slope_edge)],
-        DrawingAnnotation::Leader(_) => Vec::new(),
+        DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_) => Vec::new(),
     }
 }
 
@@ -4752,6 +4826,183 @@ fn push_dangling_tt_dimension_refs(page: &DrawingPage, settings: &DrawingAutomat
 }
 
 /// Checks technical requirement references, letter links and leader intersections on a sheet.
+fn roughness_core_key(designation: &mcadr_drawing::roughness::RoughnessDesignation) -> String {
+    let mut normalized = designation.clone();
+    normalized.parenthesized = false;
+    normalized.all_around = false;
+    normalized.semantic_key()
+}
+
+fn push_roughness_ambiguity_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    let locals = &page.roughness_marks;
+    let Some(overall) = &page.overall_roughness else { return };
+    let main_key = roughness_core_key(&overall.designation);
+    let effective_exception = overall.effective_exception(&locals.iter().map(|mark| mark.designation.clone()).collect::<Vec<_>>());
+    let exception_key = effective_exception.as_ref().map(roughness_core_key);
+    match overall.scope {
+        super::dimensions::OverallRoughnessScope::PartOfSurfaces => {
+            if locals.is_empty() {
+                issues.push(NormcontrolIssue::RoughnessPartOfSurfacesWithoutLocal);
+            }
+            let matching = locals.iter().any(|mark| roughness_core_key(&mark.designation) == main_key);
+            if !locals.is_empty() && !matching {
+                issues.push(NormcontrolIssue::RoughnessPartOfSurfacesWithoutLocal);
+            }
+            for mark in locals {
+                let key = roughness_core_key(&mark.designation);
+                if key != main_key && exception_key.as_deref() != Some(key.as_str()) {
+                    issues.push(NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation: mark.annotation });
+                }
+            }
+        }
+        super::dimensions::OverallRoughnessScope::AllSurfaces => {
+            for mark in locals {
+                let key = roughness_core_key(&mark.designation);
+                if key == main_key {
+                    issues.push(NormcontrolIssue::RoughnessDuplicateOverall { annotation: mark.annotation });
+                } else if exception_key.as_deref() != Some(key.as_str()) {
+                    issues.push(NormcontrolIssue::RoughnessLocalWithoutExceptionBracket { annotation: mark.annotation });
+                }
+            }
+        }
+    }
+    if let Some(exception_key) = exception_key {
+        let has_local = locals.iter().any(|mark| roughness_core_key(&mark.designation) == exception_key);
+        if !has_local {
+            issues.push(NormcontrolIssue::RoughnessExceptionWithoutLocal);
+        }
+    }
+}
+
+fn push_roughness_lost_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    for index in page.lost_dimension_indices() {
+        if matches!(page.annotations().get(index), Some(DrawingAnnotation::Roughness(_))) {
+            issues.push(NormcontrolIssue::RoughnessLostBinding { annotation: index });
+        }
+    }
+}
+
+fn sheet_rects_overlap(a: SheetRect, b: SheetRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn push_roughness_collision_issues(page: &DrawingPage, issues: &mut Vec<NormcontrolIssue>) {
+    let marks = &page.roughness_marks;
+    for (mark_index, mark) in marks.iter().enumerate() {
+        let rect = SheetRect { x: mark.rect[0], y: mark.rect[1], w: mark.rect[2], h: mark.rect[3] };
+        let mut contour_hit = false;
+        if !mark.direct {
+            contour_hit = page.strokes.iter().any(|stroke| stroke.element == DrawingElement::Contour && stroke_intersects_rect(*stroke, rect))
+                || page
+                    .dimensions
+                    .contour_views
+                    .iter()
+                    .any(|(_, range)| page.dimensions.contours[range.clone()].iter().any(|(stroke, _)| stroke_intersects_rect(*stroke, rect)));
+        }
+        if contour_hit {
+            issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Contour });
+        }
+        for (&dimension_index, label) in &page.dimension_labels {
+            if dimension_index == mark.annotation {
+                continue;
+            }
+            let label_rect = SheetRect { x: label.anchor[0], y: label.anchor[1], w: label.width_mm, h: label.height_mm };
+            if sheet_rects_overlap(rect, label_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision {
+                    annotation: mark.annotation,
+                    target: RoughnessCollisionTarget::Dimension(dimension_index),
+                });
+            }
+        }
+        for hit in page.dimension_hits() {
+            if hit.annotation == mark.annotation {
+                continue;
+            }
+            let Some(annotation) = page.annotations().get(hit.annotation) else { continue };
+            if !matches!(annotation, DrawingAnnotation::Leader(_)) {
+                continue;
+            }
+            let text_hit = hit.texts().any(|text_index| {
+                page.sheet.texts.get(text_index).is_some_and(|text| {
+                    let text_rect = SheetRect { x: text.anchor[0], y: text.anchor[1], w: text.width_mm, h: text.style.height_mm };
+                    sheet_rects_overlap(rect, text_rect)
+                })
+            });
+            let stroke_hit =
+                page.strokes.get(hit.strokes.clone()).is_some_and(|strokes| strokes.iter().any(|stroke| stroke_intersects_rect(*stroke, rect)));
+            if text_hit || stroke_hit {
+                issues.push(NormcontrolIssue::RoughnessCollision {
+                    annotation: mark.annotation,
+                    target: RoughnessCollisionTarget::Annotation(hit.annotation),
+                });
+            }
+        }
+        for other in marks.iter().skip(mark_index + 1) {
+            let other_rect = SheetRect { x: other.rect[0], y: other.rect[1], w: other.rect[2], h: other.rect[3] };
+            if sheet_rects_overlap(rect, other_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision {
+                    annotation: mark.annotation,
+                    target: RoughnessCollisionTarget::Roughness(other.annotation),
+                });
+            }
+        }
+        if let Some(overall) = page.overall_roughness_rect {
+            let overall_rect = SheetRect { x: overall[0], y: overall[1], w: overall[2], h: overall[3] };
+            if sheet_rects_overlap(rect, overall_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Overall });
+            }
+        }
+        for table in [page.bend_table_rect, page.hole_table_rect].into_iter().flatten() {
+            let table_rect = SheetRect { x: table[0], y: table[1], w: table[2], h: table[3] };
+            if sheet_rects_overlap(rect, table_rect) {
+                issues.push(NormcontrolIssue::RoughnessCollision { annotation: mark.annotation, target: RoughnessCollisionTarget::Table });
+            }
+        }
+    }
+}
+
+fn push_sheet_thickness_issues(page: &DrawingPage, settings: &DrawingAutomationSettings, issues: &mut Vec<NormcontrolIssue>) {
+    if page.views.is_empty() {
+        return;
+    }
+    let Some(body) = page.source_body.as_ref().and_then(|v| v.body()) else { return };
+    let reqs = extract_sheet_requirements(body, settings);
+    let Some(thickness_mm) = reqs.thickness_mm.filter(|t| t.is_finite() && *t > 0.0) else { return };
+    if reqs.bends.is_empty() && thickness_mm > 10.0 {
+        return;
+    }
+    let thickness_req = reqs.items.iter().find(|item| matches!(item.id, RequirementId::SheetThickness { .. }));
+
+    let mut hits: Vec<usize> = Vec::new();
+    for (index, ann) in page.annotations().iter().enumerate() {
+        let is_thickness = match ann {
+            DrawingAnnotation::Leader(leader) => leader.thickness_callout,
+            DrawingAnnotation::Linear(dim) => {
+                if dim.no_removal {
+                    true
+                } else if let Some(item) = thickness_req {
+                    let nominal = linear_annotation_nominal(page, dim);
+                    let id_match =
+                        !item.support_ids.is_empty() && dim.anchors.iter().any(|a| item.support_ids.iter().any(|id| format!("{id:?}") == a.id));
+                    let val_match = nominal.is_some_and(|v| (v - item.nominal).abs() <= 0.1);
+                    (id_match && val_match) || (item.support_ids.is_empty() && val_match)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if is_thickness {
+            hits.push(index);
+        }
+    }
+    if hits.is_empty() {
+        issues.push(NormcontrolIssue::SheetThicknessMissing { thickness_mm: super::dimensions::format_sheet_thickness_label(thickness_mm) });
+    } else if hits.len() > 1 {
+        issues.push(NormcontrolIssue::SheetThicknessDuplicate { annotations: hits });
+    }
+}
+
 pub fn analyze_leaders_and_tt_normcontrol(page: &DrawingPage, settings: &DrawingAutomationSettings) -> NormcontrolReport {
     analyze_leaders_and_tt_normcontrol_with_lines(page, settings, &page.technical_requirements)
 }
@@ -4912,6 +5163,18 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
     if settings.tt_check_dimension_refs {
         push_dangling_tt_dimension_refs(page, settings, lines, &mut issues);
     }
+    if settings.dim_check_sheet_thickness {
+        push_sheet_thickness_issues(page, settings, &mut issues);
+    }
+    if settings.roughness_check_overall_ambiguity {
+        push_roughness_ambiguity_issues(page, &mut issues);
+    }
+    if settings.roughness_check_lost_bindings {
+        push_roughness_lost_issues(page, &mut issues);
+    }
+    if settings.roughness_check_collisions {
+        push_roughness_collision_issues(page, &mut issues);
+    }
     let mut active = Vec::new();
     let mut muted = Vec::new();
     for issue in issues {
@@ -4927,7 +5190,7 @@ pub fn analyze_leaders_and_tt_normcontrol_with_lines(
 /// Recommends a shelf placement point for `leader` avoiding the current obstacles on `page`.
 pub fn suggest_leader_placement(page: &DrawingPage, leader: &LeaderAnnotation, settings: &DrawingAutomationSettings) -> Option<[f64; 2]> {
     let geometry = page.dimension_views.get(&leader.view)?;
-    let callout = geometry.resolve_leader(leader)?;
+    let callout = geometry.resolve_leader(leader, page.detected_sheet_thickness_mm())?;
     let face = page.label_face.as_ref()?;
     let target_index =
         page.annotations().iter().position(|annotation| matches!(annotation, DrawingAnnotation::Leader(existing) if existing == leader));

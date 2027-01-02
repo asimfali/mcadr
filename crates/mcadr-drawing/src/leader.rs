@@ -49,6 +49,8 @@ pub struct LeaderCallout {
     pub kind: LeaderKind,
     pub text_above: Vec<String>,
     pub text_below: Vec<String>,
+    /// Draw GOST 2.309 "no material removal" signs on both sides at 1/3 of the inclined leader from the shelf.
+    pub thickness_no_removal: bool,
 }
 
 /// Rendered geometry of one leader callout.
@@ -235,6 +237,41 @@ impl LeaderCallout {
             }
             if next != *knee && next.iter().all(|v| v.is_finite()) {
                 strokes.push(crate::dimension::line_stroke(next, *knee, width_mm));
+            }
+            if self.thickness_no_removal {
+                // Draw GOST 2.309 "no material removal" signs on both sides at 1/3 of the inclined
+                // segment length from the shelf corner (`knee`), dynamically tracking any drag.
+                let from_pt = tip.bend.filter(|bend| bend.iter().all(|v| v.is_finite())).unwrap_or(tip.point);
+                let sx = from_pt[0] - knee[0];
+                let sy = from_pt[1] - knee[1];
+                let seg_len = libm::hypot(sx, sy);
+                if seg_len >= 1.5 {
+                    let apex = [knee[0] + sx / 3.0, knee[1] + sy / 3.0];
+                    let along = [sx / seg_len, sy / seg_len];
+                    let h = base_height;
+                    const COS30: f64 = 0.866_025_403_784_438_6;
+                    const SIN30: f64 = 0.5;
+                    let l1 = 1.4 * h;
+                    let l2 = 3.0 * h;
+                    let r = 0.35 * h;
+                    for u_up in [[-along[1], along[0]], [along[1], -along[0]]] {
+                        let u_right = [u_up[1], -u_up[0]];
+                        let short_end =
+                            [apex[0] + l1 * (COS30 * u_up[0] - SIN30 * u_right[0]), apex[1] + l1 * (COS30 * u_up[1] - SIN30 * u_right[1])];
+                        let long_end = [apex[0] + l2 * (COS30 * u_up[0] + SIN30 * u_right[0]), apex[1] + l2 * (COS30 * u_up[1] + SIN30 * u_right[1])];
+                        strokes.push(Stroke { element: DrawingElement::Thin, ..crate::dimension::line_stroke(apex, short_end, width_mm) });
+                        strokes.push(Stroke { element: DrawingElement::Thin, ..crate::dimension::line_stroke(apex, long_end, width_mm) });
+                        let center = [apex[0] + 2.0 * r * u_up[0], apex[1] + 2.0 * r * u_up[1]];
+                        strokes.push(Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Arc { center, radius_mm: r, start_rad: 0.0, sweep_rad: std::f64::consts::TAU },
+                            width_mm,
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: false,
+                        });
+                    }
+                }
             }
         }
         strokes.push(crate::dimension::line_stroke([shelf_left, py], [shelf_right, py], width_mm));
@@ -530,6 +567,7 @@ mod tests {
             kind: LeaderKind::Note,
             text_above: vec!["Метка".into()],
             text_below: Vec::new(),
+            thickness_no_removal: false,
         }
     }
 
@@ -654,6 +692,7 @@ mod tests {
             kind: LeaderKind::Note,
             text_above: vec!["A".into()],
             text_below: Vec::new(),
+            thickness_no_removal: false,
         };
         let laid = callout.layout(style, leaders, 0.25, &text_style, face);
         let slanted = laid
@@ -693,6 +732,7 @@ mod tests {
             kind: LeaderKind::Note,
             text_above: vec!["Метка".into()],
             text_below: Vec::new(),
+            thickness_no_removal: false,
         }
     }
 
@@ -785,6 +825,7 @@ mod tests {
             kind: LeaderKind::Note,
             text_above: vec!["A".into()],
             text_below: Vec::new(),
+            thickness_no_removal: false,
         };
         let laid = right.layout(style, leaders, 0.25, &text_style, face);
         let shelf_width = laid.shelf[1][0] - laid.shelf[0][0];
@@ -796,5 +837,49 @@ mod tests {
         let left_width = laid_left.shelf[1][0] - laid_left.shelf[0][0];
         assert!((left_width - expected).abs() < 1e-9, "left shelf width {left_width} should equal text shelf {expected}");
         assert!((laid_left.shelf[1][0] - 10.0).abs() < 1e-9, "left shelf ends at the adjusted knee: {:?}", laid_left.shelf);
+    }
+
+    #[test]
+    fn thickness_no_removal_draws_two_signs_at_one_third_from_shelf_and_tracks_drag() {
+        let (fonts, text_style) = font();
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle::default();
+
+        let first = LeaderCallout {
+            tips: vec![LeaderTip { point: [0.0, 0.0], ending: LeaderEnding::Dot, bend: None }],
+            placement: [15.0, 15.0],
+            shelf_side: LeaderShelfSide::Right,
+            kind: LeaderKind::Note,
+            text_above: vec!["s2".into()],
+            text_below: Vec::new(),
+            thickness_no_removal: true,
+        };
+        let laid1 = first.layout(style, leaders, 0.25, &text_style, face);
+        let circles1: Vec<[f64; 2]> = laid1
+            .strokes
+            .iter()
+            .filter_map(|s| match s.geometry {
+                Geometry::Arc { center, .. } if s.element == DrawingElement::Thin => Some(center),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(circles1.len(), 2, "two no-removal circles on both sides of the inclined leader");
+        let mid1 = [(circles1[0][0] + circles1[1][0]) * 0.5, (circles1[0][1] + circles1[1][1]) * 0.5];
+        assert!((mid1[0] - 10.0).abs() < 1e-6 && (mid1[1] - 10.0).abs() < 1e-6, "signs must sit at 1/3 from shelf: {mid1:?}");
+
+        let dragged = LeaderCallout { placement: [30.0, 30.0], ..first };
+        let laid2 = dragged.layout(style, leaders, 0.25, &text_style, face);
+        let circles2: Vec<[f64; 2]> = laid2
+            .strokes
+            .iter()
+            .filter_map(|s| match s.geometry {
+                Geometry::Arc { center, .. } if s.element == DrawingElement::Thin => Some(center),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(circles2.len(), 2);
+        let mid2 = [(circles2[0][0] + circles2[1][0]) * 0.5, (circles2[0][1] + circles2[1][1]) * 0.5];
+        assert!((mid2[0] - 20.0).abs() < 1e-6 && (mid2[1] - 20.0).abs() < 1e-6, "signs must dynamically track 1/3 after drag: {mid2:?}");
     }
 }

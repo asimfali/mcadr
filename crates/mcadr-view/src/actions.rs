@@ -104,6 +104,8 @@ pub enum Act {
     DrawingSmartView,
     LinkedProperties,
     DrawingLeader,
+    DrawingRoughness,
+    DrawingThickness,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch, in a
@@ -158,7 +160,7 @@ const fn alt(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Drawing, Model, ModelOrSketch, Sketch};
 
-pub const ACTIONS: [Action; 96] = [
+pub const ACTIONS: [Action; 98] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -214,7 +216,7 @@ pub const ACTIONS: [Action; 96] = [
         "A closed profile of a sketch turns about a line of it into a body; one line beside the axis with a sheet rule chosen: \
          rolled sheet metal, a shell or a cone, with a gap at the seam",
         plain(Key::R),
-        Anywhere,
+        ModelOrSketch,
     ),
     action(Act::Select, "sketch.select", "Select", "Select and drag (Esc)", None, Sketch),
     action(Act::Line, "sketch.line", "Line", "Lines in a chain; T or a drag from its end: a tangent arc; Esc ends", plain(Key::L), Sketch),
@@ -681,6 +683,22 @@ pub const ACTIONS: [Action; 96] = [
         plain(Key::L),
         Drawing,
     ),
+    action(
+        Act::DrawingRoughness,
+        "drawing.roughness",
+        "Roughness",
+        "Click a contour, hole or surface to place a GOST 2.309 sign (it turns to the surface, or moves onto a leader); N adds another leader pointer, Esc closes",
+        plain(Key::R),
+        Drawing,
+    ),
+    action(
+        Act::DrawingThickness,
+        "drawing.thickness",
+        "Thickness (s)",
+        "Click an edge equal to the sheet thickness for a thickness dimension (Space/click places it), or click inside the part for a thickness s callout; Esc closes",
+        plain(Key::T),
+        Drawing,
+    ),
 ];
 
 impl Act {
@@ -789,6 +807,24 @@ mod tests {
         assert_eq!(Act::Loft.action().context, Context::Model);
         assert_eq!(Act::Line.action().context, Context::Sketch);
         assert_eq!(Act::DrawingLeader.action().context, Context::Drawing);
+    }
+
+    #[test]
+    fn r_starts_revolve_in_model_and_roughness_in_drawing() {
+        let keys = Keys::default();
+        let key = KeyboardShortcut::new(Modifiers::NONE, Key::R);
+        assert_eq!(keys.with(&key), [Act::Revolve, Act::DrawingRoughness]);
+        assert_eq!(Act::Revolve.action().context, Context::ModelOrSketch);
+        assert_eq!(Act::DrawingRoughness.action().context, Context::Drawing);
+    }
+
+    #[test]
+    fn t_starts_tangent_in_sketch_and_thickness_in_drawing() {
+        let keys = Keys::default();
+        let key = KeyboardShortcut::new(Modifiers::NONE, Key::T);
+        assert_eq!(keys.with(&key), [Act::Tangent, Act::DrawingThickness]);
+        assert_eq!(Act::Tangent.action().context, Context::Sketch);
+        assert_eq!(Act::DrawingThickness.action().context, Context::Drawing);
     }
 
     #[test]

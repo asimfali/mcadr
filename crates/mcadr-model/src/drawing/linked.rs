@@ -3,6 +3,8 @@ use mcadr_drawing::sheet::{CellTemplate, TableTemplate, validate_table};
 use serde::{Deserialize, Serialize};
 
 pub const TABLE_KEY: &str = "drawing.linked_table";
+pub const OVERALL_ROUGHNESS_KEY: &str = "drawing.overall_roughness";
+pub const HOLE_ROUGHNESS_KEY: &str = "drawing.hole_roughness";
 pub const BEND_TABLE_KEY: &str = "drawing.bend_table";
 pub const BEND_TABLE_ORIGIN_KEY: &str = "drawing.bend_table_origin";
 pub const BEND_CALLOUTS_KEY: &str = "drawing.bend_callouts";

@@ -8,6 +8,7 @@ pub mod hatch;
 pub mod leader;
 pub mod pdf;
 pub mod rich_text;
+pub mod roughness;
 pub mod sheet;
 pub mod standard_files;
 
@@ -15,6 +16,6 @@ pub use hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
 pub use leader::{LeaderCallout, LeaderKind, LeaderLayout, LeaderShelfSide, LeaderTip};
 pub use mcadr_math::symmetry;
 pub use sheet::{
-    FormatViewAnchors, PartBreakSettings, PartBreakStyle, SmartViewInsideMode, SmartViewSettings, TitleCellOverride, apply_title_block_overrides,
-    layout_sheet_with_overrides, parse_title_cell_override_key, title_cell_override_key,
+    FormatViewAnchors, PartBreakSettings, PartBreakStyle, RoughnessStyle, SmartViewInsideMode, SmartViewSettings, TitleCellOverride,
+    apply_title_block_overrides, layout_sheet_with_overrides, parse_title_cell_override_key, title_cell_override_key,
 };

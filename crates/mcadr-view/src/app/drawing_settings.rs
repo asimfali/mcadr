@@ -32,6 +32,7 @@ enum DrawingSettingsSection {
     ReferenceDims,
     SmartDimensions,
     Leaders,
+    Roughness,
     HoleTable,
     Hatch,
     SectionMark,
@@ -56,6 +57,7 @@ const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::ReferenceDims,
     DrawingSettingsSection::SmartDimensions,
     DrawingSettingsSection::Leaders,
+    DrawingSettingsSection::Roughness,
     DrawingSettingsSection::HoleTable,
 ];
 
@@ -98,7 +100,7 @@ const AUTOMATION_BENDS_FIELDS: &[&str] = &[
     "mark_bend_angles_controlled",
 ];
 
-const AUTOMATION_LEADERS_FIELDS: &[&str] = &["leader_auto_ending_by_target", "leader_avoid_obstacles"];
+const AUTOMATION_LEADERS_FIELDS: &[&str] = &["leader_auto_ending_by_target", "leader_avoid_obstacles", "roughness_fallback_order"];
 
 const AUTOMATION_NORMCONTROL_FIELDS: &[&str] = &[
     "leader_check_intersections",
@@ -109,12 +111,16 @@ const AUTOMATION_NORMCONTROL_FIELDS: &[&str] = &[
     "dim_check_duplicates",
     "dim_check_closed_chains",
     "dim_check_machined_unmachined",
+    "dim_check_sheet_thickness",
     "tt_check_dimension_refs",
     "normcontrol_hint_mode",
     "tt_check_letter_links",
     "bend_check_table_sync",
     "bend_check_angle_match_end_view",
     "bend_check_callout_collisions",
+    "roughness_check_overall_ambiguity",
+    "roughness_check_lost_bindings",
+    "roughness_check_collisions",
     "hole_check_table_sync",
     "hole_check_duplicate_dims",
     "hole_check_callout_collisions",
@@ -143,6 +149,7 @@ impl DrawingSettingsSection {
             Self::ReferenceDims => i18n.t("drawing-settings-sec-reference-dims", "Reference and special dimensions (GOST 2.307)").to_owned(),
             Self::SmartDimensions => i18n.t("drawing-settings-sec-smart-dimensions", "Smart dimension").to_owned(),
             Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
+            Self::Roughness => i18n.t("drawing-settings-sec-roughness", "Roughness (GOST 2.309)").to_owned(),
             Self::HoleTable => i18n.t("drawing-settings-sec-hole-table", "Hole table").to_owned(),
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
@@ -302,6 +309,7 @@ impl DrawingSettings {
         let valid_rules = state.draft.dimensions.valid_rules();
         let valid_smart = state.draft.smart_dimensions.valid();
         let valid_leaders = state.draft.leaders.valid();
+        let valid_roughness = state.draft.roughness.valid();
         let valid_hatch = state.draft.hatch.valid();
         let valid_section_mark = state.draft.section_mark.valid();
         let valid_part_break = state.draft.part_break.valid();
@@ -322,6 +330,7 @@ impl DrawingSettings {
             && valid_rules
             && valid_smart
             && valid_leaders
+            && valid_roughness
             && valid_hatch
             && valid_section_mark
             && valid_part_break
@@ -390,6 +399,15 @@ impl DrawingSettings {
                 i18n.t(
                     "drawing-settings-leaders-error",
                     "Use positive leader text gap and dot diameter, and non-negative shelf overruns and minimum shelf length.",
+                ),
+            );
+        }
+        if !valid_roughness {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-roughness-error",
+                    "Roughness: font scale 0.5–3, H/h ratio 1.5–3, all-around diameter 4–5 mm, overall margin 5–10 mm, overall scale 1–2.5, non-negative gaps and padding, line spacing 1–3.",
                 ),
             );
         }
@@ -545,6 +563,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::ReferenceDims => state.show_reference_dims_section(ui, i18n),
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n, dark_paper),
+                DrawingSettingsSection::Roughness => state.show_roughness_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::HoleTable => state.show_hole_table_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
@@ -759,6 +778,7 @@ impl DrawingSettings {
             DrawingSettingsSection::ReferenceDims => changed_fields("reference_dim", json!(d.reference_dim)),
             DrawingSettingsSection::SmartDimensions => changed_fields("smart_dimensions", json!(d.smart_dimensions)),
             DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
+            DrawingSettingsSection::Roughness => changed_fields("roughness", json!(d.roughness)),
             DrawingSettingsSection::HoleTable => changed_fields("hole_table", json!(d.hole_table)),
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
@@ -2252,6 +2272,145 @@ impl DrawingSettings {
         }
     }
 
+    fn show_roughness_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, dark_paper: bool) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "roughness",
+            draft: &mut self.draft.roughness,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.roughness),
+            shown: false,
+        };
+        show_param_grid("drawing-roughness-grid", ui, i18n, |ui| {
+            let elements: &[(DrawingElement, &str)] = &[
+                (DrawingElement::Thin, i18n.t("drawing-settings-layer-thin", "Thin")),
+                (DrawingElement::Text, i18n.t("drawing-settings-layer-text", "Text")),
+                (DrawingElement::DimensionLine, i18n.t("drawing-settings-layer-dimension", "Dimension")),
+                (DrawingElement::ExtensionLine, i18n.t("drawing-settings-layer-extension", "Extension")),
+                (DrawingElement::Contour, i18n.t("drawing-settings-layer-contour", "Contour")),
+                (DrawingElement::Centerline, i18n.t("drawing-settings-layer-centerline", "Centerline")),
+            ];
+            grid.row(
+                ui,
+                "sign_element",
+                i18n.t("drawing-settings-roughness-sign-layer", "Sign & shelf element"),
+                |r| &mut r.sign_element,
+                |ui, v| edit_enum_choice(ui, "roughness-sign-element", v, elements),
+            );
+            grid.row(
+                ui,
+                "text_element",
+                i18n.t("drawing-settings-roughness-text-layer", "Text element"),
+                |r| &mut r.text_element,
+                |ui, v| edit_enum_choice(ui, "roughness-text-element", v, elements),
+            );
+            grid.row(
+                ui,
+                "text_height_factor",
+                i18n.t("drawing-settings-roughness-font-scale", "Font/sign height factor"),
+                |r| &mut r.text_height_factor,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).range(0.5..=3.0).min_decimals(1).max_decimals(3));
+                },
+            );
+            grid.row(
+                ui,
+                "height_ratio",
+                i18n.t("drawing-settings-roughness-height-ratio", "Long leg ratio H/h (1.5–3)"),
+                |r| &mut r.height_ratio,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).range(1.5..=3.0).min_decimals(1).max_decimals(3));
+                },
+            );
+            grid.row(
+                ui,
+                "shelf_gap_mm",
+                i18n.t("drawing-settings-roughness-shelf-gap", "Gap between shelf and text, mm"),
+                |r| &mut r.shelf_gap_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
+                "shelf_padding_mm",
+                i18n.t("drawing-settings-roughness-shelf-padding", "Shelf text padding, mm"),
+                |r| &mut r.shelf_padding_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
+                "min_shelf_length_mm",
+                i18n.t("drawing-settings-roughness-min-shelf", "Minimum shelf length, mm"),
+                |r| &mut r.min_shelf_length_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
+                "show_ra_prefix",
+                i18n.t("drawing-settings-roughness-ra-prefix", "Show Ra prefix by default"),
+                |r| &mut r.show_ra_prefix,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "all_around_diameter_mm",
+                i18n.t("drawing-settings-roughness-all-around", "All-around circle diameter, mm (4–5)"),
+                |r| &mut r.all_around_diameter_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
+                "overall_margin_mm",
+                i18n.t("drawing-settings-roughness-overall-margin", "Overall sign margin from frame, mm (5–10)"),
+                |r| &mut r.overall_margin_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
+                "overall_scale",
+                i18n.t("drawing-settings-roughness-overall-scale", "Overall sign scale (1.5)"),
+                |r| &mut r.overall_scale,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).range(1.0..=2.5).min_decimals(2).max_decimals(3));
+                },
+            );
+            grid.row(
+                ui,
+                "leader_ending",
+                i18n.t("drawing-settings-roughness-leader-ending", "Leader ending on shelf"),
+                |r| &mut r.leader_ending,
+                |ui, v| {
+                    edit_enum_choice(
+                        ui,
+                        "roughness-leader-ending",
+                        v,
+                        &[
+                            (LeaderEnding::Arrow, i18n.t("drawing-settings-leader-ending-arrow", "Arrow")),
+                            (LeaderEnding::Dot, i18n.t("drawing-settings-mark-dot", "Dot")),
+                            (LeaderEnding::None, i18n.t("drawing-settings-leader-ending-none", "None")),
+                        ],
+                    );
+                },
+            );
+            grid.row(
+                ui,
+                "line_spacing_factor",
+                i18n.t("drawing-settings-roughness-line-spacing", "Line spacing factor"),
+                |r| &mut r.line_spacing_factor,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).range(1.01..=3.0).min_decimals(2).max_decimals(4));
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        ui.separator();
+        draw_roughness_preview(ui, &self.draft, dark_paper, i18n);
+    }
+
     fn show_hole_table_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
         let mut grid = RuleGrid {
             i18n,
@@ -3028,12 +3187,77 @@ impl DrawingSettings {
                         ui.checkbox(v, "");
                     },
                 );
+                grid.row(
+                    ui,
+                    "roughness_fallback_order",
+                    i18n.t("drawing-settings-auto-roughness-fallback", "Roughness fallback placement"),
+                    |a| &mut a.roughness_fallback_order,
+                    |ui, v| {
+                        use mcadr_drawing::sheet::RoughnessFallbackOrder;
+                        let label = |mode: RoughnessFallbackOrder| match mode {
+                            RoughnessFallbackOrder::LeaderThenExtensionLine => {
+                                i18n.t("drawing-settings-auto-roughness-fb-leader-ext", "Leader shelf → extension line")
+                            }
+                            RoughnessFallbackOrder::ExtensionLineThenLeader => {
+                                i18n.t("drawing-settings-auto-roughness-fb-ext-leader", "Extension line → leader shelf")
+                            }
+                            RoughnessFallbackOrder::LeaderOnly => i18n.t("drawing-settings-auto-roughness-fb-leader-only", "Leader shelf only"),
+                            RoughnessFallbackOrder::ExtensionLineOnly => i18n.t("drawing-settings-auto-roughness-fb-ext-only", "Extension line only"),
+                        };
+                        egui::ComboBox::from_id_salt("roughness_fallback_order").selected_text(label(*v)).show_ui(ui, |ui| {
+                            for mode in [
+                                RoughnessFallbackOrder::LeaderThenExtensionLine,
+                                RoughnessFallbackOrder::ExtensionLineThenLeader,
+                                RoughnessFallbackOrder::LeaderOnly,
+                                RoughnessFallbackOrder::ExtensionLineOnly,
+                            ] {
+                                ui.selectable_value(v, mode, label(mode));
+                            }
+                        });
+                    },
+                );
             });
         }
 
         if section == DrawingSettingsSection::AutomationNormcontrol {
             ui.strong(i18n.t("drawing-settings-auto-grp-normcontrol", "Norm control checks"));
             show_param_grid("drawing-auto-normcontrol-grid", ui, i18n, |ui| {
+                grid.row(
+                    ui,
+                    "dim_check_sheet_thickness",
+                    i18n.t("drawing-settings-auto-sheet-thickness-check", "Check sheet thickness presence (critical) and duplicates"),
+                    |a| &mut a.dim_check_sheet_thickness,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "roughness_check_overall_ambiguity",
+                    i18n.t("drawing-settings-auto-roughness-overall", "Check overall vs local roughness ambiguity (brackets, duplicates)"),
+                    |a| &mut a.roughness_check_overall_ambiguity,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "roughness_check_lost_bindings",
+                    i18n.t("drawing-settings-auto-roughness-lost", "Check lost roughness bindings"),
+                    |a| &mut a.roughness_check_lost_bindings,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "roughness_check_collisions",
+                    i18n.t("drawing-settings-auto-roughness-collisions", "Check roughness collisions with contours, dimensions and annotations"),
+                    |a| &mut a.roughness_check_collisions,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
                 grid.row(
                     ui,
                     "leader_check_intersections",
@@ -3619,6 +3843,15 @@ impl<T> RuleGrid<'_, T> {
     }
 }
 
+fn edit_enum_choice<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, variants: &[(T, &str)]) {
+    let selected = variants.iter().find(|(v, _)| v == value).map_or("", |(_, l)| *l);
+    egui::ComboBox::from_id_salt(id).selected_text(selected).show_ui(ui, |ui| {
+        for &(variant, label) in variants {
+            ui.selectable_value(value, variant, label);
+        }
+    });
+}
+
 fn edit_distance(ui: &mut egui::Ui, n: &mut f64) {
     ui.add(crate::number::drag(n).speed(0.1).min_decimals(1).max_decimals(6));
 }
@@ -4159,6 +4392,7 @@ fn placeholder_template() -> StandardTemplate {
         dimensions: DimensionStyle::default(),
         smart_dimensions: SmartDimensionRules::default(),
         leaders: Default::default(),
+        roughness: Default::default(),
         hole_table: Default::default(),
         hatch: HatchStyle::default(),
         section_mark: SectionMarkStyle::default(),
@@ -4175,6 +4409,91 @@ fn placeholder_template() -> StandardTemplate {
         title_blocks,
         tables: BTreeMap::new(),
         side_stamps: Vec::new(),
+    }
+}
+
+fn draw_roughness_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_paper: bool, i18n: &I18n) {
+    use mcadr_drawing::pdf::Geometry;
+    use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessEntry, RoughnessMount, RoughnessParameter, RoughnessShape, layout_roughness};
+    ui.label(i18n.t("drawing-settings-roughness-sample", "Roughness sign sample"));
+    let style = draft.roughness;
+    let text_style = mcadr_drawing::font::TextStyle {
+        font: draft.text.font.clone(),
+        slant: draft.text.slant,
+        bold: draft.text.bold,
+        height_mm: draft.text.height_mm,
+        width_factor: draft.text.width_factor,
+        min_width_factor: Some(draft.text.min_width_factor),
+        ..crate::fonts::drawing_style(draft.text.height_mm)
+    };
+    let Some(face) = crate::fonts::store().and_then(|fonts| fonts.resolve_style(&text_style).ok()) else {
+        ui.weak(i18n.t("drawing-settings-no-face", "Preview unavailable for this font."));
+        return;
+    };
+    let sample = RoughnessDesignation {
+        shape: RoughnessShape::General,
+        entries: vec![RoughnessEntry { parameter: RoughnessParameter::Ra, show_prefix: None, value: "6,3".into(), upper: None }],
+        ..Default::default()
+    };
+    let sign_width = draft.resolved_layer(style.sign_element).width_mm;
+    let laid = layout_roughness(&sample, style, draft.dimensions, [0.0, 0.0], RoughnessMount::Standalone, sign_width, &text_style, face, 1.0);
+    if !(laid.bbox.w.is_finite() && laid.bbox.h.is_finite()) || laid.bbox.w <= 0.0 || laid.bbox.h <= 0.0 {
+        return;
+    }
+    let pad_mm = 1.5_f64;
+    let avail_w = (ui.available_width().clamp(140.0, 360.0) - 4.0) as f64;
+    let max_h = 120.0_f64;
+    let scale = (avail_w / (laid.bbox.w + 2.0 * pad_mm)).min(max_h / (laid.bbox.h + 2.0 * pad_mm)).min(6.0);
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let size = egui::vec2(((laid.bbox.w + 2.0 * pad_mm) * scale) as f32, ((laid.bbox.h + 2.0 * pad_mm) * scale) as f32);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    if dark_paper {
+        painter.rect_filled(rect, 0.0, crate::drawing::DARK_PAPER_FILL);
+    }
+    let point =
+        |[x, y]: [f64; 2]| rect.left_bottom() + egui::vec2(((x - laid.bbox.x + pad_mm) * scale) as f32, -((y - laid.bbox.y + pad_mm) * scale) as f32);
+    let layer_color = |element: DrawingElement| {
+        let layer = draft.resolved_layer(element);
+        let color = if dark_paper {
+            crate::drawing::adapt_color_for_dark_paper(layer.color)
+        } else {
+            let [r, g, b] = layer.color;
+            egui::Color32::from_rgb(r, g, b)
+        };
+        (color, layer.width_mm)
+    };
+    for stroke in &laid.strokes {
+        let (color, width_mm) = layer_color(stroke.element);
+        let pen = egui::Stroke::new((width_mm as f32 * scale as f32).max(0.6), color);
+        match stroke.geometry {
+            Geometry::Line { from, to } if from == to && stroke.round_caps => {
+                painter.circle_filled(point(from), (stroke.width_mm as f32 * 0.5 * scale as f32).max(1.0), color);
+            }
+            Geometry::Line { from, to } => {
+                painter.line_segment([point(from), point(to)], pen);
+            }
+            Geometry::Triangle { points } => {
+                painter.add(egui::Shape::convex_polygon(points.map(point).to_vec(), color, egui::Stroke::NONE));
+            }
+            Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                let steps = ((sweep_rad.abs() * radius_mm * scale).ceil() as usize).clamp(8, 96);
+                let pts: Vec<_> = (0..=steps)
+                    .map(|i| {
+                        let angle = start_rad + sweep_rad * (i as f64 / steps as f64);
+                        point([center[0] + radius_mm * libm::cos(angle), center[1] + radius_mm * libm::sin(angle)])
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(pts, pen));
+            }
+        }
+    }
+    for text in &laid.texts {
+        let (color, _) = layer_color(text.element);
+        let size = (text.style.height_mm * scale).max(8.0) as f32;
+        painter.text(point(text.anchor), egui::Align2::LEFT_BOTTOM, &text.text, egui::FontId::new(size, egui::FontFamily::Proportional), color);
     }
 }
 
@@ -4604,6 +4923,7 @@ mod tests {
             DrawingSettingsSection::Dimensions,
             DrawingSettingsSection::SmartDimensions,
             DrawingSettingsSection::Leaders,
+            DrawingSettingsSection::Roughness,
             DrawingSettingsSection::Hatch,
             DrawingSettingsSection::SectionMark,
             DrawingSettingsSection::PartBreak,
@@ -4621,6 +4941,7 @@ mod tests {
         render(DrawingSettingsSection::Dimensions, true);
         render(DrawingSettingsSection::SmartDimensions, true);
         render(DrawingSettingsSection::Leaders, true);
+        render(DrawingSettingsSection::Roughness, true);
         render(DrawingSettingsSection::Hatch, true);
         render(DrawingSettingsSection::SectionMark, true);
         render(DrawingSettingsSection::PartBreak, true);
@@ -5221,5 +5542,121 @@ mod tests {
         for label in ["Check hole designations and hole table sync", "Check duplicate hole dimensions", "Check hole designation collisions"] {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
         }
+    }
+
+    #[test]
+    fn roughness_settings_inherit_override_reset_and_render_section() {
+        use mcadr_drawing::sheet::{DrawingElement, RoughnessStyle};
+        let root = std::env::temp_dir().join(format!("mcadr-roughness-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let eskd = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
+        let mut parent = eskd.clone();
+        parent.name = "RoughnessParent".into();
+        parent.roughness.height_ratio = 2.5;
+        parent.roughness.text_height_factor = 1.2;
+        parent.roughness.show_ra_prefix = false;
+        parent.roughness.all_around_diameter_mm = 4.0;
+        parent.roughness.overall_margin_mm = 6.0;
+        parent.roughness.overall_scale = 1.8;
+        parent.roughness.sign_element = DrawingElement::DimensionLine;
+        parent.roughness.text_element = DrawingElement::DimensionText;
+        parent.automation.roughness_check_overall_ambiguity = false;
+        parent.automation.roughness_check_lost_bindings = false;
+        parent.automation.roughness_check_collisions = false;
+        let parent_val = edited_standard(&json!(eskd), parent.clone()).unwrap();
+        library::save_drawing_settings(&parent_val, None, Some(&root)).unwrap();
+        let mut child = parent.clone();
+        child.name = "RoughnessChild".into();
+        let child_val = edited_standard(&parent_val, child).unwrap();
+        library::save_drawing_settings(&child_val, None, Some(&root)).unwrap();
+
+        let mut settings = DrawingSettings::new_state(Some(&root));
+        let child_idx = settings.library.entries.iter().position(|e| e.name() == "RoughnessChild").unwrap();
+        settings.select(child_idx, false);
+        assert_eq!(settings.draft.roughness.height_ratio, 2.5);
+        assert_eq!(settings.draft.roughness.text_height_factor, 1.2);
+        assert!(!settings.draft.roughness.show_ra_prefix);
+        assert_eq!(settings.draft.roughness.all_around_diameter_mm, 4.0);
+        assert_eq!(settings.draft.roughness.overall_margin_mm, 6.0);
+        assert_eq!(settings.draft.roughness.overall_scale, 1.8);
+        assert_eq!(settings.draft.roughness.sign_element, DrawingElement::DimensionLine);
+        assert!(!settings.draft.automation.roughness_check_overall_ambiguity);
+        assert!(!settings.draft.automation.roughness_check_lost_bindings);
+        assert!(!settings.draft.automation.roughness_check_collisions);
+
+        let inherited = Some(ValueOrigin::Inherited("RoughnessParent".into()));
+        assert_eq!(settings.field_origin(&["roughness", "height_ratio"], &json!(2.5)), inherited);
+        assert_eq!(settings.field_origin(&["roughness", "show_ra_prefix"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["automation", "roughness_check_collisions"], &json!(false)), inherited);
+        let defaults = RoughnessStyle::default();
+        assert_eq!(defaults.height_ratio, 2.0);
+        assert!(defaults.show_ra_prefix);
+        assert_eq!(defaults.all_around_diameter_mm, 4.5);
+        assert_eq!(defaults.overall_margin_mm, 8.0);
+        assert_eq!(defaults.overall_scale, 1.5);
+        for key in ["roughness_check_overall_ambiguity", "roughness_check_lost_bindings", "roughness_check_collisions"] {
+            assert!(AUTOMATION_NORMCONTROL_FIELDS.contains(&key), "AUTOMATION_NORMCONTROL_FIELDS missing `{key}`");
+        }
+        assert!(APPEARANCE_BEFORE_VIEWS.contains(&DrawingSettingsSection::Roughness));
+        // Defaults inherit from parent; changing them makes them overridden fields.
+        settings.draft.roughness.height_ratio = 3.0;
+        settings.draft.roughness.show_ra_prefix = true;
+        settings.draft.automation.roughness_check_collisions = true;
+        assert_eq!(settings.field_origin(&["roughness", "height_ratio"], &json!(3.0)), Some(ValueOrigin::Overridden));
+        assert_eq!(settings.field_origin(&["roughness", "show_ra_prefix"], &json!(true)), Some(ValueOrigin::Overridden));
+        assert_eq!(settings.field_origin(&["automation", "roughness_check_collisions"], &json!(true)), Some(ValueOrigin::Overridden));
+        assert!(settings.section_overrides_count(DrawingSettingsSection::Roughness) > 0);
+
+        // Invalid style values block saving.
+        let mut invalid = eskd.clone();
+        invalid.name = "bad-roughness".into();
+        invalid.roughness.height_ratio = 1.2;
+        assert!(edited_standard(&json!(eskd), invalid).is_err(), "height ratio outside 1.5..=3 is rejected");
+        let mut invalid = eskd.clone();
+        invalid.name = "bad-roughness-diameter".into();
+        invalid.roughness.all_around_diameter_mm = 6.0;
+        assert!(edited_standard(&json!(eskd), invalid).is_err(), "all-around diameter outside 4..=5 mm is rejected");
+
+        // Section renders labels, sample preview and norm-control checks.
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let i18n = I18n::of("en");
+        let mut state = Some(settings);
+        let render = |state: &mut Option<DrawingSettings>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DrawingSettings::show(state, ui, Some(&root), &i18n, &mut BTreeMap::new(), &mut false, None);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        state.as_mut().unwrap().section = DrawingSettingsSection::Roughness;
+        let texts = render(&mut state);
+        for label in ["Font/sign height factor", "Long leg ratio H/h (1.5–3)", "Show Ra prefix by default", "Overall sign scale (1.5)"] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+        assert!(texts.iter().any(|text| text == "Roughness sign sample"), "sample preview label missing: {texts:?}");
+        assert!(texts.iter().any(|text| text == "Ra6,3"), "sample preview sign text must be visible: {texts:?}");
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
+        let texts = render(&mut state);
+        for label in [
+            "Check overall vs local roughness ambiguity (brackets, duplicates)",
+            "Check lost roughness bindings",
+            "Check roughness collisions with contours, dimensions and annotations",
+        ] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

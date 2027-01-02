@@ -60,8 +60,8 @@ impl Mode {
             DrawingAnnotation::Chamfer(_) => Mode::Chamfer,
             DrawingAnnotation::RectSection(_) => Mode::RectSection,
             DrawingAnnotation::Slope(d) => Mode::Slope(d.format),
-            // Leader annotations are not created by the dimension tool (stage 4.4 has its own).
-            DrawingAnnotation::Leader(_) => Mode::Smart,
+            // Leader and roughness annotations have their own tools (stages 4.4 and 6).
+            DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_) => Mode::Smart,
         }
     }
 
@@ -263,7 +263,7 @@ impl DimensionTool {
             DrawingAnnotation::Diameter(d) => tool.sphere = d.sphere,
             DrawingAnnotation::Slope(d) => tool.direct = d.direct,
             DrawingAnnotation::Chamfer(d) => tool.omitted = d.omitted,
-            DrawingAnnotation::ArcLength(_) | DrawingAnnotation::RectSection(_) | DrawingAnnotation::Leader(_) => {}
+            DrawingAnnotation::ArcLength(_) | DrawingAnnotation::RectSection(_) | DrawingAnnotation::Leader(_) | DrawingAnnotation::Roughness(_) => {}
         }
         tool
     }
@@ -1728,7 +1728,8 @@ impl DimensionTool {
                             | DrawingAnnotation::Slope(_)
                             | DrawingAnnotation::Chamfer(_)
                             | DrawingAnnotation::RectSection(_)
-                            | DrawingAnnotation::Leader(_) => return None,
+                            | DrawingAnnotation::Leader(_)
+                            | DrawingAnnotation::Roughness(_) => return None,
                         };
                         if !self.invalid_pair {
                             self.step = Step::Place { sheet: page.name.clone(), view: picked_view, first, second };

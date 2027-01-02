@@ -516,6 +516,10 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
     assert!(drawing_command["params"].to_string().contains("rename_sheet"), "{drawing_command}");
     assert!(drawing_command["params"].to_string().contains("rename_section"), "{drawing_command}");
     for op in [
+        "add_roughness",
+        "remove_annotation",
+        "set_overall_roughness",
+        "set_hole_group_roughness",
         "move_bend_callout",
         "reset_bend_callout",
         "set_bend_callout_note",
@@ -535,6 +539,19 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
     assert!(drawing_command["description"].as_str().unwrap().contains("move_bend_callout"), "{drawing_command}");
     assert!(drawing_command["description"].as_str().unwrap().contains("move_hole_callout"), "{drawing_command}");
     assert!(drawing_command["description"].as_str().unwrap().contains("show_all_hole_callouts"), "{drawing_command}");
+    for op in ["add_roughness", "set_overall_roughness", "set_hole_group_roughness", "remove_annotation"] {
+        assert!(drawing_command["description"].as_str().unwrap().contains(op), "description missing `{op}`: {drawing_command}");
+    }
+    let commands = tool(&mut s, "list_commands", json!({})).1;
+    let command_names: Vec<&str> = commands["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    for name in ["add_roughness", "set_overall_roughness", "set_hole_group_roughness", "remove_drawing_annotation"] {
+        assert!(command_names.contains(&name), "missing command `{name}` in {command_names:?}");
+    }
+    let roughness_schema = commands["commands"].as_array().unwrap().iter().find(|c| c["name"] == "add_roughness").unwrap();
+    assert!(roughness_schema["params"].to_string().contains("roughness"), "{roughness_schema}");
+    assert!(roughness_schema["params"].to_string().contains("all_around"), "{roughness_schema}");
+    let overall_schema = commands["commands"].as_array().unwrap().iter().find(|c| c["name"] == "set_overall_roughness").unwrap();
+    assert!(overall_schema["params"].to_string().contains("auto_exception"), "{overall_schema}");
 
     let original = std::fs::read(&drawing).unwrap();
     let (err, rejected) = tool(&mut s, "execute", json!({"command": "drawing", "params": {"path": drawing, "level": "missing"}}));
@@ -573,6 +590,71 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
     let undone = tool(&mut s, "inspect_model", json!({})).1;
     assert_eq!(undone["features"].as_array().map(Vec::len), Some(0), "{undone}");
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn drawing_command_applies_roughness_metadata_and_exports_pdf() {
+    let dir = std::env::temp_dir().join(format!("mcadr-mcp-roughness-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let drawing = dir.join("roughness.drawing.json");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+    std::fs::copy(&fixture, &drawing).unwrap();
+    let pdf = dir.join("roughness.pdf");
+    let mut s = Server::default();
+    let (err, result) = tool(
+        &mut s,
+        "execute",
+        json!({"command": "drawing", "params": {
+            "path": drawing,
+            "edits": [
+                {
+                    "op": "set_overall_roughness",
+                    "index": 0,
+                    "overall": {
+                        "designation": {
+                            "shape": "material_removal",
+                            "entries": [{"parameter": "ra", "value": "6,3"}],
+                            "processing": "Точить",
+                            "direction": "perpendicular"
+                        },
+                        "scope": "all_surfaces",
+                        "auto_exception": true
+                    }
+                },
+                {
+                    "op": "set_hole_group_roughness",
+                    "index": 0,
+                    "key": "dia-10",
+                    "roughness": {
+                        "shape": "no_material_removal",
+                        "entries": [{"parameter": "ra", "value": "3,2"}]
+                    }
+                },
+                {"op": "set_overall_roughness", "index": 0, "overall": null},
+                {
+                    "op": "set_overall_roughness",
+                    "index": 0,
+                    "overall": {
+                        "designation": {"shape": "general", "entries": [{"parameter": "rz", "value": "20"}]},
+                        "scope": "part_of_surfaces"
+                    }
+                }
+            ],
+            "save": true,
+            "pdf": pdf
+        }}),
+    );
+    assert!(!err, "{result}");
+    assert_eq!(result["saved"], json!(true));
+    assert_eq!(result["pages"], json!(1));
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&drawing).unwrap()).unwrap();
+    let metadata = &saved["sheets"][0]["metadata"];
+    assert_eq!(metadata["drawing.overall_roughness"]["scope"], json!("part_of_surfaces"));
+    assert_eq!(metadata["drawing.overall_roughness"]["designation"]["entries"][0]["parameter"], json!("rz"));
+    assert_eq!(metadata["drawing.hole_roughness"]["dia-10"]["shape"], json!("no_material_removal"));
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -1,0 +1,286 @@
+{
+  "format": "mcadr/1",
+  "parameters": {
+    "w": 140.0,
+    "h": 90.0,
+    "t": 6.0
+  },
+  "features": [
+    {
+      "name": "outline",
+      "op": "sketch",
+      "sketch": {
+        "points": {
+          "a": [
+            0,
+            0
+          ],
+          "b": [
+            140,
+            0
+          ],
+          "c": [
+            140,
+            90
+          ],
+          "d": [
+            0,
+            90
+          ],
+          "m": [
+            70,
+            45
+          ]
+        },
+        "lines": {
+          "bottom": {
+            "from": "a",
+            "to": "b"
+          },
+          "left": {
+            "from": "d",
+            "to": "a"
+          },
+          "right": {
+            "from": "b",
+            "to": "c"
+          },
+          "top": {
+            "from": "c",
+            "to": "d"
+          }
+        },
+        "constraints": [
+          {
+            "point": "m",
+            "type": "fix"
+          },
+          {
+            "line": "bottom",
+            "point": "m",
+            "type": "midpoint"
+          },
+          {
+            "line": "bottom",
+            "type": "horizontal"
+          },
+          {
+            "line": "top",
+            "type": "horizontal"
+          },
+          {
+            "line": "left",
+            "type": "vertical"
+          },
+          {
+            "line": "right",
+            "type": "vertical"
+          },
+          {
+            "points": [
+              "a",
+              "b"
+            ],
+            "type": "horizontal_distance",
+            "value": "w"
+          },
+          {
+            "points": [
+              "a",
+              "d"
+            ],
+            "type": "vertical_distance",
+            "value": "h"
+          }
+        ]
+      }
+    },
+    {
+      "name": "plate",
+      "op": "extrude",
+      "inputs": [
+        "outline"
+      ],
+      "z0": 0.0,
+      "z1": "t"
+    },
+    {
+      "name": "holes",
+      "op": "sketch",
+      "inputs": [
+        "plate"
+      ],
+      "face": "a5b6771cb252be4ce5807d72a33abb7c",
+      "sketch": {
+        "points": {
+          "p1": [
+            16,
+            61
+          ],
+          "p2": [
+            124,
+            61
+          ],
+          "p3": [
+            16,
+            119
+          ],
+          "p4": [
+            124,
+            119
+          ],
+          "p5": [
+            48,
+            90
+          ],
+          "p6": [
+            92,
+            90
+          ],
+          "p7": [
+            70,
+            111
+          ]
+        },
+        "circles": {
+          "h1": {
+            "center": "p1",
+            "diameter": 8
+          },
+          "h2": {
+            "center": "p2",
+            "diameter": 8
+          },
+          "h3": {
+            "center": "p3",
+            "diameter": 8
+          },
+          "h4": {
+            "center": "p4",
+            "diameter": 8
+          },
+          "h5": {
+            "center": "p5",
+            "diameter": 12
+          },
+          "h6": {
+            "center": "p6",
+            "diameter": 12
+          },
+          "h7": {
+            "center": "p7",
+            "diameter": 18
+          }
+        }
+      }
+    },
+    {
+      "name": "drilled",
+      "op": "extrude",
+      "inputs": [
+        "plate",
+        "holes"
+      ],
+      "mode": "cut",
+      "through": true,
+      "wall": true
+    },
+    {
+      "name": "coordinate",
+      "op": "drawing_sheet",
+      "inputs": [
+        "drilled"
+      ],
+      "standard": "ESKD",
+      "format": "A4",
+      "orientation": "landscape",
+      "title_block": "form1",
+      "metadata": {
+        "drawing.hole_table": {
+          "view": "top"
+        }
+      },
+      "properties": {
+        "title": "Плита с отверстиями — координатная таблица"
+      }
+    },
+    {
+      "name": "summary",
+      "op": "drawing_sheet",
+      "inputs": [
+        "drilled"
+      ],
+      "standard": "ESKD",
+      "format": "A4",
+      "orientation": "landscape",
+      "title_block": "form1",
+      "metadata": {
+        "drawing.hole_table": {
+          "view": "top",
+          "mode": "summary",
+          "marker": "symbol"
+        }
+      },
+      "properties": {
+        "title": "Плита с отверстиями — сводная таблица"
+      }
+    },
+    {
+      "name": "roughness",
+      "op": "drawing_sheet",
+      "inputs": [
+        "drilled"
+      ],
+      "standard": "ESKD",
+      "format": "A3",
+      "orientation": "landscape",
+      "title_block": "form1",
+      "metadata": {
+        "drawing.hole_table": {
+          "view": "top",
+          "mode": "summary",
+          "marker": "symbol"
+        },
+        "drawing.overall_roughness": {
+          "designation": {
+            "shape": "material_removal",
+            "entries": [
+              {
+                "parameter": "ra",
+                "value": "6,3"
+              }
+            ],
+            "processing": "Точить",
+            "base_length": "l = 2,5",
+            "direction": "perpendicular"
+          },
+          "scope": "all_surfaces",
+          "auto_exception": true
+        },
+        "drawing.hole_roughness": {
+          "dia-8": {
+            "shape": "no_material_removal",
+            "entries": [
+              {
+                "parameter": "ra",
+                "value": "3,2"
+              }
+            ]
+          },
+          "dia-12": {
+            "shape": "material_removal",
+            "entries": [
+              {
+                "parameter": "ra",
+                "value": "1,6"
+              }
+            ]
+          }
+        }
+      },
+      "properties": {
+        "title": "Втулка — шероховатость (ГОСТ 2.309)"
+      }
+    }
+  ]
+}

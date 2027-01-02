@@ -8021,6 +8021,7 @@ impl Viewer {
                     DrawingSelectionMode::Views => self.i18n.t("drawing-selection-mode-views", "Views"),
                     DrawingSelectionMode::Dimensions => self.i18n.t("drawing-selection-mode-dimensions", "Dimensions"),
                     DrawingSelectionMode::Leaders => self.i18n.t("drawing-selection-mode-leaders", "Leaders"),
+                    DrawingSelectionMode::Roughness => self.i18n.t("drawing-selection-mode-roughness", "Roughness"),
                     DrawingSelectionMode::Tables => self.i18n.t("drawing-selection-mode-tables", "Tables"),
                 };
                 (mode, label.to_owned())
@@ -16805,7 +16806,7 @@ impl Viewer {
                 Act::DrawingDimension => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(crate::drawing::Standalone::dimension_ready);
                 }
-                Act::DrawingLeader => {
+                Act::DrawingLeader | Act::DrawingRoughness | Act::DrawingThickness => {
                     return !self.local_sketch_editing() && self.active_drawing().is_some_and(|drawing| drawing.session().is_some());
                 }
                 Act::DrawingSplit => return true,
@@ -16874,7 +16875,7 @@ impl Viewer {
             Act::DrawingFromModel => self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
             Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload => false,
             Act::DrawingDimension => self.embedded_dimension_ready(),
-            Act::DrawingLeader => {
+            Act::DrawingLeader | Act::DrawingRoughness | Act::DrawingThickness => {
                 self.embedded_preview_result().is_some_and(|result| result.as_ref().as_ref().is_ok_and(|preview| !preview.pages.is_empty()))
             }
             Act::DrawingSplit => self.drawing_present(),
@@ -16995,6 +16996,24 @@ impl Viewer {
                     false
                 }
             }
+            Act::DrawingRoughness => {
+                if self.drawing_active() {
+                    self.active_drawing().is_some_and(crate::drawing::Standalone::roughness_tool_active)
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.roughness_tool_active()
+                } else {
+                    false
+                }
+            }
+            Act::DrawingThickness => {
+                if self.drawing_active() {
+                    self.active_drawing().is_some_and(crate::drawing::Standalone::thickness_tool_active)
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.thickness_tool_active()
+                } else {
+                    false
+                }
+            }
             Act::DrawingViewAuxiliary => {
                 self.drawing_active() && self.active_drawing().is_some_and(|d| d.view_tool_active(crate::drawing::ViewToolKind::Auxiliary))
             }
@@ -17092,6 +17111,24 @@ impl Viewer {
                     }
                 } else if self.embedded_drawing_focused() {
                     self.docs[self.active].drawing_view.toggle_leader_tool(String::new());
+                }
+            }
+            Act::DrawingRoughness => {
+                if self.drawing_active() {
+                    if let Some(drawing) = self.active_drawing_mut() {
+                        drawing.toggle_roughness_tool();
+                    }
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.toggle_roughness_tool(String::new());
+                }
+            }
+            Act::DrawingThickness => {
+                if self.drawing_active() {
+                    if let Some(drawing) = self.active_drawing_mut() {
+                        drawing.toggle_thickness_tool();
+                    }
+                } else if self.embedded_drawing_focused() {
+                    self.docs[self.active].drawing_view.toggle_thickness_tool(String::new());
                 }
             }
             Act::Save => {
@@ -18380,6 +18417,18 @@ impl Viewer {
             Some(crate::drawing::DrawingAction::AddLeader(page, leader)) => {
                 let params = json!({"sheet": page.name, "leader": leader});
                 self.send(Request::Command("add_leader", params));
+            }
+            Some(crate::drawing::DrawingAction::AddRoughness(page, roughness)) => {
+                let params = json!({"sheet": page.name, "roughness": roughness});
+                self.send(Request::Command("add_roughness", params));
+            }
+            Some(crate::drawing::DrawingAction::SetOverallRoughness(page, overall)) => {
+                let params = json!({"sheet": page.name, "overall": overall});
+                self.send(Request::Command("set_overall_roughness", params));
+            }
+            Some(crate::drawing::DrawingAction::SetHoleGroupRoughness(page, key, roughness)) => {
+                let params = json!({"sheet": page.name, "key": key, "roughness": roughness});
+                self.send(Request::Command("set_hole_group_roughness", params));
             }
             Some(crate::drawing::DrawingAction::MoveDimension(page, previous, dimension)) => {
                 let params = json!({"sheet": page.name, "previous": previous, "dimension": dimension});
@@ -28510,6 +28559,26 @@ mod tests {
         h.run();
         assert!(!h.state().shown_drawing().unwrap().leader_tool_active(), "L again disarms the leader tool");
         assert!(!h.state().checked(Act::DrawingLeader));
+    }
+
+    #[test]
+    fn drawing_roughness_shortcut_toggles_roughness_tool() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.shown_drawing_mut().unwrap().wait_preview();
+        let mut h = egui_kittest::Harness::builder().with_size([1400.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert!(h.state().available(Act::DrawingRoughness.action()));
+        h.key_press(egui::Key::R);
+        h.run();
+        assert!(h.state().shown_drawing().unwrap().roughness_tool_active(), "R arms the roughness tool in a drawing");
+        assert!(h.state().checked(Act::DrawingRoughness));
+        h.key_press(egui::Key::R);
+        h.run();
+        assert!(!h.state().shown_drawing().unwrap().roughness_tool_active(), "R again disarms the roughness tool");
+        assert!(!h.state().checked(Act::DrawingRoughness));
     }
 
     #[test]

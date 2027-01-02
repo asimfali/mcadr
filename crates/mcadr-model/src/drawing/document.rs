@@ -2867,6 +2867,127 @@ impl DrawingSession {
         })
     }
 
+    /// Add a local roughness designation to sheet `index` as one undoable edit after verifying
+    /// its support resolves on the rendered sheet.
+    pub fn add_roughness(
+        &mut self,
+        index: usize,
+        roughness: super::dimensions::RoughnessAnnotation,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        use super::dimensions::{DrawingAnnotation, METADATA_KEY};
+        let sheet_name = self
+            .doc
+            .file
+            .sheets
+            .get(index)
+            .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("missing sheet name")?
+            .to_owned();
+        let value = serde_json::to_value(&roughness).map_err(|e| e.to_string())?;
+        self.edit(|doc| {
+            let new_index;
+            {
+                let target = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+                let meta =
+                    target.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+                if meta.contains_key(super::TABLE_KEY) {
+                    return Err("Cannot add roughness to a linked table sheet".into());
+                }
+                let dims =
+                    meta.entry(METADATA_KEY).or_insert_with(|| serde_json::json!([])).as_array_mut().ok_or("drawing annotations must be an array")?;
+                dims.push(value.clone());
+                new_index = dims.len() - 1;
+            }
+            for _ in 0..8 {
+                let rendered = preview.render_with(doc, lookup)?;
+                let page = rendered.pages.iter().find(|p| p.name == sheet_name).ok_or_else(|| format!("missing drawing page `{sheet_name}`"))?;
+                if !page.dimension_resolves(&DrawingAnnotation::Roughness(roughness.clone())) {
+                    return Err(format!("drawing roughness has invalid anchors or support on sheet `{sheet_name}`"));
+                }
+                let Some(mark) = page.roughness_marks.iter().find(|mark| mark.annotation == new_index) else { break };
+                let mark_rect = mark.rect;
+                let metadata = doc
+                    .file
+                    .sheets
+                    .get_mut(index)
+                    .and_then(|sheet| sheet.get_mut("metadata"))
+                    .and_then(Value::as_object_mut)
+                    .ok_or("sheet metadata is missing")?;
+                let dims = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing annotations are missing")?;
+                if !crate::drawing::nudge_dimensions_away_from_roughness(page, mark_rect, new_index, dims)? {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Set or clear the overall roughness in the sheet's top-right corner as one undoable edit.
+    pub fn set_overall_roughness(&mut self, sheet_index: usize, overall: Option<super::OverallRoughness>) -> Result<(), String> {
+        if let Some(overall) = &overall
+            && overall.placement.is_some_and(|p| !p.iter().all(|v| v.is_finite()))
+        {
+            return Err("overall roughness placement must be finite".into());
+        }
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                sheet.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            match overall {
+                Some(overall) => {
+                    metadata.insert(super::OVERALL_ROUGHNESS_KEY.into(), serde_json::to_value(&overall).map_err(|e| e.to_string())?);
+                }
+                None => {
+                    metadata.remove(super::OVERALL_ROUGHNESS_KEY);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Set or clear the roughness designation of one hole table group as one undoable edit.
+    pub fn set_hole_group_roughness(
+        &mut self,
+        sheet_index: usize,
+        key: &str,
+        roughness: Option<mcadr_drawing::roughness::RoughnessDesignation>,
+    ) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("hole group key must not be empty".into());
+        }
+        self.edit(|doc| {
+            let sheet = doc.file.sheets.get_mut(sheet_index).ok_or_else(|| format!("unknown drawing sheet {sheet_index}"))?;
+            let metadata =
+                sheet.entry("metadata").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("sheet metadata must be an object")?;
+            let mut map: BTreeMap<String, mcadr_drawing::roughness::RoughnessDesignation> = metadata
+                .get(super::HOLE_ROUGHNESS_KEY)
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid hole roughness map: {e}"))?
+                .unwrap_or_default();
+            match roughness {
+                Some(designation) => {
+                    map.insert(key.to_owned(), designation);
+                }
+                None => {
+                    map.remove(key);
+                }
+            }
+            if map.is_empty() {
+                metadata.remove(super::HOLE_ROUGHNESS_KEY);
+            } else {
+                metadata.insert(super::HOLE_ROUGHNESS_KEY.into(), serde_json::to_value(&map).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
     /// Automatically synthesizes and appends missing 3D bend/sheet dimensions on sheet `index`
     /// using the sheet's standard automation settings without modifying existing dimensions.
     /// Returns the number of newly added annotations.
