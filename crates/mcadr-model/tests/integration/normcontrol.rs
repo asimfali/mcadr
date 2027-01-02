@@ -1347,3 +1347,136 @@ fn roughness_placement_shifts_overlapping_dimension_away() {
         "{issues:?}"
     );
 }
+
+#[test]
+fn roughness_turns_to_vertical_surfaces_and_uses_a_leader_from_the_right() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let geometry = &p.dimension_views[&view];
+    let vertical: Vec<(String, [f64; 2])> = geometry
+        .straight_targets()
+        .filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9)
+        .map(|(id, [a, b])| (format!("{id:?}"), [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])]))
+        .collect();
+    assert!(!vertical.is_empty(), "the front view has vertical contour edges");
+    let left = vertical.iter().min_by(|a, b| a.1[0].total_cmp(&b.1[0])).unwrap().clone();
+    let right = vertical.iter().max_by(|a, b| a.1[0].total_cmp(&b.1[0])).unwrap().clone();
+    assert_ne!(left.0, right.0);
+
+    let left_anchor = mcadr_model::drawing::dimensions::Anchor { id: left.0.clone(), kind: mcadr_model::drawing::dimensions::AnchorKind::Edge };
+    let left_normal = p.roughness_contour_normal(view, &left_anchor).expect("left edge outward normal");
+    assert!(left_normal[0] < 0.0 && left_normal[1].abs() < 1e-12, "left edge faces left: {left_normal:?}");
+    let right_anchor = mcadr_model::drawing::dimensions::Anchor { id: right.0.clone(), kind: mcadr_model::drawing::dimensions::AnchorKind::Edge };
+    let right_normal = p.roughness_contour_normal(view, &right_anchor).expect("right edge outward normal");
+    assert!(right_normal[0] > 0.0 && right_normal[1].abs() < 1e-12, "right edge faces right: {right_normal:?}");
+
+    // The left vertical surface carries the sign directly, rotated 90° (text bottom-to-top).
+    run(
+        &mut s,
+        "add_roughness",
+        json!({
+            "sheet": "drawing",
+            "roughness": {
+                "view": view,
+                "attachment": {"kind": "contour", "anchor": {"id": left.0, "kind": "edge"}},
+                "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "6,3"}]},
+                "placement": left.1
+            }
+        }),
+    );
+    let p = page(&s);
+    let mark = &p.roughness_marks[0];
+    assert!(mark.direct, "left surface sign stays on the contour");
+    let text = p.sheet.texts.iter().find(|text| text.text == "Ra6,3").expect("roughness text");
+    assert!((text.style.angle_deg - 90.0).abs() < 1e-9, "vertical surface rotates the sign: {}", text.style.angle_deg);
+    assert!((mark.apex[0] - left.1[0]).abs() < 1e-6 && (mark.apex[1] - left.1[1]).abs() < 1e-3, "apex touches the left contour");
+    assert!(mark.rect[0] + mark.rect[2] <= left.1[0] + 1e-6, "the rotated sign lies outside the material to the left: {:?}", mark.rect);
+
+    // The right vertical surface moves the sign onto a horizontal leader shelf.
+    run(
+        &mut s,
+        "add_roughness",
+        json!({
+            "sheet": "drawing",
+            "roughness": {
+                "view": view,
+                "attachment": {"kind": "contour", "anchor": {"id": right.0, "kind": "edge"}},
+                "designation": {"shape": "general", "entries": [{"parameter": "rz", "value": "12,5"}]},
+                "placement": right.1
+            }
+        }),
+    );
+    let p = page(&s);
+    let right_mark = p.roughness_marks.iter().find(|mark| !mark.direct).expect("right surface uses a leader");
+    let text = p.sheet.texts.iter().find(|text| text.text == "Rz12,5").expect("right roughness text");
+    assert_eq!(text.style.angle_deg, 0.0, "the leader shelf stays horizontal");
+    assert!(right_mark.placement[0] > right.1[0], "the leader shelf lies to the right of the surface: {:?}", right_mark.placement);
+    assert!(right_mark.rect[0] >= right.1[0] - 1e-6, "the sign stays outside the material: {:?}", right_mark.rect);
+    let arrow = p.strokes.iter().any(|stroke| match stroke.geometry {
+        Geometry::Triangle { points } => points.iter().any(|point| (point[0] - right.1[0]).abs() < 1e-6 && (point[1] - right.1[1]).abs() < 1e-6),
+        _ => false,
+    });
+    assert!(arrow, "the leader arrow reaches the right contour point");
+}
+
+#[test]
+fn roughness_multileader_shares_one_shelf_between_contours() {
+    let mut s = single_view_plate();
+    let p = page(&s);
+    let view = p.views[0].key();
+    let geometry = &p.dimension_views[&view];
+    let horizontal: Vec<(String, [f64; 2], [f64; 2])> = geometry
+        .straight_targets()
+        .filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9)
+        .map(|(id, [a, b])| {
+            let mut lo = a;
+            let mut hi = b;
+            if lo[0] > hi[0] {
+                std::mem::swap(&mut lo, &mut hi);
+            }
+            (format!("{id:?}"), lo, hi)
+        })
+        .collect();
+    let top = horizontal.iter().max_by(|a, b| a.1[1].total_cmp(&b.1[1])).expect("top edge").clone();
+    let bottom = horizontal.iter().min_by(|a, b| a.1[1].total_cmp(&b.1[1])).expect("bottom edge").clone();
+    let top_point = [f64::midpoint(top.1[0], top.2[0]), top.1[1]];
+    let bottom_point = [f64::midpoint(bottom.1[0], bottom.2[0]), bottom.1[1]];
+    let rect = p.view_contour_rect(view).unwrap();
+    let shelf = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
+    run(
+        &mut s,
+        "add_roughness",
+        json!({
+            "sheet": "drawing",
+            "roughness": {
+                "view": view,
+                "attachment": {"kind": "contour", "anchor": {"id": top.0, "kind": "edge"}},
+                "extra_leaders": [{"kind": "contour", "anchor": {"id": bottom.0, "kind": "edge"}}],
+                "designation": {"shape": "general", "entries": [{"parameter": "ra", "value": "6,3"}]},
+                "placement": shelf,
+                "leader": true,
+                "shelf_side": "right"
+            }
+        }),
+    );
+    let p = page(&s);
+    assert_eq!(p.annotations().len(), 1);
+    assert_eq!(p.roughness_marks.len(), 1, "one shared sign for both contours");
+    let mark = &p.roughness_marks[0];
+    assert!(!mark.direct);
+    let mut arrows = 0;
+    for point in [top_point, bottom_point] {
+        if p.strokes.iter().any(|stroke| match stroke.geometry {
+            Geometry::Triangle { points } => points.iter().any(|p| (p[0] - point[0]).abs() < 1e-6 && (p[1] - point[1]).abs() < 0.5),
+            Geometry::Line { from, to } => {
+                (stroke.element == DrawingElement::DimensionArrow && (from == point || to == point))
+                    || (from[0] - point[0]).abs() < 1e-6 && (from[1] - point[1]).abs() < 0.5
+            }
+            _ => false,
+        }) {
+            arrows += 1;
+        }
+    }
+    assert_eq!(arrows, 2, "both contour pointers have their own leader arrow");
+}

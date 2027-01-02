@@ -368,6 +368,10 @@ pub enum RoughnessAttachment {
         /// The sign carries the `all_around` circle (closed contour).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all_around: bool,
+        /// Fixed support point on the contour (paper mm), e.g. where the engineer clicked
+        /// an edge; `None` projects `placement` onto the anchor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 2]>,
     },
     /// A visible body face, with its sheet-local attachment point.
     Surface {
@@ -406,6 +410,9 @@ pub struct RoughnessAnnotation {
     /// Draw the sign on a horizontal shelf at `placement` joined to the support by a leader.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leader: bool,
+    /// Additional supports sharing the same leader shelf (multi-leader).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_leaders: Vec<RoughnessAttachment>,
     #[serde(default)]
     pub shelf_side: LeaderShelfSide,
 }
@@ -1973,6 +1980,12 @@ pub struct DimensionGeometry {
     text_style: TextStyle,
 }
 
+struct ResolvedRoughnessTarget {
+    point: Option<[f64; 2]>,
+    boundary: Vec<[f64; 2]>,
+    force_leader: bool,
+}
+
 impl DimensionGeometry {
     pub(super) fn label_style(&self, all_dimensions_reference: bool) -> DimensionLabelStyle {
         self.reference_dim.label_style(&self.automation.reference_suffix, all_dimensions_reference)
@@ -3510,6 +3523,23 @@ impl DimensionGeometry {
         Some(points[0])
     }
 
+    /// Sheet-space endpoints of the straight support behind a contour anchor.
+    pub(super) fn anchor_segment_paper(&self, anchor: &Anchor) -> Option<[[f64; 2]; 2]> {
+        let id = TopoId::parse(&anchor.id)?;
+        if let Some(edge) = self.data.straight_edges.get(&id) {
+            let points = edge.endpoints.map(|point| self.transform.paper([point.x, point.y]));
+            if points[0] != points[1] {
+                return Some(points);
+            }
+        }
+        let points = self.data.targets.get(&(id, anchor.kind))?.map(|point| self.transform.paper(point));
+        if points[0] != points[1] {
+            return Some(points);
+        }
+        let edge = self.data.straight_edges.get(&id)?;
+        Some(edge.endpoints.map(|point| self.transform.paper([point.x, point.y])))
+    }
+
     pub(super) fn leader_target_point(&self, target: &LeaderTarget, placement: [f64; 2]) -> Option<[f64; 2]> {
         match target {
             LeaderTarget::Contour { anchor } => {
@@ -3570,29 +3600,20 @@ impl DimensionGeometry {
         })
     }
 
-    /// Resolve a local roughness annotation's support into a render mount.
-    pub(super) fn resolve_roughness(&self, roughness: &RoughnessAnnotation, dimension_point: Option<[f64; 2]>) -> Option<super::ResolvedRoughness> {
-        if !roughness.placement.iter().all(|value| value.is_finite()) {
-            return None;
-        }
-        let mut designation = roughness.designation.clone();
-        let (support, boundary, force_leader) = match &roughness.attachment {
-            RoughnessAttachment::Contour { anchor, all_around } => {
-                let point = self.leader_target_point(&LeaderTarget::Contour { anchor: anchor.clone() }, roughness.placement)?;
-                designation.all_around |= *all_around;
-                (Some(point), Vec::new(), false)
+    /// Resolve one roughness support into its point, area boundary and forced-leader flag.
+    fn resolve_roughness_target(&self, attachment: &RoughnessAttachment, placement: [f64; 2]) -> Option<ResolvedRoughnessTarget> {
+        match attachment {
+            RoughnessAttachment::Contour { anchor, point, .. } => {
+                let projected = self.leader_target_point(&LeaderTarget::Contour { anchor: anchor.clone() }, placement)?;
+                let point = point.filter(|point| point.iter().all(|value| value.is_finite())).unwrap_or(projected);
+                Some(ResolvedRoughnessTarget { point: Some(point), boundary: Vec::new(), force_leader: false })
             }
-            RoughnessAttachment::Surface { face_id, point, all_around } => {
-                let point = self.leader_target_point(&LeaderTarget::Surface { face_id: face_id.clone(), point: *point }, roughness.placement)?;
-                designation.all_around |= *all_around;
-                (Some(point), Vec::new(), false)
+            RoughnessAttachment::Surface { face_id, point, .. } => {
+                let point = self.leader_target_point(&LeaderTarget::Surface { face_id: face_id.clone(), point: *point }, placement)?;
+                Some(ResolvedRoughnessTarget { point: Some(point), boundary: Vec::new(), force_leader: false })
             }
             RoughnessAttachment::DimensionLine { .. } => {
-                let point = dimension_point?;
-                if !point.iter().all(|value| value.is_finite()) {
-                    return None;
-                }
-                (Some(point), Vec::new(), false)
+                Some(ResolvedRoughnessTarget { point: Some(placement), boundary: Vec::new(), force_leader: false })
             }
             RoughnessAttachment::Hole { id } => {
                 let hole_id = TopoId::parse(id)?;
@@ -3605,12 +3626,12 @@ impl DimensionGeometry {
                 if !radius_mm.is_finite() || radius_mm <= 0.0 {
                     return None;
                 }
-                let dx = roughness.placement[0] - center[0];
-                let dy = roughness.placement[1] - center[1];
+                let dx = placement[0] - center[0];
+                let dy = placement[1] - center[1];
                 let len = libm::hypot(dx, dy);
                 let (ux, uy) = if len > 0.0 && len.is_finite() { (dx / len, dy / len) } else { (1.0, 0.0) };
                 let point = [center[0] + ux * radius_mm, center[1] + uy * radius_mm];
-                (Some(point), Vec::new(), true)
+                Some(ResolvedRoughnessTarget { point: Some(point), boundary: Vec::new(), force_leader: true })
             }
             RoughnessAttachment::Area { face_id, boundary, point } => {
                 if boundary.len() < 2 || boundary.iter().flatten().any(|value| !value.is_finite()) {
@@ -3622,18 +3643,62 @@ impl DimensionGeometry {
                         *point
                     }
                     Some(_) => return None,
-                    None => mcadr_drawing::roughness::nearest_point_on_polyline(boundary, roughness.placement)?,
+                    None => mcadr_drawing::roughness::nearest_point_on_polyline(boundary, placement)?,
                 };
-                (Some(tip), boundary.clone(), false)
+                Some(ResolvedRoughnessTarget { point: Some(tip), boundary: boundary.clone(), force_leader: false })
             }
-            RoughnessAttachment::Standalone => (None, Vec::new(), false),
+            RoughnessAttachment::Standalone => Some(ResolvedRoughnessTarget { point: None, boundary: Vec::new(), force_leader: false }),
+        }
+    }
+
+    /// Resolve a local roughness annotation's support into a render mount.
+    pub(super) fn resolve_roughness(
+        &self,
+        roughness: &RoughnessAnnotation,
+        dimension_point: Option<[f64; 2]>,
+        outward_normal: Option<[f64; 2]>,
+    ) -> Option<super::ResolvedRoughness> {
+        if !roughness.placement.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let placement = match &roughness.attachment {
+            RoughnessAttachment::DimensionLine { .. } => dimension_point?,
+            _ => roughness.placement,
         };
-        let mount = match (support, roughness.leader || force_leader) {
-            (Some(tip), true) => RoughnessMount::Leader { tip, shelf_side: roughness.shelf_side },
-            (Some(apex), false) => RoughnessMount::Direct { apex },
-            (None, _) => RoughnessMount::Standalone,
+        let mut designation = roughness.designation.clone();
+        match &roughness.attachment {
+            RoughnessAttachment::Contour { all_around, .. } | RoughnessAttachment::Surface { all_around, .. } => {
+                designation.all_around |= *all_around;
+            }
+            _ => {}
+        }
+        let target = self.resolve_roughness_target(&roughness.attachment, placement)?;
+        let (support, boundary, force_leader) = (target.point, target.boundary, target.force_leader);
+        let mut extra_tips = Vec::with_capacity(roughness.extra_leaders.len());
+        for extra in &roughness.extra_leaders {
+            extra_tips.push(self.resolve_roughness_target(extra, roughness.placement)?.point?);
+        }
+        let leader_requested = roughness.leader || force_leader || !extra_tips.is_empty();
+        let mut placement_override = None;
+        let mount = match support {
+            None => RoughnessMount::Standalone,
+            Some(point) if leader_requested => {
+                let mut tips = Vec::with_capacity(1 + extra_tips.len());
+                tips.push(point);
+                tips.extend(extra_tips);
+                RoughnessMount::Leader { tips, shelf_side: roughness.shelf_side }
+            }
+            Some(point) => {
+                let normal = outward_normal.unwrap_or([0.0, 1.0]);
+                if mcadr_drawing::roughness::allows_direct_mount(normal) {
+                    RoughnessMount::Direct { apex: point, normal }
+                } else {
+                    placement_override = Some(mcadr_drawing::roughness::auto_leader_placement(point, normal, self.roughness, self.text_style()));
+                    RoughnessMount::Leader { tips: vec![point], shelf_side: roughness.shelf_side }
+                }
+            }
         };
-        Some(super::ResolvedRoughness { designation, mount, boundary })
+        Some(super::ResolvedRoughness { designation, mount, boundary, placement: placement_override })
     }
 
     pub fn targets(&self, direction: LinearDirection) -> impl Iterator<Item = (TopoId, AnchorKind, [[f64; 2]; 2])> + '_ {
@@ -4842,7 +4907,7 @@ pub(super) fn analyze_part_break_impact(
                 }
                 LeaderTarget::Point { .. } => false,
             }),
-            DrawingAnnotation::Roughness(d) => match &d.attachment {
+            DrawingAnnotation::Roughness(d) => std::iter::once(&d.attachment).chain(d.extra_leaders.iter()).any(|attachment| match attachment {
                 RoughnessAttachment::Contour { anchor, .. } => {
                     let Some(id) = TopoId::parse(&anchor.id) else { return false };
                     match anchor.kind {
@@ -4857,7 +4922,7 @@ pub(super) fn analyze_part_break_impact(
                     TopoId::parse(id).is_some_and(|id| unbroken.projected_circles.contains_key(&id) && !clipped.projected_circles.contains_key(&id))
                 }
                 RoughnessAttachment::DimensionLine { .. } | RoughnessAttachment::Standalone => false,
-            },
+            }),
         })
         .count();
     super::PartBreakImpact { hidden_holes, partial_holes, lost_dimensions }

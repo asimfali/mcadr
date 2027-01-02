@@ -187,14 +187,33 @@ impl RoughnessDesignation {
 }
 
 /// How the sign is mounted to its support.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RoughnessMount {
-    /// Apex touches the surface/contour directly; the shelf (if any) is at the top of the long leg.
-    Direct { apex: [f64; 2] },
-    /// The sign stands on a horizontal shelf at `placement`, connected to `tip` by a leader.
-    Leader { tip: [f64; 2], shelf_side: LeaderShelfSide },
+    /// Apex touches the surface/contour directly; `normal` is the outward unit normal of the surface.
+    Direct { apex: [f64; 2], normal: [f64; 2] },
+    /// The sign stands on a horizontal shelf at `placement`, connected to each tip by a leader.
+    Leader { tips: Vec<[f64; 2]>, shelf_side: LeaderShelfSide },
     /// Independent horizontal shelf at `placement`, no leader.
     Standalone,
+}
+
+/// Whether a direct sign on a surface with outward `normal` is readable without a leader.
+///
+/// GOST 2.309: the sign turns to the surface (horizontal, inclined or vertical from the left);
+/// the right-hand vertical and downward surfaces use a leader shelf instead.
+pub fn allows_direct_mount(normal: [f64; 2]) -> bool {
+    normal[1] > 0.0 || (normal[1] == 0.0 && normal[0] < 0.0)
+}
+
+/// Default shelf point for a sign moved onto a leader from `tip` from outward `normal`.
+pub fn auto_leader_placement(tip: [f64; 2], normal: [f64; 2], style: RoughnessStyle, text_style: &TextStyle) -> [f64; 2] {
+    let m = LocalMetrics::new(style, text_style, 1.0);
+    let len = libm::hypot(normal[0], normal[1]);
+    let (nx, ny) = if len > 0.0 && len.is_finite() { (normal[0] / len, normal[1] / len) } else { (1.0, 0.0) };
+    let tangent = [-ny, nx];
+    let along_normal = m.big_h + 0.5 * m.text_h;
+    let along_tangent = m.big_h + 1.5 * m.text_h;
+    [tip[0] + nx * along_normal + tangent[0] * along_tangent, tip[1] + ny * along_normal + tangent[1] * along_tangent]
 }
 
 /// Rendered geometry of one roughness designation in sheet millimetres.
@@ -251,8 +270,14 @@ fn layout_bbox(strokes: &[Stroke<'_>], texts: &[PlacedText], fallback: [f64; 2])
         }
     }
     for text in texts {
-        include(text.anchor);
-        include([text.anchor[0] + text.width_mm, text.anchor[1] + text.style.height_mm]);
+        let angle = if text.style.angle_deg.is_finite() { text.style.angle_deg.to_radians() } else { 0.0 };
+        let (sin, cos) = libm::sincos(angle);
+        let [ax, ay] = text.anchor;
+        let w = text.width_mm;
+        let h = text.style.height_mm;
+        for [x, y] in [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]] {
+            include([ax + x * cos - y * sin, ay + x * sin + y * cos]);
+        }
     }
     if lo[0].is_finite() && hi[0].is_finite() && lo[1].is_finite() && hi[1].is_finite() {
         SheetRect { x: lo[0], y: lo[1], w: hi[0] - lo[0], h: hi[1] - lo[1] }
@@ -444,12 +469,16 @@ pub fn layout_roughness(
     face: &FontFace,
     scale: f64,
 ) -> RoughnessLayout {
-    let validation = match &mount {
-        RoughnessMount::Direct { apex } => apex.iter().all(|v| v.is_finite()) && apex.iter().all(|v| v.is_finite()),
-        RoughnessMount::Leader { tip, .. } => placement.iter().all(|v| v.is_finite()) && tip.iter().all(|v| v.is_finite()),
+    let valid = match &mount {
+        RoughnessMount::Direct { apex, normal } => {
+            apex.iter().all(|v| v.is_finite()) && normal.iter().all(|v| v.is_finite()) && (normal[0] != 0.0 || normal[1] != 0.0)
+        }
+        RoughnessMount::Leader { tips, .. } => {
+            placement.iter().all(|v| v.is_finite()) && !tips.is_empty() && tips.iter().flatten().all(|v| v.is_finite())
+        }
         RoughnessMount::Standalone => placement.iter().all(|v| v.is_finite()),
     };
-    if !validation {
+    if !valid {
         return empty_layout(placement);
     }
     let m = LocalMetrics::new(style, text_style, scale);
@@ -479,10 +508,21 @@ pub fn layout_roughness(
     let overrun = 0.5 * m.h;
     let shelf_mode = matches!(mount, RoughnessMount::Leader { .. } | RoughnessMount::Standalone);
     let has_bottom_shelf = shelf_mode;
-    let (apex, shelf_left, shelf_right, shelf_y, bottom_y, text_left, glyph_x, top_bar_drawn);
     let block_width = m.padding + content_width + m.padding;
+    let mut rotation_deg = 0.0;
+    let mut leader_knees: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let (apex, shelf_left, shelf_right, shelf_y, bottom_y, text_left, glyph_x, top_bar_drawn);
     match mount {
-        RoughnessMount::Direct { apex: support } => {
+        RoughnessMount::Direct { apex: support, normal } => {
+            let nlen = libm::hypot(normal[0], normal[1]);
+            let (nx, ny) = (normal[0] / nlen, normal[1] / nlen);
+            rotation_deg = if nx == 0.0 {
+                if ny >= 0.0 { 0.0 } else { 180.0 }
+            } else if ny == 0.0 {
+                if nx < 0.0 { 90.0 } else { -90.0 }
+            } else {
+                libm::atan2(-nx, ny).to_degrees()
+            };
             apex = support;
             let top_start = apex[0] + lx;
             let width = if has_content || paren { block_width.max(min_shelf) } else { 0.0 };
@@ -494,20 +534,59 @@ pub fn layout_roughness(
             text_left = glyph_x + dir_size + dir_gap;
             top_bar_drawn = has_content || paren;
         }
-        RoughnessMount::Leader { tip, shelf_side } => {
-            let total = (overrun + lx + block_width.max(min_shelf)).max(overrun + lx + block_width);
+        RoughnessMount::Leader { tips, shelf_side } => {
+            let total = overrun + lx + block_width.max(min_shelf);
+            let mean_x = tips.iter().map(|tip| tip[0]).sum::<f64>() / tips.len() as f64;
             let dir = match shelf_side {
                 LeaderShelfSide::Left => -1.0,
                 LeaderShelfSide::Right => 1.0,
                 LeaderShelfSide::Auto => {
-                    if tip[0] <= placement[0] {
+                    if mean_x <= placement[0] {
                         1.0
                     } else {
                         -1.0
                     }
                 }
             };
-            let (left, right) = if dir > 0.0 { (placement[0], placement[0] + total) } else { (placement[0] - total, placement[0]) };
+            let (mut left, mut right) = if dir > 0.0 { (placement[0], placement[0] + total) } else { (placement[0] - total, placement[0]) };
+            let target_deg = if dim_style.leader_angle_deg > 30.0 && dim_style.leader_angle_deg < 90.0 { dim_style.leader_angle_deg } else { 45.0 };
+            let max_run_factor = 1.0 / libm::tan(30.0_f64.to_radians()) * (1.0 - 1e-6);
+            let target_run_factor = 1.0 / libm::tan(target_deg.to_radians());
+            let mut knees = Vec::with_capacity(tips.len());
+            for &tip in &tips {
+                let edge = match shelf_side {
+                    LeaderShelfSide::Left | LeaderShelfSide::Right => placement[0],
+                    LeaderShelfSide::Auto => {
+                        if (tip[0] - left).abs() <= (tip[0] - right).abs() {
+                            left
+                        } else {
+                            right
+                        }
+                    }
+                };
+                let dy = placement[1] - tip[1];
+                let mut knee_x = edge;
+                if dy.abs() > 0.0 {
+                    let dx = edge - tip[0];
+                    let max_run = dy.abs() * max_run_factor;
+                    if dx.abs() >= max_run {
+                        let sign = if dx != 0.0 { dx.signum() } else { dir };
+                        knee_x = tip[0] + sign * dy.abs() * target_run_factor;
+                    }
+                }
+                knees.push([knee_x, placement[1]]);
+                leader_knees.push((tip, [knee_x, placement[1]]));
+            }
+            if let Some(min_knee) = knees.iter().map(|knee| knee[0]).reduce(f64::min) {
+                let max_knee = knees.iter().map(|knee| knee[0]).fold(f64::NEG_INFINITY, f64::max);
+                if dir > 0.0 {
+                    left = left.min(min_knee);
+                    right = right.max(max_knee).max(left + total);
+                } else {
+                    right = right.max(max_knee);
+                    left = left.min(min_knee).min(right - total);
+                }
+            }
             shelf_left = left;
             shelf_right = right;
             shelf_y = placement[1];
@@ -519,7 +598,7 @@ pub fn layout_roughness(
             top_bar_drawn = true;
         }
         RoughnessMount::Standalone => {
-            let total = (overrun + lx + block_width.max(min_shelf)).max(overrun + lx + block_width);
+            let total = overrun + lx + block_width.max(min_shelf);
             shelf_left = placement[0];
             shelf_right = placement[0] + total;
             shelf_y = placement[1];
@@ -535,30 +614,19 @@ pub fn layout_roughness(
     let shelf_top_y = apex[1] + m.big_h;
 
     let mut strokes = Vec::new();
-    if let RoughnessMount::Leader { tip, .. } = mount {
-        let end = placement;
-        let dx = end[0] - tip[0];
-        let dy = end[1] - tip[1];
-        let target_deg = if dim_style.leader_angle_deg > 30.0 && dim_style.leader_angle_deg < 90.0 { dim_style.leader_angle_deg } else { 45.0 };
-        let max_run = dy.abs() / libm::tan(30.0_f64.to_radians()) * (1.0 - 1e-6);
-        let target_run = dy.abs() / libm::tan(target_deg.to_radians());
-        let knee_x = if dy.abs() > 0.0 && dx.abs() >= max_run {
-            let sign = if dx != 0.0 { dx.signum() } else { 1.0 };
-            tip[0] + sign * target_run
-        } else {
-            end[0]
-        };
-        let knee = [knee_x, end[1]];
-        let len = libm::hypot(knee[0] - tip[0], knee[1] - tip[1]);
+    for (tip, knee) in &leader_knees {
+        let dx = knee[0] - tip[0];
+        let dy = knee[1] - tip[1];
+        let len = libm::hypot(dx, dy);
         if len > 0.0 {
-            let ray = [(knee[0] - tip[0]) / len, (knee[1] - tip[1]) / len];
-            let drawn = draw_leader_ending(&mut strokes, tip, ray, style.leader_ending, dim_style, dim_style.dot_diameter(), width_mm);
-            if drawn.line_start != knee {
-                strokes.push(line_stroke(DrawingElement::DimensionLine, drawn.line_start, knee, width_mm));
+            let ray = [dx / len, dy / len];
+            let drawn = draw_leader_ending(&mut strokes, *tip, ray, style.leader_ending, dim_style, dim_style.dot_diameter(), width_mm);
+            if drawn.line_start != *knee {
+                strokes.push(line_stroke(DrawingElement::DimensionLine, drawn.line_start, *knee, width_mm));
             }
-        }
-        if knee_x != end[0] {
-            strokes.push(line_stroke(DrawingElement::DimensionLine, knee, end, width_mm));
+        } else {
+            let drawn = draw_leader_ending(&mut strokes, *tip, [0.0, 1.0], style.leader_ending, dim_style, dim_style.dot_diameter(), width_mm);
+            let _ = drawn;
         }
     }
     // The leader / standalone shelf under the designation.
@@ -566,8 +634,9 @@ pub fn layout_roughness(
     if has_bottom_shelf && shelf_right > shelf_left {
         strokes.push(line_stroke(style.sign_element, [shelf_left, shelf_y], [shelf_right, shelf_y], width_mm));
     }
-    // GOST 2.309: the sign's own horizontal shelf (the top bar of the check mark) runs
-    // rightwards from the top of the long leg, above the text.
+    // GOST 2.309: the sign's own shelf (the top bar of the check mark) runs rightwards from
+    // the top of the long leg, above the text. Direct signs rotate around the apex so it stays
+    // parallel to the surface.
     let top_bar = top_bar_drawn.then_some([[top_start, shelf_top_y], [shelf_right, shelf_top_y]]);
     if top_bar_drawn && shelf_right > top_start {
         strokes.push(line_stroke(style.sign_element, [top_start, shelf_top_y], [shelf_right, shelf_top_y], width_mm));
@@ -596,8 +665,49 @@ pub fn layout_roughness(
         push_text(style.text_element, "(", [sign_left - paren_width, first_above_baseline], text_style, m.text_h, face, &mut texts);
         push_text(style.text_element, ")", [shelf_right + 0.1 * m.text_h, first_above_baseline], text_style, m.text_h, face, &mut texts);
     }
-    let bbox = layout_bbox(&strokes, &texts, apex);
-    RoughnessLayout { strokes, texts, bbox, shelf: shelf.or(top_bar), apex, placement }
+    let mut layout =
+        RoughnessLayout { strokes, texts, bbox: SheetRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, shelf: shelf.or(top_bar), apex, placement };
+    if rotation_deg != 0.0 {
+        rotate_roughness_layout(&mut layout, apex, rotation_deg);
+    }
+    layout.bbox = layout_bbox(&layout.strokes, &layout.texts, apex);
+    layout
+}
+
+fn rotate_point(point: [f64; 2], pivot: [f64; 2], sin: f64, cos: f64) -> [f64; 2] {
+    let dx = point[0] - pivot[0];
+    let dy = point[1] - pivot[1];
+    [pivot[0] + dx * cos - dy * sin, pivot[1] + dx * sin + dy * cos]
+}
+
+fn rotate_roughness_layout(layout: &mut RoughnessLayout, pivot: [f64; 2], angle_deg: f64) {
+    let (sin, cos) = libm::sincos(angle_deg.to_radians());
+    for stroke in &mut layout.strokes {
+        match &mut stroke.geometry {
+            Geometry::Line { from, to } => {
+                *from = rotate_point(*from, pivot, sin, cos);
+                *to = rotate_point(*to, pivot, sin, cos);
+            }
+            Geometry::Arc { center, start_rad, .. } => {
+                *center = rotate_point(*center, pivot, sin, cos);
+                *start_rad += angle_deg.to_radians();
+            }
+            Geometry::Triangle { points } => {
+                for point in points {
+                    *point = rotate_point(*point, pivot, sin, cos);
+                }
+            }
+        }
+    }
+    for text in &mut layout.texts {
+        text.anchor = rotate_point(text.anchor, pivot, sin, cos);
+        text.style.angle_deg += angle_deg;
+    }
+    if let Some(shelf) = &mut layout.shelf {
+        for point in shelf {
+            *point = rotate_point(*point, pivot, sin, cos);
+        }
+    }
 }
 
 /// Shift a laid-out designation by a sheet-space delta.
@@ -655,8 +765,17 @@ pub fn layout_roughness_centered(
     text_style: &TextStyle,
     face: &FontFace,
 ) -> RoughnessLayout {
-    let probe =
-        layout_roughness(designation, style, dim_style, [0.0, 0.0], RoughnessMount::Direct { apex: [0.0, 0.0] }, width_mm, text_style, face, 1.0);
+    let probe = layout_roughness(
+        designation,
+        style,
+        dim_style,
+        [0.0, 0.0],
+        RoughnessMount::Direct { apex: [0.0, 0.0], normal: [0.0, 1.0] },
+        width_mm,
+        text_style,
+        face,
+        1.0,
+    );
     let pad = 0.5;
     let avail_w = (rect.w - 2.0 * pad).max(0.1);
     let avail_h = (rect.h - 2.0 * pad).max(0.1);
@@ -669,8 +788,17 @@ pub fn layout_roughness_centered(
     }
     // Keep the table sign readable but within the cell.
     let scale = scale.clamp(0.15, 0.9);
-    let laid =
-        layout_roughness(designation, style, dim_style, [0.0, 0.0], RoughnessMount::Direct { apex: [0.0, 0.0] }, width_mm, text_style, face, scale);
+    let laid = layout_roughness(
+        designation,
+        style,
+        dim_style,
+        [0.0, 0.0],
+        RoughnessMount::Direct { apex: [0.0, 0.0], normal: [0.0, 1.0] },
+        width_mm,
+        text_style,
+        face,
+        scale,
+    );
     let dx = rect.x + rect.w * 0.5 - (laid.bbox.x + laid.bbox.w * 0.5);
     let dy = rect.y + rect.h * 0.5 - (laid.bbox.y + laid.bbox.h * 0.5);
     translate_roughness(laid, [dx, dy])
@@ -753,7 +881,17 @@ mod tests {
         let dim = DimensionStyle::default();
         let general = RoughnessDesignation { shape: RoughnessShape::General, ..Default::default() };
         let lay = |d: &RoughnessDesignation| {
-            layout_roughness(d, style, dim, [0.0, 0.0], RoughnessMount::Direct { apex: [10.0, 20.0] }, 0.35, &text_style, &face, 1.0)
+            layout_roughness(
+                d,
+                style,
+                dim,
+                [0.0, 0.0],
+                RoughnessMount::Direct { apex: [10.0, 20.0], normal: [0.0, 1.0] },
+                0.35,
+                &text_style,
+                &face,
+                1.0,
+            )
         };
         let g = lay(&general);
         let segs = lines(&g);
@@ -849,7 +987,17 @@ mod tests {
         let text_style = TextStyle::gost(3.5);
         let dim = DimensionStyle::default();
         let d = designation(RoughnessShape::General, "6,3");
-        let direct = layout_roughness(&d, style, dim, [0.0, 0.0], RoughnessMount::Direct { apex: [50.0, 30.0] }, 0.35, &text_style, &face, 1.0);
+        let direct = layout_roughness(
+            &d,
+            style,
+            dim,
+            [0.0, 0.0],
+            RoughnessMount::Direct { apex: [50.0, 30.0], normal: [0.0, 1.0] },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
         assert_eq!(direct.apex, [50.0, 30.0]);
         assert!(direct.texts.iter().all(|t| t.anchor[1] > 30.0 && t.anchor[0] > 50.0));
         let leader = layout_roughness(
@@ -857,7 +1005,7 @@ mod tests {
             style,
             dim,
             [80.0, 60.0],
-            RoughnessMount::Leader { tip: [50.0, 30.0], shelf_side: LeaderShelfSide::Right },
+            RoughnessMount::Leader { tips: vec![[50.0, 30.0]], shelf_side: LeaderShelfSide::Right },
             0.35,
             &text_style,
             &face,
@@ -964,7 +1112,7 @@ mod tests {
             style,
             DimensionStyle::default(),
             [0.0, 0.0],
-            RoughnessMount::Direct { apex: [0.0, 0.0] },
+            RoughnessMount::Direct { apex: [0.0, 0.0], normal: [0.0, 1.0] },
             0.35,
             &text_style,
             &face,
@@ -985,7 +1133,7 @@ mod tests {
             style,
             DimensionStyle::default(),
             [80.0, 60.0],
-            RoughnessMount::Leader { tip: [50.0, 30.0], shelf_side: LeaderShelfSide::Right },
+            RoughnessMount::Leader { tips: vec![[50.0, 30.0]], shelf_side: LeaderShelfSide::Right },
             0.35,
             &text_style,
             &face,
@@ -1004,6 +1152,68 @@ mod tests {
         let belt = standalone.shelf.expect("standalone shelf");
         assert!((belt[0][1] - 20.0).abs() < 1e-12 && belt[1][0] > belt[0][0]);
         assert!(standalone.texts[0].anchor[1] > 20.0);
+    }
+
+    #[test]
+    fn direct_sign_turns_to_vertical_surface_and_right_side_uses_a_leader() {
+        let (_store, face) = face();
+        let style = RoughnessStyle::default();
+        let text_style = TextStyle::gost(3.5);
+        let d = designation(RoughnessShape::General, "6,3");
+        assert!(allows_direct_mount([0.0, 1.0]));
+        assert!(allows_direct_mount([-std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2]));
+        assert!(allows_direct_mount([-1.0, 0.0]));
+        assert!(!allows_direct_mount([1.0, 0.0]));
+        assert!(!allows_direct_mount([0.0, -1.0]));
+
+        let left = layout_roughness(
+            &d,
+            style,
+            DimensionStyle::default(),
+            [50.0, 30.0],
+            RoughnessMount::Direct { apex: [50.0, 30.0], normal: [-1.0, 0.0] },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
+        assert_eq!(left.apex, [50.0, 30.0]);
+        assert!((left.texts[0].style.angle_deg - 90.0).abs() < 1e-12, "vertical text bottom-to-top");
+        assert!(left.texts[0].anchor[0] < 50.0, "text lies outside the material to the left");
+        assert!(left.bbox.x + left.bbox.w <= 50.0 + 1e-9, "the whole sign stays left of the surface: {:?}", left.bbox);
+        let shelf = left.shelf.expect("top bar");
+        assert!((shelf[0][0] - shelf[1][0]).abs() < 1e-9, "the top bar is vertical on a vertical surface");
+        assert!(shelf[1][1] > shelf[0][1]);
+
+        let right = layout_roughness(
+            &d,
+            style,
+            DimensionStyle::default(),
+            [50.0, 30.0],
+            RoughnessMount::Direct { apex: [50.0, 30.0], normal: [1.0, 0.0] },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
+        assert!(matches!(right.texts[0].style.angle_deg as i32, -90));
+
+        let placement = auto_leader_placement([50.0, 30.0], [1.0, 0.0], style, &text_style);
+        assert!(placement[0] > 50.0 && placement[1] > 30.0, "the leader shelf lies up and right of the right surface: {placement:?}");
+        let leader = layout_roughness(
+            &d,
+            style,
+            DimensionStyle::default(),
+            placement,
+            RoughnessMount::Leader { tips: vec![[50.0, 30.0], [50.0, 34.0]], shelf_side: LeaderShelfSide::Auto },
+            0.35,
+            &text_style,
+            &face,
+            1.0,
+        );
+        assert_eq!(leader.texts[0].style.angle_deg, 0.0, "leader shelf text stays horizontal");
+        let tips = lines(&leader).into_iter().filter(|[_, b]| *b == placement);
+        assert!(tips.count() >= 2, "both leader pointers reach the shelf: {:?}", lines(&leader));
     }
 
     #[test]

@@ -1216,14 +1216,16 @@ impl DrawingView {
         self.leader_tool.is_some()
     }
 
-    pub(crate) fn toggle_leader_tool(&mut self, sheet_name: String) {
-        if self.leader_tool.take().is_some() {
-            return;
-        }
+    pub(crate) fn roughness_tool_active(&self) -> bool {
+        self.roughness_tool.is_some()
+    }
+
+    fn clear_active_tools(&mut self) {
         self.leader_editor = None;
         self.dimension_editor = None;
         self.roughness_editor = None;
         self.roughness_tool = None;
+        self.leader_tool = None;
         self.inline_note_edit = None;
         self.label_context_menu = None;
         self.dimension = None;
@@ -1242,9 +1244,31 @@ impl DrawingView {
         self.break_drag = None;
         self.detail_shelf_drag = None;
         self.view_callout_drag = None;
+    }
+
+    pub(crate) fn toggle_leader_tool(&mut self, sheet_name: String) {
+        if self.leader_tool.is_some() {
+            self.leader_tool = None;
+            return;
+        }
+        self.clear_active_tools();
         self.leader_tool = Some(leaders::LeaderTool::new(sheet_name));
         self.selected_leader = None;
         self.selected_dimension = None;
+        self.selected_bend_callout = None;
+        self.selected_hole_callout = None;
+    }
+
+    pub(crate) fn toggle_roughness_tool(&mut self, sheet_name: String) {
+        if self.roughness_tool.is_some() {
+            self.roughness_tool = None;
+            return;
+        }
+        self.clear_active_tools();
+        self.roughness_tool = Some(roughness::RoughnessTool::new(sheet_name));
+        self.selected_leader = None;
+        self.selected_dimension = None;
+        self.selected_overall_roughness = None;
         self.selected_bend_callout = None;
         self.selected_hole_callout = None;
     }
@@ -4300,6 +4324,18 @@ impl Standalone {
                     });
                     if matches!(tool.mode, roughness::RoughnessAttachmentMode::Contour | roughness::RoughnessAttachmentMode::AllAround) {
                         ui.checkbox(&mut tool.leader, lang.t("drawing-roughness-leader", "On a leader shelf"));
+                        if ui
+                            .add(egui::Button::selectable(
+                                tool.add_pointer || tool.collecting,
+                                lang.t("drawing-roughness-add-pointer", "Add leader pointer (N)"),
+                            ))
+                            .clicked()
+                        {
+                            tool.arm_add_pointer();
+                        }
+                        if tool.pointer_count() > 0 {
+                            ui.weak(lang.f("drawing-roughness-pointers", "{ $n } pointer(s)", &[("n", &tool.pointer_count().to_string())]));
+                        }
                     }
                 });
                 roughness::edit_designation_ui(ui, lang, &mut tool.designation, "roughness-tool", false);
@@ -4647,20 +4683,37 @@ impl Standalone {
         self.view.leader_tool.is_some()
     }
 
+    pub(crate) fn roughness_tool_active(&self) -> bool {
+        self.view.roughness_tool.is_some()
+    }
+
+    fn selected_sheet_name(&self) -> Option<String> {
+        self.doc()
+            .and_then(|doc| doc.sheets().get(self.selected_sheet()))
+            .and_then(|sheet| sheet.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
     pub(crate) fn toggle_leader_tool(&mut self) {
         if self.view.leader_tool.is_some() {
             self.view.leader_tool = None;
             return;
         }
         self.cancel_command();
-        let sheet = self
-            .doc()
-            .and_then(|doc| doc.sheets().get(self.selected_sheet()))
-            .and_then(|sheet| sheet.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if let Some(sheet) = sheet {
+        if let Some(sheet) = self.selected_sheet_name() {
             self.view.toggle_leader_tool(sheet);
+        }
+    }
+
+    pub(crate) fn toggle_roughness_tool(&mut self) {
+        if self.view.roughness_tool.is_some() {
+            self.view.roughness_tool = None;
+            return;
+        }
+        self.cancel_command();
+        if let Some(sheet) = self.selected_sheet_name() {
+            self.view.toggle_roughness_tool(sheet);
         }
     }
 
@@ -6337,6 +6390,15 @@ impl Preview {
             && let Some(tool) = view.leader_tool.as_mut()
         {
             tool.add_pointer = true;
+            ui.ctx().request_repaint();
+        }
+        if roughness_tool_active
+            && !editing_overlay
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::N))
+            && let Some(tool) = view.roughness_tool.as_mut()
+        {
+            tool.arm_add_pointer();
             ui.ctx().request_repaint();
         }
         let command_active = editing_overlay
@@ -14605,10 +14667,11 @@ mod tests {
         };
         let annotation = RoughnessAnnotation {
             view,
-            attachment: RoughnessAttachment::Contour { anchor, all_around: false },
+            attachment: RoughnessAttachment::Contour { anchor, all_around: false, point: None },
             designation,
             placement: points[0],
             leader: false,
+            extra_leaders: Vec::new(),
             shelf_side: mcadr_drawing::leader::LeaderShelfSide::Auto,
         };
         (page.name.clone(), annotation)

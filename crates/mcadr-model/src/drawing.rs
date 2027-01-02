@@ -327,6 +327,8 @@ pub(crate) struct ResolvedRoughness {
     pub designation: RoughnessDesignation,
     pub mount: RoughnessMount,
     pub boundary: Vec<[f64; 2]>,
+    /// Effective shelf placement when a direct sign had to move onto a leader.
+    pub placement: Option<[f64; 2]>,
 }
 
 /// A sheet and the vector primitives of its optional drawing views.
@@ -761,6 +763,76 @@ impl DrawingPage {
         ))
     }
 
+    /// Outward paper-space normal of a contour anchor on `view` (away from the material).
+    pub fn roughness_contour_normal(&self, view: DimensionView, anchor: &dimensions::Anchor) -> Option<[f64; 2]> {
+        let geometry = self.dimension_views.get(&view)?;
+        self.contour_outward_normal(view, geometry, anchor)
+    }
+
+    /// Default leader shelf point for a roughness sign moved off a surface along `normal`.
+    pub fn roughness_auto_leader_placement(&self, view: DimensionView, tip: [f64; 2], normal: [f64; 2]) -> Option<[f64; 2]> {
+        let geometry = self.dimension_views.get(&view)?;
+        Some(mcadr_drawing::roughness::auto_leader_placement(tip, normal, geometry.roughness, geometry.text_style()))
+    }
+
+    fn contour_outward_normal(&self, view: DimensionView, geometry: &dimensions::DimensionGeometry, anchor: &dimensions::Anchor) -> Option<[f64; 2]> {
+        let [a, b] = geometry.anchor_segment_paper(anchor)?;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = libm::hypot(dx, dy);
+        if !(len > 0.0 && len.is_finite()) {
+            return None;
+        }
+        let tangent = [dx / len, dy / len];
+        if let Some(normal) = self.body_edge_outward_normal(view, anchor, tangent) {
+            return Some(normal);
+        }
+        // Fallback for generated section/flat geometry: perpendicular away from the view centre.
+        let [x, y, w, h] = self.view_contour_rect(view)?;
+        let center = [x + w * 0.5, y + h * 0.5];
+        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let mut normal = [-tangent[1], tangent[0]];
+        let side = (mid[0] - center[0]) * normal[0] + (mid[1] - center[1]) * normal[1];
+        if side < 0.0 || (side == 0.0 && normal[0] > 0.0) {
+            normal = [-normal[0], -normal[1]];
+        }
+        Some(normal)
+    }
+
+    fn body_edge_outward_normal(&self, view: DimensionView, anchor: &dimensions::Anchor, tangent: [f64; 2]) -> Option<[f64; 2]> {
+        let body = self.source_body.as_ref()?.body()?;
+        let id = TopoId::parse(&anchor.id)?;
+        let edge = body.edges().get(body.edges().binary_search_by_key(&id, |edge| edge.id).ok()?)?;
+        let half = body.half_edges().get(edge.half as usize)?;
+        let twin = body.half_edges().get(half.twin as usize)?;
+        let p0 = body.point(half.origin);
+        let p1 = body.point(twin.origin);
+        let mid = mcadr_math::Vec3::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5, (p0.z + p1.z) * 0.5);
+        let frame = self.view_frames.get(&view)?;
+        let (right, up) = (frame[0], frame[1]);
+        let mut faces = Vec::new();
+        for h in [half, twin] {
+            let face = body.loops().get(h.loop_ix as usize)?.face;
+            if !faces.contains(&face) {
+                faces.push(face);
+            }
+        }
+        let mut sum = [0.0_f64; 2];
+        for face in faces {
+            let surface = &body.faces().get(face as usize)?.surface;
+            let normal = surface.normal_at(mid);
+            let mut nx = normal.dot(right);
+            let mut ny = normal.dot(up);
+            let along = nx * tangent[0] + ny * tangent[1];
+            nx -= along * tangent[0];
+            ny -= along * tangent[1];
+            sum[0] += nx;
+            sum[1] += ny;
+        }
+        let len = libm::hypot(sum[0], sum[1]);
+        (len > 0.0 && len.is_finite()).then_some([sum[0] / len, sum[1] / len])
+    }
+
     fn resolve_annotation(&self, dimension: &DrawingAnnotation) -> Option<PlacedDimension> {
         let view = dimension.view();
         let anchors = self.dimension_views.get(&view)?;
@@ -803,7 +875,11 @@ impl DrawingPage {
                     }
                     _ => None,
                 };
-                PlacedGeometry::Roughness(anchors.resolve_roughness(roughness, dimension_point)?)
+                let outward = match &roughness.attachment {
+                    RoughnessAttachment::Contour { anchor, .. } => self.contour_outward_normal(view, anchors, anchor),
+                    _ => None,
+                };
+                PlacedGeometry::Roughness(anchors.resolve_roughness(roughness, dimension_point, outward)?)
             }
         };
         let grid_pitch = if let DrawingAnnotation::Linear(d) = dimension { anchors.grid_pitch(d) } else { None };
@@ -1305,12 +1381,13 @@ impl DrawingPage {
         let rough_style = geometry.roughness;
         let mut roughness_forbidden: Vec<SheetRect> = dynamic_forbidden.iter().copied().chain(layers.reserved_rects.iter().copied()).collect();
         for (resolved, view, placement, annotation, preview) in roughness_items {
+            let effective_placement = resolved.placement.unwrap_or(placement);
             let mut laid = layout_roughness(
                 &resolved.designation,
                 rough_style,
                 geometry.style,
-                placement,
-                resolved.mount,
+                effective_placement,
+                resolved.mount.clone(),
                 geometry.roughness_sign_width_mm,
                 geometry.text_style(),
                 face,
@@ -1371,7 +1448,7 @@ impl DrawingPage {
                     designation: resolved.designation.clone(),
                     apex: laid.apex,
                     placement: laid.placement,
-                    direct: matches!(resolved.mount, RoughnessMount::Direct { .. }),
+                    direct: matches!(&resolved.mount, RoughnessMount::Direct { .. }),
                 });
             }
             if text_count > 0 {
@@ -1399,7 +1476,7 @@ impl DrawingPage {
                 rough_style,
                 geometry.style,
                 [0.0, 0.0],
-                RoughnessMount::Direct { apex: [0.0, 0.0] },
+                RoughnessMount::Direct { apex: [0.0, 0.0], normal: [0.0, 1.0] },
                 geometry.roughness_sign_width_mm,
                 geometry.text_style(),
                 face,
@@ -1415,7 +1492,7 @@ impl DrawingPage {
                     rough_style,
                     geometry.style,
                     [bbox.x + bbox.w + gap, main.apex[1]],
-                    RoughnessMount::Direct { apex: [bbox.x + bbox.w + gap, main.apex[1]] },
+                    RoughnessMount::Direct { apex: [bbox.x + bbox.w + gap, main.apex[1]], normal: [0.0, 1.0] },
                     geometry.roughness_sign_width_mm,
                     geometry.text_style(),
                     face,

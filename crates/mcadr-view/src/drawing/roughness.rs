@@ -2,7 +2,7 @@
 
 use mcadr_drawing::dimension::{LinearDirection, stroke_intersects_rect};
 use mcadr_drawing::leader::LeaderShelfSide;
-use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessDirection, RoughnessEntry, RoughnessParameter, RoughnessShape};
+use mcadr_drawing::roughness::{RoughnessDesignation, RoughnessDirection, RoughnessEntry, RoughnessParameter, RoughnessShape, allows_direct_mount};
 use mcadr_drawing::sheet::{HoleTableMode, SheetRect};
 use mcadr_model::drawing::dimensions::{
     Anchor, AnchorKind, DimensionView, DrawingAnnotation, OverallRoughness, OverallRoughnessScope, RoughnessAnnotation, RoughnessAttachment,
@@ -75,7 +75,7 @@ fn point_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, [f
     (libm::hypot(point[0] - nearest[0], point[1] - nearest[1]), nearest)
 }
 
-fn nearest_hole(page: &DrawingPage, view: DimensionView, paper: [f64; 2], tolerance: f64) -> Option<(String, [f64; 2])> {
+fn nearest_hole(page: &DrawingPage, view: DimensionView, paper: [f64; 2], tolerance: f64) -> Option<(String, [f64; 2], [f64; 2])> {
     let geometry = page.dimension_views.get(&view)?;
     let mut best: Option<(f64, String, [f64; 2])> = None;
     for (id, center, radius) in geometry.hole_circles() {
@@ -98,46 +98,62 @@ fn nearest_hole(page: &DrawingPage, view: DimensionView, paper: [f64; 2], tolera
     let placement_x =
         if center_paper[0] + offset_x + 28.0 <= frame_right { center_paper[0] + offset_x } else { center_paper[0] - radius_paper - 10.0 };
     let placement_y = (center_paper[1] + 9.0).clamp(frame.y + 6.0, frame_top - 6.0);
-    Some((id, [placement_x, placement_y]))
+    let dx = placement_x - center_paper[0];
+    let dy = placement_y - center_paper[1];
+    let len = libm::hypot(dx, dy);
+    let (ux, uy) = if len > 0.0 && len.is_finite() { (dx / len, dy / len) } else { (1.0, 0.0) };
+    let apex = [center_paper[0] + ux * radius_paper, center_paper[1] + uy * radius_paper];
+    Some((id, [placement_x, placement_y], apex))
 }
 
 struct PickedRoughness {
     attachment: RoughnessAttachment,
     placement: Option<[f64; 2]>,
+    apex: Option<[f64; 2]>,
 }
 
 fn nearest_contour(page: &DrawingPage, view: DimensionView, paper: [f64; 2], scale: f32) -> Option<PickedRoughness> {
     let geometry = page.dimension_views.get(&view)?;
     let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
     // Clicking a hole surface always moves the sign onto a leader shelf.
-    if let Some((id, placement)) = nearest_hole(page, view, paper, tolerance) {
-        return Some(PickedRoughness { attachment: RoughnessAttachment::Hole { id }, placement: Some(placement) });
+    if let Some((id, placement, apex)) = nearest_hole(page, view, paper, tolerance) {
+        return Some(PickedRoughness { attachment: RoughnessAttachment::Hole { id }, placement: Some(placement), apex: Some(apex) });
     }
-    let mut best_anchor: Option<(f64, Anchor)> = None;
+    let mut best_anchor: Option<(f64, Anchor, [f64; 2])> = None;
     for direction in [LinearDirection::Horizontal, LinearDirection::Vertical] {
         for (id, kind, points) in geometry.targets(direction) {
             let point = points[0];
             let distance = libm::hypot(point[0] - paper[0], point[1] - paper[1]);
-            if best_anchor.as_ref().is_none_or(|(current, _)| distance < *current) {
-                best_anchor = Some((distance, Anchor { id: format!("{id:?}"), kind }));
+            if best_anchor.as_ref().is_none_or(|(current, ..)| distance < *current) {
+                best_anchor = Some((distance, Anchor { id: format!("{id:?}"), kind }, point));
             }
         }
     }
-    let mut best_edge: Option<(f64, Anchor)> = None;
+    let mut best_edge: Option<(f64, Anchor, [f64; 2])> = None;
     for (id, [a, b]) in geometry.straight_targets() {
-        let (distance, _) = point_segment_distance(paper, a, b);
-        if distance <= tolerance && best_edge.as_ref().is_none_or(|(current, _)| distance < *current) {
-            best_edge = Some((distance, Anchor { id: format!("{id:?}"), kind: AnchorKind::Edge }));
+        let (distance, nearest) = point_segment_distance(paper, a, b);
+        if distance <= tolerance && best_edge.as_ref().is_none_or(|(current, ..)| distance < *current) {
+            best_edge = Some((distance, Anchor { id: format!("{id:?}"), kind: AnchorKind::Edge }, nearest));
         }
     }
-    let anchor = match (best_anchor.filter(|(distance, _)| *distance <= tolerance), best_edge) {
-        (Some((da, a)), Some((db, b))) => Some(if da <= db { a } else { b }),
-        (Some((_, a)), None) => Some(a),
-        (None, Some((_, b))) => Some(b),
+    let anchor = match (best_anchor.filter(|(distance, ..)| *distance <= tolerance), best_edge) {
+        (Some((da, a, pa)), Some((db, b, pb))) => {
+            if da <= db {
+                Some((a, pa))
+            } else {
+                Some((b, pb))
+            }
+        }
+        (Some((_, a, pa)), None) => Some((a, pa)),
+        (None, Some((_, b, pb))) => Some((b, pb)),
         (None, None) => None,
     };
-    if let Some(anchor) = anchor {
-        return Some(PickedRoughness { attachment: RoughnessAttachment::Contour { anchor, all_around: false }, placement: None });
+    if let Some((anchor, apex)) = anchor {
+        return Some(PickedRoughness {
+            attachment: RoughnessAttachment::Contour { anchor, all_around: false, point: Some(apex) },
+            placement: None,
+            apex: Some(apex),
+        });
     }
     if let Some([x, y, w, h]) = page.view_contour_rect(view)
         && paper[0] >= x
@@ -146,7 +162,11 @@ fn nearest_contour(page: &DrawingPage, view: DimensionView, paper: [f64; 2], sca
         && paper[1] <= y + h
         && let Some(face_id) = geometry.any_visible_face()
     {
-        return Some(PickedRoughness { attachment: RoughnessAttachment::Surface { face_id, point: paper, all_around: false }, placement: None });
+        return Some(PickedRoughness {
+            attachment: RoughnessAttachment::Surface { face_id, point: paper, all_around: false },
+            placement: None,
+            apex: None,
+        });
     }
     None
 }
@@ -178,6 +198,11 @@ pub(crate) struct RoughnessTool {
     pub area_points: Vec<[f64; 2]>,
     pub area_face: Option<String>,
     pub area_view: Option<DimensionView>,
+    /// N was pressed: the next click adds another leader pointer (multi-leader).
+    pub add_pointer: bool,
+    pub collecting: bool,
+    pending: Vec<RoughnessAttachment>,
+    pending_view: Option<DimensionView>,
 }
 
 impl RoughnessTool {
@@ -191,11 +216,15 @@ impl RoughnessTool {
             area_points: Vec::new(),
             area_face: None,
             area_view: None,
+            add_pointer: false,
+            collecting: false,
+            pending: Vec::new(),
+            pending_view: None,
         }
     }
 
     pub(crate) fn sheet_matches(&self, name: &str) -> bool {
-        self.sheet == name
+        self.sheet.is_empty() || self.sheet == name
     }
 
     pub(crate) fn reset_area(&mut self) {
@@ -204,9 +233,50 @@ impl RoughnessTool {
         self.area_view = None;
     }
 
+    /// Arm another leader pointer: the next contour click joins the same shelf.
+    pub(crate) fn arm_add_pointer(&mut self) {
+        if matches!(self.mode, RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround) {
+            self.add_pointer = true;
+            self.collecting = true;
+        }
+    }
+
+    pub(crate) fn pointer_count(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Process a click on the sheet; returns an annotation to place when complete.
     pub(crate) fn click(&mut self, page: &DrawingPage, paper: [f64; 2], scale: f32) -> Option<RoughnessAnnotation> {
         let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
+        if (self.collecting || self.leader) && matches!(self.mode, RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround) {
+            if self.pending.is_empty() || self.add_pointer {
+                let view = view_at(page, paper, tolerance)?;
+                let picked = nearest_contour(page, view, paper, scale)?;
+                let mut attachment = picked.attachment;
+                if self.mode == RoughnessAttachmentMode::AllAround {
+                    match &mut attachment {
+                        RoughnessAttachment::Contour { all_around, .. } | RoughnessAttachment::Surface { all_around, .. } => *all_around = true,
+                        _ => {}
+                    }
+                }
+                self.pending_view = Some(view);
+                self.pending.push(attachment);
+                self.add_pointer = false;
+                return None;
+            }
+            let view = self.pending_view.take()?;
+            let attachment = self.pending.remove(0);
+            let extra_leaders = std::mem::take(&mut self.pending);
+            self.collecting = false;
+            self.add_pointer = false;
+            let mut designation = self.designation.clone();
+            designation.all_around = match &attachment {
+                RoughnessAttachment::Contour { all_around, .. } | RoughnessAttachment::Surface { all_around, .. } => *all_around,
+                _ => false,
+            };
+            let shelf_side = if matches!(attachment, RoughnessAttachment::Hole { .. }) { LeaderShelfSide::Auto } else { self.shelf_side };
+            return Some(RoughnessAnnotation { view, attachment, designation, placement: paper, leader: true, extra_leaders, shelf_side });
+        }
         match self.mode {
             RoughnessAttachmentMode::Area => {
                 if self.area_points.is_empty() {
@@ -234,19 +304,28 @@ impl RoughnessTool {
                 }
                 let mut designation = self.designation.clone();
                 designation.all_around = all_around;
-                let placement = picked.placement.unwrap_or(match &attachment {
+                let mut placement = picked.placement.unwrap_or(match &attachment {
                     RoughnessAttachment::Surface { point, .. } => *point,
                     _ => paper,
                 });
-                let force_leader = matches!(attachment, RoughnessAttachment::Hole { .. });
-                Some(RoughnessAnnotation {
-                    view,
-                    attachment,
-                    designation,
-                    placement,
-                    leader: self.leader || force_leader,
-                    shelf_side: if force_leader { LeaderShelfSide::Auto } else { self.shelf_side },
-                })
+                let is_hole = matches!(attachment, RoughnessAttachment::Hole { .. });
+                let mut leader = self.leader || is_hole;
+                let shelf_side = if is_hole { LeaderShelfSide::Auto } else { self.shelf_side };
+                if let RoughnessAttachment::Contour { anchor, .. } = &attachment
+                    && let Some(normal) = page.roughness_contour_normal(view, anchor)
+                {
+                    let tip = picked.apex.unwrap_or(placement);
+                    if !allows_direct_mount(normal) {
+                        placement = page.roughness_auto_leader_placement(view, tip, normal).unwrap_or(placement);
+                        leader = true;
+                    } else if self.leader {
+                        placement = page.roughness_auto_leader_placement(view, tip, normal).unwrap_or(placement);
+                    }
+                }
+                if is_hole {
+                    placement = picked.placement.unwrap_or(placement);
+                }
+                Some(RoughnessAnnotation { view, attachment, designation, placement, leader, extra_leaders: Vec::new(), shelf_side })
             }
             RoughnessAttachmentMode::DimensionLine => {
                 let view = view_at(page, paper, tolerance)?;
@@ -259,6 +338,7 @@ impl RoughnessTool {
                     designation,
                     placement: paper,
                     leader: true,
+                    extra_leaders: Vec::new(),
                     shelf_side: LeaderShelfSide::Auto,
                 })
             }
@@ -272,6 +352,7 @@ impl RoughnessTool {
                     designation,
                     placement: paper,
                     leader: false,
+                    extra_leaders: Vec::new(),
                     shelf_side: self.shelf_side,
                 })
             }
@@ -295,6 +376,7 @@ impl RoughnessTool {
             designation,
             placement: self.area_points[0],
             leader: self.leader,
+            extra_leaders: Vec::new(),
             shelf_side: self.shelf_side,
         };
         self.reset_area();
@@ -315,6 +397,10 @@ impl RoughnessTool {
                     area_points: Vec::new(),
                     area_face: None,
                     area_view: None,
+                    add_pointer: self.add_pointer,
+                    collecting: self.collecting,
+                    pending: self.pending.clone(),
+                    pending_view: self.pending_view,
                 };
                 probe.click(page, paper, scale)
             }
@@ -814,6 +900,63 @@ mod tests {
         let area = tool.finish_area(&page).expect("area annotation after two points");
         assert!(matches!(area.attachment, RoughnessAttachment::Area { .. }));
         assert!(tool.area_points.is_empty(), "finishing resets the pending boundary");
+    }
+
+    #[test]
+    fn roughness_tool_turns_signs_and_builds_a_multileader_with_n() {
+        let (_session, page) = example_page();
+        let view = *page.dimension_views.keys().next().unwrap();
+        let geometry = &page.dimension_views[&view];
+        let vertical: Vec<(mcadr_brep::TopoId, [f64; 2])> = geometry
+            .straight_targets()
+            .filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() > 1.0)
+            .map(|(id, [a, b])| (id, [a[0], f64::midpoint(a[1], b[1])]))
+            .collect();
+        assert!(!vertical.is_empty(), "the example view has vertical edges");
+        let left = vertical.iter().min_by(|a, b| a.1[0].total_cmp(&b.1[0])).unwrap().1;
+        let right = vertical.iter().max_by(|a, b| a.1[0].total_cmp(&b.1[0])).unwrap().1;
+        let mut tool = RoughnessTool::new("roughness".into());
+        let left_sign = tool.click(&page, left, 4.0).expect("left vertical contour sign");
+        assert!(!left_sign.leader, "a left surface keeps the sign on the contour (it rotates)");
+        let right_sign = tool.click(&page, right, 4.0).expect("right vertical contour sign");
+        assert!(right_sign.leader, "a right surface moves the sign onto a leader");
+        assert!(right_sign.placement[0] > right[0], "the leader shelf sits right of the right contour");
+        assert!(right_sign.placement[1] > right[1], "the leader shelf sits above the arrow");
+        let RoughnessAttachment::Contour { point: Some(support), .. } = &right_sign.attachment else {
+            panic!("the clicked support point is kept for the leader arrow");
+        };
+        assert!((support[0] - right[0]).abs() < 1e-9 && (support[1] - right[1]).abs() < 1e-9);
+
+        let horizontal: Vec<(mcadr_brep::TopoId, [f64; 2])> = geometry
+            .straight_targets()
+            .filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 1.0)
+            .map(|(id, [a, b])| {
+                let mut lo = a;
+                let mut hi = b;
+                if lo[0] > hi[0] {
+                    std::mem::swap(&mut lo, &mut hi);
+                }
+                (id, [f64::midpoint(lo[0], hi[0]), lo[1]])
+            })
+            .collect();
+        let top = horizontal.iter().max_by(|a, b| a.1[1].total_cmp(&b.1[1])).unwrap().1;
+        let bottom = horizontal.iter().min_by(|a, b| a.1[1].total_cmp(&b.1[1])).unwrap().1;
+        let rect = page.view_contour_rect(view).unwrap();
+        let shelf = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
+
+        tool.mode = RoughnessAttachmentMode::Contour;
+        tool.arm_add_pointer();
+        assert!(tool.click(&page, top, 4.0).is_none(), "first pointer is collected");
+        assert_eq!(tool.pointer_count(), 1);
+        assert!(tool.preview_annotation(&page, shelf, 4.0).is_some(), "hover previews the shelf while collecting");
+        tool.arm_add_pointer();
+        assert!(tool.click(&page, bottom, 4.0).is_none(), "N adds a second pointer");
+        assert_eq!(tool.pointer_count(), 2);
+        let multi = tool.click(&page, shelf, 4.0).expect("shelf click places the multi-leader sign");
+        assert!(multi.leader);
+        assert_eq!(multi.extra_leaders.len(), 1, "the second pointer shares the shelf");
+        assert_eq!(tool.pointer_count(), 0);
+        assert!(!tool.collecting);
     }
 
     #[test]
