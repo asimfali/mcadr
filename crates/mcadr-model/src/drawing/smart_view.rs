@@ -372,6 +372,8 @@ mod tests {
             tolerance_table_rows: Vec::new(),
             tolerance_zone_boundaries: Vec::new(),
             tolerance_notes: Vec::new(),
+            general_tolerance_rect: None,
+            tolerance_note_rects: BTreeMap::new(),
             roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),

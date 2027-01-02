@@ -11,13 +11,14 @@ use mcadr_drawing::dimension::NumberPlacement;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
 use mcadr_drawing::roughness::RoughnessDesignation;
+use mcadr_drawing::tolerance::GeneralTolerance;
 use mcadr_model::drawing::dimensions::{
     CurveRotation, DimensionView, DrawingAnnotation, LeaderAnnotation, METADATA_KEY, OverallRoughness, RoughnessAnnotation, RoughnessAttachment,
     TECHNICAL_REQUIREMENTS_KEY,
 };
 use mcadr_model::drawing::{
     BEND_LS_CALLOUT_KEY, BreakAxis, CropSide, DimensionOverlay, DrawingPage, HoleTableConfig, LocalSection, PartBreak, PlacedBendCallout,
-    PlacedHoleCallout, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ViewBreak,
+    PlacedHoleCallout, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY, ToleranceNote, ToleranceTableConfig, ToleranceZoneBoundary, ViewBreak,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -34,6 +35,7 @@ mod sketch_view;
 mod smart_dimension;
 mod smart_view;
 mod title_block_editor;
+mod tolerance;
 mod view_tools;
 use dimensions::DimensionTool;
 pub(crate) use dimensions::view_label;
@@ -94,7 +96,9 @@ fn normcontrol_issue_annotations(issue: &mcadr_model::drawing::automation::Normc
         }
         NormcontrolIssue::ClosedDimensionChain { annotations, .. } => annotations.clone(),
         NormcontrolIssue::MachinedUnmachinedMultipleLinks { annotations, .. } => annotations.clone(),
-        NormcontrolIssue::ReferenceOrApproxHasTolerance { annotation } => vec![*annotation],
+        NormcontrolIssue::ReferenceOrApproxHasTolerance { annotation }
+        | NormcontrolIssue::ToleranceFieldNeedsNumericValues { annotation, .. }
+        | NormcontrolIssue::AngularDimensionFieldTolerance { annotation } => vec![*annotation],
         NormcontrolIssue::HoleDuplicateDimension { annotation, .. } => vec![*annotation],
         NormcontrolIssue::BendCalloutCollision { target: BendCollisionTarget::Dimension(index), .. } => vec![*index],
         NormcontrolIssue::HoleCalloutCollision { target: HoleCollisionTarget::Dimension(index), .. } => vec![*index],
@@ -300,6 +304,7 @@ impl DimensionDrag {
 enum TableDragKind {
     Bend,
     Hole,
+    Tolerance,
 }
 
 struct TableDrag {
@@ -723,6 +728,13 @@ fn strip_trailing_note(text: &str, note: Option<&str>) -> String {
     text.to_owned()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToleranceSelection {
+    General { page: usize },
+    Zone { page: usize, index: usize },
+    Note { page: usize, index: usize },
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum LabelHit {
     View { page_index: usize, view_key: DimensionView },
@@ -731,6 +743,10 @@ enum LabelHit {
     HoleCallout { page_index: usize, key: String },
     BendTable { page_index: usize },
     HoleTable { page_index: usize },
+    ToleranceTable { page_index: usize },
+    ToleranceZone { page_index: usize, index: usize },
+    ToleranceNote { page_index: usize, index: usize },
+    GeneralTolerance { page_index: usize },
     OverallRoughness { page_index: usize },
     TechnicalRequirements { page_index: usize },
 }
@@ -866,6 +882,7 @@ fn open_dimension_editor(view: &mut DrawingView, page: &DrawingPage, page_index:
     view.selected_leader = None;
     view.selected_requirements = None;
     view.selected_table = None;
+    view.selected_tolerance_item = None;
     view.selected_bend_callout = None;
     view.selected_hole_callout = None;
     view.label_context_menu = None;
@@ -953,6 +970,33 @@ fn open_overall_roughness_editor(view: &mut DrawingView, page: &DrawingPage, pag
     view.overall_roughness_editor = Some(roughness::OverallRoughnessEditor::open(page_index, page));
 }
 
+fn open_general_tolerance_editor(view: &mut DrawingView, page_index: usize, current: Option<&GeneralTolerance>) {
+    view.selected_tolerance_item = Some(ToleranceSelection::General { page: page_index });
+    view.selected_view = None;
+    view.selected_break = None;
+    view.selected_modifier = None;
+    view.selected_dimension = None;
+    view.selected_leader = None;
+    view.selected_requirements = None;
+    view.selected_table = None;
+    view.selected_bend_callout = None;
+    view.selected_hole_callout = None;
+    view.selected_overall_roughness = None;
+    view.highlighted_view_label = None;
+    view.label_context_menu = None;
+    view.general_tolerance_editor = Some(tolerance::GeneralToleranceEditor::open(page_index, current));
+}
+
+fn open_tolerance_table_editor(view: &mut DrawingView, page: &DrawingPage, page_index: usize) {
+    select_table_only(view, page_index, TABLE_INDEX_TOLERANCE);
+    view.label_context_menu = None;
+    view.inline_note_edit = None;
+    view.hole_datum_pick = None;
+    view.bend_table_editor = None;
+    view.hole_table_editor = None;
+    view.tolerance_table_editor = Some(TablePopup { page_index, sheet_name: page.name.clone(), just_opened: true, view: None });
+}
+
 fn open_hole_roughness_editor(view: &mut DrawingView, page_index: usize, key: String, current: Option<RoughnessDesignation>) {
     view.label_context_menu = None;
     view.hole_roughness_editor = Some(roughness::HoleGroupRoughnessEditor::open(page_index, key, current));
@@ -976,6 +1020,7 @@ fn open_requirements_editor(view: &mut DrawingView, page: &DrawingPage, page_ind
 const TABLE_INDEX_BEND: usize = 0;
 const TABLE_INDEX_LINKED: usize = 1;
 const TABLE_INDEX_HOLE: usize = 2;
+const TABLE_INDEX_TOLERANCE: usize = 3;
 
 #[derive(Clone)]
 struct TablePopup {
@@ -1000,6 +1045,7 @@ fn select_table_only(view: &mut DrawingView, page_index: usize, table_index: usi
     view.highlighted_view_label = None;
     view.section_offset = None;
     view.section_letter = None;
+    view.selected_tolerance_item = None;
     view.selected_table = Some((page_index, table_index));
 }
 
@@ -1063,6 +1109,7 @@ pub(crate) struct DrawingView {
     selected_leader: Option<(usize, usize)>,
     selected_requirements: Option<usize>,
     selected_table: Option<(usize, usize)>,
+    selected_tolerance_item: Option<ToleranceSelection>,
     selected_bend_callout: Option<(usize, String)>,
     selected_hole_callout: Option<(usize, String)>,
     selection_mode: DrawingSelectionMode,
@@ -1072,6 +1119,7 @@ pub(crate) struct DrawingView {
     roughness_editor: Option<roughness::RoughnessEditor>,
     overall_roughness_editor: Option<roughness::OverallRoughnessEditor>,
     hole_roughness_editor: Option<roughness::HoleGroupRoughnessEditor>,
+    general_tolerance_editor: Option<tolerance::GeneralToleranceEditor>,
     roughness_tool: Option<roughness::RoughnessTool>,
     selected_overall_roughness: Option<usize>,
     overall_roughness_drag: Option<OverallRoughnessDrag>,
@@ -1082,6 +1130,7 @@ pub(crate) struct DrawingView {
     inline_note_edit: Option<InlineNoteEdit>,
     bend_table_editor: Option<TablePopup>,
     hole_table_editor: Option<TablePopup>,
+    tolerance_table_editor: Option<TablePopup>,
     /// Page whose hole table datum is being picked with the next click on the sheet.
     hole_datum_pick: Option<usize>,
     label_context_menu: Option<(LabelHit, Pos2)>,
@@ -1181,6 +1230,7 @@ impl DrawingView {
         self.selected_hole_callout = None;
         self.selected_requirements = None;
         self.selected_table = None;
+        self.selected_tolerance_item = None;
     }
 
     /// The leader picked from the tree or canvas: its page and annotation index.
@@ -1229,6 +1279,8 @@ impl DrawingView {
         self.leader_editor = None;
         self.dimension_editor = None;
         self.roughness_editor = None;
+        self.general_tolerance_editor = None;
+        self.tolerance_table_editor = None;
         self.roughness_tool = None;
         self.leader_tool = None;
         self.inline_note_edit = None;
@@ -1302,6 +1354,21 @@ impl DrawingView {
     }
 
     #[cfg(test)]
+    pub(crate) fn selected_tolerance_item(&self) -> Option<ToleranceSelection> {
+        self.selected_tolerance_item
+    }
+
+    #[cfg(test)]
+    pub(crate) fn general_tolerance_editor_open(&self) -> bool {
+        self.general_tolerance_editor.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tolerance_table_editor_open(&self) -> bool {
+        self.tolerance_table_editor.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn requirements_editor_open(&self) -> bool {
         self.requirements_editor.is_some()
     }
@@ -1341,6 +1408,8 @@ impl DrawingView {
             || self.roughness_editor.is_some()
             || self.overall_roughness_editor.is_some()
             || self.hole_roughness_editor.is_some()
+            || self.general_tolerance_editor.is_some()
+            || self.tolerance_table_editor.is_some()
             || self.roughness_tool.is_some()
             || self.hole_table_editor_open()
             || self.hole_datum_pick.is_some()
@@ -1382,6 +1451,11 @@ pub(crate) enum DrawingAction<'a> {
     AddRoughness(&'a DrawingPage, RoughnessAnnotation),
     SetOverallRoughness(&'a DrawingPage, Option<OverallRoughness>),
     SetHoleGroupRoughness(&'a DrawingPage, String, Option<RoughnessDesignation>),
+    SetGeneralTolerance(&'a DrawingPage, Option<GeneralTolerance>),
+    SetToleranceTable(&'a DrawingPage, Option<ToleranceTableConfig>),
+    SetToleranceTableOrigin { sheet_index: usize, origin: Option<[f64; 2]> },
+    SetToleranceZoneBoundaries(&'a DrawingPage, Vec<ToleranceZoneBoundary>),
+    SetToleranceNotes(&'a DrawingPage, Vec<ToleranceNote>),
     MoveDimension(&'a DrawingPage, DrawingAnnotation, DrawingAnnotation),
     SetTechnicalRequirements(&'a DrawingPage, Vec<String>),
     SetAllDimensionsReference(&'a DrawingPage, bool),
@@ -1782,6 +1856,9 @@ struct SheetRow {
     leaders: Vec<DimensionRow>,
     roughness: Vec<DimensionRow>,
     overall_roughness: bool,
+    general_tolerance: Option<String>,
+    tolerance_zones: Vec<DimensionRow>,
+    tolerance_notes: Vec<DimensionRow>,
     bend_callouts: Vec<BendCalloutRow>,
     hole_callouts: Vec<HoleCalloutRow>,
     tables: Vec<DimensionRow>,
@@ -3097,6 +3174,8 @@ impl Standalone {
             || self.view.roughness_editor.is_some()
             || self.view.overall_roughness_editor.is_some()
             || self.view.hole_roughness_editor.is_some()
+            || self.view.general_tolerance_editor.is_some()
+            || self.view.tolerance_table_editor.is_some()
     }
 
     pub(crate) fn cancel_command(&mut self) {
@@ -3120,6 +3199,7 @@ impl Standalone {
         self.view.inline_note_edit = None;
         self.view.bend_table_editor = None;
         self.view.hole_table_editor = None;
+        self.view.tolerance_table_editor = None;
         self.view.hole_datum_pick = None;
         self.view.pending_hole_action = None;
         self.view.label_context_menu = None;
@@ -3129,6 +3209,7 @@ impl Standalone {
         self.view.roughness_editor = None;
         self.view.overall_roughness_editor = None;
         self.view.hole_roughness_editor = None;
+        self.view.general_tolerance_editor = None;
         self.view.overall_roughness_drag = None;
         if let Some(editor) = self.view.title_block_editor.take()
             && let Some((center, scale)) = editor.prev_canvas()
@@ -3207,6 +3288,7 @@ impl Standalone {
         let selected_overall_roughness = self.view.selected_overall_roughness;
         let selected_requirements = self.view.selected_requirements;
         let selected_table = self.view.selected_table;
+        let selected_tolerance_item = self.view.selected_tolerance_item;
         let selected_bend_callout = self.view.selected_bend_callout.clone();
         let selected_hole_callout = self.view.selected_hole_callout.clone();
         let highlighted_view_label = self.view.highlighted_view_label;
@@ -3230,6 +3312,11 @@ impl Standalone {
         let mut req_double_click = None;
         let mut table_click = None;
         let mut table_double_click = None;
+        let mut general_tolerance_click = None;
+        let mut general_tolerance_double_click = None;
+        let mut tolerance_zone_click = None;
+        let mut tolerance_note_click = None;
+        let mut tolerance_delete = None;
         let mut bend_callout_click = None;
         let mut bend_callout_double_click = None;
         let mut bend_callout_action = None;
@@ -3250,6 +3337,9 @@ impl Standalone {
                     && row.bend_callouts.is_empty()
                     && row.hole_callouts.is_empty()
                     && row.tables.is_empty()
+                    && row.general_tolerance.is_none()
+                    && row.tolerance_zones.is_empty()
+                    && row.tolerance_notes.is_empty()
                     && row.requirements.is_none()
                 {
                     continue;
@@ -3363,6 +3453,54 @@ impl Standalone {
                                 overall_roughness_double_click = Some((index, row.page_index));
                             } else if resp.clicked() {
                                 overall_roughness_click = Some((index, row.page_index));
+                            }
+                        }
+                    }
+                    if row.general_tolerance.is_some() || !row.tolerance_zones.is_empty() || !row.tolerance_notes.is_empty() {
+                        let count = usize::from(row.general_tolerance.is_some()) + row.tolerance_zones.len() + row.tolerance_notes.len();
+                        ui.label(format!("{}: {}", lang.t("drawing-tolerances-group", "Tolerances"), count));
+                        if let Some(text) = &row.general_tolerance {
+                            let on = row.page_index.is_some_and(|page| selected_tolerance_item == Some(ToleranceSelection::General { page }));
+                            let label = format!("{}: {text}", lang.t("drawing-general-tolerance-row", "General tolerance"));
+                            let resp = selectable_wrapped(ui, on, &label);
+                            if resp.double_clicked() {
+                                general_tolerance_double_click = Some((index, row.page_index));
+                            } else if resp.clicked() {
+                                general_tolerance_click = Some((index, row.page_index));
+                            }
+                        }
+                        for zone in &row.tolerance_zones {
+                            let on = row
+                                .page_index
+                                .is_some_and(|page| selected_tolerance_item == Some(ToleranceSelection::Zone { page, index: zone.index }));
+                            let resp = selectable_wrapped(ui, on, &zone.label);
+                            if row.page_index.is_some() {
+                                resp.context_menu(|ui| {
+                                    if ui.button(lang.t("drawing-delete", "Delete")).clicked() {
+                                        tolerance_delete = row.page_index.map(|page| ToleranceSelection::Zone { page, index: zone.index });
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            if resp.clicked() {
+                                tolerance_zone_click = Some((index, row.page_index, zone.index));
+                            }
+                        }
+                        for note in &row.tolerance_notes {
+                            let on = row
+                                .page_index
+                                .is_some_and(|page| selected_tolerance_item == Some(ToleranceSelection::Note { page, index: note.index }));
+                            let resp = selectable_wrapped(ui, on, &note.label);
+                            if row.page_index.is_some() {
+                                resp.context_menu(|ui| {
+                                    if ui.button(lang.t("drawing-delete", "Delete")).clicked() {
+                                        tolerance_delete = row.page_index.map(|page| ToleranceSelection::Note { page, index: note.index });
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            if resp.clicked() {
+                                tolerance_note_click = Some((index, row.page_index, note.index));
                             }
                         }
                     }
@@ -3724,9 +3862,15 @@ impl Standalone {
             self.view.selected_edge = None;
             self.view.highlighted_view_label = None;
             self.view.selected_table = page_index.map(|page| (page, table_index));
+            self.view.selected_tolerance_item = None;
             self.view.focus_target_mm = page_index.and_then(|pi| {
                 let page = self.pages().get(pi)?;
-                let rect = if table_index == TABLE_INDEX_HOLE { page.hole_table_rect? } else { page.bend_table_rect? };
+                let rect = match table_index {
+                    TABLE_INDEX_HOLE => page.hole_table_rect?,
+                    TABLE_INDEX_BEND => page.bend_table_rect?,
+                    TABLE_INDEX_TOLERANCE => page.tolerance_table_rect?,
+                    _ => return None,
+                };
                 let [x, y, w, h] = rect;
                 Some([x + w * 0.5 + page.sheet.origin_x_mm, y + h * 0.5])
             });
@@ -3743,9 +3887,89 @@ impl Standalone {
                     }
                 } else if table_index == TABLE_INDEX_HOLE {
                     self.open_hole_table_editor_for(pi);
+                } else if table_index == TABLE_INDEX_TOLERANCE
+                    && let Some(page) = self
+                        .replacement
+                        .as_ref()
+                        .map(|r| &r.drawing)
+                        .or_else(|| self.loaded.as_ref()?.as_ref().ok())
+                        .and_then(|d| d.preview.pages.get(pi))
+                {
+                    open_tolerance_table_editor(&mut self.view, page, pi);
                 }
             }
             self.rename = None;
+        }
+        if let Some((sheet, page_index)) = general_tolerance_click.or(general_tolerance_double_click) {
+            let open_editor = general_tolerance_double_click.is_some();
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_tolerance_item = page_index.map(|page| ToleranceSelection::General { page });
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let [x, y, w, h] = page.general_tolerance_rect?;
+                Some([x + w * 0.5 + page.sheet.origin_x_mm, y + h * 0.5])
+            });
+            if open_editor
+                && let Some(pi) = page_index
+                && let Some(current) = self.pages().get(pi).and_then(|page| page.general_tolerance.clone())
+            {
+                self.cancel_command();
+                open_general_tolerance_editor(&mut self.view, pi, Some(&current));
+            }
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, zone_index)) = tolerance_zone_click {
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_tolerance_item = page_index.map(|page| ToleranceSelection::Zone { page, index: zone_index });
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let point = page.tolerance_zone_boundaries.get(zone_index)?.points.first()?;
+                Some([point[0] + page.sheet.origin_x_mm, point[1]])
+            });
+            self.rename = None;
+        }
+        if let Some((sheet, page_index, note_index)) = tolerance_note_click {
+            self.select_sheet(sheet);
+            self.view.selected_view = None;
+            self.view.selected_modifier = None;
+            self.view.selected_dimension = None;
+            self.view.selected_leader = None;
+            self.view.selected_requirements = None;
+            self.view.selected_table = None;
+            self.view.selected_bend_callout = None;
+            self.view.selected_hole_callout = None;
+            self.view.selected_edge = None;
+            self.view.highlighted_view_label = None;
+            self.view.selected_tolerance_item = page_index.map(|page| ToleranceSelection::Note { page, index: note_index });
+            self.view.focus_target_mm = page_index.and_then(|pi| {
+                let page = self.pages().get(pi)?;
+                let [x, y, w, h] = *page.tolerance_note_rects.get(&note_index)?;
+                Some([x + w * 0.5 + page.sheet.origin_x_mm, y + h * 0.5])
+            });
+            self.rename = None;
+        }
+        if let Some(selection) = tolerance_delete {
+            self.delete_tolerance_selection(selection);
         }
         let bend_callout_activate = bend_callout_click.or(bend_callout_double_click.clone());
         if let Some((sheet, page_index, key)) = bend_callout_activate {
@@ -4190,6 +4414,9 @@ impl Standalone {
         let mut toggle_all_reference = None;
         let mut sync_reference = false;
         let mut normcontrol_action: Option<NormcontrolUiAction> = None;
+        let tolerance_table_on = page_index.and_then(|index| self.pages().get(index)).is_some_and(|page| page.tolerance_table_config.is_some());
+        let mut open_general_tolerance = false;
+        let mut toggle_tolerance_table = false;
         let mut start_roughness = false;
         let mut open_overall_roughness = false;
         let mut finish_roughness_area = false;
@@ -4406,6 +4633,29 @@ impl Standalone {
             }
         });
 
+        ui.group(|ui| {
+            ui.strong(lang.t("drawing-tolerances-group", "Tolerances (GOST 2.307)"));
+            ui.horizontal_wrapped(|ui| {
+                let label = lang.t("drawing-general-tolerance-button", "General tolerance");
+                if crate::icons::tile(ui, label, label, self.view.general_tolerance_editor.is_some(), true, |p, c, color| {
+                    crate::icons::paint(p, c, crate::icons::Icon::Edit, color)
+                })
+                .clicked()
+                {
+                    open_general_tolerance = true;
+                }
+                let table_label = lang.t("drawing-tolerance-table", "Limit deviations table (table 2)");
+                let response = ui.add(egui::Button::selectable(tolerance_table_on, table_label));
+                let response = response.on_hover_text(lang.t(
+                    "drawing-tolerance-table-toggle-hint",
+                    "Add or remove the automatically generated limit-deviation table (GOST 2.307 table 2)",
+                ));
+                if response.clicked() {
+                    toggle_tolerance_table = true;
+                }
+            });
+        });
+
         if let Some(page) = page_index.and_then(|index| self.pages().get(index)) {
             let selected_annotation = self.view.selected_dimension.filter(|(page, _)| Some(*page) == page_index).map(|(_, index)| index);
             normcontrol_action = normcontrol_panel(ui, lang, page, selected_annotation);
@@ -4422,6 +4672,31 @@ impl Standalone {
                 }
                 NormcontrolUiAction::ClearMuted => {
                     self.clear_muted_normcontrol_issues(&page_name).ok();
+                }
+            }
+        }
+        if open_general_tolerance && let Some(index) = page_index {
+            self.cancel_command();
+            let current = self.pages().get(index).and_then(|page| page.general_tolerance.clone());
+            open_general_tolerance_editor(&mut self.view, index, current.as_ref());
+        }
+        if toggle_tolerance_table && let Some(index) = page_index {
+            if tolerance_table_on {
+                if let Some(sheet_index) = self.sheet_index_for_page(index) {
+                    self.set_sheet_tolerance_table(sheet_index, None, ui.ctx().clone(), sources());
+                }
+                if self.view.selected_table == Some((index, TABLE_INDEX_TOLERANCE)) {
+                    self.view.selected_table = None;
+                }
+                if self.view.tolerance_table_editor.as_ref().is_some_and(|editor| editor.page_index == index) {
+                    self.view.tolerance_table_editor = None;
+                }
+            } else if let Some(sheet_index) = self.sheet_index_for_page(index) {
+                self.cancel_command();
+                self.set_sheet_tolerance_table(sheet_index, Some(ToleranceTableConfig::default()), ui.ctx().clone(), sources());
+                if self.error.is_none() {
+                    select_table_only(&mut self.view, index, TABLE_INDEX_TOLERANCE);
+                    self.selected_sheet = sheet_index;
                 }
             }
         }
@@ -4835,6 +5110,39 @@ impl Standalone {
     pub(crate) fn set_overall_roughness(&mut self, sheet_name: &str, overall: Option<OverallRoughness>) -> Result<(), String> {
         let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
         self.session_edit(|session| session.set_overall_roughness(index, overall))
+    }
+
+    pub(crate) fn set_general_tolerance(&mut self, sheet_name: &str, tolerance: Option<GeneralTolerance>) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_general_tolerance(index, tolerance))
+    }
+
+    pub(crate) fn set_sheet_tolerance_table(
+        &mut self,
+        sheet_index: usize,
+        table: Option<ToleranceTableConfig>,
+        ctx: egui::Context,
+        sources: OpenModels,
+    ) {
+        if self.session_edit(|session| session.set_sheet_tolerance_table(sheet_index, table)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    pub(crate) fn set_sheet_tolerance_table_origin(&mut self, sheet_index: usize, origin: Option<[f64; 2]>, ctx: egui::Context, sources: OpenModels) {
+        if self.session_edit(|session| session.set_sheet_tolerance_table_origin(sheet_index, origin)).is_ok() {
+            self.render_after_edit(ctx, sources);
+        }
+    }
+
+    pub(crate) fn set_tolerance_zone_boundaries(&mut self, sheet_name: &str, boundaries: Vec<ToleranceZoneBoundary>) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_tolerance_zone_boundaries(index, boundaries))
+    }
+
+    pub(crate) fn set_tolerance_notes(&mut self, sheet_name: &str, notes: Vec<ToleranceNote>) -> Result<(), String> {
+        let index = self.sheet_index(sheet_name).ok_or("missing drawing sheet")?;
+        self.session_edit(|session| session.set_tolerance_notes(index, notes))
     }
 
     pub(crate) fn set_hole_group_roughness(&mut self, sheet_name: &str, key: &str, roughness: Option<RoughnessDesignation>) -> Result<(), String> {
@@ -5302,6 +5610,7 @@ impl Standalone {
         self.view.selected_leader = None;
         self.view.selected_requirements = None;
         self.view.selected_table = None;
+        self.view.selected_tolerance_item = None;
         self.view.selected_bend_callout = None;
         self.view.selected_hole_callout = None;
         self.view.selected_overall_roughness = None;
@@ -5370,7 +5679,34 @@ impl Standalone {
                     if page.hole_table_shown {
                         tables.push(DimensionRow { index: TABLE_INDEX_HOLE, label: lang.t("drawing-hole-table", "Hole table").to_owned() });
                     }
+                    if page.tolerance_table_config.is_some() {
+                        tables.push(DimensionRow {
+                            index: TABLE_INDEX_TOLERANCE,
+                            label: lang.t("drawing-tolerance-table", "Limit deviations table (table 2)").to_owned(),
+                        });
+                    }
                 }
+                let general_tolerance = page.and_then(|page| page.general_tolerance.as_ref().map(|general| general.record_text()));
+                let tolerance_zones = page.map_or_else(Vec::new, |page| {
+                    page.tolerance_zone_boundaries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| DimensionRow {
+                            index,
+                            label: lang.f("drawing-tolerance-zone-row", "Zone boundary { $n }", &[("n", &(index + 1).to_string())]),
+                        })
+                        .collect()
+                });
+                let tolerance_notes = page.map_or_else(Vec::new, |page| {
+                    page.tolerance_notes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, note)| DimensionRow {
+                            index,
+                            label: lang.f("drawing-tolerance-note-row", "Tolerance note: { $text }", &[("text", note.record_text().as_str())]),
+                        })
+                        .collect()
+                });
                 SheetRow {
                     standard: sheet.get("standard").and_then(Value::as_str).unwrap_or_default().to_string(),
                     format: sheet.get("format").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -5382,6 +5718,9 @@ impl Standalone {
                     leaders,
                     roughness,
                     overall_roughness: page.is_some_and(|page| page.overall_roughness.is_some()),
+                    general_tolerance,
+                    tolerance_zones,
+                    tolerance_notes,
                     bend_callouts,
                     hole_callouts,
                     tables,
@@ -5468,6 +5807,39 @@ impl Standalone {
         self.view.white_sheet_in_dark_theme = white;
     }
 
+    fn delete_tolerance_selection(&mut self, selection: ToleranceSelection) {
+        let result = match selection {
+            ToleranceSelection::General { page } => {
+                let Some(name) = self.pages().get(page).map(|p| p.name.clone()) else { return };
+                self.set_general_tolerance(&name, None)
+            }
+            ToleranceSelection::Zone { page, index } => {
+                let Some((name, boundaries)) = self.pages().get(page).map(|p| (p.name.clone(), p.tolerance_zone_boundaries.clone())) else {
+                    return;
+                };
+                if index >= boundaries.len() {
+                    return;
+                }
+                let mut next = boundaries;
+                next.remove(index);
+                self.set_tolerance_zone_boundaries(&name, next)
+            }
+            ToleranceSelection::Note { page, index } => {
+                let Some((name, notes)) = self.pages().get(page).map(|p| (p.name.clone(), p.tolerance_notes.clone())) else { return };
+                if index >= notes.len() {
+                    return;
+                }
+                let mut next = notes;
+                next.remove(index);
+                self.set_tolerance_notes(&name, next)
+            }
+        };
+        if let Err(error) = result {
+            self.error = Some(error);
+        }
+        self.view.selected_tolerance_item = None;
+    }
+
     fn delete_selected_view_shortcut(&mut self, ui: &mut egui::Ui) {
         if !self.preview_ready()
             || self.view.dimension.is_some()
@@ -5482,15 +5854,23 @@ impl Standalone {
             || self.view.roughness_editor.is_some()
             || self.view.overall_roughness_editor.is_some()
             || self.view.hole_roughness_editor.is_some()
+            || self.view.general_tolerance_editor.is_some()
             || self.view.requirements_editor.is_some()
             || self.view.bend_table_editor.is_some()
             || self.view.hole_table_editor.is_some()
+            || self.view.tolerance_table_editor.is_some()
             || self.view.hole_datum_pick.is_some()
             || self.view.inline_note_edit.is_some()
             || self.view.label_context_menu.is_some()
             || self.rename.is_some()
             || ui.ctx().text_edit_focused()
         {
+            return;
+        }
+        if let Some(selection) = self.view.selected_tolerance_item
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+        {
+            self.delete_tolerance_selection(selection);
             return;
         }
         if let Some((page_index, annotation_index)) = self.view.selected_leader.or(self.view.selected_dimension) {
@@ -5560,6 +5940,7 @@ impl Standalone {
                         })
                     }),
                     TABLE_INDEX_HOLE => self.session_edit(|session| session.set_sheet_hole_table(sheet_index, None)),
+                    TABLE_INDEX_TOLERANCE => self.session_edit(|session| session.set_sheet_tolerance_table(sheet_index, None)),
                     _ => Ok(()),
                 };
                 if let Err(error) = result {
@@ -5569,6 +5950,9 @@ impl Standalone {
             if table_index == TABLE_INDEX_HOLE {
                 self.view.hole_table_editor = None;
                 self.view.hole_datum_pick = None;
+            }
+            if table_index == TABLE_INDEX_TOLERANCE {
+                self.view.tolerance_table_editor = None;
             }
             self.view.selected_table = None;
             return;
@@ -5952,6 +6336,84 @@ impl Standalone {
         }
     }
 
+    fn show_tolerance_table_editor(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n, sources: &mut impl FnMut() -> OpenModels) {
+        let Some(mut editor) = self.view.tolerance_table_editor.take() else { return };
+        let Some(rect) = self.view.last_viewport else {
+            self.view.tolerance_table_editor = Some(editor);
+            return;
+        };
+        let Some(page) = self.pages().get(editor.page_index).filter(|page| page.name == editor.sheet_name) else { return };
+        let anchor = page.tolerance_table_rect.map(|[x, y, w, h]| self.view.canvas.screen(rect, [x + w + page.sheet.origin_x_mm, y + h]));
+        let just_opened = editor.just_opened;
+        editor.just_opened = false;
+        let desired = anchor.map_or_else(|| rect.center() - egui::vec2(130.0, 90.0), |point| point + egui::vec2(8.0, 8.0));
+        let pos = egui::pos2(
+            desired.x.clamp(rect.left() + 4.0, (rect.right() - 270.0).max(rect.left() + 4.0)),
+            desired.y.clamp(rect.top() + 4.0, (rect.bottom() - 180.0).max(rect.top() + 4.0)),
+        );
+        let mut reset_origin = false;
+        let mut delete_table = false;
+        let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let rows: Vec<String> = page.tolerance_table_rows.iter().map(|row| row.size.clone()).collect();
+        let area =
+            egui::Area::new(egui::Id::new("drawing-tolerance-table-editor")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(250.0);
+                    ui.label(egui::RichText::new(lang.t("drawing-tolerance-table-title", "Limit deviations table (GOST 2.307, table 2)")).strong());
+                    ui.add_space(4.0);
+                    ui.weak(lang.t(
+                        "drawing-tolerance-table-hint",
+                        "Rows are generated automatically from dimensions with tolerance fields. Drag the table on the sheet or reset its position.",
+                    ));
+                    if !rows.is_empty() {
+                        ui.label(format!("{}: {}", lang.t("drawing-tolerance-table-rows", "Sizes in table"), rows.join(", ")));
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(lang.t("drawing-tolerance-table-reset-position", "Reset table position")).clicked() {
+                            reset_origin = true;
+                        }
+                        if ui.button(lang.t("drawing-tolerance-table-delete", "Delete table")).clicked() {
+                            delete_table = true;
+                        }
+                        if ui.button(lang.t("drawing-bend-table-editor-close", "Close")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if !close
+            && !just_opened
+            && !reset_origin
+            && !delete_table
+            && ui.input(|input| input.pointer.any_pressed())
+            && ui.input(|input| input.pointer.interact_pos()).is_some_and(|point| !area.response.rect.contains(point))
+        {
+            close = true;
+        }
+        if reset_origin {
+            if let Some(sheet_index) = self.sheet_index_for_page(editor.page_index) {
+                self.set_sheet_tolerance_table_origin(sheet_index, None, ui.ctx().clone(), sources());
+            }
+            self.view.selected_table = Some((editor.page_index, TABLE_INDEX_TOLERANCE));
+            return;
+        }
+        if delete_table {
+            if let Some(sheet_index) = self.sheet_index_for_page(editor.page_index) {
+                self.set_sheet_tolerance_table(sheet_index, None, ui.ctx().clone(), sources());
+                if self.view.selected_table == Some((editor.page_index, TABLE_INDEX_TOLERANCE)) {
+                    self.view.selected_table = None;
+                }
+            }
+            return;
+        }
+        if close {
+            ui.ctx().request_repaint();
+        } else {
+            self.view.tolerance_table_editor = Some(editor);
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -5990,6 +6452,7 @@ impl Standalone {
             || self.view.roughness_editor.is_some()
             || self.view.overall_roughness_editor.is_some()
             || self.view.hole_roughness_editor.is_some()
+            || self.view.general_tolerance_editor.is_some()
             || self.view.leader_tool.is_some();
         if !editing_title_block {
             self.view.handle_smart_keys(ui);
@@ -6054,6 +6517,40 @@ impl Standalone {
                 } else if let Some(DrawingAction::SetOverallRoughness(page, overall)) = action {
                     let name = page.name.clone();
                     if let Err(error) = self.set_overall_roughness(&name, overall) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SetGeneralTolerance(page, tolerance)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_general_tolerance(&name, tolerance) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SetToleranceTable(page, table)) = action {
+                    let name = page.name.clone();
+                    let remove = table.is_none();
+                    if let Some(sheet_index) = self.sheet_index(&name) {
+                        if let Some(page_index) = self.pages().iter().position(|p| p.name == name)
+                            && remove
+                        {
+                            if self.view.selected_table.is_some_and(|(p, index)| p == page_index && index == TABLE_INDEX_TOLERANCE) {
+                                self.view.selected_table = None;
+                            }
+                            if self.view.tolerance_table_editor.as_ref().is_some_and(|editor| editor.page_index == page_index) {
+                                self.view.tolerance_table_editor = None;
+                            }
+                        }
+                        self.set_sheet_tolerance_table(sheet_index, table, ui.ctx().clone(), sources());
+                    }
+                } else if let Some(DrawingAction::SetToleranceTableOrigin { sheet_index, origin }) = action {
+                    let sheet = self.sheet_index_for_page(sheet_index).unwrap_or(sheet_index);
+                    self.set_sheet_tolerance_table_origin(sheet, origin, ui.ctx().clone(), sources());
+                } else if let Some(DrawingAction::SetToleranceZoneBoundaries(page, boundaries)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_tolerance_zone_boundaries(&name, boundaries) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::SetToleranceNotes(page, notes)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.set_tolerance_notes(&name, notes) {
                         self.error = Some(error);
                     }
                 } else if let Some(DrawingAction::SetHoleGroupRoughness(page, key, roughness)) = action {
@@ -6207,6 +6704,7 @@ impl Standalone {
         }
         self.show_bend_table_editor(ui, lang, &mut sources);
         self.show_hole_table_editor(ui, lang, &mut sources);
+        self.show_tolerance_table_editor(ui, lang, &mut sources);
         if let Some(action) = self.view.pending_hole_action.take() {
             match action {
                 HoleAction::SetTable { page_index, table, select } => {
@@ -6324,6 +6822,18 @@ impl Preview {
             {
                 return Some(LabelHit::HoleTable { page_index: index });
             }
+            if let Some(tt) = page.tolerance_table_rect
+                && paper_rect_screen(tt, point).contains(pos)
+            {
+                return Some(LabelHit::ToleranceTable { page_index: index });
+            }
+            if let Some(selection) = tolerance::tolerance_item_at(page, local, 8.0 / view.canvas.scale.max(1e-6), index) {
+                return Some(match selection {
+                    ToleranceSelection::General { page } => LabelHit::GeneralTolerance { page_index: page },
+                    ToleranceSelection::Zone { page, index } => LabelHit::ToleranceZone { page_index: page, index },
+                    ToleranceSelection::Note { page, index } => LabelHit::ToleranceNote { page_index: page, index },
+                });
+            }
             let in_requirements_column =
                 page.tech_req_rects.iter().any(|rect| paper_rect_screen([rect.x, rect.y, rect.w, rect.h], point).expand(2.0).contains(pos));
             let in_requirements_text = page.technical_requirement_texts().iter().any(|text| text_screen_rect(text, &point).expand(2.0).contains(pos));
@@ -6340,6 +6850,13 @@ impl Preview {
             let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
             if !page_area(rect, paper).contains(pos) {
                 continue;
+            }
+            let local = view.canvas.local(rect, pos, [page.sheet.origin_x_mm, 0.0]);
+            let inside = |rect: &[f64; 4]| {
+                local[0] >= rect[0] - 0.4 && local[0] <= rect[0] + rect[2] + 0.4 && local[1] >= rect[1] - 0.4 && local[1] <= rect[1] + rect[3] + 0.4
+            };
+            if page.general_tolerance_rect.as_ref().is_some_and(inside) || page.tolerance_note_rects.values().any(inside) {
+                return None;
             }
             let in_text = page.technical_requirement_texts().iter().any(|text| text_screen_rect(text, &point).expand(2.0).contains(pos));
             let in_column = page.tech_req_rects.iter().any(|r| paper_rect_screen([r.x, r.y, r.w, r.h], point).expand(2.0).contains(pos));
@@ -6441,6 +6958,7 @@ impl Preview {
             || editing_leader_tool
             || view.leader_editor.is_some()
             || view.dimension_editor.is_some()
+            || view.general_tolerance_editor.is_some()
             || view.roughness_editor.is_some()
             || view.overall_roughness_editor.is_some()
             || view.hole_roughness_editor.is_some();
@@ -6587,6 +7105,7 @@ impl Preview {
             view.selected_table = None;
             view.selected_bend_callout = None;
             view.selected_hole_callout = None;
+            view.selected_tolerance_item = None;
             view.selected_overall_roughness = None;
             view.overall_roughness_drag = None;
             view.highlighted_view_label = None;
@@ -6596,6 +7115,7 @@ impl Preview {
             view.hole_callout_drag = None;
             view.bend_table_editor = None;
             view.hole_table_editor = None;
+            view.tolerance_table_editor = None;
             view.hole_datum_pick = None;
             ui.ctx().request_repaint();
         }
@@ -6662,6 +7182,27 @@ impl Preview {
                         && let Some(table_view) = page.hole_table_config.as_ref().map(|config| config.view)
                     {
                         open_hole_table_editor(view, page_index, page.name.clone(), table_view);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                LabelHit::ToleranceTable { page_index } => {
+                    if view.standalone_host
+                        && view.selection_mode.allows_tables()
+                        && let Some(page) = self.pages.get(page_index)
+                    {
+                        open_tolerance_table_editor(view, page, page_index);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                LabelHit::GeneralTolerance { page_index } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        open_general_tolerance_editor(view, page_index, page.general_tolerance.as_ref());
+                        ui.ctx().request_repaint();
+                    }
+                }
+                LabelHit::ToleranceZone { page_index, .. } | LabelHit::ToleranceNote { page_index, .. } => {
+                    if let Some(page) = self.pages.get(page_index) {
+                        let _ = page;
                         ui.ctx().request_repaint();
                     }
                 }
@@ -7065,8 +7606,10 @@ impl Preview {
                     view.section_offset = None;
                     view.section_letter = None;
                     view.selected_table = Some((index, TABLE_INDEX_BEND));
+                    view.selected_tolerance_item = None;
                     view.bend_table_editor = None;
                     view.hole_table_editor = None;
+                    view.tolerance_table_editor = None;
                     view.hole_datum_pick = None;
                     view.table_drag = Some(TableDrag {
                         kind: TableDragKind::Bend,
@@ -7103,14 +7646,56 @@ impl Preview {
                     view.section_offset = None;
                     view.section_letter = None;
                     view.selected_table = Some((index, TABLE_INDEX_HOLE));
+                    view.selected_tolerance_item = None;
                     view.bend_table_editor = None;
                     view.hole_table_editor = None;
+                    view.tolerance_table_editor = None;
                     view.hole_datum_pick = None;
                     view.table_drag = Some(TableDrag {
                         kind: TableDragKind::Hole,
                         page: index,
                         origin: [ht[0], ht[1]],
                         size: [ht[2], ht[3]],
+                        frame: page.sheet.frame,
+                        start: local,
+                        delta: [0.0, 0.0],
+                    });
+                    view.move_drag = None;
+                    view.flat_drag = None;
+                    view.dimension_drag = None;
+                    view.detail_shelf_drag = None;
+                    view.view_callout_drag = None;
+                    view.bend_callout_drag = None;
+                    view.hole_callout_drag = None;
+                    break;
+                }
+                if view.selection_mode.allows_tables()
+                    && let Some(tt) = page.tolerance_table_rect
+                    && paper_rect_screen(tt, point).contains(origin)
+                {
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
+                    view.selected_tolerance_item = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    view.selected_table = Some((index, TABLE_INDEX_TOLERANCE));
+                    view.bend_table_editor = None;
+                    view.hole_table_editor = None;
+                    view.tolerance_table_editor = None;
+                    view.hole_datum_pick = None;
+                    view.table_drag = Some(TableDrag {
+                        kind: TableDragKind::Tolerance,
+                        page: index,
+                        origin: [tt[0], tt[1]],
+                        size: [tt[2], tt[3]],
                         frame: page.sheet.frame,
                         start: local,
                         delta: [0.0, 0.0],
@@ -7321,6 +7906,7 @@ impl Preview {
                 match drag.kind {
                     TableDragKind::Bend => pick = Some(DrawingAction::SetBendTableOrigin { sheet_index: drag.page, origin }),
                     TableDragKind::Hole => view.pending_hole_action = Some(HoleAction::SetOrigin { page_index: drag.page, origin }),
+                    TableDragKind::Tolerance => pick = Some(DrawingAction::SetToleranceTableOrigin { sheet_index: drag.page, origin }),
                 }
             }
         }
@@ -7725,12 +8311,16 @@ impl Preview {
                 }
                 if !hit_annotation
                     && selection_mode.allows_tables()
-                    && let Some((table_index, _)) = [(TABLE_INDEX_BEND, page.bend_table_rect), (TABLE_INDEX_HOLE, page.hole_table_rect)]
-                        .into_iter()
-                        .find_map(|(table_index, rect)| {
-                            let rect = rect?;
-                            paper_rect_screen(rect, point).contains(at).then_some((table_index, rect))
-                        })
+                    && let Some((table_index, _)) = [
+                        (TABLE_INDEX_BEND, page.bend_table_rect),
+                        (TABLE_INDEX_HOLE, page.hole_table_rect),
+                        (TABLE_INDEX_TOLERANCE, page.tolerance_table_rect),
+                    ]
+                    .into_iter()
+                    .find_map(|(table_index, rect)| {
+                        let rect = rect?;
+                        paper_rect_screen(rect, point).contains(at).then_some((table_index, rect))
+                    })
                 {
                     hit_annotation = true;
                     view.selected_view = None;
@@ -7741,6 +8331,7 @@ impl Preview {
                     view.selected_requirements = None;
                     view.selected_bend_callout = None;
                     view.selected_hole_callout = None;
+                    view.selected_tolerance_item = None;
                     view.selected_edge = None;
                     view.highlighted_view_label = None;
                     view.section_offset = None;
@@ -7748,7 +8339,26 @@ impl Preview {
                     view.selected_table = Some((index, table_index));
                     view.bend_table_editor = None;
                     view.hole_table_editor = None;
+                    view.tolerance_table_editor = None;
                     view.hole_datum_pick = None;
+                    ui.ctx().request_repaint();
+                }
+                if !hit_annotation && let Some(selection) = tolerance::tolerance_item_at(page, local, 7.0 / view.canvas.scale.max(1e-6), index) {
+                    hit_annotation = true;
+                    view.selected_view = None;
+                    view.selected_break = None;
+                    view.selected_modifier = None;
+                    view.selected_dimension = None;
+                    view.selected_leader = None;
+                    view.selected_requirements = None;
+                    view.selected_table = None;
+                    view.selected_bend_callout = None;
+                    view.selected_hole_callout = None;
+                    view.selected_edge = None;
+                    view.highlighted_view_label = None;
+                    view.section_offset = None;
+                    view.section_letter = None;
+                    view.selected_tolerance_item = Some(selection);
                     ui.ctx().request_repaint();
                 }
                 if !hit_annotation
@@ -7762,6 +8372,7 @@ impl Preview {
                     view.selected_dimension = None;
                     view.selected_leader = None;
                     view.selected_table = None;
+                    view.selected_tolerance_item = None;
                     view.selected_bend_callout = None;
                     view.selected_hole_callout = None;
                     view.selected_edge = None;
@@ -7947,7 +8558,11 @@ impl Preview {
             {
                 paint_overlay_preview(page, &overlay, screen_colors, dark_paper, &painter, &self.fonts, &mut view.text_galleys, point, scale);
             }
-            for (kind, table_rect) in [(TableDragKind::Bend, page.bend_table_rect), (TableDragKind::Hole, page.hole_table_rect)] {
+            for (kind, table_rect) in [
+                (TableDragKind::Bend, page.bend_table_rect),
+                (TableDragKind::Hole, page.hole_table_rect),
+                (TableDragKind::Tolerance, page.tolerance_table_rect),
+            ] {
                 let Some(table) = table_rect else { continue };
                 let screen_rect = paper_rect_screen(table, point);
                 if let Some(drag) = view.table_drag.as_ref().filter(|d| d.page == index && d.kind == kind) {
@@ -8246,11 +8861,43 @@ impl Preview {
                 && let Some(rect) = match table_index {
                     TABLE_INDEX_BEND => page.bend_table_rect,
                     TABLE_INDEX_HOLE => page.hole_table_rect,
+                    TABLE_INDEX_TOLERANCE => page.tolerance_table_rect,
                     _ => None,
                 }
             {
                 let r = paper_rect_screen(rect, point).expand(2.0);
                 painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+            }
+            if let Some(selection) = view.selected_tolerance_item
+                && match selection {
+                    ToleranceSelection::General { page: page_index }
+                    | ToleranceSelection::Zone { page: page_index, .. }
+                    | ToleranceSelection::Note { page: page_index, .. } => page_index == index,
+                }
+            {
+                match selection {
+                    ToleranceSelection::General { .. } => {
+                        if let Some(rect) = page.general_tolerance_rect {
+                            let r = paper_rect_screen(rect, point).expand(2.0);
+                            painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+                        }
+                    }
+                    ToleranceSelection::Note { index: note_index, .. } => {
+                        if let Some(rect) = page.tolerance_note_rects.get(&note_index) {
+                            let r = paper_rect_screen(*rect, point).expand(2.0);
+                            painter.rect_stroke(r, 2.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+                        }
+                    }
+                    ToleranceSelection::Zone { index: zone_index, .. } => {
+                        if let Some(boundary) = page.tolerance_zone_boundaries.get(zone_index) {
+                            for pair in boundary.points.windows(2) {
+                                let from = point([pair[0][0] + page.sheet.origin_x_mm, pair[0][1]]);
+                                let to = point([pair[1][0] + page.sheet.origin_x_mm, pair[1][1]]);
+                                painter.line_segment([from, to], Stroke::new(2.5, SELECTED));
+                            }
+                        }
+                    }
+                }
             }
             if let Some((selected_page, key)) = &view.selected_bend_callout
                 && *selected_page == index
@@ -8436,6 +9083,69 @@ impl Preview {
                                 }
                                 if ui.button(lang.t("drawing-hole-table-delete", "Delete hole table")).clicked() {
                                     pending_hole = Some(HoleAction::SetTable { page_index: *page_index, table: None, select: false });
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::ToleranceTable { page_index } => {
+                                if ui.button(lang.t("drawing-tolerance-table-reset-position", "Reset table position")).clicked() {
+                                    pick = Some(DrawingAction::SetToleranceTableOrigin { sheet_index: *page_index, origin: None });
+                                    close_menu = true;
+                                }
+                                if view.standalone_host
+                                    && ui.button(lang.t("drawing-tolerance-table-edit", "Edit…")).clicked()
+                                    && let Some(page) = self.pages.get(*page_index)
+                                {
+                                    open_tolerance_table_editor(view, page, *page_index);
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-tolerance-table-delete", "Delete table")).clicked()
+                                    && let Some(page) = self.pages.get(*page_index)
+                                {
+                                    pick = Some(DrawingAction::SetToleranceTable(page, None));
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::GeneralTolerance { page_index } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        open_general_tolerance_editor(view, *page_index, page.general_tolerance.as_ref());
+                                    }
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-roughness-clear", "Clear")).clicked()
+                                    && let Some(page) = self.pages.get(*page_index)
+                                {
+                                    pick = Some(DrawingAction::SetGeneralTolerance(page, None));
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::ToleranceZone { page_index, index } => {
+                                if ui.button(lang.t("drawing-delete", "Delete")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        let mut boundaries = page.tolerance_zone_boundaries.clone();
+                                        if *index < boundaries.len() {
+                                            boundaries.remove(*index);
+                                            pick = Some(DrawingAction::SetToleranceZoneBoundaries(page, boundaries));
+                                        }
+                                    }
+                                    close_menu = true;
+                                }
+                            }
+                            LabelHit::ToleranceNote { page_index, index } => {
+                                if ui.button(lang.t("drawing-label-edit-note", "Edit note…")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        open_requirements_editor(view, page, *page_index, Some(rect));
+                                    }
+                                    close_menu = true;
+                                }
+                                if ui.button(lang.t("drawing-delete", "Delete")).clicked() {
+                                    if let Some(page) = self.pages.get(*page_index) {
+                                        let mut notes = page.tolerance_notes.clone();
+                                        if *index < notes.len() {
+                                            notes.remove(*index);
+                                            pick = Some(DrawingAction::SetToleranceNotes(page, notes));
+                                        }
+                                    }
                                     close_menu = true;
                                 }
                             }
@@ -8757,6 +9467,17 @@ impl Preview {
                     pick = Some(DrawingAction::SetOverallRoughness(page, overall));
                 }
                 roughness::OverallRoughnessEditorOutcome::Cancel => {}
+            }
+        }
+        if let Some(mut editor) = view.general_tolerance_editor.take()
+            && let Some(page) = self.pages.get(editor.page_index)
+        {
+            match editor.show(ui, lang) {
+                tolerance::GeneralToleranceEditorOutcome::Continue => view.general_tolerance_editor = Some(editor),
+                tolerance::GeneralToleranceEditorOutcome::Commit(tolerance) => {
+                    pick = Some(DrawingAction::SetGeneralTolerance(page, tolerance));
+                }
+                tolerance::GeneralToleranceEditorOutcome::Cancel => {}
             }
         }
         if let Some(mut editor) = view.hole_roughness_editor.take()
@@ -15082,6 +15803,469 @@ mod tests {
         drawing.start_render(ctx.clone(), OpenModels::default());
         wait_for_preview(&mut drawing);
         assert!(drawing.pages()[0].overall_roughness.is_none(), "Redo clears it again");
+        let _ = dir;
+    }
+    fn tolerance_editor_harness(drawing: Standalone) -> egui_kittest::Harness<'static, Standalone> {
+        let lang = crate::i18n::I18n::of("en");
+        egui_kittest::Harness::builder().with_size([1100.0, 900.0]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+            },
+            drawing,
+        )
+    }
+
+    fn open_tolerance_dimension_editor(drawing: &mut Standalone) {
+        let page = &drawing.pages()[0];
+        let original = page.annotations()[0].clone();
+        let nominal = page.dimension_label(0).map(|mark| mark.text.clone()).unwrap_or_else(|| "50".into());
+        drawing.view.dimension_editor = Some(leaders::DimensionEditor::open(page, 0, 0, original, nominal));
+    }
+
+    fn send_keys(h: &mut egui_kittest::Harness<'_, Standalone>, events: Vec<egui::Event>) {
+        h.input_mut().events.extend(events);
+        h.run();
+    }
+
+    #[test]
+    fn dimension_tolerance_editor_fields_fits_preview_and_undo_redo() {
+        use egui_kittest::kittest::Queryable;
+        use mcadr_drawing::tolerance::DimensionTolerance;
+        let (dir, path) = make_sheet_flange_drawing("dimension-tolerance-editor", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        add_test_horizontal_dimension(&mut drawing);
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        open_tolerance_dimension_editor(&mut drawing);
+        let mut h = tolerance_editor_harness(drawing);
+        h.run();
+        assert!(h.state().view.dimension_editor_open());
+        assert!(h.query_by_label("Tolerance & fit").is_some(), "tolerance section heading missing: {:?}", harness_texts(&h));
+        // Switch to a tolerance field and enable numbers in brackets.
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).expect("tolerance mode combo").click();
+        h.run();
+        h.get_by_label("Tolerance field").click();
+        h.run();
+        assert!(h.query_by_label("Field").is_some());
+        h.get_by_label("Numbers in brackets").click();
+        h.run();
+        send_keys(&mut h, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        harness_wait_ready(&mut h);
+        h.run();
+        let stored = h.state().pages()[0].annotations()[0].tolerance().cloned().expect("field tolerance stored");
+        assert!(matches!(stored, DimensionTolerance::Field { ref field, show_numeric_in_parens: true, .. } if field == "H7"), "{stored:?}");
+        assert!(harness_texts(&h).iter().any(|text| text.contains("H7")), "{:?}", harness_texts(&h));
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].annotations()[0].tolerance().is_none(), "Undo removes the tolerance");
+        h.state_mut().redo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].annotations()[0].tolerance(), Some(&stored), "Redo restores the tolerance");
+
+        // Reopen and pick an assembly fit; the fit character and clearance/interference are shown live.
+        let mut drawing = h.into_state();
+        drawing.view.dimension_editor = None;
+        open_tolerance_dimension_editor(&mut drawing);
+        let mut h = tolerance_editor_harness(drawing);
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).expect("tolerance mode combo").click();
+        h.run();
+        h.get_by_label("Fit in assembly").click();
+        h.run();
+        let texts = harness_texts(&h);
+        assert!(texts.iter().any(|text| text.contains("Fit character") || text.contains("Enter hole and shaft fields")), "{texts:?}");
+        // Type a clearance-fit shaft field d11.
+        let shaft = h
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|node| node.value().as_deref() == Some("h6"))
+            .expect("shaft field h6 text input");
+        shaft.click();
+        h.run();
+        send_keys(&mut h, vec![key_event(egui::Key::A, egui::Modifiers::COMMAND | egui::Modifiers::CTRL), egui::Event::Text("d11".into())]);
+        let texts = harness_texts(&h);
+        assert!(texts.iter().any(|text| text.contains("Clearance fit")), "clearance fit preview missing: {texts:?}");
+        assert!(texts.iter().any(|text| text.contains("S min") && text.contains("S max")), "clearance limits missing: {texts:?}");
+        // Type an interference-fit shaft field s6.
+        let shaft = h
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|node| node.value().as_deref() == Some("d11"))
+            .expect("shaft field d11 text input");
+        shaft.click();
+        h.run();
+        send_keys(&mut h, vec![key_event(egui::Key::A, egui::Modifiers::COMMAND | egui::Modifiers::CTRL), egui::Event::Text("s6".into())]);
+        let texts = harness_texts(&h);
+        assert!(texts.iter().any(|text| text.contains("Interference fit")), "interference fit preview missing: {texts:?}");
+        send_keys(&mut h, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        harness_wait_ready(&mut h);
+        h.run();
+        let stored = h.state().pages()[0].annotations()[0].tolerance().cloned().expect("fit tolerance stored");
+        assert!(
+            matches!(stored, DimensionTolerance::Fit { ref hole, ref shaft, .. } if hole.field.as_deref() == Some("H7") && shaft.field.as_deref() == Some("s6")),
+            "{stored:?}"
+        );
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        let restored = h.state().pages()[0].annotations()[0].tolerance().cloned().expect("Undo restores the previous field tolerance");
+        assert!(matches!(restored, DimensionTolerance::Field { ref field, .. } if field == "H7"), "{restored:?}");
+        let _ = dir;
+    }
+
+    #[test]
+    fn general_tolerance_editor_syncs_tt_and_undo_redo() {
+        use egui_kittest::kittest::Queryable;
+        use mcadr_drawing::tolerance::{GeneralTolerance, GeneralToleranceClass};
+        let (dir, path) = make_sheet_flange_drawing("general-tolerance-editor", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        add_test_horizontal_dimension(&mut drawing);
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let lang = crate::i18n::I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1360.0, 900.0]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                let total = ui.available_size();
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(340.0, total.y.max(1.0)), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        drawing.decoration_section(ui, &lang, OpenModels::default);
+                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((total.x - 340.0).max(1.0), total.y.max(1.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            drawing.show(ui, &BTreeMap::new(), &lang, OpenModels::default);
+                        },
+                    );
+                });
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("General tolerance").click();
+        h.run();
+        assert!(h.state().view.general_tolerance_editor_open(), "general tolerance editor opens");
+        assert!(h.query_by_label_contains("General tolerance record").is_some());
+        // Select GOST 30893.1 class mode and apply.
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("general tolerance mode combo").click();
+        h.run();
+        h.get_by_label("Accuracy class GOST 30893.1 (f/m/c/v)").click();
+        h.run();
+        h.get_by_label("Apply").click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(!h.state().view.general_tolerance_editor_open());
+        let stored = h.state().pages()[0].general_tolerance.clone().expect("general tolerance saved");
+        assert!(matches!(stored, GeneralTolerance::ByClass { class: GeneralToleranceClass::Medium, .. }), "{stored:?}");
+        let metadata = &h.state().doc().unwrap().sheets()[0]["metadata"];
+        let tt = metadata["drawing.technical_requirements"].to_string();
+        assert!(tt.contains("Общие допуски по ГОСТ 30893.1 — m"), "TT record missing: {tt}");
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].general_tolerance.is_none(), "Undo clears general tolerance");
+        let metadata = &h.state().doc().unwrap().sheets()[0]["metadata"];
+        assert!(!metadata.get("drawing.technical_requirements").is_some_and(|v| v.to_string().contains("Общие допуски")), "Undo removes TT record");
+        h.state_mut().redo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].general_tolerance.is_some(), "Redo restores general tolerance");
+        // The tree row selects the general record and double click opens its editor.
+        let drawing = h.into_state();
+        let tree_lang = crate::i18n::I18n::of("en");
+        let row_label = format!(
+            "{}: {}",
+            tree_lang.t("drawing-general-tolerance-row", "General tolerance"),
+            drawing.pages()[0].general_tolerance.as_ref().unwrap().record_text()
+        );
+        let mut tree = egui_kittest::Harness::builder()
+            .with_size([420.0, 700.0])
+            .build_ui_state(move |ui, drawing: &mut Standalone| drawing.show_tree(ui, &tree_lang), drawing);
+        tree.run();
+        tree.get_by_label(&row_label).click();
+        tree.run();
+        assert_eq!(tree.state().view.selected_tolerance_item(), Some(ToleranceSelection::General { page: 0 }));
+        let row_rect = tree.get_by_label(&row_label).rect();
+        harness_double_click(&mut tree, row_rect.center());
+        tree.run();
+        assert!(tree.state().view.general_tolerance_editor_open(), "double click on the tree row opens the general tolerance editor");
+        let drawing = tree.into_state();
+        let mut h = tolerance_editor_harness(drawing);
+        h.run();
+        h.get_by_label("Clear").click();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].general_tolerance.is_none(), "Clear removes general tolerance");
+        let _ = dir;
+    }
+
+    fn tolerance_table_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let (dir, path) = make_sheet_flange_drawing(name, false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        add_test_horizontal_dimension(&mut drawing);
+        drawing
+            .session_edit(|session| {
+                session.set_dimension_tolerance(
+                    0,
+                    0,
+                    Some(mcadr_drawing::tolerance::DimensionTolerance::Field {
+                        field: "H7".into(),
+                        show_numeric_in_parens: false,
+                        letter_nominal: false,
+                        upper_mm: None,
+                        lower_mm: None,
+                        ledge: false,
+                        dependent_mmc: false,
+                    }),
+                )
+            })
+            .unwrap();
+        drawing.set_sheet_tolerance_table(0, Some(mcadr_model::drawing::ToleranceTableConfig::default()), ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        drawing.session.as_mut().expect("session").save().expect("save tolerance table fixture");
+        (dir, path)
+    }
+
+    fn tolerance_table_screen_center(drawing: &Standalone, screen: Rect) -> Pos2 {
+        let page = &drawing.pages()[0];
+        let [x, y, w, h] = page.tolerance_table_rect.expect("tolerance table rect");
+        let point = |[x, y]: [f64; 2]| drawing.view.canvas.screen(screen, [x + page.sheet.origin_x_mm, y]);
+        point([x + w * 0.5, y + h * 0.5])
+    }
+
+    #[test]
+    fn tolerance_table_tree_selection_drag_and_delete_with_undo_redo() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (dir, path) = tolerance_table_fixture("tolerance-table-d520");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        assert!(drawing.pages()[0].tolerance_table_shown, "table 2 is shown");
+        let before = drawing.pages()[0].tolerance_table_rect.expect("tolerance table rect");
+        let center = tolerance_table_screen_center(&drawing, screen);
+
+        // Sheet click selects table 2 and the tree row; highlight frames the table.
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, TABLE_INDEX_TOLERANCE)));
+        let lang = crate::i18n::I18n::of("en");
+        let table_label = lang.t("drawing-tolerance-table", "Limit deviations table (table 2)");
+        let mut h = bend_tree_canvas_harness(drawing, crate::i18n::I18n::of("en"));
+        h.run();
+        assert_eq!(
+            h.get_by_label(table_label).accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "sheet selection highlights the table 2 tree row"
+        );
+        h.state_mut().clear_selection();
+        h.run();
+        assert_eq!(h.get_by_label(table_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+        h.get_by_label(table_label).click();
+        h.run();
+        assert_eq!(h.state().view.selected_table, Some((0, TABLE_INDEX_TOLERANCE)), "tree click selects table 2");
+        let row_rect = h.get_by_label(table_label).rect();
+        harness_double_click(&mut h, row_rect.center());
+        h.run();
+        assert!(h.state().view.tolerance_table_editor_open(), "double click on the tree row opens the table editor");
+        assert!(h.query_by_label("Limit deviations table (GOST 2.307, table 2)").is_some());
+        h.get_by_label("Close").click();
+        h.run();
+        assert!(!h.state().view.tolerance_table_editor_open());
+
+        // Drag the selected table and check origin + Undo/Redo.
+        let mut drawing = h.into_state();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        idle_frames(&mut drawing, &ctx, screen);
+        let from = tolerance_table_screen_center(&drawing, screen);
+        let to = from + Vec2::new(-70.0, -45.0);
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_drawing_events(&mut drawing, &ctx, screen, vec![egui::Event::PointerMoved(to)]);
+        assert!(drawing.view.table_drag.as_ref().is_some_and(|drag| drag.kind == TableDragKind::Tolerance), "selected table 2 drags");
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        wait_for_preview(&mut drawing);
+        let after = drawing.pages()[0].tolerance_table_rect.expect("moved table 2 rect");
+        assert!((after[0] - before[0]).abs() > 1.0 || (after[1] - before[1]).abs() > 1.0, "table 2 moved: {before:?} -> {after:?}");
+        let origin = &drawing.doc().unwrap().sheets()[0]["metadata"]["drawing.tolerance_table_origin"];
+        assert_eq!(origin.as_array().map(Vec::len), Some(2), "tolerance table origin stored: {origin}");
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let undone = drawing.pages()[0].tolerance_table_rect.expect("undone table 2 rect");
+        assert!((undone[0] - before[0]).abs() < 1e-6 && (undone[1] - before[1]).abs() < 1e-6, "Undo restores table 2 position");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let redone = drawing.pages()[0].tolerance_table_rect.expect("redone table 2 rect");
+        assert!((redone[0] - after[0]).abs() < 1e-6 && (redone[1] - after[1]).abs() < 1e-6, "Redo restores table 2 position");
+
+        // Delete table 2 with Del and restore with Undo/Redo.
+        idle_frames(&mut drawing, &ctx, screen);
+        let center = tolerance_table_screen_center(&drawing, screen);
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(center));
+        assert_eq!(drawing.view.selected_table, Some((0, TABLE_INDEX_TOLERANCE)));
+        run_drawing_events(
+            &mut drawing,
+            &ctx,
+            screen,
+            vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[0].tolerance_table_shown, "Del removes table 2");
+        assert!(drawing.doc().unwrap().sheets()[0]["metadata"].get("drawing.tolerance_table").is_none());
+        assert_eq!(drawing.view.selected_table, None);
+        drawing.undo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[0].tolerance_table_shown, "Undo restores table 2");
+        drawing.redo().unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.pages()[0].tolerance_table_shown, "Redo removes table 2 again");
+
+        // The decoration panel action adds and removes table 2.
+        let table_label = "Limit deviations table (table 2)";
+        let mut panel = egui_kittest::Harness::builder().with_size([520.0, 900.0]).build_ui_state(
+            move |ui, drawing: &mut Standalone| drawing.decoration_section(ui, &crate::i18n::I18n::of("en"), OpenModels::default),
+            drawing,
+        );
+        panel.run();
+        panel.get_by_label(table_label).click();
+        panel.run();
+        harness_wait_ready(&mut panel);
+        panel.run();
+        assert!(panel.state().pages()[0].tolerance_table_shown, "panel action adds table 2");
+        panel.get_by_label(table_label).click();
+        panel.run();
+        harness_wait_ready(&mut panel);
+        panel.run();
+        assert!(!panel.state().pages()[0].tolerance_table_shown, "panel action removes table 2");
+        let _ = dir;
+    }
+
+    #[test]
+    fn tolerance_zone_and_note_tree_selection_and_delete_undo_redo() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use mcadr_model::drawing::{ToleranceNote, ToleranceZoneBoundary};
+        let (dir, path) = make_sheet_flange_drawing("tolerance-zone-note", false);
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let sheet = drawing.doc().unwrap().sheets()[0]["name"].as_str().unwrap().to_owned();
+        let view = drawing.pages()[0].views[0].key();
+        drawing
+            .set_tolerance_zone_boundaries(
+                &sheet,
+                vec![ToleranceZoneBoundary { view, points: vec![[100.0, 140.0], [100.0, 170.0]], tolerance: None, note: None }],
+            )
+            .unwrap();
+        drawing.set_tolerance_notes(&sheet, vec![ToleranceNote::scatter("Разность размеров 0,1 мм.")]).unwrap();
+        drawing.start_render(ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.pages()[0].tolerance_zone_boundaries.len(), 1);
+        assert_eq!(drawing.pages()[0].tolerance_notes.len(), 1);
+        assert!(drawing.pages()[0].general_tolerance_rect.is_none());
+        assert!(drawing.pages()[0].tolerance_note_rects.contains_key(&0), "note rect computed for D520 highlight");
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 750.0));
+        run_drawing_events(&mut drawing, &ctx, screen, vec![]);
+        let note_pos = {
+            let page = &drawing.pages()[0];
+            let rect = page.tolerance_note_rects[&0];
+            drawing.view.canvas.screen(screen, [rect[0] + rect[2] * 0.5 + page.sheet.origin_x_mm, rect[1] + rect[3] * 0.5])
+        };
+        run_drawing_events(&mut drawing, &ctx, screen, click_events(note_pos));
+        assert_eq!(
+            drawing.view.selected_tolerance_item(),
+            Some(ToleranceSelection::Note { page: 0, index: 0 }),
+            "clicking the tolerance note on the sheet selects it"
+        );
+        let lang = crate::i18n::I18n::of("en");
+        let zone_row = lang.f("drawing-tolerance-zone-row", "Zone boundary { $n }", &[("n", "1")]);
+        let note_row = lang.f("drawing-tolerance-note-row", "Tolerance note: { $text }", &[("text", "Разность размеров 0,1 мм.")]);
+        let mut h = bend_tree_canvas_harness(drawing, crate::i18n::I18n::of("en"));
+        h.run();
+        h.get_by_label(&zone_row).click();
+        h.run();
+        assert_eq!(h.state().view.selected_tolerance_item(), Some(ToleranceSelection::Zone { page: 0, index: 0 }));
+        assert_eq!(h.get_by_label(&zone_row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        // Selecting the note replaces the zone selection and highlights it in the tree.
+        h.get_by_label(&note_row).click();
+        h.run();
+        assert_eq!(h.state().view.selected_tolerance_item(), Some(ToleranceSelection::Note { page: 0, index: 0 }));
+        assert_eq!(h.get_by_label(&note_row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        assert_eq!(h.get_by_label(&zone_row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+        let note_rect = h.state().pages()[0].tolerance_note_rects[&0];
+        assert!(note_rect[2] > 1.0 && note_rect[3] > 1.0);
+        // Del removes the selected note, Undo restores it.
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].tolerance_notes.is_empty(), "Del removes the tolerance note");
+        assert_eq!(h.state().view.selected_tolerance_item(), None);
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].tolerance_notes.len(), 1, "Undo restores the tolerance note");
+        // Select the zone again and remove it with Del/Undo/Redo.
+        h.get_by_label(&zone_row).click();
+        h.run();
+        assert_eq!(h.state().view.selected_tolerance_item(), Some(ToleranceSelection::Zone { page: 0, index: 0 }));
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].tolerance_zone_boundaries.is_empty(), "Del removes the zone boundary");
+        h.state_mut().undo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert_eq!(h.state().pages()[0].tolerance_zone_boundaries.len(), 1, "Undo restores the zone boundary");
+        h.state_mut().redo().unwrap();
+        h.run();
+        harness_wait_ready(&mut h);
+        h.run();
+        assert!(h.state().pages()[0].tolerance_zone_boundaries.is_empty(), "Redo removes the zone boundary again");
         let _ = dir;
     }
 }

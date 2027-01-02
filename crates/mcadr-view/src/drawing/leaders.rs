@@ -197,6 +197,7 @@ pub(crate) enum TwoRowMini<'a> {
         qualifier: Option<&'a mut DimensionQualifier>,
         surface_link: Option<&'a mut SurfaceLink>,
         all_reference: bool,
+        tolerance: Option<&'a mut super::tolerance::DimensionToleranceDraft>,
     },
 }
 
@@ -504,7 +505,7 @@ impl TwoRowInlineEditor {
                                     ui.selectable_value(*ending, Some(LeaderEnding::None), lang.t("drawing-settings-leader-ending-none", "None"));
                                 });
                             }
-                            TwoRowMini::Dimension { reference, role, qualifier, surface_link, all_reference } => {
+                            TwoRowMini::Dimension { reference, role, qualifier, surface_link, all_reference, tolerance: _ } => {
                                 if let Some(reference) = reference {
                                     let response = ui.checkbox(reference, lang.t("drawing-inline-reference", "Reference (*)"));
                                     if *all_reference {
@@ -588,6 +589,11 @@ impl TwoRowInlineEditor {
                             }
                         }
                     });
+                    if let TwoRowMini::Dimension { tolerance, .. } = mini
+                        && let Some(tolerance) = tolerance.as_deref_mut()
+                    {
+                        tolerance.show(ui, lang);
+                    }
                 });
                 mini_rect = response.response.rect;
             });
@@ -947,6 +953,7 @@ pub(crate) struct DimensionEditor {
     qualifier: Option<DimensionQualifier>,
     surface_link: Option<SurfaceLink>,
     all_reference: bool,
+    pub(crate) tolerance: Option<super::tolerance::DimensionToleranceDraft>,
     inline: TwoRowInlineEditor,
 }
 
@@ -961,8 +968,12 @@ impl DimensionEditor {
         let qualifier = original.qualifier();
         let surface_link = original.surface_link();
         let all_reference = page.all_dimensions_reference;
+        let nominal_mm = page.annotation_nominal_mm(&original).or_else(|| parse_nominal_label(&nominal));
+        let tolerance = original.supports_tolerance().then(|| {
+            super::tolerance::DimensionToleranceDraft::new(original.tolerance(), nominal_mm, matches!(original, DrawingAnnotation::Angular(_)))
+        });
         let inline = TwoRowInlineEditor::new(original.note().unwrap_or("").to_owned(), original.note_below().unwrap_or("").to_owned());
-        Self { page_index, original, anchor_mm, nominal, reference, role, qualifier, surface_link, all_reference, inline }
+        Self { page_index, original, anchor_mm, nominal, reference, role, qualifier, surface_link, all_reference, tolerance, inline }
     }
 
     pub(crate) fn updated(&self) -> DrawingAnnotation {
@@ -982,6 +993,9 @@ impl DimensionEditor {
         if let Some(surface_link) = self.surface_link {
             updated.set_surface_link(surface_link);
         }
+        if self.original.supports_tolerance() {
+            super::tolerance::apply_tolerance_draft(&mut updated, self.tolerance.as_ref());
+        }
         updated
     }
 
@@ -994,13 +1008,28 @@ impl DimensionEditor {
             qualifier: self.qualifier.as_mut(),
             surface_link: self.surface_link.as_mut(),
             all_reference: self.all_reference,
+            tolerance: self.tolerance.as_mut(),
         };
         match self.inline.show(ui, viewport, anchor, TwoRowAnchorSide::Center, Some(&self.nominal), hints, lang, &mut mini) {
             TwoRowOutcome::Continue => DimensionEditorOutcome::Continue,
-            TwoRowOutcome::Commit => DimensionEditorOutcome::Commit(self.updated()),
+            TwoRowOutcome::Commit => {
+                if self.tolerance.as_ref().is_some_and(|tolerance| tolerance.validation_error().is_some()) {
+                    DimensionEditorOutcome::Continue
+                } else {
+                    DimensionEditorOutcome::Commit(self.updated())
+                }
+            }
             TwoRowOutcome::Cancel => DimensionEditorOutcome::Cancel,
         }
     }
+}
+
+fn parse_nominal_label(text: &str) -> Option<f64> {
+    let filtered: String = text.chars().filter(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    filtered.replace(',', ".").parse().ok()
 }
 
 const TOOLBAR_HEIGHT_PX: f32 = 92.0;

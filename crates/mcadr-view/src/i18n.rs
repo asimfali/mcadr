@@ -218,6 +218,7 @@ mod tests {
             include_str!("drawing/leaders.rs"),
             include_str!("drawing/roughness.rs"),
             include_str!("drawing/title_block_editor.rs"),
+            include_str!("drawing/tolerance.rs"),
             include_str!("app/linked_properties.rs"),
         ];
         let mut asked: Vec<&str> = sources

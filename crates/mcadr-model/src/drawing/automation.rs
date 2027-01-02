@@ -3893,10 +3893,10 @@ pub fn sync_reference_technical_requirements(page: &DrawingPage, template: &Stan
         lines.push(marked_note(&style.fitting_allowance_mark, &style.fitting_allowance_note));
     }
     if let Some(general) = &page.general_tolerance {
-        super::push_unique_requirement(&mut lines, &general.record_text());
+        let _ = super::push_unique_requirement(&mut lines, &general.record_text());
     }
     for note in &page.tolerance_notes {
-        super::push_unique_requirement(&mut lines, &note.record_text());
+        let _ = super::push_unique_requirement(&mut lines, &note.record_text());
     }
     lines
 }

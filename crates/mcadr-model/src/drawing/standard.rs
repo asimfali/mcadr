@@ -26,6 +26,14 @@ fn revision(template: &Value, ancestors: &[String]) -> Result<String, String> {
 
 fn overlay(base: &mut Value, changes: &Value) {
     if let (Some(map), Some(fields)) = (base.as_object_mut(), changes.as_object()) {
+        // Internally tagged enums (e.g. `GeneralTolerance`) cannot be merged field-wise across
+        // variants: the old variant fields would remain next to the new `kind` tag.
+        if let (Some(old_kind), Some(new_kind)) = (map.get("kind"), fields.get("kind"))
+            && old_kind != new_kind
+        {
+            *base = changes.clone();
+            return;
+        }
         for (key, value) in fields {
             overlay(map.entry(key).or_insert(Value::Null), value);
         }

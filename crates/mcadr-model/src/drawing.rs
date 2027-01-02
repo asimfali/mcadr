@@ -412,6 +412,10 @@ pub struct DrawingPage {
     pub tolerance_zone_boundaries: Vec<ToleranceZoneBoundary>,
     /// Technical-requirement tolerance notes (cl. 6.10, 6.12).
     pub tolerance_notes: Vec<ToleranceNote>,
+    /// Ink rectangle of the generated general-tolerance TT item, for D520 selection/highlight.
+    pub general_tolerance_rect: Option<[f64; 4]>,
+    /// Ink rectangles of technical-requirement tolerance notes keyed by `tolerance_notes` index.
+    pub tolerance_note_rects: BTreeMap<usize, [f64; 4]>,
     /// Placed local roughness marks of this layout (for norm-control and the UI).
     pub roughness_marks: Vec<PlacedRoughnessMark>,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
@@ -594,6 +598,11 @@ impl DrawingPage {
     /// Drawing automation settings carried by the view geometries of this sheet.
     pub fn automation_settings(&self) -> mcadr_drawing::sheet::DrawingAutomationSettings {
         self.dimension_views.values().next().map(|geometry| geometry.automation.clone()).unwrap_or_default()
+    }
+
+    /// Exact nominal in model millimetres of a resolved dimension annotation, when available.
+    pub fn annotation_nominal_mm(&self, annotation: &DrawingAnnotation) -> Option<f64> {
+        self.resolve_annotation(annotation).and_then(|placed| placed.geometry.nominal_mm())
     }
 
     pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
@@ -2503,6 +2512,8 @@ fn layout_sources(
             tolerance_table_rows: Vec::new(),
             tolerance_zone_boundaries: Vec::new(),
             tolerance_notes: Vec::new(),
+            general_tolerance_rect: None,
+            tolerance_note_rects: BTreeMap::new(),
             roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),
@@ -3055,11 +3066,15 @@ fn layout_sources(
                 requirements.push(ref_style.reference_note_plural.clone());
             }
         }
+        let mut general_requirement_index = None;
         if let Some(general) = &page.general_tolerance {
-            push_unique_requirement(&mut requirements, &general.record_text());
+            let record = general.record_text();
+            general_requirement_index = push_unique_requirement(&mut requirements, &record);
         }
+        let mut note_requirement_indices = Vec::with_capacity(page.tolerance_notes.len());
         for note in &page.tolerance_notes {
-            push_unique_requirement(&mut requirements, &note.record_text());
+            let record = note.record_text();
+            note_requirement_indices.push(push_unique_requirement(&mut requirements, &record));
         }
         let req_x_min = page.sheet.frame.x + page.sheet.frame.w - title_width_mm;
         let req_x_max = page.sheet.frame.x + page.sheet.frame.w;
@@ -3070,6 +3085,15 @@ fn layout_sources(
             }
         }
         let req_layout = layout_technical_requirements_detailed(&requirements, page.sheet.frame, title_width_mm, req_base_y, &req_style, req_face);
+        let item_rects = requirement_item_rects(&requirements, &req_layout.texts);
+        page.general_tolerance_rect = general_requirement_index.and_then(|index| item_rects.get(index).copied().flatten());
+        page.tolerance_note_rects = note_requirement_indices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(note_index, item_index)| {
+                item_index.and_then(|index| item_rects.get(index).copied().flatten()).map(|rect| (note_index, rect))
+            })
+            .collect();
         let req_start = page.sheet.texts.len();
         page.sheet.append_texts(req_layout.texts);
         page.tech_req_rects = req_layout.column_rects;
@@ -12111,15 +12135,67 @@ fn requirement_key(line: &str) -> String {
     trimmed[index..].trim().trim_end_matches('.').trim().to_lowercase()
 }
 
-fn push_unique_requirement(lines: &mut Vec<String>, text: &str) {
+fn push_unique_requirement(lines: &mut Vec<String>, text: &str) -> Option<usize> {
     let text = text.trim();
     if text.is_empty() {
-        return;
+        return None;
     }
     let key = requirement_key(text);
-    if !lines.iter().any(|line| requirement_key(line) == key) {
-        lines.push(text.to_owned());
+    if let Some(index) = lines.iter().position(|line| requirement_key(line) == key) {
+        return Some(index);
     }
+    lines.push(text.to_owned());
+    Some(lines.len() - 1)
+}
+
+/// Maps each technical-requirement input item to the paper rectangle of all wrapped lines
+/// produced for it by `layout_technical_requirements_detailed` (GOST 2.316).
+fn requirement_item_rects(requirements: &[String], texts: &[PlacedText]) -> Vec<Option<[f64; 4]>> {
+    let items: Vec<&str> = requirements.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
+    let single = items.len() == 1;
+    let formatted: Vec<String> =
+        items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                if single || item.starts_with(|c: char| c.is_ascii_digit() || c == '*') {
+                    (*item).to_owned()
+                } else {
+                    format!("{} {item}", index + 1)
+                }
+            })
+            .collect();
+    let mut out = vec![None; items.len()];
+    let mut cursor = 0usize;
+    for (index, item) in formatted.iter().enumerate() {
+        let start = cursor;
+        let mut remaining = item.as_str();
+        while cursor < texts.len() {
+            let Some(rest) = remaining.strip_prefix(texts[cursor].text.as_str()) else { break };
+            remaining = rest.trim_start();
+            cursor += 1;
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        if cursor > start {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for text in &texts[start..cursor] {
+                let [x0, y0, x1, y1] = placed_text_rect(text);
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+            }
+            if min_x.is_finite() && min_y.is_finite() {
+                out[index] = Some([min_x, min_y, max_x - min_x, max_y - min_y]);
+            }
+        }
+    }
+    out
 }
 
 fn collect_tolerance_table_rows(page: &DrawingPage) -> Vec<ToleranceTableRow> {
@@ -23489,6 +23565,8 @@ mod tests {
             tolerance_table_rows: Vec::new(),
             tolerance_zone_boundaries: Vec::new(),
             tolerance_notes: Vec::new(),
+            general_tolerance_rect: None,
+            tolerance_note_rects: BTreeMap::new(),
             roughness_marks: Vec::new(),
             hatch: template.hatch,
             section_mark: template.section_mark.clone(),

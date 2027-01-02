@@ -419,3 +419,43 @@ fn zone_boundary_is_thin_and_not_drawn_through_hatched_material() {
     assert!(boundary_segments.len() >= 2, "boundary must be trimmed inside hatched material: {boundary_segments:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn model_session_tolerance_commands_roundtrip_metadata_and_pages() {
+    let mut s = plate_session(100.0, 50.0);
+    add_linear(&mut s, "horizontal", [150.0, 170.0], Some(json!({"kind": "field", "field": "H7", "show_numeric_in_parens": true})), json!({}));
+    let view = page(&s).views[0].key();
+    run(&mut s, "set_dimension_tolerance", json!({"sheet": "drawing", "index": 0, "tolerance": {"kind": "symmetric", "value_mm": 0.1}}));
+    run(&mut s, "set_general_tolerance", json!({"sheet": "drawing", "tolerance": {"kind": "by_class", "class": "m"}}));
+    run(&mut s, "set_tolerance_table", json!({"sheet": "drawing", "table": {}}));
+    run(&mut s, "set_tolerance_table_origin", json!({"sheet": "drawing", "origin": [120.0, 90.0]}));
+    run(
+        &mut s,
+        "set_tolerance_zone_boundaries",
+        json!({"sheet": "drawing", "boundaries": [{"view": serde_json::to_value(view).unwrap(), "points": [[100.0, 130.0], [110.0, 140.0]]}]}),
+    );
+    run(&mut s, "set_tolerance_notes", json!({"sheet": "drawing", "notes": [{"kind": "scatter", "text": "Разность размеров 0,1 мм."}]}));
+    let p = page(&s);
+    assert!(
+        matches!(p.annotations()[0].tolerance(), Some(mcadr_drawing::tolerance::DimensionTolerance::Symmetric { value_mm, .. }) if (value_mm - 0.1).abs() < 1e-12)
+    );
+    assert!(p.general_tolerance.is_some());
+    assert!(p.tolerance_table_config.is_some());
+    assert_eq!(p.tolerance_table_config.as_ref().and_then(|c| c.origin), Some([120.0, 90.0]));
+    assert_eq!(p.tolerance_zone_boundaries.len(), 1);
+    assert_eq!(p.tolerance_notes.len(), 1);
+    let metadata = &s.graph().nodes()[s.graph().find("drawing").unwrap() as usize].metadata;
+    let tt = metadata["drawing.technical_requirements"].to_string();
+    assert!(tt.contains("Общие допуски по ГОСТ 30893.1 — m"), "{tt}");
+    assert!(tt.contains("Разность размеров 0,1 мм."), "{tt}");
+
+    run(&mut s, "set_general_tolerance", json!({"sheet": "drawing", "tolerance": null}));
+    run(&mut s, "set_tolerance_table", json!({"sheet": "drawing", "table": null}));
+    run(&mut s, "set_tolerance_zone_boundaries", json!({"sheet": "drawing", "boundaries": []}));
+    run(&mut s, "set_tolerance_notes", json!({"sheet": "drawing", "notes": []}));
+    let p = page(&s);
+    assert!(p.general_tolerance.is_none());
+    assert!(p.tolerance_table_config.is_none());
+    assert!(p.tolerance_zone_boundaries.is_empty());
+    assert!(p.tolerance_notes.is_empty());
+}

@@ -1147,6 +1147,99 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "set_dimension_tolerance",
+        description: "Set or clear structured limit deviations, tolerance field or fit of drawing annotation `index` on `sheet` as one undoable step.",
+        params: || {
+            json!({"type":"object","required":["sheet","index"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"index":{"type":"integer","minimum":0},
+            "tolerance":schemars::schema_for!(Option<mcadr_drawing::tolerance::DimensionTolerance>)}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let index = p.get("index").and_then(Value::as_u64).ok_or("index must be a non-negative integer")? as usize;
+            let tolerance =
+                serde_json::from_value::<Option<mcadr_drawing::tolerance::DimensionTolerance>>(p.get("tolerance").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("invalid tolerance: {e}"))?;
+            s.set_dimension_tolerance(sheet, index, tolerance)
+        },
+    },
+    Command {
+        name: "set_general_tolerance",
+        description: "Set or clear the general tolerance record (GOST 2.307 table 1) of a drawing sheet and sync it in technical requirements.",
+        params: || {
+            json!({"type":"object","required":["sheet"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},
+            "tolerance":schemars::schema_for!(Option<mcadr_drawing::tolerance::GeneralTolerance>)}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let tolerance =
+                serde_json::from_value::<Option<mcadr_drawing::tolerance::GeneralTolerance>>(p.get("tolerance").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("invalid general tolerance: {e}"))?;
+            s.set_general_tolerance(sheet, tolerance)
+        },
+    },
+    Command {
+        name: "set_tolerance_table",
+        description: "Set or remove the automatic limit-deviation table (GOST 2.307 table 2) configuration of a drawing sheet.",
+        params: || {
+            json!({"type":"object","required":["sheet"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},
+            "table":schemars::schema_for!(Option<crate::drawing::ToleranceTableConfig>)}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let table = serde_json::from_value::<Option<crate::drawing::ToleranceTableConfig>>(p.get("table").cloned().unwrap_or(Value::Null))
+                .map_err(|e| format!("invalid tolerance table: {e}"))?;
+            s.set_sheet_tolerance_table(sheet, table)
+        },
+    },
+    Command {
+        name: "set_tolerance_table_origin",
+        description: "Set or reset the manual bottom-left origin of the limit-deviation table on a drawing sheet.",
+        params: || {
+            json!({"type":"object","required":["sheet"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"origin":{"type":["array","null"],"items":{"type":"number"},"minItems":2,"maxItems":2}}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let origin = serde_json::from_value::<Option<[f64; 2]>>(p.get("origin").cloned().unwrap_or(Value::Null))
+                .map_err(|e| format!("invalid tolerance table origin: {e}"))?;
+            s.set_sheet_tolerance_table_origin(sheet, origin)
+        },
+    },
+    Command {
+        name: "set_tolerance_zone_boundaries",
+        description: "Replace zone boundaries with different limit deviations (GOST 2.307 cl. 6.9) on a drawing sheet.",
+        params: || {
+            json!({"type":"object","required":["sheet"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},
+            "boundaries":{"type":"array","items":schemars::schema_for!(crate::drawing::ToleranceZoneBoundary)}}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let boundaries: Vec<crate::drawing::ToleranceZoneBoundary> =
+                serde_json::from_value(p.get("boundaries").cloned().unwrap_or_else(|| json!([])))
+                    .map_err(|e| format!("invalid tolerance zone boundaries: {e}"))?;
+            s.set_tolerance_zone_boundaries(sheet, boundaries)
+        },
+    },
+    Command {
+        name: "set_tolerance_notes",
+        description: "Replace technical-requirement tolerance notes (scatter, accumulated error, hole axes; cl. 6.10/6.12) on a drawing sheet.",
+        params: || {
+            json!({"type":"object","required":["sheet"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},
+            "notes":{"type":"array","items":schemars::schema_for!(crate::drawing::ToleranceNote)}}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let notes: Vec<crate::drawing::ToleranceNote> =
+                serde_json::from_value(p.get("notes").cloned().unwrap_or_else(|| json!([]))).map_err(|e| format!("invalid tolerance notes: {e}"))?;
+            s.set_tolerance_notes(sheet, notes)
+        },
+    },
+    Command {
         name: "set_dimension_semantics",
         description: "Set reference flag, role (working/overall/mounting/mating) and qualifier (none/tool_controlled/approximate/fitting_allowance) of drawing annotation `index` on `sheet` as one undoable step.",
         params: || {
@@ -3972,6 +4065,210 @@ impl Session {
             metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
         } else {
             metadata.insert(TECHNICAL_REQUIREMENTS_KEY.into(), serde_json::to_value(&lines).map_err(|e| e.to_string())?);
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_dimension_tolerance(
+        &mut self,
+        sheet: &str,
+        index: usize,
+        tolerance: Option<mcadr_drawing::tolerance::DimensionTolerance>,
+    ) -> Result<Value, String> {
+        if let Some(tolerance) = &tolerance
+            && !tolerance.is_valid()
+        {
+            return Err("invalid dimension tolerance".into());
+        }
+        use crate::drawing::dimensions::METADATA_KEY;
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let annotations = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut).ok_or("drawing dimensions are missing")?;
+        let entry = annotations.get_mut(index).ok_or_else(|| format!("drawing annotation index {index} is out of range"))?;
+        let mut annotation: DrawingAnnotation = serde_json::from_value(entry.clone()).map_err(|e| format!("invalid drawing annotation: {e}"))?;
+        if !annotation.set_tolerance(tolerance) {
+            return Err("this annotation does not support limit deviations".into());
+        }
+        *entry = serde_json::to_value(annotation).map_err(|e| e.to_string())?;
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_general_tolerance(&mut self, sheet: &str, tolerance: Option<mcadr_drawing::tolerance::GeneralTolerance>) -> Result<Value, String> {
+        if let Some(tolerance) = &tolerance
+            && !tolerance.is_valid()
+        {
+            return Err("invalid general tolerance".into());
+        }
+        use crate::drawing::dimensions::TECHNICAL_REQUIREMENTS_KEY;
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let old_record = metadata
+            .get(crate::drawing::GENERAL_TOLERANCE_KEY)
+            .cloned()
+            .map(serde_json::from_value::<Option<mcadr_drawing::tolerance::GeneralTolerance>>)
+            .transpose()
+            .map_err(|e| format!("invalid general tolerance: {e}"))?
+            .flatten()
+            .map(|general| general.record_text());
+        let mut lines: Vec<String> = metadata
+            .get(TECHNICAL_REQUIREMENTS_KEY)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid technical requirements: {e}"))?
+            .unwrap_or_default();
+        let normalize = |line: &str| line.trim().trim_end_matches('.').trim().to_lowercase();
+        if let Some(old_record) = &old_record {
+            let key = normalize(old_record);
+            lines.retain(|line| normalize(line) != key);
+        }
+        match &tolerance {
+            Some(general) => {
+                metadata.insert(crate::drawing::GENERAL_TOLERANCE_KEY.into(), serde_json::to_value(general).map_err(|e| e.to_string())?);
+                let record = general.record_text();
+                let key = normalize(&record);
+                if !lines.iter().any(|line| normalize(line) == key) {
+                    lines.push(record);
+                }
+            }
+            None => {
+                metadata.remove(crate::drawing::GENERAL_TOLERANCE_KEY);
+            }
+        }
+        if lines.is_empty() {
+            metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
+        } else {
+            metadata.insert(TECHNICAL_REQUIREMENTS_KEY.into(), serde_json::to_value(lines).map_err(|e| e.to_string())?);
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_sheet_tolerance_table(&mut self, sheet: &str, table: Option<crate::drawing::ToleranceTableConfig>) -> Result<Value, String> {
+        if let Some(table) = &table
+            && !table.is_valid()
+        {
+            return Err("tolerance table origin must be finite".into());
+        }
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        match table {
+            Some(table) => {
+                metadata.insert(crate::drawing::TOLERANCE_TABLE_KEY.into(), serde_json::to_value(&table).map_err(|e| e.to_string())?);
+            }
+            None => {
+                metadata.remove(crate::drawing::TOLERANCE_TABLE_KEY);
+                metadata.remove(crate::drawing::TOLERANCE_TABLE_ORIGIN_KEY);
+            }
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_sheet_tolerance_table_origin(&mut self, sheet: &str, origin: Option<[f64; 2]>) -> Result<Value, String> {
+        if let Some(origin) = origin
+            && !origin.iter().all(|value| value.is_finite())
+        {
+            return Err("tolerance table origin must be finite".into());
+        }
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        match origin {
+            Some(origin) => {
+                metadata.insert(crate::drawing::TOLERANCE_TABLE_ORIGIN_KEY.into(), serde_json::to_value(origin).map_err(|e| e.to_string())?);
+                if !metadata.contains_key(crate::drawing::TOLERANCE_TABLE_KEY) {
+                    metadata.insert(
+                        crate::drawing::TOLERANCE_TABLE_KEY.into(),
+                        serde_json::to_value(crate::drawing::ToleranceTableConfig::default()).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            None => {
+                metadata.remove(crate::drawing::TOLERANCE_TABLE_ORIGIN_KEY);
+                if let Some(config) = metadata.get_mut(crate::drawing::TOLERANCE_TABLE_KEY).and_then(Value::as_object_mut) {
+                    config.remove("origin");
+                }
+            }
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_tolerance_zone_boundaries(&mut self, sheet: &str, boundaries: Vec<crate::drawing::ToleranceZoneBoundary>) -> Result<Value, String> {
+        if let Some(boundary) = boundaries.iter().find(|boundary| !boundary.is_valid()) {
+            return Err(format!("invalid tolerance zone boundary at {:?}", boundary.points));
+        }
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        if boundaries.is_empty() {
+            metadata.remove(crate::drawing::TOLERANCE_ZONE_BOUNDARIES_KEY);
+        } else {
+            metadata.insert(crate::drawing::TOLERANCE_ZONE_BOUNDARIES_KEY.into(), serde_json::to_value(&boundaries).map_err(|e| e.to_string())?);
+        }
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_tolerance_notes(&mut self, sheet: &str, notes: Vec<crate::drawing::ToleranceNote>) -> Result<Value, String> {
+        if notes.iter().any(|note| !note.is_valid()) {
+            return Err("tolerance note text must not be empty".into());
+        }
+        use crate::drawing::dimensions::TECHNICAL_REQUIREMENTS_KEY;
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let old_notes: Vec<crate::drawing::ToleranceNote> = metadata
+            .get(crate::drawing::TOLERANCE_NOTES_KEY)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid tolerance notes: {e}"))?
+            .unwrap_or_default();
+        let mut lines: Vec<String> = metadata
+            .get(TECHNICAL_REQUIREMENTS_KEY)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid technical requirements: {e}"))?
+            .unwrap_or_default();
+        let normalize = |line: &str| line.trim().trim_end_matches('.').trim().to_lowercase();
+        let old_keys: std::collections::BTreeSet<String> = old_notes.iter().map(|note| normalize(&note.record_text())).collect();
+        lines.retain(|line| !old_keys.contains(&normalize(line)));
+        for note in &notes {
+            let record = note.record_text();
+            let key = normalize(&record);
+            if !lines.iter().any(|line| normalize(line) == key) {
+                lines.push(record);
+            }
+        }
+        if notes.is_empty() {
+            metadata.remove(crate::drawing::TOLERANCE_NOTES_KEY);
+        } else {
+            metadata.insert(crate::drawing::TOLERANCE_NOTES_KEY.into(), serde_json::to_value(&notes).map_err(|e| e.to_string())?);
+        }
+        if lines.is_empty() {
+            metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
+        } else {
+            metadata.insert(TECHNICAL_REQUIREMENTS_KEY.into(), serde_json::to_value(lines).map_err(|e| e.to_string())?);
         }
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())

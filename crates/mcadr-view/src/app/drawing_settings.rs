@@ -12,6 +12,7 @@ use mcadr_drawing::sheet::{
     Orientation, PartBreakSettings, PartBreakStyle, SectionMarkStyle, SheetSpec, SmartDimensionRules, SmartViewInsideMode, SmartViewSettings,
     StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
+use mcadr_drawing::tolerance::{DimensionTolerance, FitDisplayMode, FitPart, GeneralTolerance, GeneralToleranceClass, GeneralToleranceForm};
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
 use serde_json::json;
@@ -33,6 +34,7 @@ enum DrawingSettingsSection {
     SmartDimensions,
     Leaders,
     Roughness,
+    Tolerance,
     HoleTable,
     Hatch,
     SectionMark,
@@ -58,6 +60,7 @@ const APPEARANCE_BEFORE_VIEWS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::SmartDimensions,
     DrawingSettingsSection::Leaders,
     DrawingSettingsSection::Roughness,
+    DrawingSettingsSection::Tolerance,
     DrawingSettingsSection::HoleTable,
 ];
 
@@ -103,6 +106,8 @@ const AUTOMATION_BENDS_FIELDS: &[&str] = &[
 const AUTOMATION_LEADERS_FIELDS: &[&str] = &["leader_auto_ending_by_target", "leader_avoid_obstacles", "roughness_fallback_order"];
 
 const AUTOMATION_NORMCONTROL_FIELDS: &[&str] = &[
+    "dim_check_tolerance_fields",
+    "dim_check_general_tolerance",
     "leader_check_intersections",
     "tt_check_reference_sync",
     "tt_check_all_reference_mode",
@@ -150,6 +155,7 @@ impl DrawingSettingsSection {
             Self::SmartDimensions => i18n.t("drawing-settings-sec-smart-dimensions", "Smart dimension").to_owned(),
             Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
             Self::Roughness => i18n.t("drawing-settings-sec-roughness", "Roughness (GOST 2.309)").to_owned(),
+            Self::Tolerance => i18n.t("drawing-settings-sec-tolerance", "Tolerances (GOST 2.307)").to_owned(),
             Self::HoleTable => i18n.t("drawing-settings-sec-hole-table", "Hole table").to_owned(),
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
@@ -310,6 +316,7 @@ impl DrawingSettings {
         let valid_smart = state.draft.smart_dimensions.valid();
         let valid_leaders = state.draft.leaders.valid();
         let valid_roughness = state.draft.roughness.valid();
+        let valid_tolerance = state.draft.tolerance.valid();
         let valid_hatch = state.draft.hatch.valid();
         let valid_section_mark = state.draft.section_mark.valid();
         let valid_part_break = state.draft.part_break.valid();
@@ -331,6 +338,7 @@ impl DrawingSettings {
             && valid_smart
             && valid_leaders
             && valid_roughness
+            && valid_tolerance
             && valid_hatch
             && valid_section_mark
             && valid_part_break
@@ -408,6 +416,15 @@ impl DrawingSettings {
                 i18n.t(
                     "drawing-settings-roughness-error",
                     "Roughness: font scale 0.5–3, H/h ratio 1.5–3, all-around diameter 4–5 mm, overall margin 5–10 mm, overall scale 1–2.5, non-negative gaps and padding, line spacing 1–3.",
+                ),
+            );
+        }
+        if !valid_tolerance {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-tolerance-error",
+                    "Tolerances: deviation font scale 0.3–1, minimum height 1–10 mm, and a valid default general tolerance record.",
                 ),
             );
         }
@@ -564,6 +581,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::SmartDimensions => state.show_smart_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::Roughness => state.show_roughness_section(ui, i18n, dark_paper),
+                DrawingSettingsSection::Tolerance => state.show_tolerance_section(ui, i18n, dark_paper),
                 DrawingSettingsSection::HoleTable => state.show_hole_table_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
@@ -779,6 +797,7 @@ impl DrawingSettings {
             DrawingSettingsSection::SmartDimensions => changed_fields("smart_dimensions", json!(d.smart_dimensions)),
             DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
             DrawingSettingsSection::Roughness => changed_fields("roughness", json!(d.roughness)),
+            DrawingSettingsSection::Tolerance => changed_fields("tolerance", json!(d.tolerance)),
             DrawingSettingsSection::HoleTable => changed_fields("hole_table", json!(d.hole_table)),
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
@@ -2411,6 +2430,84 @@ impl DrawingSettings {
         draw_roughness_preview(ui, &self.draft, dark_paper, i18n);
     }
 
+    fn show_tolerance_section(&mut self, ui: &mut egui::Ui, i18n: &I18n, dark_paper: bool) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "tolerance",
+            draft: &mut self.draft.tolerance,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.tolerance.clone()),
+            shown: false,
+        };
+        show_param_grid("drawing-tolerance-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "deviation_font_scale",
+                i18n.t("drawing-settings-tolerance-font-scale", "Deviation font scale (0.3–1)"),
+                |t| &mut t.deviation_font_scale,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.02).range(0.3..=1.0).min_decimals(2).max_decimals(3));
+                },
+            );
+            grid.row(
+                ui,
+                "min_deviation_height_mm",
+                i18n.t("drawing-settings-tolerance-min-height", "Minimum deviation font height, mm (1–10)"),
+                |t| &mut t.min_deviation_height_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
+                "fit_style_linear",
+                i18n.t("drawing-settings-tolerance-fit-linear", "Write fit fields in one line (H11/d11)"),
+                |t| &mut t.fit_style_linear,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "default_show_numeric_in_parens",
+                i18n.t("drawing-settings-tolerance-show-parens", "Show numerical deviations in brackets by default"),
+                |t| &mut t.default_show_numeric_in_parens,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "trailing_zero_alignment",
+                i18n.t("drawing-settings-tolerance-align-zeros", "Align decimal places with trailing zeros (cl. 6.7)"),
+                |t| &mut t.trailing_zero_alignment,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "omit_zero_deviation",
+                i18n.t("drawing-settings-tolerance-omit-zero", "Omit zero deviations on the drawing (cl. 6.6)"),
+                |t| &mut t.omit_zero_deviation,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "default_general_tolerance",
+                i18n.t("drawing-settings-tolerance-general", "Default general tolerance record (cl. 6.1–6.2)"),
+                |t| &mut t.default_general_tolerance,
+                |ui, v| edit_general_tolerance(ui, i18n, v),
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        ui.separator();
+        draw_tolerance_preview(ui, &self.draft, dark_paper, i18n);
+    }
+
     fn show_hole_table_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
         let mut grid = RuleGrid {
             i18n,
@@ -3299,6 +3396,24 @@ impl DrawingSettings {
                     "dim_check_approx_no_tolerance",
                     i18n.t("drawing-settings-auto-approx-tolerance", "Flag tolerances on reference or approximate dimensions"),
                     |a| &mut a.dim_check_approx_no_tolerance,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_tolerance_fields",
+                    i18n.t("drawing-settings-auto-tolerance-fields", "Check tolerance fields: numeric brackets (6.4), angular numeric only (6.5)"),
+                    |a| &mut a.dim_check_tolerance_fields,
+                    |ui, v| {
+                        ui.checkbox(v, "");
+                    },
+                );
+                grid.row(
+                    ui,
+                    "dim_check_general_tolerance",
+                    i18n.t("drawing-settings-auto-general-tolerance", "Check general tolerance record when working dimensions lack deviations (6.1)"),
+                    |a| &mut a.dim_check_general_tolerance,
                     |ui, v| {
                         ui.checkbox(v, "");
                     },
@@ -4211,6 +4326,191 @@ fn draw_smart_dimension_preview(ui: &mut egui::Ui, rules: &SmartDimensionRules, 
         }
         ui.label(format!("{}: {}", i18n.t("drawing-settings-smart-preview-behavior", "Behavior"), behavior.join(" · ")));
     });
+}
+
+fn edit_general_tolerance(ui: &mut egui::Ui, i18n: &I18n, value: &mut GeneralTolerance) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Grades,
+        Class,
+        Custom,
+    }
+    let current = match value {
+        GeneralTolerance::ByGrades { .. } => Kind::Grades,
+        GeneralTolerance::ByClass { .. } => Kind::Class,
+        GeneralTolerance::Custom { .. } => Kind::Custom,
+    };
+    let mut chosen = current;
+    let label = |kind: Kind| match kind {
+        Kind::Grades => i18n.t("drawing-general-tolerance-grades", "By IT grades: H14, h14, ±IT14/2"),
+        Kind::Class => i18n.t("drawing-general-tolerance-class-mode", "Accuracy class GOST 30893.1 (f/m/c/v)"),
+        Kind::Custom => i18n.t("drawing-general-tolerance-custom", "Custom text"),
+    };
+    ui.vertical(|ui| {
+        egui::ComboBox::from_id_salt("settings-general-tolerance-kind").width(240.0).selected_text(label(current)).show_ui(ui, |ui| {
+            for kind in [Kind::Grades, Kind::Class, Kind::Custom] {
+                if ui.selectable_label(chosen == kind, label(kind)).clicked() {
+                    chosen = kind;
+                }
+            }
+        });
+        if chosen != current {
+            *value = match chosen {
+                Kind::Grades => GeneralTolerance::default(),
+                Kind::Class => GeneralTolerance::by_class(GeneralToleranceClass::Medium),
+                Kind::Custom => GeneralTolerance::custom("Общие допуски по ГОСТ 30893.1 — m"),
+            };
+        }
+        match value {
+            GeneralTolerance::ByGrades { hole_grade, shaft_grade, symmetric_grade, round } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("H");
+                    ui.add(egui::DragValue::new(hole_grade).range(1..=18));
+                    ui.label("h");
+                    ui.add(egui::DragValue::new(shaft_grade).range(1..=18));
+                    ui.label("±IT/2");
+                    ui.add(egui::DragValue::new(symmetric_grade).range(1..=18));
+                    ui.checkbox(round, i18n.t("drawing-general-tolerance-round", "With ⌀ sign"));
+                });
+            }
+            GeneralTolerance::ByClass { class, form } => {
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("settings-general-tolerance-class").width(110.0).selected_text(class.code()).show_ui(ui, |ui| {
+                        for (variant, name) in [
+                            (GeneralToleranceClass::Fine, "f (fine)"),
+                            (GeneralToleranceClass::Medium, "m (medium)"),
+                            (GeneralToleranceClass::Coarse, "c (coarse)"),
+                            (GeneralToleranceClass::VeryCoarse, "v (very coarse)"),
+                        ] {
+                            ui.selectable_value(class, variant, name);
+                        }
+                    });
+                    egui::ComboBox::from_id_salt("settings-general-tolerance-form")
+                        .width(170.0)
+                        .selected_text(match form {
+                            GeneralToleranceForm::Reference => i18n.t("drawing-general-tolerance-form-ref", "GOST 30893.1 reference"),
+                            GeneralToleranceForm::Symbols => i18n.t("drawing-general-tolerance-form-symbols", "+t2, -t2, ±t2/2"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                form,
+                                GeneralToleranceForm::Reference,
+                                i18n.t("drawing-general-tolerance-form-ref", "GOST 30893.1 reference"),
+                            );
+                            ui.selectable_value(
+                                form,
+                                GeneralToleranceForm::Symbols,
+                                i18n.t("drawing-general-tolerance-form-symbols", "+t2, -t2, ±t2/2"),
+                            );
+                        });
+                });
+            }
+            GeneralTolerance::Custom { text } => {
+                ui.add(egui::TextEdit::singleline(text).desired_width(260.0));
+            }
+        }
+        ui.weak(value.record_text());
+    });
+}
+
+fn draw_tolerance_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_paper: bool, i18n: &I18n) {
+    use mcadr_drawing::pdf::Geometry;
+    use mcadr_drawing::tolerance::layout_tolerance_block;
+    let style = draft.tolerance.clone();
+    let h = draft.text.height_mm;
+    let text_style = mcadr_drawing::font::TextStyle {
+        font: draft.text.font.clone(),
+        slant: draft.text.slant,
+        bold: draft.dimensions.bold,
+        width_factor: draft.text.width_factor,
+        ..crate::fonts::drawing_style(h)
+    };
+    let Some(face) = crate::fonts::store().and_then(|fonts| fonts.resolve_style(&text_style).ok()) else {
+        ui.weak(i18n.t("drawing-settings-no-face", "Preview unavailable for this font."));
+        return;
+    };
+    let field = DimensionTolerance::Field {
+        field: "H7".into(),
+        show_numeric_in_parens: style.default_show_numeric_in_parens,
+        letter_nominal: false,
+        upper_mm: None,
+        lower_mm: None,
+        ledge: false,
+        dependent_mmc: false,
+    };
+    let fit = DimensionTolerance::Fit {
+        hole: FitPart::field("H11"),
+        shaft: FitPart::field("d11"),
+        mode: FitDisplayMode::FractionFields,
+        dependent_mmc: false,
+    };
+    let field_layout = layout_tolerance_block("50", 50.0, &field, style.clone(), &text_style, [0.0, 12.0], face);
+    let fit_layout = layout_tolerance_block("50", 50.0, &fit, style.clone(), &text_style, [0.0, 2.0], face);
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for rect in [field_layout.bbox, fit_layout.bbox] {
+        if !(rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite()) {
+            return;
+        }
+        min_x = min_x.min(rect.x);
+        min_y = min_y.min(rect.y);
+        max_x = max_x.max(rect.x + rect.w);
+        max_y = max_y.max(rect.y + rect.h);
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if !(width.is_finite() && height.is_finite()) || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    ui.label(i18n.t("drawing-settings-preview", "Preview"));
+    let pad_mm = 1.5_f64;
+    let avail_w = ui.available_width().clamp(160.0, 380.0) as f64;
+    let scale = (avail_w / (width + 2.0 * pad_mm)).min(120.0 / (height + 2.0 * pad_mm)).min(5.0) as f32;
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let size = egui::vec2(((width + 2.0 * pad_mm) * scale as f64) as f32, ((height + 2.0 * pad_mm) * scale as f64) as f32);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    if dark_paper {
+        painter.rect_filled(rect, 0.0, crate::drawing::DARK_PAPER_FILL);
+    }
+    let point =
+        |[x, y]: [f64; 2]| rect.left_top() + egui::vec2(((x - min_x + pad_mm) * scale as f64) as f32, ((max_y + pad_mm - y) * scale as f64) as f32);
+    let color = |element: DrawingElement| {
+        let layer = draft.resolved_layer(element);
+        if dark_paper {
+            crate::drawing::adapt_color_for_dark_paper(layer.color)
+        } else {
+            let [r, g, b] = layer.color;
+            egui::Color32::from_rgb(r, g, b)
+        }
+    };
+    for stroke in field_layout.strokes.iter().chain(&fit_layout.strokes) {
+        let layer = draft.resolved_layer(stroke.element);
+        let pen = egui::Stroke::new((layer.width_mm as f32 * scale).max(0.6), color(stroke.element));
+        match stroke.geometry {
+            Geometry::Line { from, to } => {
+                painter.line_segment([point(from), point(to)], pen);
+            }
+            Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                let steps = ((sweep_rad.abs() * radius_mm * scale as f64).ceil() as usize).clamp(8, 64);
+                let pts: Vec<_> = (0..=steps)
+                    .map(|i| {
+                        let a = start_rad + sweep_rad * (i as f64 / steps as f64);
+                        point([center[0] + radius_mm * libm::cos(a), center[1] + radius_mm * libm::sin(a)])
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(pts, pen));
+            }
+            Geometry::Triangle { .. } => {}
+        }
+    }
+    if let Some(family) = crate::fonts::project_family(ui.ctx(), face) {
+        for text in field_layout.texts.iter().chain(&fit_layout.texts) {
+            crate::fonts::paint_placed(&painter, face, family.clone(), text, point(text.anchor), scale, color(text.element));
+        }
+    }
 }
 
 fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_paper: bool, i18n: &I18n) {
@@ -5659,6 +5959,205 @@ mod tests {
         ] {
             assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn tolerance_settings_inherit_override_reset_preview_and_normcontrol() {
+        use egui_kittest::kittest::Queryable;
+        use mcadr_drawing::sheet::ToleranceStyle;
+        use mcadr_drawing::tolerance::{GeneralTolerance, GeneralToleranceClass};
+
+        let root = std::env::temp_dir().join(format!("mcadr-tolerance-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let eskd = mcadr_model::drawing::load_standard("ESKD", None).unwrap();
+        let defaults = ToleranceStyle::default();
+
+        let mut parent = eskd.clone();
+        parent.name = "ToleranceParent".into();
+        parent.tolerance.deviation_font_scale = 0.6;
+        parent.tolerance.min_deviation_height_mm = 3.0;
+        parent.tolerance.fit_style_linear = true;
+        parent.tolerance.default_show_numeric_in_parens = true;
+        parent.tolerance.trailing_zero_alignment = false;
+        parent.tolerance.omit_zero_deviation = false;
+        parent.tolerance.default_general_tolerance = GeneralTolerance::by_class(GeneralToleranceClass::Coarse);
+        parent.automation.dim_check_tolerance_fields = false;
+        parent.automation.dim_check_general_tolerance = false;
+        let parent_val = edited_standard(&json!(eskd), parent.clone()).unwrap();
+        library::save_drawing_settings(&parent_val, None, Some(&root)).unwrap();
+
+        let mut child = parent.clone();
+        child.name = "ToleranceChild".into();
+        let child_val = edited_standard(&parent_val, child).unwrap();
+        library::save_drawing_settings(&child_val, None, Some(&root)).unwrap();
+
+        let mut settings = DrawingSettings::new_state(Some(&root));
+        let child_idx = settings.library.entries.iter().position(|e| e.name() == "ToleranceChild").unwrap();
+        settings.select(child_idx, false);
+        assert_eq!(settings.draft.tolerance.deviation_font_scale, 0.6);
+        assert_eq!(settings.draft.tolerance.min_deviation_height_mm, 3.0);
+        assert!(settings.draft.tolerance.fit_style_linear);
+        assert!(settings.draft.tolerance.default_show_numeric_in_parens);
+        assert!(!settings.draft.tolerance.trailing_zero_alignment);
+        assert!(!settings.draft.tolerance.omit_zero_deviation);
+        assert_eq!(settings.draft.tolerance.default_general_tolerance, GeneralTolerance::by_class(GeneralToleranceClass::Coarse));
+        assert!(!settings.draft.automation.dim_check_tolerance_fields);
+        assert!(!settings.draft.automation.dim_check_general_tolerance);
+
+        let inherited = Some(ValueOrigin::Inherited("ToleranceParent".into()));
+        for (path, value) in [
+            (vec!["tolerance", "deviation_font_scale"], json!(0.6)),
+            (vec!["tolerance", "min_deviation_height_mm"], json!(3.0)),
+            (vec!["tolerance", "fit_style_linear"], json!(true)),
+            (vec!["tolerance", "default_show_numeric_in_parens"], json!(true)),
+            (vec!["tolerance", "trailing_zero_alignment"], json!(false)),
+            (vec!["tolerance", "omit_zero_deviation"], json!(false)),
+            (vec!["tolerance", "default_general_tolerance"], json!(GeneralTolerance::by_class(GeneralToleranceClass::Coarse))),
+        ] {
+            assert_eq!(settings.field_origin(&path, &value), inherited, "path {path:?}");
+        }
+        assert_eq!(settings.field_origin(&["automation", "dim_check_tolerance_fields"], &json!(false)), inherited);
+        assert_eq!(settings.field_origin(&["automation", "dim_check_general_tolerance"], &json!(false)), inherited);
+        assert!(APPEARANCE_BEFORE_VIEWS.contains(&DrawingSettingsSection::Tolerance));
+        for key in ["dim_check_tolerance_fields", "dim_check_general_tolerance"] {
+            assert!(AUTOMATION_NORMCONTROL_FIELDS.contains(&key), "AUTOMATION_NORMCONTROL_FIELDS missing `{key}`");
+        }
+
+        // Changing every tolerance field and both norm-control flags marks them overridden.
+        settings.draft.tolerance = defaults.clone();
+        settings.draft.automation.dim_check_tolerance_fields = true;
+        settings.draft.automation.dim_check_general_tolerance = true;
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tolerance), 7);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::AutomationNormcontrol), 2);
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let i18n = I18n::of("en");
+        let mut state = Some(settings);
+        let render = |state: &mut Option<DrawingSettings>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DrawingSettings::show(state, ui, Some(&root), &i18n, &mut BTreeMap::new(), &mut false, None);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        state.as_mut().unwrap().section = DrawingSettingsSection::Tolerance;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text.contains("Tolerances (GOST 2.307)")), "tree section missing: {texts:?}");
+        for label in [
+            "Deviation font scale (0.3–1)",
+            "Minimum deviation font height, mm (1–10)",
+            "Write fit fields in one line (H11/d11)",
+            "Show numerical deviations in brackets by default",
+            "Align decimal places with trailing zeros (cl. 6.7)",
+            "Omit zero deviations on the drawing (cl. 6.6)",
+            "Default general tolerance record (cl. 6.1–6.2)",
+        ] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+        // Live preview: separate fraction levels by default, linear fields and brackets after toggling.
+        assert!(!texts.iter().any(|text| text == "H11/d11"), "fraction default must not be linear: {texts:?}");
+        assert!(texts.iter().any(|text| text == "H11") && texts.iter().any(|text| text == "d11"), "fraction fields missing: {texts:?}");
+        state.as_mut().unwrap().draft.tolerance.fit_style_linear = true;
+        state.as_mut().unwrap().draft.tolerance.default_show_numeric_in_parens = true;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text == "H11/d11"), "linear fit preview missing: {texts:?}");
+        assert!(texts.iter().any(|text| text.contains("+0,025")), "numeric field preview missing: {texts:?}");
+
+        // Norm-control section shows both new checkboxes.
+        state.as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
+        let texts = render(&mut state);
+        for label in [
+            "Check tolerance fields: numeric brackets (6.4), angular numeric only (6.5)",
+            "Check general tolerance record when working dimensions lack deviations (6.1)",
+        ] {
+            assert!(texts.iter().any(|text| text == label), "missing `{label}`: {texts:?}");
+        }
+
+        // Reset via Inherit: leave one tolerance override and one norm-control override, then click Inherit.
+        state.as_mut().unwrap().draft.tolerance = parent.tolerance.clone();
+        state.as_mut().unwrap().draft.automation.dim_check_tolerance_fields = false;
+        state.as_mut().unwrap().draft.automation.dim_check_general_tolerance = false;
+        state.as_mut().unwrap().draft.tolerance.deviation_font_scale = 0.9;
+        state.as_mut().unwrap().section = DrawingSettingsSection::Tolerance;
+        state.as_mut().unwrap().only_overridden = true;
+        let texts = render(&mut state);
+        assert!(texts.iter().any(|text| text == "Deviation font scale (0.3–1)"), "overridden row hidden: {texts:?}");
+        assert!(!texts.iter().any(|text| text == "Minimum deviation font height, mm (1–10)"), "inherited row must be filtered out: {texts:?}");
+        state.as_mut().unwrap().only_overridden = false;
+        let state = Some(state.take().unwrap());
+        let root_ui = root.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1500.0, 800.0]).build_ui_state(
+            move |ui, state: &mut Option<DrawingSettings>| {
+                DrawingSettings::show(state, ui, Some(&root_ui), &i18n, &mut BTreeMap::new(), &mut false, None);
+            },
+            state,
+        );
+        h.run();
+        assert_eq!(h.state().as_ref().unwrap().draft.tolerance.deviation_font_scale, 0.9);
+        assert_eq!(h.get_all_by_label("Inherit").count(), 1, "expected exactly one Inherit button, texts={:?}", {
+            let mut out = Vec::new();
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                    egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                    _ => {}
+                }
+            }
+            for clipped in &h.output().shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        });
+        let origin_before = h.state().as_ref().unwrap().provenance.as_ref().unwrap().origin(&["tolerance", "deviation_font_scale"], &json!(0.9));
+        assert_eq!(origin_before, ValueOrigin::Overridden, "value must be overridden before Inherit");
+        h.get_by_label("Inherit").click();
+        h.run();
+        assert_eq!(
+            h.state().as_ref().unwrap().draft.tolerance.deviation_font_scale,
+            0.6,
+            "Inherit resets the tolerance value to the parent; origin after = {:?}",
+            h.state().as_ref().unwrap().provenance.as_ref().unwrap().origin(&["tolerance", "deviation_font_scale"], &json!(0.9))
+        );
+        assert_eq!(
+            h.state().as_ref().unwrap().provenance.as_ref().unwrap().origin(&["tolerance", "deviation_font_scale"], &json!(0.6)),
+            ValueOrigin::Inherited("ToleranceParent".into())
+        );
+        // Change the norm-control checkbox in the UI and reset it through Inherit.
+        h.state_mut().as_mut().unwrap().section = DrawingSettingsSection::AutomationNormcontrol;
+        h.run();
+        let check_label = "Check tolerance fields: numeric brackets (6.4), angular numeric only (6.5)";
+        let label_rect = h.get_by_label(check_label).rect();
+        let check = h
+            .get_all_by_role(egui::accesskit::Role::CheckBox)
+            .find(|node| (node.rect().center().y - label_rect.center().y).abs() < 6.0)
+            .expect("tolerance norm-control checkbox on the same row as its label");
+        check.click();
+        h.run();
+        assert!(h.state().as_ref().unwrap().draft.automation.dim_check_tolerance_fields, "checkbox toggles the setting");
+        assert_eq!(
+            h.state().as_ref().unwrap().provenance.as_ref().unwrap().origin(&["automation", "dim_check_tolerance_fields"], &json!(true)),
+            ValueOrigin::Overridden
+        );
+        h.get_by_label("Inherit").click();
+        h.run();
+        assert!(!h.state().as_ref().unwrap().draft.automation.dim_check_tolerance_fields, "Inherit resets the norm-control flag");
+        assert_eq!(
+            h.state().as_ref().unwrap().provenance.as_ref().unwrap().origin(&["automation", "dim_check_tolerance_fields"], &json!(false)),
+            ValueOrigin::Inherited("ToleranceParent".into())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
