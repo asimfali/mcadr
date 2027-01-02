@@ -565,44 +565,25 @@ pub fn layout_roughness(
                     }
                 }
             };
-            let (mut left, mut right) = if dir > 0.0 { (placement[0], placement[0] + total) } else { (placement[0] - total, placement[0]) };
-            let target_deg = if dim_style.leader_angle_deg > 30.0 && dim_style.leader_angle_deg < 90.0 { dim_style.leader_angle_deg } else { 45.0 };
-            let max_run_factor = 1.0 / libm::tan(30.0_f64.to_radians()) * (1.0 - 1e-6);
-            let target_run_factor = 1.0 / libm::tan(target_deg.to_radians());
-            let mut knees = Vec::with_capacity(tips.len());
-            for &tip in &tips {
-                let edge = match shelf_side {
-                    LeaderShelfSide::Left | LeaderShelfSide::Right => placement[0],
-                    LeaderShelfSide::Auto => {
-                        if (tip[0] - left).abs() <= (tip[0] - right).abs() {
-                            left
-                        } else {
-                            right
-                        }
-                    }
-                };
+            let mut knee_x = placement[0];
+            if tips.len() == 1 {
+                let tip = tips[0];
                 let dy = placement[1] - tip[1];
-                let mut knee_x = edge;
                 if dy.abs() > 0.0 {
-                    let dx = edge - tip[0];
-                    let max_run = dy.abs() * max_run_factor;
-                    if dx.abs() >= max_run {
+                    let target_deg =
+                        if dim_style.leader_angle_deg > 30.0 && dim_style.leader_angle_deg < 90.0 { dim_style.leader_angle_deg } else { 45.0 };
+                    let max_run_factor = 1.0 / libm::tan(30.0_f64.to_radians()) * (1.0 - 1e-6);
+                    let target_run_factor = 1.0 / libm::tan(target_deg.to_radians());
+                    let dx = knee_x - tip[0];
+                    if dx.abs() >= dy.abs() * max_run_factor {
                         let sign = if dx != 0.0 { dx.signum() } else { dir };
                         knee_x = tip[0] + sign * dy.abs() * target_run_factor;
                     }
                 }
-                knees.push([knee_x, placement[1]]);
-                leader_knees.push((tip, [knee_x, placement[1]]));
             }
-            if let Some(min_knee) = knees.iter().map(|knee| knee[0]).reduce(f64::min) {
-                let max_knee = knees.iter().map(|knee| knee[0]).fold(f64::NEG_INFINITY, f64::max);
-                if dir > 0.0 {
-                    left = left.min(min_knee);
-                    right = right.max(max_knee).max(left + total);
-                } else {
-                    right = right.max(max_knee);
-                    left = left.min(min_knee).min(right - total);
-                }
+            let (left, right) = if dir > 0.0 { (knee_x, knee_x + total) } else { (knee_x - total, knee_x) };
+            for &tip in &tips {
+                leader_knees.push((tip, [knee_x, placement[1]]));
             }
             shelf_left = left;
             shelf_right = right;
@@ -1234,10 +1215,11 @@ mod tests {
         );
         assert_eq!(leader.texts[0].style.angle_deg, 0.0, "leader shelf text stays horizontal");
         let shelf = leader.shelf.expect("leader shelf");
-        let tips = lines(&leader).into_iter().filter(|[a, b]| {
-            (a[1] - b[1]).abs() > 1e-6 && (b[1] - shelf[0][1]).abs() < 1e-9 && b[0] >= shelf[0][0] - 1e-9 && b[0] <= shelf[1][0] + 1e-9
-        });
-        assert!(tips.count() >= 2, "both leader pointers reach the shelf: {:?}", lines(&leader));
+        let tips: Vec<_> = lines(&leader)
+            .into_iter()
+            .filter(|[a, b]| (a[1] - b[1]).abs() > 1e-6 && (b[1] - shelf[0][1]).abs() < 1e-9 && (b[0] - shelf[0][0]).abs() < 1e-9)
+            .collect();
+        assert!(tips.len() >= 2, "all multi-leader pointers must radiate from the single shelf corner: {:?}", lines(&leader));
     }
 
     #[test]
