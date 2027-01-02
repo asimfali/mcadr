@@ -4253,6 +4253,7 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, dark_pape
             number_placement: NumberPlacement::Auto,
             role: Default::default(),
             qualifier: Default::default(),
+            tolerance: None,
         };
         let Some(line) = sample.line() else { return };
         let start = strokes.len();
@@ -4393,6 +4394,7 @@ fn placeholder_template() -> StandardTemplate {
         smart_dimensions: SmartDimensionRules::default(),
         leaders: Default::default(),
         roughness: Default::default(),
+        tolerance: Default::default(),
         hole_table: Default::default(),
         hatch: HatchStyle::default(),
         section_mark: SectionMarkStyle::default(),

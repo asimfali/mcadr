@@ -765,6 +765,7 @@ impl DrawingPage {
                 reference: line.reference,
                 role: line.role,
                 qualifier: line.qualifier,
+                tolerance: None,
             },
         ))
     }
@@ -10465,6 +10466,7 @@ fn layout_flat(
                     number_placement: NumberPlacement::Auto,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 },
                 LinearDimension {
                     anchors: [bottom, top],
@@ -10477,6 +10479,7 @@ fn layout_flat(
                     number_placement: NumberPlacement::Auto,
                     role: Default::default(),
                     qualifier: Default::default(),
+                    tolerance: None,
                 },
             ]
             .map(|dimension| PlacedDimension {
@@ -10551,6 +10554,7 @@ fn layout_flat(
                         number_placement: NumberPlacement::Auto,
                         role: Default::default(),
                         qualifier: Default::default(),
+                        tolerance: None,
                     },
                     [None; 2],
                 ),

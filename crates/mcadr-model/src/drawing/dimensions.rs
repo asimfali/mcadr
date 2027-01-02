@@ -2810,6 +2810,7 @@ impl DimensionGeometry {
                 reference: dimension.reference,
                 role: dimension.role,
                 qualifier: dimension.qualifier,
+                tolerance: None,
             });
         }
         let arc = self.data.arcs.get(&id)?;
@@ -2834,6 +2835,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
+            tolerance: None,
         })
     }
 
@@ -3062,6 +3064,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
+            tolerance: None,
         })
     }
 
@@ -3095,6 +3098,7 @@ impl DimensionGeometry {
                 reference: dimension.reference,
                 role: dimension.role,
                 qualifier: dimension.qualifier,
+                tolerance: None,
             });
         }
         let arc = self.data.arcs.get(&id)?;
@@ -3125,6 +3129,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
+            tolerance: None,
         })
     }
 
@@ -3256,6 +3261,7 @@ impl DimensionGeometry {
                         reference: dimension.reference,
                         role: dimension.role,
                         qualifier: dimension.qualifier,
+                        tolerance: None,
                     });
                 }
                 if dimension.diameter_style == DiameterStyle::Holes
@@ -3285,6 +3291,7 @@ impl DimensionGeometry {
                         qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
                         number_placement: NumberPlacement::Auto,
+                        tolerance: None,
                     }));
                 }
                 None
@@ -3323,6 +3330,7 @@ impl DimensionGeometry {
                         qualifier: dimension.qualifier,
                         label_offset: dimension.label_offset,
                         number_placement: NumberPlacement::Auto,
+                        tolerance: None,
                     }));
                 }
                 let cyl = self.data.cylinders.get(&id)?;
@@ -3350,6 +3358,7 @@ impl DimensionGeometry {
                     qualifier: dimension.qualifier,
                     label_offset: dimension.label_offset,
                     number_placement: NumberPlacement::Auto,
+                    tolerance: None,
                 }))
             }
             DiameterStyle::Broken => {
@@ -3368,6 +3377,7 @@ impl DimensionGeometry {
                         reference: dimension.reference,
                         role: dimension.role,
                         qualifier: dimension.qualifier,
+                        tolerance: None,
                     });
                 }
                 if let Some(arc) = self.data.arcs.get(&id) {
@@ -3393,6 +3403,7 @@ impl DimensionGeometry {
                         reference: dimension.reference,
                         role: dimension.role,
                         qualifier: dimension.qualifier,
+                        tolerance: None,
                     });
                 }
                 let cyl = self.data.cylinders.get(&id)?;
@@ -3416,6 +3427,7 @@ impl DimensionGeometry {
                     reference: dimension.reference,
                     role: dimension.role,
                     qualifier: dimension.qualifier,
+                    tolerance: None,
                 })
             }
             DiameterStyle::Stepped => {
@@ -3446,6 +3458,7 @@ impl DimensionGeometry {
                     reference: dimension.reference,
                     role: dimension.role,
                     qualifier: dimension.qualifier,
+                    tolerance: None,
                 })
             }
         }
@@ -3878,6 +3891,7 @@ impl DimensionGeometry {
                 reference: dimension.reference,
                 role: dimension.role,
                 qualifier: dimension.qualifier,
+                tolerance: None,
             });
         }
         let rays = angular_rays(&edges);
@@ -3899,6 +3913,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
+            tolerance: None,
         })
     }
 
@@ -4358,6 +4373,7 @@ impl DimensionGeometry {
             qualifier: dimension.qualifier,
             label_offset: dimension.label_offset,
             number_placement: dimension.number_placement,
+            tolerance: None,
         })
     }
 
@@ -4415,6 +4431,7 @@ impl DimensionGeometry {
             qualifier: dimension.qualifier,
             label_offset: None,
             number_placement: NumberPlacement::Auto,
+            tolerance: None,
         })
     }
 
@@ -4552,6 +4569,7 @@ impl DimensionGeometry {
             reference: dimension.reference,
             role: dimension.role,
             qualifier: dimension.qualifier,
+            tolerance: None,
         })
     }
 
