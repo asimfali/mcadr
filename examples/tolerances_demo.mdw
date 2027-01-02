@@ -247,14 +247,12 @@
         "drawing.overall_roughness": {
           "auto_exception": true,
           "designation": {
-            "direction": "perpendicular",
             "entries": [
               {
                 "parameter": "ra",
                 "value": "6,3"
               }
             ],
-            "processing": "Точить",
             "shape": "material_removal"
           },
           "scope": "all_surfaces"
