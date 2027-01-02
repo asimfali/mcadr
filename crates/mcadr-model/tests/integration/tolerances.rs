@@ -329,11 +329,17 @@ fn tolerance_block_bbox_counts_for_roughness_collisions() {
 
 #[test]
 fn tolerances_demo_example_renders_and_is_clean() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/tolerances_demo.json");
-    let mut s = Session::default();
-    run(&mut s, "open", json!({"path": path}));
-    let pages = s.drawing_pages().unwrap().0;
-    let p = pages.iter().find(|p| p.name == "tolerances").expect("tolerances sheet in example");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_path = root.join("examples/tolerances_demo.json");
+    let drawing_path = root.join("examples/tolerances_demo.mdw");
+    let model: Value = serde_json::from_str(&std::fs::read_to_string(&model_path).unwrap()).unwrap();
+    assert!(
+        !model["features"].as_array().unwrap().iter().any(|feature| feature["op"] == "drawing_sheet"),
+        "the example part must be separate from its standalone .mdw drawing"
+    );
+    let doc = DrawingDocument::open(&drawing_path).unwrap();
+    let rendered = DrawingPreview::default().render(&doc).unwrap();
+    let p = rendered.pages.iter().find(|p| p.name == "tolerances").expect("tolerances sheet in example");
     assert_eq!(p.annotations().len(), 9);
     assert!(p.unresolved_dimensions.is_empty(), "{:?}", p.unresolved_dimensions);
     assert!(p.general_tolerance.is_some());
@@ -342,7 +348,9 @@ fn tolerances_demo_example_renders_and_is_clean() {
     assert!(p.overall_roughness_rect.is_some());
     assert_eq!(p.tolerance_zone_boundaries.len(), 1);
     assert_eq!(p.tolerance_notes.len(), 3);
-    let issues = run(&mut s, "check_drawing_normcontrol", json!({"sheet": "tolerances"}));
+    let template = doc.sheet_standard(0).unwrap();
+    let report = mcadr_model::drawing::analyze_leaders_and_tt_normcontrol(p, &template.automation);
+    let issues = serde_json::to_value(&report).unwrap();
     assert!(issue_kinds(&issues).iter().all(|kind| *kind != "missing_general_tolerance_record"), "{issues}");
     assert!(issue_kinds(&issues).iter().all(|kind| *kind != "sheet_thickness_missing"), "{issues}");
 }
