@@ -305,17 +305,26 @@ impl RoughnessTool {
         let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
         if (self.collecting || self.leader) && matches!(self.mode, RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround) {
             if self.pending.is_empty() || self.add_pointer {
-                let view = view_at(page, paper, tolerance)?;
-                let picked = nearest_contour(page, view, paper, scale)?;
-                let mut attachment = picked.attachment;
+                let (view, mut attachment) = if let Some(v) = view_at(page, paper, tolerance)
+                    && let Some(picked) = nearest_contour(page, v, paper, scale)
+                {
+                    (v, picked.attachment)
+                } else if let Some(annotation) = nearest_extension_line(page, paper, tolerance)
+                    && let Some(v) = page.annotations().get(annotation).map(DrawingAnnotation::view)
+                {
+                    (v, RoughnessAttachment::DimensionLine { annotation })
+                } else {
+                    return None;
+                };
                 if self.mode == RoughnessAttachmentMode::AllAround {
                     match &mut attachment {
                         RoughnessAttachment::Contour { all_around, .. } | RoughnessAttachment::Surface { all_around, .. } => *all_around = true,
                         _ => {}
                     }
                 }
-                self.pending_view = Some(view);
+                self.pending_view.get_or_insert(view);
                 self.pending.push(attachment);
+                self.collecting = true;
                 self.add_pointer = false;
                 return None;
             }
@@ -383,8 +392,17 @@ impl RoughnessTool {
                     _ => paper,
                 });
                 let is_hole = matches!(attachment, RoughnessAttachment::Hole { .. });
-                let leader = self.leader || is_hole;
-                let shelf_side = if is_hole { LeaderShelfSide::Auto } else { self.shelf_side };
+                if is_hole {
+                    // Holes always require a leader shelf: collect the hole on click 1 so the user
+                    // can position the shelf freely and optionally press N to add more pointers.
+                    self.pending_view = Some(view);
+                    self.pending.push(attachment);
+                    self.collecting = true;
+                    self.add_pointer = false;
+                    return None;
+                }
+                let leader = self.leader;
+                let shelf_side = self.shelf_side;
                 if let RoughnessAttachment::Contour { anchor, .. } = &attachment
                     && let Some(normal) = page.roughness_contour_normal(view, anchor)
                 {
@@ -394,9 +412,6 @@ impl RoughnessTool {
                     } else {
                         placement = tip;
                     }
-                }
-                if is_hole {
-                    placement = picked.placement.unwrap_or(placement);
                 }
                 Some(RoughnessAnnotation { view, attachment, designation, placement, leader, extra_leaders: Vec::new(), shelf_side })
             }
@@ -459,24 +474,75 @@ impl RoughnessTool {
     /// Hover preview annotation for the current tool mode.
     pub(crate) fn preview_annotation(&self, page: &DrawingPage, paper: [f64; 2], scale: f32) -> Option<RoughnessAnnotation> {
         match self.mode {
-            RoughnessAttachmentMode::Area | RoughnessAttachmentMode::DimensionLine => None,
-            RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround | RoughnessAttachmentMode::Standalone => {
-                let mut probe = RoughnessTool {
-                    sheet: self.sheet.clone(),
-                    mode: self.mode,
-                    designation: self.designation.clone(),
-                    leader: self.leader,
-                    shelf_side: self.shelf_side,
-                    area_points: Vec::new(),
-                    area_face: None,
-                    area_view: None,
-                    add_pointer: self.add_pointer,
-                    collecting: self.collecting,
-                    pending: self.pending.clone(),
-                    pending_view: self.pending_view,
-                };
+            RoughnessAttachmentMode::Area => None,
+            RoughnessAttachmentMode::DimensionLine => {
+                let mut probe = self.clone_probe();
                 probe.click(page, paper, scale)
             }
+            RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround | RoughnessAttachmentMode::Standalone => {
+                if self.collecting && !self.pending.is_empty() {
+                    let view = self.pending_view?;
+                    let mut all = self.pending.clone();
+                    if self.add_pointer {
+                        let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
+                        if let Some(v) = view_at(page, paper, tolerance)
+                            && let Some(picked) = nearest_contour(page, v, paper, scale)
+                        {
+                            all.push(picked.attachment);
+                        } else if let Some(annotation) = nearest_extension_line(page, paper, tolerance) {
+                            all.push(RoughnessAttachment::DimensionLine { annotation });
+                        }
+                    }
+                    let attachment = all.remove(0);
+                    let mut designation = self.designation.clone();
+                    designation.all_around = match &attachment {
+                        RoughnessAttachment::Contour { all_around, .. } | RoughnessAttachment::Surface { all_around, .. } => *all_around,
+                        _ => false,
+                    };
+                    let placement = if self.add_pointer { [paper[0] + 8.0, paper[1] + 8.0] } else { paper };
+                    let shelf_side = if matches!(attachment, RoughnessAttachment::Hole { .. }) { LeaderShelfSide::Auto } else { self.shelf_side };
+                    return Some(RoughnessAnnotation { view, attachment, designation, placement, leader: true, extra_leaders: all, shelf_side });
+                }
+                let mut probe = self.clone_probe();
+                if let Some(ann) = probe.click(page, paper, scale) {
+                    return Some(ann);
+                }
+                // Hovering a hole before click 1: preview the hole leader so the user sees it will attach.
+                if !self.collecting && matches!(self.mode, RoughnessAttachmentMode::Contour | RoughnessAttachmentMode::AllAround) {
+                    let tolerance = 6.0 / f64::from(scale.max(f32::EPSILON));
+                    let view = view_at(page, paper, tolerance)?;
+                    let picked = nearest_contour(page, view, paper, scale)?;
+                    if matches!(picked.attachment, RoughnessAttachment::Hole { .. }) {
+                        return Some(RoughnessAnnotation {
+                            view,
+                            attachment: picked.attachment,
+                            designation: self.designation.clone(),
+                            placement: picked.placement.unwrap_or(paper),
+                            leader: true,
+                            extra_leaders: Vec::new(),
+                            shelf_side: LeaderShelfSide::Auto,
+                        });
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn clone_probe(&self) -> Self {
+        Self {
+            sheet: self.sheet.clone(),
+            mode: self.mode,
+            designation: self.designation.clone(),
+            leader: self.leader,
+            shelf_side: self.shelf_side,
+            area_points: Vec::new(),
+            area_face: None,
+            area_view: None,
+            add_pointer: self.add_pointer,
+            collecting: self.collecting,
+            pending: self.pending.clone(),
+            pending_view: self.pending_view,
         }
     }
 }
@@ -922,9 +988,14 @@ mod tests {
         let hole_radius_paper = libm::hypot(hole_edge_paper[0] - hole_center_paper[0], hole_edge_paper[1] - hole_center_paper[1]);
         let view_rect = page.view_contour_rect(*hole_view).expect("hole view contour");
         assert!(hole_center_paper[0] >= view_rect[0] && hole_center_paper[0] <= view_rect[0] + view_rect[2]);
-        let hole = tool.click(&page, hole_center_paper, 4.0).expect("hole annotation");
+        assert!(tool.click(&page, hole_center_paper, 4.0).is_none(), "first click on a hole collects the pointer so the user can place the shelf");
+        assert!(tool.collecting && tool.pointer_count() == 1);
+        let hole_shelf = [hole_center_paper[0] + hole_radius_paper + 12.0, hole_center_paper[1] + hole_radius_paper + 12.0];
+        assert!(tool.preview_annotation(&page, hole_shelf, 4.0).is_some(), "hover previews the hole leader shelf");
+        let hole = tool.click(&page, hole_shelf, 4.0).expect("second click places the hole leader shelf");
         assert_eq!(hole.attachment, RoughnessAttachment::Hole { id: format!("{hole_id:?}") });
         assert!(hole.leader, "a hole sign is moved onto a leader shelf");
+        assert_eq!(hole.placement, hole_shelf);
         assert!(libm::hypot(hole.placement[0] - hole_center_paper[0], hole.placement[1] - hole_center_paper[1]) > hole_radius_paper);
 
         tool.mode = RoughnessAttachmentMode::AllAround;
